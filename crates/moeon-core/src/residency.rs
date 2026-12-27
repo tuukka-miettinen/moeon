@@ -2,7 +2,7 @@
 //! VRAM slot is separate from the per-batch cold staging area so long
 //! prefills can use all 512 experts without flushing the hot set.
 use anyhow::{Result, ensure};
-use moeon_hip::{Buffer, Device, Host, Stream};
+use moeon_hip::{Buffer, Device, Host};
 use moeon_router::{EXPERTS, PLANE, SELECT};
 use serde::Serialize;
 
@@ -148,12 +148,11 @@ impl Bank {
 
     pub fn plan(
         &mut self,
-        transfer: &Stream,
         picks: &[[u32; 2]],
         cold: &Buffer,
         traffic: &mut Traffic,
         tile: bool,
-    ) -> Result<Plan> {
+    ) -> Result<(Plan, Vec<Transfer>)> {
         let n = picks.len() / SELECT;
         let mut counts = [0u16; EXPERTS];
         let mut ids = Vec::with_capacity(n * SELECT);
@@ -172,12 +171,8 @@ impl Bank {
         self.policy.observe(&counts, n);
         let mut addresses = [0u64; EXPERTS];
         let mut staging = 0;
-        let mut run: Option<(u64, u64, usize)> = None;
-        let send = |(dest, base, bytes)| {
-            // SAFETY: this stream owns the staging buffer. A run consists
-            // of adjacent complete pairs in both source and destination.
-            unsafe { transfer.copy(dest, base, bytes) }
-        };
+        let mut copies: Vec<Transfer> = vec![];
+        let mut cold_ids = [false; EXPERTS];
         for (id, &count) in counts.iter().enumerate() {
             if count == 0 {
                 continue;
@@ -201,25 +196,40 @@ impl Bank {
                 p
             };
             let base = self.raw.addr() + (PAIR * id) as u64;
-            if let Some((dst, src, size)) = run.as_mut()
-                && dest == *dst + *size as u64
-                && base == *src + *size as u64
+            cold_ids[id] = true;
+            if let Some(last) = copies.last_mut()
+                && dest == last.dst + last.bytes as u64
+                && base == last.src + last.bytes as u64
             {
-                *size += PAIR;
-            } else if let Some(previous) = run.replace((dest, base, PAIR)) {
-                send(previous)?;
+                last.bytes += PAIR;
+            } else {
+                copies.push(Transfer {
+                    dst: dest,
+                    src: base,
+                    bytes: PAIR,
+                });
             }
             traffic.pairs_copied += 1;
             addresses[id] = dest;
         }
-        if let Some(last) = run {
-            send(last)?;
-        }
         traffic.routed += ids.len() as u64;
-        Ok(Plan::arrange(&ids, &counts, &addresses, weights, tile))
+        Ok((
+            Plan::arrange(&ids, &counts, &addresses, weights, tile, &cold_ids),
+            copies,
+        ))
     }
 }
+/// An adjacent run of whole expert pairs in both host and device memory.
+pub(crate) struct Transfer {
+    pub dst: u64,
+    pub src: u64,
+    pub bytes: usize,
+}
+
 pub(crate) struct Plan {
+    /// Prefix lengths that can run before the last weight arrives.
+    pub ready_singles: usize,
+    pub ready_groups: usize,
     pub jobs: Vec<[u64; 3]>,
     pub weights: Vec<f32>,
     pub singles: usize,
@@ -237,6 +247,7 @@ impl Plan {
         addresses: &[u64; EXPERTS],
         weights: Vec<f32>,
         tile: bool,
+        cold: &[bool; EXPERTS],
     ) -> Self {
         let record = |i: usize, id: usize| {
             let up = addresses[id];
@@ -247,38 +258,63 @@ impl Plan {
             ]
         };
         if !tile {
+            let mut jobs = Vec::with_capacity(ids.len());
+            let mut ready_singles = 0;
+            for pending in [false, true] {
+                for (i, &id) in ids.iter().enumerate() {
+                    if cold[id] == pending {
+                        jobs.push(record(i, id));
+                    }
+                }
+                if !pending {
+                    ready_singles = jobs.len();
+                }
+            }
             return Self {
-                singles: ids.len(),
-                jobs: ids
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &id)| record(i, id))
-                    .collect(),
+                jobs,
                 weights,
+                singles: ids.len(),
+                ready_singles,
                 groups: vec![],
+                ready_groups: 0,
             };
         }
+
+        // Stable partition by residency within both dispatch types. A
+        // change to placement never changes which rows use matrix math.
+        let order = [false, true].into_iter().flat_map(|pending| {
+            (0..EXPERTS).filter(move |&id| cold[id] == pending && counts[id] != 0)
+        });
         let mut tails = [0usize; EXPERTS];
         let mut first = [0usize; EXPERTS];
         let mut singles = 0;
-        for (id, &count) in counts.iter().enumerate() {
+        let mut ready_singles = 0;
+        let mut ready_groups = 0;
+        for id in order.clone() {
             first[id] = singles;
-            let spare = usize::from(count) % 16;
+            let spare = usize::from(counts[id]) % 16;
             if spare < 6 {
                 tails[id] = spare;
                 singles += spare;
+                if !cold[id] {
+                    ready_singles = singles;
+                }
             }
         }
         let mut cursor = singles;
         let mut groups = Vec::with_capacity(ids.len() / 16 + EXPERTS);
         let mut bulk = [0usize; EXPERTS];
-        for (id, &count) in counts.iter().enumerate() {
+        for id in order {
+            let count = counts[id];
             bulk[id] = cursor;
             let end = cursor + usize::from(count) - tails[id];
             while cursor < end {
                 let size = 16.min(end - cursor);
                 groups.push([cursor as u32, size as u32]);
                 cursor += size;
+            }
+            if !cold[id] {
+                ready_groups = groups.len();
             }
         }
         debug_assert_eq!(cursor, ids.len());
@@ -297,7 +333,9 @@ impl Plan {
             jobs,
             weights,
             singles,
+            ready_singles,
             groups,
+            ready_groups,
         }
     }
 }
@@ -344,7 +382,15 @@ mod tests {
             counts[id] += 1;
         }
         let addresses = std::array::from_fn(|i| (4096 + i * PAIR) as u64);
-        let p = Plan::arrange(&ids, &counts, &addresses, vec![], true);
+        let cold = std::array::from_fn(|i| i % 3 == 0);
+        let p = Plan::arrange(&ids, &counts, &addresses, vec![], true, &cold);
+        for (j, job) in p.jobs[..p.singles].iter().enumerate() {
+            assert_eq!(cold[ids[(job[2] >> 32) as usize]], j >= p.ready_singles);
+        }
+        for (j, &[start, _]) in p.groups.iter().enumerate() {
+            let id = ids[(p.jobs[start as usize][2] >> 32) as usize];
+            assert_eq!(cold[id], j >= p.ready_groups);
+        }
         let mut seen = vec![false; ids.len()];
         let mut cursor = p.singles;
         for [start, len] in p.groups {
@@ -368,6 +414,58 @@ mod tests {
             seen[k] = true;
         }
         assert!(seen.into_iter().all(|v| v));
+    }
+    #[test]
+    fn regrouping_does_not_change_precision_or_rank_order() {
+        let mut counts = [0u16; EXPERTS];
+        let mut ids = Vec::new();
+        // Sweep every remainder and interleave experts, like rows in
+        // routing order. Include experts used in several full tiles.
+        for repeat in 0..53 {
+            for id in (0..EXPERTS).rev() {
+                if repeat < (37 * id) % 54 {
+                    ids.push(id);
+                    counts[id] += 1;
+                }
+            }
+        }
+        let addresses = std::array::from_fn(|i| (4096 + PAIR * i) as u64);
+        for tiled in [false, true] {
+            let mut reference = None;
+            for k in 0..5 {
+                let cold = std::array::from_fn(|id| id % 4 < k);
+                let weights = ids.iter().map(|&id| id as f32).collect::<Vec<_>>();
+                let p = Plan::arrange(&ids, &counts, &addresses, weights.clone(), tiled, &cold);
+                assert_eq!(p.weights, weights);
+                let mut by_output = vec![None; ids.len()];
+                let mut group = 0;
+                for (i, &[up, _, tag]) in p.jobs.iter().enumerate() {
+                    let output = (tag >> 32) as usize;
+                    let id = ids[output];
+                    let vector = i < p.singles;
+                    if !vector {
+                        while group + 1 < p.groups.len() && p.groups[group + 1][0] as usize <= i {
+                            group += 1;
+                        }
+                    }
+                    let ready = if vector {
+                        i < p.ready_singles
+                    } else {
+                        group < p.ready_groups
+                    };
+                    assert_eq!(ready, !cold[id]);
+                    assert_eq!(up, addresses[id]);
+                    assert_eq!(tag as u32 as usize, output / SELECT);
+                    assert_eq!(by_output[output].replace(vector), None);
+                }
+                assert!(by_output.iter().all(Option::is_some));
+                if let Some(expected) = &reference {
+                    assert_eq!(&by_output, expected);
+                } else {
+                    reference = Some(by_output);
+                }
+            }
+        }
     }
     #[test]
     fn no_eviction_during_one_batch() {

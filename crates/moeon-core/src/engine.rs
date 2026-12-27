@@ -196,6 +196,8 @@ struct Work {
     descriptors: Host,
     tasks: Buffer,
     routed: Fence,
+    described: Fence,
+    overlap: bool,
     transferred: Fence,
     transfer: Stream,
     cold: Buffer,
@@ -242,6 +244,8 @@ impl Work {
             descriptors: d.mapped(c.batch * 360)?,
             tasks: rows(90)?,
             routed: d.fence()?,
+            described: d.fence()?,
+            overlap: std::env::var_os("MOEON_SERIAL_EXPERTS").is_none(),
             transferred: d.fence()?,
             transfer: d.extra_stream()?,
             cold: d.allocate(PAIR * (512 - c.hot))?,
@@ -1054,13 +1058,9 @@ impl Pass<'_> {
         let picks = unsafe {
             std::slice::from_raw_parts(b.routes.cpu().cast::<[u32; 2]>(), self.count * 10)
         };
-        let plan = r.bank.plan(
-            &b.transfer,
-            picks,
-            &b.cold,
-            traffic,
-            self.use_tiles && self.count >= 64,
-        )?;
+        let (mut plan, copies) =
+            r.bank
+                .plan(picks, &b.cold, traffic, self.use_tiles && self.count >= 64)?;
         let parts: [&[u8]; 3] = [
             bytemuck::cast_slice(&plan.jobs),
             bytemuck::cast_slice(&plan.groups),
@@ -1083,6 +1083,26 @@ impl Pass<'_> {
             }
             b.transfer.copy(tasks, b.descriptors.addr(), size)?;
         }
+        // Only wait for the descriptors before computing resident jobs.
+        // Work from this layer never evicts a resident expert with hits.
+        if !copies.is_empty()
+            && b.overlap
+            && self.use_tiles
+            && self.count >= 2
+            && plan.ready_singles + plan.ready_groups > 0
+        {
+            b.described.record(&b.transfer)?;
+        } else {
+            plan.ready_singles = 0;
+            plan.ready_groups = 0;
+        }
+        for run in copies {
+            // SAFETY: every run is made up of consecutive in-bounds
+            // expert pairs. Both allocations live through this pass.
+            unsafe {
+                b.transfer.copy(run.dst, run.src, run.bytes)?;
+            }
+        }
         b.transferred.record(&b.transfer)?;
         self.mark("schedule", before)?;
         Ok(plan)
@@ -1093,14 +1113,42 @@ impl Pass<'_> {
         let tasks = b.tasks.addr();
         let groups = tasks + (plan.jobs.len() * 24) as u64;
         let weights = groups + (plan.groups.len() * 8) as u64;
+        if plan.ready_singles + plan.ready_groups > 0 {
+            b.described.wait_on(&self.d.stream)?;
+            self.tick("descriptors")?;
+            self.expert_rows(&plan, 0..plan.ready_singles, 0..plan.ready_groups)?;
+        }
         b.transferred.wait_on(&self.d.stream)?;
         self.tick("wait_experts")?;
         self.mark("place", before)?;
+        self.expert_rows(
+            &plan,
+            plan.ready_singles..plan.singles,
+            plan.ready_groups..plan.groups.len(),
+        )?;
+        self.run(
+            "combine",
+            self.count,
+            1,
+            &[b.z.addr(), weights, r.norm.addr(), b.latent.addr()],
+            &[],
+        )?;
+        self.mat(&r.expand, b.latent.addr(), b.x.addr(), 768, D)
+    }
+    fn expert_rows(
+        &self,
+        plan: &Plan,
+        singles: std::ops::Range<usize>,
+        tiles: std::ops::Range<usize>,
+    ) -> Result<()> {
+        let b = self.b;
+        let tasks = b.tasks.addr();
+        let groups = tasks + (plan.jobs.len() * 24) as u64;
         // Keep only one activation stripe. Task.output preserves the
         // original routing order regardless of grouping or stripe cuts.
         let cap = (b.raw.size() / (4 * 4096)).min(16384);
-        for start in (0..plan.singles).step_by(cap) {
-            let count = cap.min(plan.singles - start);
+        for start in singles.clone().step_by(cap) {
+            let count = cap.min(singles.end - start);
             let records = tasks + (start * 24) as u64;
             self.run(
                 if self.use_tiles { "fast_up" } else { "mx_up" },
@@ -1124,9 +1172,11 @@ impl Pass<'_> {
                 &[],
             )?;
         }
-        self.tick("vector_experts")?;
-        let mut first = 0;
-        for stripe in plan.groups.chunks((cap / 16).max(1)) {
+        if !singles.is_empty() {
+            self.tick("vector_experts")?;
+        }
+        let mut first = tiles.start;
+        for stripe in plan.groups[tiles.clone()].chunks((cap / 16).max(1)) {
             let table = groups + (first * 8) as u64;
             let base = stripe[0][0] as usize;
             let last = stripe.last().unwrap();
@@ -1147,15 +1197,10 @@ impl Pass<'_> {
             )?;
             first += stripe.len();
         }
-        self.tick("tile_experts")?;
-        self.run(
-            "combine",
-            self.count,
-            1,
-            &[b.z.addr(), weights, r.norm.addr(), b.latent.addr()],
-            &[],
-        )?;
-        self.mat(&r.expand, b.latent.addr(), b.x.addr(), 768, D)
+        if !tiles.is_empty() {
+            self.tick("tile_experts")?;
+        }
+        Ok(())
     }
     fn layer(&self, layer: &mut Block, traffic: &mut Traffic) -> Result<()> {
         let b = self.b;

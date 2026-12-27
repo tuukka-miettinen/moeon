@@ -120,3 +120,18 @@ Run `cargo run --release --example panels` with `MOEON_MODEL` set. It checks eve
 ## Wave reductions
 
 The wave-wide reduction keeps the XOR partner sequence 16, 8, 4, 2, 1. The first step swaps 16-lane rows and the rest use [RDNA lane permutations](https://llvm.org/doxygen/namespacellvm_1_1AMDGPU_1_1DPP.html). With Clang 21 the last four additions compile to `v_add_f32_dpp` instructions. Run `cargo run --release --example waves` on the GPU to compare all 524,288 lanes against CPU sums, maxima and tie-broken rankings. Timings on a whole request also include transfers, so use the stream trace to see how much time is exposed in each phase.
+
+## Computing while weights move
+
+The transfer stream sends the job list first and records an event. The compute stream can then start all jobs whose weights were already in VRAM. A second event protects jobs that use a new weight. Both the single-row and matrix lists have a ready prefix. Each job still writes to its original token and rank. Moving an expert never changes which rows use matrix arithmetic. Set `MOEON_SERIAL_EXPERTS=1` to wait for all transfers before starting the expert kernels.
+
+On two quiet-mode replays with tracing enabled, the median wait in a 2,048-row pass fell from 301 to 110 ms. The two runs used the same prompts, 144 experts per layer in VRAM, a 512 MiB cache, MTP and 128-token answer caps. These are single runs. They include deliberate thermal pauses.
+
+| Measurement | Wait for all | Start resident jobs early |
+| --- | ---: | ---: |
+| 1,058-token code, first token | 1.53 s | 1.40 s |
+| 4,096-token prompt, first token | 3.90 s | 3.50 s |
+| 16,360-token prompt, first token | 16.07 s | 14.36 s |
+| Eight clients, combined including prefill | 51.7 tok/s | 57.8 tok/s |
+
+All fourteen single-client responses matched and the eight instruction and tool checks passed in both runs. The eight-client measurement counts tokens and elapsed time.
