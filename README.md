@@ -72,16 +72,16 @@ The draft consumes about 1.68 GiB of extra VRAM plus one extra KV layer. Reduce 
 
 ### Quiet mode on the RX 7900 XTX
 
-On a Ryzen 7 5700X with 96 GiB DDR4-3200, the Uncensored MXFP4_MOE model gave these medians over three fresh runs. [Settings, raw data and comparison with Pyroclast](docs/performance.md#quiet-mxfp4-baseline) include an optional Q8_0 draft, four AVX2 workers and a local expert profile.
+On a Ryzen 7 5700X with 96 GiB DDR4-3200, the Uncensored MXFP4_MOE model gave these medians over three fresh runs. [Settings, raw data and comparison with Pyroclast](docs/performance.md#quiet-mxfp4-with-adaptive-drafting) include an adaptive Q8_0 draft, four AVX2 workers and a local expert profile.
 
 | Fresh tokens | Time to first token | Generation |
 | ---: | ---: | ---: |
-| 44 | 325 ms | 48.0 tok/s |
-| 1,058 | 993 ms | One-token code test |
-| 4,096 | 2.46 s | 46.3 tok/s |
-| 16,360 | 11.20 s | 39.6 tok/s |
+| 44 | 324 ms | 54.24 tok/s |
+| 1,058 | 925 ms | One-token code test |
+| 4,096 | 2.36 s | 49.95 tok/s |
+| 16,360 | 10.67 s | 43.81 tok/s |
 
-Eight clients together produced 85.5 tokens/s including prompt processing. One [two-agent workflow](docs/agents.md#client-and-workflow-checks) finished all 12 turns in 6.30 seconds, with 82% of input tokens served from cache. These are development results on one computer. Time to first token can include reasoning. The benchmark counts cooling pauses.
+Eight clients together produced 88.93 tokens/s including prompt processing. One [two-agent workflow](docs/agents.md#client-and-workflow-checks) finished all 12 turns in 6.30 seconds, with 82% of input tokens served from cache. These are development results on one computer. Time to first token can include reasoning. The benchmark counts cooling pauses.
 
 For agents that switch between conversations, try `MOEON_HOST_CACHE_MIB=2048` with at least 2 GiB of extra host memory available. This optional [second prefix cache](docs/performance.md#switching-between-conversations) stores older checkpoints in RAM. Measure reuse with `python3 tools/rotate.py`.
 

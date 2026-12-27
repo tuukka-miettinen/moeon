@@ -2,6 +2,25 @@
 
 moeon 0.0.1 is under development. The main question is how long a coding agent waits for the next usable answer. A raw matrix rate, a fixed-history replay and a generated tool call measure different things.
 
+## Quiet MXFP4 with adaptive drafting
+
+[Three further rounds](results/quiet-adaptive-mxfp4.json) on [a635669](https://github.com/tuukka-miettinen/moeon/commit/a635669) used the [same settings and prompts](#quiet-mxfp4-baseline) plus `MOEON_MTP_ADAPTIVE=1`. Changes since the baseline include the adaptive draft length, earlier scheduling of expert groups, a CPU scale table, changes to memory use during loading and an interleaved vocabulary projection. This measures the combination.
+
+| Fresh tokens | First token | Prefill tok/s | Generation tok/s | First visible answer | Whole request | Cooling within request |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 44 | 324 ms | 156 | 54.24 | 7.10 s | 9.21 s | 2.47 s |
+| 1,058 of code | 925 ms | 1,146 | — | 925 ms | 925 ms | Unavailable |
+| 4,096 | 2.36 s | 1,792 | 49.95 | 8.02 s | 11.74 s | 3.62 s |
+| 16,360 | 10.67 s | 1,544 | 43.81 | 18.92 s | 22.26 s | 8.37 s |
+
+Each column gives a median. The generation rate includes reasoning tokens. The first visible answer is the first ordinary content delta. Both clocks start when the client sends the request. The 1,058-token check asks for one token, so it has no generation rate. On these three short completions the client read server counters before the last update. The missing counters are null in the data. Client timings and the streaming response's own prefill statistics were available.
+
+The median across three bursts was **88.93 tokens/s combined** for eight simultaneous clients, including prompt processing. The last stream started in 605 ms. Peak sensor readings including shutdown were 73 °C at the GPU junction, 60.1 °C on the CPU and 941 RPM for the GPU fan. The external monitor observed no growth in swap use.
+
+All 12 sanity checks passed. Compared with the [earlier moeon baseline](#quiet-mxfp4-baseline), 25 of the 26 individual responses matched in visible content and tool arguments after dropping generated call IDs. This includes the two warmups. The first short explanation changed. In the concurrent tests, 21 of 24 streamed text hashes matched the corresponding earlier moeon responses. The timing comparisons include some different generated sequences.
+
+For context, the [historical Pyroclast runs](#comparing-the-previous-engine) after 4,096 fresh tokens had a median first token at 0.963 seconds, first visible answer at 2.40 seconds and completion at 3.46 seconds. The 157.4 tokens/s is the single-stream generation rate after the first token. Dividing the remaining output token count by the client time between first token and completion also yields 157.4 tokens/s at the median. Output counts ranged from 358 to 404 in those six requests and from 404 to 473 here. The generation rate is specific to these record summaries. An agent alternating between code and tools has a different workload.
+
 ## Quiet MXFP4 baseline
 
 [Three recorded rounds](results/quiet-mxfp4.json) on [79c05f0](https://github.com/tuukka-miettinen/moeon/commit/79c05f0) used a Radeon RX 7900 XTX, Ryzen 7 5700X, 96 GiB DDR4-3200 and ROCm 7.1. The server used the Uncensored MXFP4_MOE checkpoint, a matching Q8_0 MTP file, a local [routing profile](#build-a-local-expert-profile), eight slots and a 65,536-token context. To try the same settings on a free GPU, set `MOEON_MODEL`, `MOEON_MTP` and `MOEON_EXPERT_PROFILE` to your own model directory and files as described in the [setup guide](../README.md#getting-started-for-ai-agents).
@@ -850,3 +869,18 @@ timings measure only the final projection. The full-model
 `verify` example also matched all vocabulary scores for two sessions
 across a page boundary and the sparse attention switch, including the
 next steps after correcting a bad draft.
+
+### Overlapping CPU dispatch with the shared path
+
+A temporary variant started the CPU expert workers while the engine submitted GPU attention and the shared feed-forward work. The original implementation already lets the CPU compute while the GPU runs scheduled kernels. We tried to start the CPU a little earlier and also experimented with extending its prefill work above 2,048 tokens.
+
+The 56 fresh passes used the [adaptive quiet setup](#quiet-mxfp4-with-adaptive-drafting), stable CPU placement and input from the workflow, draft and replay sources. Two warmups at each length preceded 12 interleaved measurements. We checked every value in the final score vector, comparing like CPU placements at each length. All repeated vectors matched exactly within those groups. The largest GPU junction sample was 71 °C. These are median milliseconds excluding measured cooling pauses.
+
+| Tokens | Current dispatch | Extended CPU range | Early CPU dispatch with extended range |
+| ---: | ---: | ---: | ---: |
+| 1,058 | 859 | Same as current | 857 |
+| 2,048 | 1,154 | Same as current | 1,151 |
+| 3,072 | 1,249 | 1,443 | 1,277 |
+| 4,096 | 1,623 | 1,817 | 1,650 |
+
+At 4,096 tokens the two experimental paths transferred 7,456 expert pairs compared with 8,294 for the original. Early dispatch hid most of the extra CPU work, but both variants took longer outside cooling pauses. Wall time with cooling fluctuated more, with medians of 3,006, 3,109 and 2,969 ms respectively. The small differences on the two shorter prompts did not justify adding a thread per dispatch. We kept the original implementation.
