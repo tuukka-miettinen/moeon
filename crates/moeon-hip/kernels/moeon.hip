@@ -31,12 +31,22 @@ DEVICE float square_relu(float x){
     float t=x<0.125f ? fma(-x*x,1.f/768.f,1.f)*x : 16.f-32.f/(1.f+fast_exp(0.125f*x));
     return t*t;
 }
-DEVICE float shuffle(float v, int lane){
-    return __builtin_bit_cast(float,__builtin_amdgcn_ds_bpermute(lane*4,__builtin_bit_cast(u32,v)));
+// Butterfly exchange for the 32-lane reductions used throughout the
+// runtime. A row is 16 lanes. Preserve the reference XOR order so the
+// optimized path has the same FP32 rounding as ds_bpermute.
+template<int Mask> DEVICE float partner(float x){
+    int v=__builtin_bit_cast(int,x);
+    int y;
+    if constexpr(Mask==16){
+        y=__builtin_amdgcn_permlanex16(v,v,0x76543210u,0xfedcba98u,false,false);
+    }else{
+        y=__builtin_amdgcn_update_dpp(0,v,0x160+Mask,15,15,true);
+    }
+    return __builtin_bit_cast(float,y);
 }
 DEVICE float reduce32(float v) {
-    #pragma unroll
-    for(int k=16;k;k>>=1)v+=shuffle(v,(tid()&31)^k);
+    v+=partner<16>(v); v+=partner<8>(v); v+=partner<4>(v);
+    v+=partner<2>(v); v+=partner<1>(v);
     return v;
 }
 KERNEL void smoke(Args a){

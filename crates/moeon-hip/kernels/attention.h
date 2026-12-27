@@ -36,8 +36,11 @@ KERNEL void append_kv(Args a){
 }
 
 DEVICE float max_wave(float x){
-    #pragma unroll
-    for(int j=16;j;j/=2)x=__builtin_fmaxf(x,shuffle(x,(tid()&31)^j));
+    x=__builtin_fmaxf(x,partner<16>(x));
+    x=__builtin_fmaxf(x,partner<8>(x));
+    x=__builtin_fmaxf(x,partner<4>(x));
+    x=__builtin_fmaxf(x,partner<2>(x));
+    x=__builtin_fmaxf(x,partner<1>(x));
     return x;
 }
 DEVICE float max_group(float x){

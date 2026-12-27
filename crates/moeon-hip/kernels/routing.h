@@ -4,13 +4,12 @@ struct Candidate{float rank,id;};
 DEVICE Candidate better(Candidate a,Candidate b){
     return a.rank>b.rank || (a.rank==b.rank && a.id<b.id)?a:b;
 }
+template<int Mask> DEVICE Candidate round_best(Candidate c){
+    return better(c,{partner<Mask>(c.rank),partner<Mask>(c.id)});
+}
 DEVICE Candidate winner(Candidate c){
-    #pragma unroll
-    for(int k=16;k;k>>=1){
-        int peer=(tid()&31)^k;
-        c=better(c,{shuffle(c.rank,peer),shuffle(c.id,peer)});
-    }
-    return c;
+    c=round_best<16>(c); c=round_best<8>(c); c=round_best<4>(c);
+    c=round_best<2>(c); return round_best<1>(c);
 }
 struct Selected{u32 id;float weight;};
 KERNEL void routes(Args a){

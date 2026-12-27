@@ -872,6 +872,7 @@ impl Pass<'_> {
                 &[],
             )?;
         }
+        self.tick("gdp_prepare")?;
         self.run(
             "delta_state",
             192,
@@ -887,6 +888,7 @@ impl Pass<'_> {
             ],
             &[g.index],
         )?;
+        self.tick("gdp_state")?;
         self.run(
             "norm_values",
             3,
@@ -1122,6 +1124,7 @@ impl Pass<'_> {
                 &[],
             )?;
         }
+        self.tick("vector_experts")?;
         let mut first = 0;
         for stripe in plan.groups.chunks((cap / 16).max(1)) {
             let table = groups + (first * 8) as u64;
@@ -1144,6 +1147,7 @@ impl Pass<'_> {
             )?;
             first += stripe.len();
         }
+        self.tick("tile_experts")?;
         self.run(
             "combine",
             self.count,
