@@ -969,10 +969,7 @@ impl Engine {
                 for i in 0..last.len() {
                     let mut logits = vec![0f32; VOCAB];
                     b.logits.read(4 * VOCAB * i, &mut logits)?;
-                    ensure!(
-                        logits.iter().all(|x| x.is_finite()),
-                        "non-finite output logits"
-                    );
+                    ensure!(all_finite(&logits), "non-finite output logits");
                     predictions.push(Scores::All(logits));
                 }
             }
@@ -2032,9 +2029,41 @@ impl Drop for Engine {
     }
 }
 
+// The absolute bits of every non-finite f32 are at least the bits of
+// positive infinity. A full integer reduction vectorizes on AVX2 and
+// avoids one conditional branch per vocabulary entry.
+fn all_finite(row: &[f32]) -> bool {
+    row.iter()
+        .map(|v| v.to_bits() & 0x7fff_ffff)
+        .max()
+        .unwrap_or(0)
+        < f32::INFINITY.to_bits()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn score_validation_catches_all_nonfinite_encodings() {
+        let mut row = vec![0.; 513];
+        row[1] = -f32::MAX;
+        row[2] = f32::MAX;
+        row[3] = f32::from_bits(1);
+        assert!(all_finite(&row));
+        for v in [
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            f32::from_bits(0xff800001),
+        ] {
+            for i in [0, 7, 91, row.len() - 1] {
+                row[i] = v;
+                assert!(!all_finite(&row));
+                row[i] = 0.;
+            }
+        }
+        assert!(all_finite(&row));
+    }
     #[test]
     fn greedy_ties_follow_per_request_mask() {
         let mut row = Box::new([0f32; 66]);

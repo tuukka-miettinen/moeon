@@ -1445,3 +1445,65 @@ The old policy mostly used the CPU for experts with just one or two tokens. Long
 | 2,048 | 1,030.6 | 837.6 | 19% |
 
 These are isolated prefill trials on one synthetic input per length, with a warmup and two timed passes in reverse order. The sweeps varied the per-row charge and row cap. All 85 passes chose the same top token. Changes to assignment can change the scores, by up to 1.25 in these tests. Reusing the first projection and starting workers earlier preserved scores when placement was unchanged. In a separate 4,096-token trial, overlapping CPU work with attention took 1,159 ms against 1,413 ms using the original assignment. That trial used a fixed cap of 384 rows. The live configuration also checks the transfer budget.
+
+### Streaming with the prefill workers
+
+[Three rounds](results/prefill-workers.json) on [ef0e009](https://github.com/tuukka-miettinen/moeon/commit/ef0e009) used the original Uncensored MXFP4_MOE and the Q8_0 draft. Follow the [standard setup](#standard-mode-on-the-radeon-rx-7900-xtx) for model paths, build and expert profile. This configuration targets short tool loops on a free 24 GiB GPU and an eight-core 5700X. The GPU had 1.47 GiB free after startup. More active context can reduce the expert cache.
+
+```sh
+unset MOEON_QUIET MOEON_REFERENCE MOEON_CPU_STABLE
+MOEON_SPARSE_EXPERTS=1 MOEON_CPU_WORKERS=8 MOEON_CPU_SHARE=62 \
+  MOEON_PREFILL_CPU_ROWS=384 MOEON_DECODE_CACHE=1 MOEON_DECODE_CPU_SHARE=50 \
+  MOEON_MTP_VOCAB=65536 MOEON_MTP_ADAPTIVE=1 \
+  MOEON_JUNCTION_C=84 MOEON_BLOCKING_SYNC=1 MOEON_CPU_PACING=1 \
+  target/release/moeon serve nemochonk --port 8080 --batch 4096 --hot 159 --cache-mib 512
+```
+
+| Median across three runs | [Earlier sparse configuration](#streaming-with-sparse-projections) | Updated configuration |
+| --- | ---: | ---: |
+| 1,058 fresh code tokens, first token | 802 ms | 632 ms |
+| Short generation | 107.8 tok/s | 127.6 tok/s |
+| 4,096 fresh tokens, first token | 1.65 s | 1.13 s |
+| 4,096 fresh tokens, generation | 99.5 tok/s | 123.1 tok/s |
+| 16,360 fresh tokens, first token | 7.35 s | 5.80 s |
+| 16,360 fresh tokens, generation | 91.9 tok/s | 118.8 tok/s |
+| Eight clients combined, including prefill | 181.9 tok/s | 154.1 tok/s |
+
+This comparison includes all the intervening engine changes and the higher GPU pacing threshold. It cannot attribute the gains to one setting. All twelve checks passed. The three 4K completions contained 396, 390 and 451 tokens. Answer and reasoning hashes matched the earlier run on 20 of 26 sequential prompts and 17 of 24 concurrent requests. All six 4K and 16K performance responses changed. Use the fixed replay for comparisons on identical tokens.
+
+Eight clients finished 1,024 tokens per burst at 146.8, 173.6 and 154.1 tok/s. The median time spent in cooling pauses grew from 0.18 to 2.07 s. Subtracting the pauses gives 188 versus 224 tok/s. That diagnostic points to a CPU thermal bottleneck. Use the wall-clock results to plan throughput.
+
+Both clients completed the [six-turn tool workflow](agents.md#two-clients-using-normal-gpu-pacing) in each of three trials. Wall times were 3.50, 2.70 and 2.58 s and 82.3% of input tokens were cached. Pi read the expected phrase and Hermes called the local verification tool with the expected argument. These checks used real clients in isolated sessions. The hotspot peaked at 85 °C and the CPU reached 69.5 °C. There was no swap growth.
+
+### Sampling without sorting an entire vocabulary
+
+A sampled answer can use all 262,144 target scores. The earlier CPU path scanned every score more than once, sorted the candidates and accumulated their probability mass. The ranking now packs the score order and token ID into one 64-bit key. Groups of 32 comparisons produce bit masks. The compiler can vectorize the peak, mask and non-finite checks on AVX2. A narrow top-k search retries when it cannot supply enough candidates. Greedy selection keeps the original control-token and first-occurrence tie rules.
+
+For a sorted list, the largest unnormalized probability is one. An addition strictly smaller than half the spacing at one cannot increase a running float32 sum of at least one. At the proposed cutoff we verify that the next lower score meets that condition. Skipping those entries preserves the accumulated mass. Sequential subtraction can still leave a small residual. In that case the sampler retries with the full tail and the same random draw. No target logits or model weights are requantized.
+
+| Settings | Previous mean time | New mean time |
+| --- | ---: | ---: |
+| Temperature 0.6, top-p 0.95 | 285 µs | 33 µs |
+| Temperature 0.8, top-k 40, top-p 0.9 | 350 µs | 46 µs |
+| Temperature 1, unrestricted | 2,442 µs | 45 µs |
+| Temperature 1.3, top-p 0.95 | 6,442 µs | 179 µs |
+
+These timings cover token choice on 192 positions per setting. We captured the scores on synthetic coding prompts and rotated the method order on each position. The separate full-vocabulary finite check took about 18 µs instead of 116 µs. Temperature 2.0 with top-p 0.85 is a heavier case. A standalone CPU test reached its own 70 °C stop. We repeated it in three groups of 75 rows, peaking at 65.75 °C. All 2,145 comparisons across eleven settings produced the original token. The compact greedy path already reduces scores on the GPU and sees little benefit.
+
+### Nonzero temperatures over HTTP
+
+We ran two short synthetic coding prompts twice at three temperatures, once per build. Both builds used explicit seeds so that only GPU experts were eligible. Each response reached the 96-token cap. The [paired timings](results/sampling.json) include the initial requests and warm repeats. The rate is the total number of tokens after the first token divided by their combined decode time. It includes thermal stalls.
+
+| Temperature | Previous | Faster sampler and validation | Change |
+| ---: | ---: | ---: | ---: |
+| 0.6 | 91.10 tok/s | 95.65 tok/s | +5% |
+| 1.0 | 56.37 tok/s | 62.47 tok/s | +11% |
+| 1.3 | 35.88 tok/s | 44.61 tok/s | +24% |
+
+The full response digests matched on all 12 requests. One initial temperature 1 review took 2.63 seconds of generation compared with 2.25 previously. These small samples include variation from cache placement and cooling. The [isolated CPU test](#sampling-without-sorting-an-entire-vocabulary) is better for measuring just the sampler.
+
+The greedy suite matched the previous build on all 26 sequential and 24 concurrent response hashes, including 12 passing checks. Three rounds gave a median 124.0 tok/s after 4K. Time to first token was 1.36 s versus 1.13 s earlier, with 0.24 s versus 0.02 s of cooling over the entire 4K request. The two simulated agents completed 36 of 36 turns, and the real Pi and Hermes clients again retrieved the expected results.
+
+### Thread placement under eight simultaneous requests
+
+After the seeded tests, ten fresh bursts each produced 1,024 tokens from eight clients. We rotated five CPU placements and repeated them in reverse order. The unpinned runs gave 162 and 151 tok/s. Pinning one AVX2 worker to each physical core gave 194 and 169 tok/s. The difference shrank after subtracting cooling pauses, and the number of transfers varied with the prompt. After subtracting pauses the second unpinned run reached 232 tok/s versus 231 for the second pinned run. Reserving one core for the HIP submission thread and putting two workers together on another core gave 173 and 128 tok/s. We left affinity under OS control. Across all checks the GPU junction reached 87 °C, the CPU reached 70.375 °C and swap usage did not grow.

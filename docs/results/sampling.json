@@ -1,0 +1,301 @@
+{
+  "reference": "ef0e009",
+  "model": "Uncensored MXFP4_MOE",
+  "configuration": "prefill-workers.json",
+  "expert_placement": "GPU only for explicitly seeded sampling",
+  "reasoning_effort": "none",
+  "lookup": false,
+  "wall_unit": "s",
+  "predicted_ms": "From the first token until completion",
+  "repeats": 2,
+  "measurements": [
+    {
+      "trial": 1,
+      "prompt": "review",
+      "temperature": 1.0,
+      "seed": 47,
+      "message_sha256": "86107a61f3806ffcc32a5cfc27c326698a4d28e690502c013518c1ddb0ad1a02",
+      "output_tokens": 96,
+      "before": {
+        "wall": 2.7042,
+        "prompt_n": 74,
+        "cache_n": 0,
+        "prompt_ms": 446.0091,
+        "predicted_ms": 2249.8373,
+        "queue_ms": 1.524
+      },
+      "after": {
+        "wall": 3.0809,
+        "prompt_n": 74,
+        "cache_n": 0,
+        "prompt_ms": 442.3706,
+        "predicted_ms": 2630.0666,
+        "queue_ms": 1.5279
+      }
+    },
+    {
+      "trial": 1,
+      "prompt": "review",
+      "temperature": 0.6,
+      "seed": 69,
+      "message_sha256": "1014bb0e8773ccc3eebd05b373a7066330ff9b4b9ffda19562e82d6ef5ad2543",
+      "output_tokens": 96,
+      "before": {
+        "wall": 1.1259,
+        "prompt_n": 0,
+        "cache_n": 74,
+        "prompt_ms": 1.3631,
+        "predicted_ms": 1123.5461,
+        "queue_ms": 0.0589
+      },
+      "after": {
+        "wall": 1.0806,
+        "prompt_n": 0,
+        "cache_n": 74,
+        "prompt_ms": 0.2947,
+        "predicted_ms": 1079.4503,
+        "queue_ms": 0.0415
+      }
+    },
+    {
+      "trial": 1,
+      "prompt": "review",
+      "temperature": 1.3,
+      "seed": 137,
+      "message_sha256": "81d467be8d699366b0d67a541b38b27e8259b220b8a84ac3d1bfb7224b50dc33",
+      "output_tokens": 96,
+      "before": {
+        "wall": 2.6065,
+        "prompt_n": 0,
+        "cache_n": 74,
+        "prompt_ms": 8.0681,
+        "predicted_ms": 2597.6703,
+        "queue_ms": 0.0364
+      },
+      "after": {
+        "wall": 2.0871,
+        "prompt_n": 0,
+        "cache_n": 74,
+        "prompt_ms": 4.3383,
+        "predicted_ms": 2081.9702,
+        "queue_ms": 0.0447
+      }
+    },
+    {
+      "trial": 1,
+      "prompt": "rust",
+      "temperature": 1.0,
+      "seed": 47,
+      "message_sha256": "a7b268ac731d7642bb316d412f1e66f15468d209f102e2e2986948841f30a72e",
+      "output_tokens": 96,
+      "before": {
+        "wall": 1.535,
+        "prompt_n": 23,
+        "cache_n": 0,
+        "prompt_ms": 188.212,
+        "predicted_ms": 1344.3608,
+        "queue_ms": 1.5198
+      },
+      "after": {
+        "wall": 1.3169,
+        "prompt_n": 23,
+        "cache_n": 0,
+        "prompt_ms": 181.3829,
+        "predicted_ms": 1133.1848,
+        "queue_ms": 1.5422
+      }
+    },
+    {
+      "trial": 1,
+      "prompt": "rust",
+      "temperature": 0.6,
+      "seed": 69,
+      "message_sha256": "46aa3ec0a5e60df535d5f151b1610da331667c360d93b2821ff44ad0308bf4b4",
+      "output_tokens": 96,
+      "before": {
+        "wall": 1.0032,
+        "prompt_n": 0,
+        "cache_n": 23,
+        "prompt_ms": 0.8348,
+        "predicted_ms": 1001.602,
+        "queue_ms": 0.0414
+      },
+      "after": {
+        "wall": 0.944,
+        "prompt_n": 0,
+        "cache_n": 23,
+        "prompt_ms": 0.2891,
+        "predicted_ms": 942.9159,
+        "queue_ms": 0.0433
+      }
+    },
+    {
+      "trial": 1,
+      "prompt": "rust",
+      "temperature": 1.3,
+      "seed": 137,
+      "message_sha256": "94d27a5dc29d98abf6837e1491c9c49a0125e2f72d0a9fa615554ea81d79d7e5",
+      "output_tokens": 96,
+      "before": {
+        "wall": 2.7198,
+        "prompt_n": 0,
+        "cache_n": 23,
+        "prompt_ms": 8.3808,
+        "predicted_ms": 2710.5926,
+        "queue_ms": 0.0555
+      },
+      "after": {
+        "wall": 2.1918,
+        "prompt_n": 0,
+        "cache_n": 23,
+        "prompt_ms": 3.8199,
+        "predicted_ms": 2187.2503,
+        "queue_ms": 0.0392
+      }
+    },
+    {
+      "trial": 2,
+      "prompt": "review",
+      "temperature": 1.0,
+      "seed": 47,
+      "message_sha256": "86107a61f3806ffcc32a5cfc27c326698a4d28e690502c013518c1ddb0ad1a02",
+      "output_tokens": 96,
+      "before": {
+        "wall": 1.8418,
+        "prompt_n": 0,
+        "cache_n": 74,
+        "prompt_ms": 8.0448,
+        "predicted_ms": 1832.9621,
+        "queue_ms": 0.0374
+      },
+      "after": {
+        "wall": 1.2167,
+        "prompt_n": 0,
+        "cache_n": 74,
+        "prompt_ms": 0.8356,
+        "predicted_ms": 1215.1362,
+        "queue_ms": 0.0432
+      }
+    },
+    {
+      "trial": 2,
+      "prompt": "review",
+      "temperature": 0.6,
+      "seed": 69,
+      "message_sha256": "1014bb0e8773ccc3eebd05b373a7066330ff9b4b9ffda19562e82d6ef5ad2543",
+      "output_tokens": 96,
+      "before": {
+        "wall": 1.0594,
+        "prompt_n": 0,
+        "cache_n": 74,
+        "prompt_ms": 1.2997,
+        "predicted_ms": 1057.4462,
+        "queue_ms": 0.039
+      },
+      "after": {
+        "wall": 0.9977,
+        "prompt_n": 0,
+        "cache_n": 74,
+        "prompt_ms": 0.2588,
+        "predicted_ms": 996.5775,
+        "queue_ms": 0.1132
+      }
+    },
+    {
+      "trial": 2,
+      "prompt": "review",
+      "temperature": 1.3,
+      "seed": 137,
+      "message_sha256": "81d467be8d699366b0d67a541b38b27e8259b220b8a84ac3d1bfb7224b50dc33",
+      "output_tokens": 96,
+      "before": {
+        "wall": 2.6019,
+        "prompt_n": 0,
+        "cache_n": 74,
+        "prompt_ms": 8.2786,
+        "predicted_ms": 2592.6246,
+        "queue_ms": 0.0984
+      },
+      "after": {
+        "wall": 2.0846,
+        "prompt_n": 0,
+        "cache_n": 74,
+        "prompt_ms": 4.2967,
+        "predicted_ms": 2079.5096,
+        "queue_ms": 0.0538
+      }
+    },
+    {
+      "trial": 2,
+      "prompt": "rust",
+      "temperature": 1.0,
+      "seed": 47,
+      "message_sha256": "a7b268ac731d7642bb316d412f1e66f15468d209f102e2e2986948841f30a72e",
+      "output_tokens": 96,
+      "before": {
+        "wall": 1.5002,
+        "prompt_n": 23,
+        "cache_n": 0,
+        "prompt_ms": 184.2645,
+        "predicted_ms": 1313.6427,
+        "queue_ms": 1.5654
+      },
+      "after": {
+        "wall": 1.286,
+        "prompt_n": 23,
+        "cache_n": 0,
+        "prompt_ms": 179.0394,
+        "predicted_ms": 1104.6608,
+        "queue_ms": 1.5662
+      }
+    },
+    {
+      "trial": 2,
+      "prompt": "rust",
+      "temperature": 0.6,
+      "seed": 69,
+      "message_sha256": "46aa3ec0a5e60df535d5f151b1610da331667c360d93b2821ff44ad0308bf4b4",
+      "output_tokens": 96,
+      "before": {
+        "wall": 0.9907,
+        "prompt_n": 0,
+        "cache_n": 23,
+        "prompt_ms": 0.8168,
+        "predicted_ms": 988.8662,
+        "queue_ms": 0.0588
+      },
+      "after": {
+        "wall": 0.9551,
+        "prompt_n": 0,
+        "cache_n": 23,
+        "prompt_ms": 0.2769,
+        "predicted_ms": 954.0526,
+        "queue_ms": 0.058
+      }
+    },
+    {
+      "trial": 2,
+      "prompt": "rust",
+      "temperature": 1.3,
+      "seed": 137,
+      "message_sha256": "94d27a5dc29d98abf6837e1491c9c49a0125e2f72d0a9fa615554ea81d79d7e5",
+      "output_tokens": 96,
+      "before": {
+        "wall": 2.6999,
+        "prompt_n": 0,
+        "cache_n": 23,
+        "prompt_ms": 8.1481,
+        "predicted_ms": 2690.8893,
+        "queue_ms": 0.0544
+      },
+      "after": {
+        "wall": 2.1746,
+        "prompt_n": 0,
+        "cache_n": 23,
+        "prompt_ms": 3.8438,
+        "predicted_ms": 2170.0567,
+        "queue_ms": 0.0443
+      }
+    }
+  ]
+}
