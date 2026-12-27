@@ -3,6 +3,7 @@
 use anyhow::{Result, ensure};
 use rayon::prelude::*;
 
+pub mod host;
 pub mod quant;
 
 pub const EXPERTS: usize = 512;

@@ -51,3 +51,16 @@ KERNEL void transfer_tasks(Args a){
     int i=gx()*256+tid();
     if(i<a.n[0])a.at<u32>(1)[i]=a.at<u32>(0)[i];
 }
+
+// Optional CPU route transfers. One workgroup handles exactly one
+// 768-float vector. The CPU writes a destination per finished job.
+KERNEL void save_latent(Args a){
+    int i=gx()*192+tid();
+    if(tid()<192)a.at<f4>(1)[i]=a.at<f4>(0)[i];
+}
+KERNEL void merge_host(Args a){
+    if(tid()>=192)return;
+    const unsigned slot=a.at<u32>(0)[gx()];
+    const auto src=reinterpret_cast<const f4*>(a.at(0)+a.n[0]);
+    a.at<f4>(1)[slot*192+tid()]=src[gx()*192+tid()];
+}

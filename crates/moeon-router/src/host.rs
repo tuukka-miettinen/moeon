@@ -1,0 +1,206 @@
+//! Optional CPU execution of cold singleton routes. All weights stay in
+//! MXFP4. SIMD accumulates float dot products in a different order than
+//! HIP, so CPU dispatch is opt-in and checked separately against a scalar
+//! implementation. No worker holds a device handle or pointer.
+use super::{EXPANDED, LATENT, PLANE, SELECT, activate, quant};
+use anyhow::{Result, ensure};
+use rayon::prelude::*;
+
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64::*;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Job {
+    pub expert: usize,
+    /// Position in the token-major, rank-minor result array.
+    pub output: usize,
+}
+
+pub struct Workers {
+    pool: rayon::ThreadPool,
+    mid: Vec<f32>,
+}
+
+impl Workers {
+    pub fn new(threads: usize) -> Result<Self> {
+        ensure!(quant::fast_cpu(), "host offload needs AVX2, FMA and F16C");
+        ensure!((1..=16).contains(&threads), "expected 1 to 16 host workers");
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("moeon-expert-{i}"))
+            .build()?;
+        Ok(Self {
+            pool,
+            mid: Vec::new(),
+        })
+    }
+
+    /// Divide a single expert among the workers even if a layer has only
+    /// one cold route. Input is indexed by token, output by job.
+    pub fn execute(
+        &mut self,
+        weights: &[u8],
+        x: &[f32],
+        jobs: &[Job],
+        output: &mut [f32],
+    ) -> Result<()> {
+        let w = weights.as_chunks::<{ 2 * PLANE }>().0;
+        let inputs = x.as_chunks::<LATENT>().0;
+        ensure!(
+            jobs.len() == output.len() / LATENT
+                && output.len().is_multiple_of(LATENT)
+                && jobs
+                    .iter()
+                    .all(|j| j.expert < w.len() && j.output / SELECT < inputs.len()),
+            "host job exceeds input, weight or result allocation"
+        );
+        if jobs.is_empty() {
+            return Ok(());
+        }
+        self.mid.resize(jobs.len() * EXPANDED, 0.);
+        let mid = &mut self.mid;
+        self.pool.install(|| {
+            const UP: usize = 64;
+            const DOWN: usize = 32;
+            mid.par_chunks_mut(UP).enumerate().for_each(|(i, dst)| {
+                let job = jobs[i / (EXPANDED / UP)];
+                let off = (i * UP % EXPANDED) * (PLANE / EXPANDED);
+                let src = &w[job.expert][off..off + UP * (PLANE / EXPANDED)];
+                product::<LATENT, true>(src, &inputs[job.output / SELECT][..], dst);
+            });
+            output
+                .par_chunks_mut(DOWN)
+                .enumerate()
+                .for_each(|(i, dst)| {
+                    let j = i / (LATENT / DOWN);
+                    let off = PLANE + (i * DOWN % LATENT) * (PLANE / LATENT);
+                    let src = &w[jobs[j].expert][off..off + DOWN * (PLANE / LATENT)];
+                    product::<EXPANDED, false>(src, &mid[j * EXPANDED..(j + 1) * EXPANDED], dst);
+                });
+        });
+        Ok(())
+    }
+}
+
+fn product<const WIDTH: usize, const UP: bool>(w: &[u8], x: &[f32], out: &mut [f32]) {
+    assert_eq!(w.len(), out.len() * (WIDTH / 32 * 17));
+    assert_eq!(x.len(), WIDTH);
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: private call from Workers, which checks CPU capabilities on
+    // construction. Length checks above cover each 16-byte and 8-float load.
+    unsafe {
+        rows::<WIDTH, UP>(w, x, out);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    for (row, dst) in w.chunks_exact(WIDTH / 32 * 17).zip(out) {
+        let y = quant::scalar(row, x);
+        *dst = if UP { activate(y) } else { y };
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn rows<const WIDTH: usize, const UP: bool>(w: &[u8], x: &[f32], out: &mut [f32]) {
+    // The high bytes of binary16 encode twice the E2M1 magnitude, plus
+    // the sign. Multiplying by the half-scale restores the true value.
+    const MX: [u8; 16] = [
+        0, 60, 64, 66, 68, 70, 72, 74, 128, 188, 192, 194, 196, 198, 200, 202,
+    ];
+    let mask = _mm_set1_epi8(15);
+    let zero = _mm_setzero_si128();
+    unsafe {
+        let table = _mm_loadu_si128(MX.as_ptr().cast());
+        for (row, dst) in out.iter_mut().enumerate() {
+            let ptr = w.as_ptr().add(row * (WIDTH / 32 * 17));
+            let mut acc = [_mm256_setzero_ps(); 2];
+            for block in 0..WIDTH / 32 {
+                let p = ptr.add(17 * block);
+                let vals = x.as_ptr().add(32 * block);
+                let q = _mm_loadu_si128(p.add(1).cast());
+                let lo = _mm_shuffle_epi8(table, _mm_and_si128(q, mask));
+                let hi = _mm_shuffle_epi8(table, _mm_and_si128(_mm_srli_epi16::<4>(q), mask));
+                let levels = [
+                    _mm256_cvtph_ps(_mm_unpacklo_epi8(zero, lo)),
+                    _mm256_cvtph_ps(_mm_unpackhi_epi8(zero, lo)),
+                    _mm256_cvtph_ps(_mm_unpacklo_epi8(zero, hi)),
+                    _mm256_cvtph_ps(_mm_unpackhi_epi8(zero, hi)),
+                ];
+                let scale = _mm256_set1_ps(quant::half_scale(*p));
+                let mut dot = _mm256_mul_ps(levels[0], _mm256_loadu_ps(vals));
+                for (i, &v) in levels.iter().enumerate().skip(1) {
+                    dot = _mm256_fmadd_ps(v, _mm256_loadu_ps(vals.add(8 * i)), dot);
+                }
+                acc[block % 2] = _mm256_fmadd_ps(dot, scale, acc[block % 2]);
+            }
+            let v = _mm256_add_ps(acc[0], acc[1]);
+            let h = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps::<1>(v));
+            let s = _mm_add_ps(h, _mm_movehl_ps(h, h));
+            let y = _mm_cvtss_f32(_mm_add_ss(s, _mm_shuffle_ps::<0x55>(s, s)));
+            *dst = if UP {
+                if y <= 0. { 0. } else { activate(y) }
+            } else {
+                y
+            };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn host_products_agree_and_reject_bad_routes() {
+        if !quant::fast_cpu() {
+            return;
+        }
+        let mut seed = 35u32;
+        let mut w = vec![0u8; PLANE * 2];
+        for packet in w.as_chunks_mut::<17>().0 {
+            packet[0] = 118 + (seed % 4) as u8;
+            for x in &mut packet[1..] {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                *x = (seed >> 24) as u8;
+            }
+        }
+        let input: Vec<_> = (0..2 * LATENT)
+            .map(|i| (i % 37) as f32 / 64. - 0.25)
+            .collect();
+        let mut expected = vec![0f32; LATENT];
+        super::super::Expert {
+            up: &w[..PLANE],
+            down: &w[PLANE..],
+        }
+        .apply(&input[LATENT..], &mut expected, false);
+        let mut out = vec![0f32; LATENT];
+        let mut p = Workers::new(2).unwrap();
+        p.execute(
+            &w,
+            &input,
+            &[Job {
+                expert: 0,
+                output: 12,
+            }],
+            &mut out,
+        )
+        .unwrap();
+        let e = out
+            .iter()
+            .zip(&expected)
+            .map(|(x, y)| (x - y).powi(2))
+            .sum::<f32>();
+        let m = expected.iter().map(|x| x * x).sum::<f32>();
+        assert!((e / m).sqrt() < 2e-6);
+        for bad in [
+            Job {
+                expert: 1,
+                output: 0,
+            },
+            Job {
+                expert: 0,
+                output: 20,
+            },
+        ] {
+            assert!(p.execute(&w, &input, &[bad], &mut out).is_err());
+        }
+    }
+}

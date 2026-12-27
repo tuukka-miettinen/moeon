@@ -14,6 +14,7 @@ pub struct Traffic {
     pub routed: u64,
     pub resident: u64,
     pub pairs_copied: u64,
+    pub cpu_jobs: u64,
     pub promotions: u64,
 }
 
@@ -146,12 +147,19 @@ impl Bank {
         dev.sync()
     }
 
+    pub(super) fn pairs(&self) -> &[u8] {
+        // SAFETY: every byte was initialized in new(). The backing store
+        // is immutable thereafter, including during DMA reads.
+        unsafe { std::slice::from_raw_parts(self.raw.cpu(), self.raw.size()) }
+    }
+
     pub fn plan(
         &mut self,
         picks: &[[u32; 2]],
         cold: &Buffer,
         traffic: &mut Traffic,
         tile: bool,
+        host_share: usize,
     ) -> Result<(Plan, Vec<Transfer>)> {
         let n = picks.len() / SELECT;
         let mut counts = [0u16; EXPERTS];
@@ -168,6 +176,16 @@ impl Bank {
             ids.push(id);
             weights.push(w);
         }
+        let mut budget = if host_share > 0 && !tile {
+            let misses = counts
+                .iter()
+                .enumerate()
+                .filter(|&(id, &count)| count > 0 && self.policy.slot[id] == EMPTY)
+                .count();
+            (misses * host_share + 50) / 100
+        } else {
+            0
+        };
         self.policy.observe(&counts, n);
         let mut addresses = [0u64; EXPERTS];
         let mut staging = 0;
@@ -186,6 +204,12 @@ impl Bank {
             let dest = if let Some(index) = self.policy.admit(id, &counts) {
                 traffic.promotions += 1;
                 self.hot.as_ref().unwrap().addr() + (PAIR * index) as u64
+            } else if count == 1 && budget > 0 {
+                // Only cold, non-promoted singletons use CPU. Keep a
+                // null address as a planning marker, never a GPU job.
+                budget -= 1;
+                traffic.cpu_jobs += 1;
+                continue;
             } else {
                 ensure!(
                     (staging + 1) * PAIR <= cold.size(),
@@ -231,6 +255,7 @@ pub(crate) struct Plan {
     pub ready_singles: usize,
     pub ready_groups: usize,
     pub jobs: Vec<[u64; 3]>,
+    pub host: Vec<moeon_router::host::Job>,
     pub weights: Vec<f32>,
     pub singles: usize,
     pub groups: Vec<[u32; 2]>,
@@ -260,10 +285,18 @@ impl Plan {
         if !tile {
             let mut jobs = Vec::with_capacity(ids.len());
             let mut ready_singles = 0;
+            let mut host = vec![];
             for pending in [false, true] {
                 for (i, &id) in ids.iter().enumerate() {
                     if cold[id] == pending {
-                        jobs.push(record(i, id));
+                        if addresses[id] == 0 {
+                            host.push(moeon_router::host::Job {
+                                expert: id,
+                                output: i,
+                            });
+                        } else {
+                            jobs.push(record(i, id));
+                        }
                     }
                 }
                 if !pending {
@@ -271,9 +304,10 @@ impl Plan {
                 }
             }
             return Self {
+                singles: jobs.len(),
                 jobs,
+                host,
                 weights,
-                singles: ids.len(),
                 ready_singles,
                 groups: vec![],
                 ready_groups: 0,
@@ -309,7 +343,7 @@ impl Plan {
             bulk[id] = cursor;
             let end = cursor + usize::from(count) - tails[id];
             while cursor < end {
-                let size = 16.min(end - cursor);
+                let size = 32.min(end - cursor);
                 groups.push([cursor as u32, size as u32]);
                 cursor += size;
             }
@@ -331,6 +365,7 @@ impl Plan {
         }
         Self {
             jobs,
+            host: vec![],
             weights,
             singles,
             ready_singles,
@@ -373,6 +408,35 @@ pub(crate) fn profile(path: &std::path::Path) -> Result<Vec<u64>> {
 mod tests {
     use super::*;
     #[test]
+    fn host_jobs_leave_gpu_output_indices_intact() {
+        let ids = [2usize, 8, 7, 9, 13, 16, 7, 23, 11, 0];
+        let mut counts = [0u16; EXPERTS];
+        for id in ids {
+            counts[id] += 1;
+        }
+        let cold = std::array::from_fn(|i| i % 2 == 0);
+        let mut addresses = std::array::from_fn(|i| (4096 + PAIR * i) as u64);
+        addresses[8] = 0;
+        addresses[9] = 0;
+        let p = Plan::arrange(&ids, &counts, &addresses, vec![1.; 10], false, &cold);
+        assert_eq!(p.host.len(), 2);
+        assert_eq!(p.singles, 8);
+        let mut seen = [false; 10];
+        for j in p.host {
+            assert_eq!(ids[j.output], j.expert);
+            assert!(addresses[j.expert] == 0 && !seen[j.output]);
+            seen[j.output] = true;
+        }
+        for [w, _, slot] in p.jobs {
+            assert!(w != 0);
+            let out = (slot >> 32) as usize;
+            assert_eq!(w, addresses[ids[out]]);
+            assert!(!seen[out]);
+            seen[out] = true;
+        }
+        assert!(seen.into_iter().all(|x| x));
+    }
+    #[test]
     fn grouping_preserves_all_positions() {
         let ids = (0..8192)
             .map(|i| (i * i + 17 * i + 31) % 512)
@@ -395,7 +459,7 @@ mod tests {
         let mut cursor = p.singles;
         for [start, len] in p.groups {
             assert_eq!(cursor, start as usize);
-            assert!((6..=16).contains(&len));
+            assert!((6..=16).contains(&len) || (22..=32).contains(&len));
             let end = cursor + len as usize;
             assert!(
                 p.jobs[cursor..end]

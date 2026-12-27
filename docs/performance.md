@@ -193,3 +193,28 @@ Run `60614814` used 64 output tokens, a two-second gap between cases and one rou
 | 16,360 tokens | 14,245 ms | 1,155 | 34.0 |
 
 The 44-token and two log prompts only emitted reasoning within this cap. The eight concurrent requests each received answer text within 1.12 seconds. Together they generated 512 tokens in 9.50 seconds, or 53.9 tok/s including input processing.
+
+## Keeping some routes on the CPU
+
+For an opt-in hybrid run use `MOEON_CPU_WORKERS=4 MOEON_CPU_SHARE=35` when starting the server. An x86-64 CPU with AVX2, FMA and F16C is required for these workers. With the variable unset all experts run on the GPU. Use `cargo run -p moeon-router --release --example host -- 4` to check the CPU path separately.
+
+For batches up to 16 tokens, the planner can leave some single-use experts in host memory. The percentage is a target fraction of distinct misses. A job that joins the persistent GPU cache still goes to VRAM. A CPU job sends a 768-element activation vector each way instead of transferring both weight matrices. The GPU runs the resident experts and receives the other cold weights at the same time. Both paths fill the original token and rank positions before the weighted sum. The server counts completed assignments under `traffic.cpu_jobs` in `/stats`.
+
+The AVX2 implementation reads the original MXFP4 packets. Its float reduction order and activation math can change a close token decision. Treat this as a separate numerical configuration. In a synthetic product test the relative L2 error against the CPU reference was below 0.000002.
+
+In two quiet runs with four workers and a 35% target, doing CPU work while the remaining weights were in transit helped most at eight clients. The second version also includes the matrix tiling change below. Both used the same local expert profile, MTP, 144 experts per layer in VRAM, a 512 MiB cache, 2,048 input rows per pass and an answer cap of 128. No prompts were cached in the timed suite.
+
+| Development replay | CPU after transfer | CPU during transfer |
+| --- | ---: | ---: |
+| Short reply, decode tok/s | 43.8 | 46.6 |
+| 4,096 tokens, first delta | 3.30 s | 3.21 s |
+| 16,360 tokens, first delta | 13.74 s | 13.40 s |
+| Eight clients, combined tok/s including input | 62.3 | 74.1 |
+
+These are single observations. Fourteen single-client responses matched between runs, including tool arguments and reasoning. The eight-client result measures throughput.
+
+## Sharing MXFP4 tiles
+
+Up to 32 rows assigned to one expert share a decoded weight tile. The first projection writes panels of 16 features at a time for the second projection. Each activation rounds to FP32 before being converted to a half operand, matching the original two kernels. Without the explicit FP32 step the compiler sometimes emitted a fused multiply with an FP16 output and changed the result.
+
+`cargo run --release --example experts` checks the final outputs bit for bit against the previous 16-row WMMA implementation. It uses 48 real experts, nonzero offsets and permuted output positions. In one run, the combined projections on groups of 32 went from 1,105 to 500 µs. A mixture of group sizes took 409 µs compared with 547 µs. These timings exclude weight transfers.

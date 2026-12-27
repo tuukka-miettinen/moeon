@@ -54,3 +54,81 @@ template<bool Up,int TN> DEVICE void expert_tile(Args a){
 }
 KERNEL void tile_up(Args a){expert_tile<true,2>(a);}
 KERNEL void tile_down(Args a){expert_tile<false,2>(a);}
+
+// Up writes 16 adjacent features for each token, then starts the
+// next 16-feature panel. Down can load both halves of a 32-feature
+// packet contiguously, with one binary16 conversion at the producer.
+// When two token tiles share a weight packet we decode it only once.
+template<bool Up,int TM,int TN> DEVICE void expert_panel(Args a,Group group){
+    constexpr int width=Up?768:4096;
+    constexpr int height=Up?4096:768;
+    const int lane=tid()&31, u=lane%16;
+    const int out=16*TN*(gx()*8+tid()/32);
+    if(out>=height)return;
+    const auto tasks=a.at<Task>(0)+group.first;
+    const auto w=reinterpret_cast<const u8*>(Up?tasks[0].up:tasks[0].down);
+    const int base=group.first-a.n[0];
+    const float* x[TM];
+    const h16* packed[TM];
+    #pragma unroll
+    for(int i=0;i<TM;i++){
+        int src=u+16*i;
+        src=src<group.count?src:0;
+        if constexpr(Up)x[i]=a.at(1)+tasks[src].input*width;
+        else packed[i]=a.at<h16>(1)+base*(width/16)+src;
+    }
+    acc8 acc[TM][TN]={};
+    for(int k=0;k<width;k+=32){
+        h16 v[TM][2];
+        #pragma unroll
+        for(int i=0;i<TM;i++){
+            #pragma unroll
+            for(int side=0;side<2;side++){
+                if constexpr(Up)v[i][side]=afragment(x[i]+k+side*16);
+                else v[i][side]=packed[i][(k/16+side)*group.count];
+            }
+        }
+        #pragma unroll
+        for(int j=0;j<TN;j++){
+            int r=out+16*j+u;
+            auto p=w+(r*(width/32)+k/32)*17;
+            h16 lo=mx_fragment(p,0),hi=mx_fragment(p,1);
+            #pragma unroll
+            for(int i=0;i<TM;i++){
+                acc[i][j]=product(v[i][0],lo,acc[i][j]);
+                acc[i][j]=product(v[i][1],hi,acc[i][j]);
+            }
+        }
+    }
+    #pragma unroll
+    for(int i=0;i<TM;i++){
+        #pragma unroll
+        for(int q=0;q<8;q++){
+            int t=i*16+q*2+lane/16;
+            if(t<group.count){
+                #pragma unroll
+                for(int j=0;j<TN;j++){
+                    int r=out+16*j+u;
+                    float y=acc[i][j][q];
+                    if constexpr(Up){
+                        auto offset=base*height+((r/16)*group.count+t)*16+u;
+                        // Preserve the original intermediate rounding. An empty
+                        // constraint prevents a fused multiply directly to f16.
+                        float z=square_relu(y);
+                        asm("" : "+v"(z));
+                        a.at<f16>(2)[offset]=(f16)z;
+                    }else a.at(2)[tasks[t].output*height+r]=y;
+                }
+            }
+        }
+    }
+}
+template<bool Up,int TN> DEVICE void panel_job(Args a){
+    auto g=a.at<Group>(3)[gy()];
+    if(g.count>16)expert_panel<Up,2,TN>(a,g);
+    else expert_panel<Up,1,TN>(a,g);
+}
+KERNEL void pair_up(Args a){panel_job<true,2>(a);}
+KERNEL void pair_down(Args a){panel_job<false,2>(a);}
+KERNEL void thin_up(Args a){panel_job<true,1>(a);}
+KERNEL void thin_down(Args a){panel_job<false,1>(a);}

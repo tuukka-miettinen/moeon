@@ -1,5 +1,6 @@
 //! Compute and transfer streams per engine. Device resources never cross worker threads.
 mod draft;
+mod host;
 mod trace;
 use crate::{
     gguf::Weights,
@@ -199,6 +200,7 @@ struct Work {
     described: Fence,
     overlap: bool,
     quiet_wait: bool,
+    host: Option<host::Transport>,
     transferred: Fence,
     transfer: Stream,
     cold: Buffer,
@@ -247,6 +249,7 @@ impl Work {
             routed: d.fence()?,
             described: d.fence()?,
             quiet_wait: std::env::var("MOEON_QUIET").as_deref() == Ok("1"),
+            host: host::Transport::open(d)?,
             overlap: std::env::var_os("MOEON_SERIAL_EXPERTS").is_none(),
             transferred: d.fence()?,
             transfer: d.extra_stream()?,
@@ -643,7 +646,7 @@ impl Pass<'_> {
         if self.count > 2048
             && (matches!(
                 key,
-                "delta_state" | "mqa_sum" | "tile_down" | "index_scores"
+                "delta_state" | "mqa_sum" | "thin_down" | "index_scores"
             ) || ((key.starts_with("tile") || matches!(key, "panel22" | "panel33"))
                 && n.len() == 5
                 && n[0] * n[1] * n[4] >= 48_000_000_000))
@@ -1060,9 +1063,13 @@ impl Pass<'_> {
         let picks = unsafe {
             std::slice::from_raw_parts(b.routes.cpu().cast::<[u32; 2]>(), self.count * 10)
         };
-        let (mut plan, copies) =
-            r.bank
-                .plan(picks, &b.cold, traffic, self.use_tiles && self.count >= 64)?;
+        let (mut plan, copies) = r.bank.plan(
+            picks,
+            &b.cold,
+            traffic,
+            self.use_tiles && self.count >= 64,
+            self.host_share(),
+        )?;
         let parts: [&[u8]; 3] = [
             bytemuck::cast_slice(&plan.jobs),
             bytemuck::cast_slice(&plan.groups),
@@ -1137,6 +1144,9 @@ impl Pass<'_> {
             self.tick("descriptors")?;
             self.expert_rows(&plan, 0..plan.ready_singles, 0..plan.ready_groups)?;
         }
+        // CPU jobs read complete expert pairs from RAM and write distinct
+        // output ranks. Allow them to run while DMA feeds the cold GPU list.
+        self.host_jobs(&r.bank, &plan.host)?;
         if b.quiet_wait {
             b.transfer.rest()?;
         } else {
@@ -1199,21 +1209,23 @@ impl Pass<'_> {
             self.tick("vector_experts")?;
         }
         let mut first = tiles.start;
-        for stripe in plan.groups[tiles.clone()].chunks((cap / 16).max(1)) {
+        // Two 16-row tiles per group and half-sized intermediates.
+        let panel_cap = cap * 2;
+        for stripe in plan.groups[tiles.clone()].chunks((panel_cap / 32).max(1)) {
             let table = groups + (first * 8) as u64;
             let base = stripe[0][0] as usize;
             let last = stripe.last().unwrap();
-            debug_assert!(last[0] as usize + last[1] as usize - base <= cap);
+            debug_assert!(last[0] as usize + last[1] as usize - base <= panel_cap);
             self.run(
-                "tile_up",
-                16,
+                "thin_up",
+                32,
                 stripe.len(),
                 &[tasks, b.latent.addr(), b.raw.addr(), table],
                 &[base],
             )?;
             self.run(
-                "tile_down",
-                3,
+                "thin_down",
+                6,
                 stripe.len(),
                 &[tasks, b.raw.addr(), b.z.addr(), table],
                 &[base],
@@ -1246,9 +1258,15 @@ impl Pass<'_> {
                 &[b.router.addr(), r.bias.addr(), b.routes.addr()],
                 &[],
             )?;
-            b.routed.record(&self.d.stream)?;
+            if self.host_share() == 0 {
+                b.routed.record(&self.d.stream)?;
+            }
             self.tick("routing")?;
             self.mat(&r.shrink, b.x.addr(), b.latent.addr(), D, 768)?;
+            if self.host_share() > 0 {
+                self.save_inputs()?;
+                b.routed.record(&self.d.stream)?;
+            }
             if self.count >= 128 {
                 staged = Some(self.stage(r, traffic)?);
             }
