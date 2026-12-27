@@ -60,7 +60,7 @@ impl Policy {
     }
 
     // Matrix batches can amortize the host read over a second token.
-    // These small groups are still computed as independent vectors.
+    // Group them before singletons so the AVX2 kernel can reuse them.
     fn host_ok(n: usize, count: u16, tile: bool) -> bool {
         count == 1 || (tile && n >= 640 && count == 2)
     }
@@ -562,9 +562,9 @@ impl Plan {
             jobs[*at] = record(i, id);
             *at += 1;
         }
-        // Adjacent jobs can reuse the same immutable host weights in L3.
+        // Put pairs first. This changes neither rank nor reduction order.
         if ids.len() >= 640 * SELECT {
-            host.sort_unstable_by_key(|j| j.expert);
+            host.sort_unstable_by_key(|j| (counts[j.expert] == 1, j.expert));
         }
         debug_assert_eq!(jobs.len() + host.len(), ids.len());
         Self {

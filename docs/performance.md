@@ -586,3 +586,11 @@ Four fresh samples of each size and backend alternated CPU assistance with a GPU
 | 2,048 tokens of logs | 1,574 / 1,580 ms | 1,433 ms | 1,382 ms | 5,973 / 5,425 |
 
 The paired policy reduced median prefill by 6.3% on code and 3.6% on logs relative to CPU singletons. A separate 128-token replay matched all 14 individual and eight concurrent output hashes from the previous build. This is a small sample. A change to CPU placement can still alter a generation.
+
+### Sharing the CPU unpack for two inputs
+
+The AVX2 kernel can now unpack a block of 32 MXFP4 weights once and accumulate two independent dot products. The planner puts two-token experts first. At least 16 jobs are required before workers split this prefix by expert. The remaining jobs still split by output feature.
+
+Run `cargo run -p moeon-router --example host --release -- 4` to compare grouping with separate inputs. In a rotating bank of 48 synthetic experts the four-worker median fell from 124.7 to 82.3 µs per token and expert. With six workers it fell from 90.1 to 55.3 µs. Every output bit matched. These measurements include the benefit of grouping the jobs.
+
+The medium-prompt test above already used adjacent jobs before this change. The faster unpack made little difference to the whole request while transfers ran in parallel. At 1,059 tokens the median including pauses went from 1,169 to 1,189 ms, with 998 and 999 ms respectively after subtracting the recorded pauses. At 2,048 tokens it went from 1,382 to 1,425 ms, or 1,056 to 1,064 ms after subtracting pauses. All 14 individual and eight concurrent output hashes matched the previous build. The number of CPU jobs and full expert copies also matched in the medium-prompt test. This improves the isolated kernel without establishing a generation speedup.

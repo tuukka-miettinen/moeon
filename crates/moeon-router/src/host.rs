@@ -1,4 +1,4 @@
-//! Optional CPU execution of cold singleton routes. All weights stay in
+//! Optional CPU execution of cold expert routes. All weights stay in
 //! MXFP4. SIMD accumulates float dot products in a different order than
 //! HIP, so CPU dispatch is opt-in and checked separately against a scalar
 //! implementation. No worker holds a device handle or pointer.
@@ -57,16 +57,50 @@ impl Workers {
         if jobs.is_empty() {
             return Ok(());
         }
+
+        // Large batches may start with a run of pairs. Split these
+        // between workers by expert. The output rank stays in job order.
+        let paired = if jobs.len() >= 16 {
+            jobs.as_chunks::<2>()
+                .0
+                .iter()
+                .take_while(|j| j[0].expert == j[1].expert)
+                .count()
+                * 2
+        } else {
+            0
+        };
+        let (pairs, jobs) = jobs.split_at(paired);
+        let (both, output) = output.split_at_mut(paired * LATENT);
         self.mid.resize(jobs.len() * EXPANDED, 0.);
         let mid = &mut self.mid;
         self.pool.install(|| {
+            if !pairs.is_empty() {
+                pairs
+                    .par_chunks_exact(2)
+                    .zip(both.par_chunks_exact_mut(2 * LATENT))
+                    .for_each(|(j, y)| {
+                        let p = &w[j[0].expert];
+                        let x = [
+                            &inputs[j[0].output / SELECT][..],
+                            &inputs[j[1].output / SELECT][..],
+                        ];
+                        let mut a = [0f32; 2 * EXPANDED];
+                        product::<LATENT, true, 2>(&p[..PLANE], x, &mut a);
+                        product::<EXPANDED, false, 2>(
+                            &p[PLANE..],
+                            [&a[..EXPANDED], &a[EXPANDED..]],
+                            y,
+                        );
+                    });
+            }
             const UP: usize = 64;
             const DOWN: usize = 32;
             mid.par_chunks_mut(UP).enumerate().for_each(|(i, dst)| {
                 let job = jobs[i / (EXPANDED / UP)];
                 let off = (i * UP % EXPANDED) * (PLANE / EXPANDED);
                 let src = &w[job.expert][off..off + UP * (PLANE / EXPANDED)];
-                product::<LATENT, true>(src, &inputs[job.output / SELECT][..], dst);
+                product::<LATENT, true, 1>(src, [&inputs[job.output / SELECT][..]], dst);
             });
             output
                 .par_chunks_mut(DOWN)
@@ -75,32 +109,47 @@ impl Workers {
                     let j = i / (LATENT / DOWN);
                     let off = PLANE + (i * DOWN % LATENT) * (PLANE / LATENT);
                     let src = &w[jobs[j].expert][off..off + DOWN * (PLANE / LATENT)];
-                    product::<EXPANDED, false>(src, &mid[j * EXPANDED..(j + 1) * EXPANDED], dst);
+                    product::<EXPANDED, false, 1>(
+                        src,
+                        [&mid[j * EXPANDED..(j + 1) * EXPANDED]],
+                        dst,
+                    );
                 });
         });
         Ok(())
     }
 }
 
-fn product<const WIDTH: usize, const UP: bool>(w: &[u8], x: &[f32], out: &mut [f32]) {
-    assert_eq!(w.len(), out.len() * (WIDTH / 32 * 17));
-    assert_eq!(x.len(), WIDTH);
+fn product<const WIDTH: usize, const UP: bool, const N: usize>(
+    w: &[u8],
+    x: [&[f32]; N],
+    out: &mut [f32],
+) {
+    assert!(out.len().is_multiple_of(N));
+    assert_eq!(w.len(), out.len() / N * (WIDTH / 32 * 17));
+    assert!(x.iter().all(|v| v.len() == WIDTH));
     #[cfg(target_arch = "x86_64")]
     // SAFETY: private call from Workers, which checks CPU capabilities on
     // construction. Length checks above cover each 16-byte and 8-float load.
     unsafe {
-        rows::<WIDTH, UP>(w, x, out);
+        rows::<WIDTH, UP, N>(w, x, out);
     }
     #[cfg(not(target_arch = "x86_64"))]
-    for (row, dst) in w.chunks_exact(WIDTH / 32 * 17).zip(out) {
-        let y = quant::scalar(row, x);
-        *dst = if UP { activate(y) } else { y };
+    for (x, y) in x.into_iter().zip(out.chunks_exact_mut(out.len() / N)) {
+        for (row, dst) in w.chunks_exact(WIDTH / 32 * 17).zip(y) {
+            let y = quant::scalar(row, x);
+            *dst = if UP { activate(y) } else { y };
+        }
     }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn rows<const WIDTH: usize, const UP: bool>(w: &[u8], x: &[f32], out: &mut [f32]) {
+unsafe fn rows<const WIDTH: usize, const UP: bool, const N: usize>(
+    w: &[u8],
+    x: [&[f32]; N],
+    out: &mut [f32],
+) {
     // The high bytes of binary16 encode twice the E2M1 magnitude, plus
     // the sign. Multiplying by the half-scale restores the true value.
     const MX: [u8; 16] = [
@@ -110,12 +159,12 @@ unsafe fn rows<const WIDTH: usize, const UP: bool>(w: &[u8], x: &[f32], out: &mu
     let zero = _mm_setzero_si128();
     unsafe {
         let table = _mm_loadu_si128(MX.as_ptr().cast());
-        for (row, dst) in out.iter_mut().enumerate() {
+        let pitch = out.len() / N;
+        for row in 0..pitch {
             let ptr = w.as_ptr().add(row * (WIDTH / 32 * 17));
-            let mut acc = [_mm256_setzero_ps(); 2];
+            let mut acc = [[_mm256_setzero_ps(); 2]; N];
             for block in 0..WIDTH / 32 {
                 let p = ptr.add(17 * block);
-                let vals = x.as_ptr().add(32 * block);
                 let q = _mm_loadu_si128(p.add(1).cast());
                 let lo = _mm_shuffle_epi8(table, _mm_and_si128(q, mask));
                 let hi = _mm_shuffle_epi8(table, _mm_and_si128(_mm_srli_epi16::<4>(q), mask));
@@ -126,21 +175,26 @@ unsafe fn rows<const WIDTH: usize, const UP: bool>(w: &[u8], x: &[f32], out: &mu
                     _mm256_cvtph_ps(_mm_unpackhi_epi8(zero, hi)),
                 ];
                 let scale = _mm256_set1_ps(quant::half_scale(*p));
-                let mut dot = _mm256_mul_ps(levels[0], _mm256_loadu_ps(vals));
-                for (i, &v) in levels.iter().enumerate().skip(1) {
-                    dot = _mm256_fmadd_ps(v, _mm256_loadu_ps(vals.add(8 * i)), dot);
+                for (&v, acc) in x.iter().zip(&mut acc) {
+                    let vals = v.as_ptr().add(32 * block);
+                    let mut dot = _mm256_mul_ps(levels[0], _mm256_loadu_ps(vals));
+                    for (i, &v) in levels.iter().enumerate().skip(1) {
+                        dot = _mm256_fmadd_ps(v, _mm256_loadu_ps(vals.add(8 * i)), dot);
+                    }
+                    acc[block % 2] = _mm256_fmadd_ps(dot, scale, acc[block % 2]);
                 }
-                acc[block % 2] = _mm256_fmadd_ps(dot, scale, acc[block % 2]);
             }
-            let v = _mm256_add_ps(acc[0], acc[1]);
-            let h = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps::<1>(v));
-            let s = _mm_add_ps(h, _mm_movehl_ps(h, h));
-            let y = _mm_cvtss_f32(_mm_add_ss(s, _mm_shuffle_ps::<0x55>(s, s)));
-            *dst = if UP {
-                if y <= 0. { 0. } else { activate(y) }
-            } else {
-                y
-            };
+            for (j, acc) in acc.iter().enumerate() {
+                let v = _mm256_add_ps(acc[0], acc[1]);
+                let h = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps::<1>(v));
+                let s = _mm_add_ps(h, _mm_movehl_ps(h, h));
+                let y = _mm_cvtss_f32(_mm_add_ss(s, _mm_shuffle_ps::<0x55>(s, s)));
+                out[j * pitch + row] = if UP {
+                    if y <= 0. { 0. } else { activate(y) }
+                } else {
+                    y
+                };
+            }
         }
     }
 }
@@ -190,6 +244,35 @@ mod tests {
             .sum::<f32>();
         let m = expected.iter().map(|x| x * x).sum::<f32>();
         assert!((e / m).sqrt() < 2e-6);
+        // Reference each of the two inputs separately. Mix a pair
+        // prefix with an odd remainder to exercise the split boundary.
+        let mut first = vec![0f32; LATENT];
+        p.execute(
+            &w,
+            &input,
+            &[Job {
+                expert: 0,
+                output: 0,
+            }],
+            &mut first,
+        )
+        .unwrap();
+        let jobs = (0..17)
+            .map(|i| Job {
+                expert: 0,
+                output: (i % 2) * SELECT,
+            })
+            .collect::<Vec<_>>();
+        let mut both = vec![0f32; jobs.len() * LATENT];
+        p.execute(&w, &input, &jobs, &mut both).unwrap();
+        for (i, y) in both.as_chunks::<LATENT>().0.iter().enumerate() {
+            let expected = if i % 2 == 0 { &first } else { &out };
+            assert!(
+                y.iter()
+                    .zip(expected)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
+        }
         for bad in [
             Job {
                 expert: 1,
