@@ -266,7 +266,8 @@ pub async fn serve(
     if !host.is_loopback() {
         eprintln!("Warning: no authentication. Only expose this endpoint on a trusted network.");
     }
-    let (queue, rx) = mpsc::channel(64);
+    const CAPACITY: usize = 64;
+    let (queue, rx) = mpsc::channel(CAPACITY);
     let status = Arc::new(Mutex::new(json!({"active":0,"queued":0})));
     let shared = status.clone();
     let (ready, loaded) = oneshot::channel();
@@ -306,7 +307,7 @@ pub async fn serve(
         context,
         hot,
         slots,
-        capacity: Arc::new(Semaphore::new(64)),
+        capacity: Arc::new(Semaphore::new(CAPACITY)),
         serial: Arc::new(AtomicU64::new(serial)),
     };
     let app = Router::new()

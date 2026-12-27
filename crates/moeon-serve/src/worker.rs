@@ -15,7 +15,7 @@ use moeon_core::{
 };
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::{OwnedSemaphorePermit, mpsc};
 
 pub enum Packet {
@@ -39,6 +39,18 @@ fn draft_limit(override_depth: Option<usize>, lanes: usize) -> usize {
     })
 }
 
+// Cold arrivals should cost a solo request at most one short window.
+// Extend that window only for a peer that is still being tokenized.
+fn gather_delay(slots: usize, ready: usize, in_flight: usize, elapsed: Duration) -> Duration {
+    if ready >= slots {
+        return Duration::ZERO;
+    }
+    let limit_us = if in_flight > ready { 5000 } else { 1500 };
+    Duration::from_micros(limit_us)
+        .saturating_sub(elapsed)
+        .min(Duration::from_micros(300))
+}
+
 pub struct Job {
     prompt: Prompt,
     decoder: Decoder,
@@ -50,7 +62,7 @@ pub struct Job {
     lookup: bool,
     gpu_only: bool,
     mtp_depth: Option<usize>,
-    _permit: OwnedSemaphorePermit,
+    permit: OwnedSemaphorePermit,
 }
 impl Job {
     pub fn parse(
@@ -122,9 +134,24 @@ impl Job {
             lookup: speculate
                 && b["moeon_lookup"] != false
                 && std::env::var("MOEON_LOOKUP").as_deref() != Ok("0"),
-            _permit: permit,
+            permit,
         })
     }
+    /// A permit is held during tokenization as well as inference.
+    /// On an idle server we can see a second prompt being prepared
+    /// before the channel has received it. Never wait for a full batch.
+    fn gather(&self, rx: &mpsc::Receiver<Job>, slots: usize) {
+        let capacity = rx.max_capacity();
+        loop {
+            let in_flight = capacity.saturating_sub(self.permit.semaphore().available_permits());
+            let wait = gather_delay(slots, 1 + rx.len(), in_flight, self.submitted.elapsed());
+            if wait.is_zero() {
+                break;
+            }
+            std::thread::sleep(wait);
+        }
+    }
+
     fn error(&self, msg: &str) {
         let _ = self.sink.try_send(Packet::Error(msg.to_owned()));
     }
@@ -600,6 +627,20 @@ impl Queue {
         let decodes = lanes.iter().filter(|l| l.first.is_some()).count();
         // Keep full prompt logits for future requests with other masks.
         let greedy = n == decodes && lanes.iter().all(|l| l.job.decoder.compact());
+        // When an expert has a matrix tile and a short vector tail, the
+        // physical row order determines which tokens use each arithmetic
+        // path. Give the same set of prompts the same layout regardless of
+        // socket arrival order. Only sort references, preserving the queue.
+        let mut lanes = lanes.iter_mut().collect::<Vec<_>>();
+        if n > 1 && decodes < n {
+            lanes.sort_unstable_by(|a, b| {
+                b.job
+                    .priority
+                    .cmp(&a.job.priority)
+                    .then_with(|| a.input_len.cmp(&b.input_len))
+                    .then_with(|| a.job.prompt.ids.cmp(&b.job.prompt.ids))
+            });
+        }
         let per = if n == decodes {
             1
         } else {
@@ -720,7 +761,18 @@ impl Queue {
         loop {
             if self.pending.is_empty() && self.active.is_empty() {
                 match rx.blocking_recv() {
-                    Some(j) => self.pending.push(j),
+                    Some(j) => {
+                        // Give a simultaneous cold burst one prefill instead
+                        // of running whichever socket happened to win alone.
+                        // Already queued time counts against the entire window.
+                        if self.slots > 1
+                            && j.priority == 0
+                            && self.cache.matched(&j.prompt.ids, j.gpu_only) == 0
+                        {
+                            j.gather(&rx, self.slots);
+                        }
+                        self.pending.push(j);
+                    }
                     None => {
                         if let Some(path) = profile
                             && model.traffic.routed > 0
@@ -797,6 +849,18 @@ impl BetweenLayers for Window<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn idle_bursts_observe_bounds() {
+        let us = Duration::from_micros;
+        assert_eq!(gather_delay(1, 1, 1, us(0)), us(0));
+        assert_eq!(gather_delay(8, 8, 9, us(0)), us(0));
+        assert_eq!(gather_delay(8, 1, 1, us(1400)), us(100));
+        assert_eq!(gather_delay(8, 2, 2, us(1800)), us(0));
+        assert_eq!(gather_delay(8, 1, 2, us(1800)), us(300));
+        assert_eq!(gather_delay(8, 1, 2, us(4900)), us(100));
+        assert_eq!(gather_delay(8, 1, 2, us(5000)), us(0));
+    }
+
     #[test]
     fn drafts_follow_active_decode_lanes() {
         let lanes = [1, 2, 4, 8, 2, 1];

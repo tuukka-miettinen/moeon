@@ -168,6 +168,16 @@ def summarize(rows, cases):
             values = [r[k] for r in requests if r[k] is not None]
             group[k] = statistics.median(values) if values else None
         group["cache_hits"] = sum(r["cached"] > 0 for r in requests)
+        if len(runs) > 1 and len({r["run"] for r in runs}) == 1:
+            def key(row):
+                return row["sha256"], row["finish"], row["generated"]
+
+            baseline = {r["client"]: key(r) for r in runs[0]["requests"]}
+            later = [r for batch in runs[1:] for r in batch["requests"]]
+            group["agreement"] = {
+                "matched": sum(key(r) == baseline[r["client"]] for r in later),
+                "compared": len(later),
+            }
         result[case] = group
     return result
 
@@ -177,6 +187,8 @@ def main():
     parser.add_argument("--base", default="http://127.0.0.1:8080")
     parser.add_argument("--cases", choices=CASES, nargs="+", default=CASES)
     parser.add_argument("--rounds", type=int, default=1)
+    parser.add_argument("--repeat-input", action="store_true",
+                        help="reuse the first round's prompts and check response digests by client")
     parser.add_argument("--clients", type=int, default=8, choices=range(1, 9))
     parser.add_argument("--tokens", type=int, default=128)
     parser.add_argument("--run", type=int, default=secrets.randbelow(90_000_000))
@@ -198,7 +210,8 @@ def main():
             for case in args.cases:
                 if rows:
                     time.sleep(args.pause)
-                rows.append(replay(args, pool, case, args.run + i))
+                run = args.run if args.repeat_input else args.run + i
+                rows.append(replay(args, pool, case, run))
     json.dump(dict(engine=health, options=opts, medians=summarize(rows, args.cases),
                    measurements=rows), sys.stdout, indent=2, allow_nan=False)
     print()

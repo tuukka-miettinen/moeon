@@ -506,3 +506,19 @@ When multiple tokens select the same expert, the vector path can unpack each wei
 `cargo run --release --example pairs` checks both products on 17 mixtures, including odd pair counts, unpaired rows and fully paired inputs. All outputs were bit-identical to independent vector calls. At 24 jobs with nine matching pairs the up and down projections together fell from 137 to 116 microseconds. At 80 jobs with 34 matching pairs they fell from 443 to 350 microseconds.
 
 The 14 single-client hashes matched the previous build. Time to first token was 2.19 seconds at 4k and 9.87 at 16k. Generation measured 61.0, 50.8 and 46.6 tokens/s on the short, 4k and 16k prompts. The eight-client run measured 84.8 tokens/s. Five of eight concurrent output hashes matched the previous build. Repeating the exact same eight prompts on this build also matched five of eight. These are separate checks of the HTTP service and the arithmetic kernels.
+
+### Bursts of independent agents
+
+Previously the first of eight simultaneous arrivals often started prompt processing alone. Other clients waited 288–299 ms for a second batch. The first client to arrive varied across trials. It could also change which rows landed in matrix tiles versus the remaining vector path.
+
+An idle worker now allows up to 1.5 ms for other ordinary cold prompts to join. If another client already holds a slot while tokenizing, the budget can extend to 5 ms. A full batch can start immediately. A single-slot server, an active worker, an initial priority request or a prefix hit skips this wait. The worker sorts references to the admitted prompts by priority, length and token IDs for the computation. Scheduling still uses the original queue.
+
+Try three identical bursts on a server with `--cache-mib 0` and no RAM cache.
+
+```sh
+python3 tools/replay.py --cases clients --run 60614814 --rounds 3 --repeat-input --tokens 128 --pause 2
+```
+
+The `agreement` counts compare each client with its first answer, including the reasoning and response digest, finish reason and output length. Without `--repeat-input`, each round gets a different marker as before. Check `cache_hits` before comparing timings. Changing the set of batched requests, the checkpoint, or where the experts run can still change individual tokens.
+
+In a quiet run with four AVX2 workers at 35%, the three bursts above reached a median of 86.2 aggregate tokens/s, with all eight clients receiving an initial delta in 608 ms. The two replays matched 12 of 16 responses. Using only the GPU for arithmetic matched all 16 at 63.1 tokens/s and 785 ms. Both runs processed the prompts from scratch with the same expert profile. The CPU run used the initial 1.5 ms window. Both admitted all eight clients together on all three public replays. The longer allowance for a tokenizer in flight addresses a separate cold-start case.
