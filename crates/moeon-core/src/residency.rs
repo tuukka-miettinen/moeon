@@ -82,6 +82,7 @@ pub(crate) struct Bank {
     raw: Host,
     hot: Option<Buffer>,
     policy: Policy,
+    pub(crate) observed: Option<Histogram>,
 }
 impl Bank {
     pub fn new(dev: &Device, capacity: usize, up: &[u8], down: &[u8]) -> Result<Self> {
@@ -115,6 +116,7 @@ impl Bank {
             raw,
             hot,
             policy: Policy::new(capacity),
+            observed: None,
         })
     }
 
@@ -186,6 +188,9 @@ impl Bank {
         } else {
             0
         };
+        if let Some(obs) = &mut self.observed {
+            obs.record(&counts, n);
+        }
         self.policy.observe(&counts, n);
         let mut addresses = [0u64; EXPERTS];
         let mut staging = 0;
@@ -375,6 +380,52 @@ impl Plan {
     }
 }
 
+/// Collect aggregate frequencies from target forward passes. The histogram
+/// contains neither token IDs, activation values nor the order of requests.
+pub(crate) struct Histogram {
+    counts: Box<[u64; EXPERTS]>,
+    rows: u64,
+}
+impl Default for Histogram {
+    fn default() -> Self {
+        Self {
+            counts: Box::new([0; EXPERTS]),
+            rows: 0,
+        }
+    }
+}
+impl Histogram {
+    fn record(&mut self, counts: &[u16; EXPERTS], rows: usize) {
+        self.rows += rows as u64;
+        for (sum, &v) in self.counts.iter_mut().zip(counts) {
+            *sum += u64::from(v);
+        }
+    }
+}
+pub(crate) fn encode(rows: &[&Histogram]) -> Result<(u64, Vec<u8>)> {
+    ensure!(rows.len() == 28, "expected 28 routed layers");
+    let samples = rows[0].rows;
+    ensure!(
+        (1..1 << 40).contains(&samples),
+        "invalid number of profile rows"
+    );
+    let mut out = Vec::with_capacity(16 + 28 * EXPERTS * 8);
+    out.extend_from_slice(b"NCEPROF1");
+    out.extend_from_slice(&samples.to_le_bytes());
+    for r in rows {
+        ensure!(
+            r.rows == samples
+                && r.counts.iter().all(|&x| x <= samples)
+                && r.counts.iter().sum::<u64>() == samples * SELECT as u64,
+            "incomplete expert observations"
+        );
+        for &v in r.counts.iter() {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    Ok((samples, out))
+}
+
 /// Read a little-endian 28 by 512 histogram from a NemoChonk .eprof file.
 pub(crate) fn profile(path: &std::path::Path) -> Result<Vec<u64>> {
     const SIZE: usize = 16 + 28 * EXPERTS * 8;
@@ -435,6 +486,40 @@ mod tests {
             seen[out] = true;
         }
         assert!(seen.into_iter().all(|x| x));
+    }
+
+    #[test]
+    fn profile_compatibility_and_incomplete_rows() {
+        let mut counts = [0u16; EXPERTS];
+        counts[..SELECT].fill(3);
+        let mut hist = Histogram::default();
+        assert!(encode(&[&hist; 28]).is_err());
+        hist.record(&counts, 3);
+        let (samples, bytes) = encode(&[&hist; 28]).unwrap();
+        assert_eq!(samples, 3);
+        let path = std::env::temp_dir().join(format!(
+            "moeon-{}-{:?}.eprof",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        {
+            use std::io::Write;
+            std::fs::File::create_new(&path)
+                .unwrap()
+                .write_all(&bytes)
+                .unwrap();
+        }
+        let result = profile(&path);
+        std::fs::remove_file(path).unwrap();
+        let result = result.unwrap();
+        for row in result.as_chunks::<EXPERTS>().0 {
+            assert_eq!(row, &counts.map(u64::from));
+        }
+        let mut rows = [&hist; 28];
+        let empty = Histogram::default();
+        rows[18] = &empty;
+        assert!(encode(&rows).is_err());
+        assert!(encode(&rows[..27]).is_err());
     }
     #[test]
     fn grouping_preserves_all_positions() {

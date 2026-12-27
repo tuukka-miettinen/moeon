@@ -327,6 +327,40 @@ impl Engine {
             use_tiles: std::env::var_os("MOEON_REFERENCE").is_none(),
         })
     }
+
+    /// Start a fresh per-layer histogram. Count executed target rows,
+    /// including proposals that get rolled back after verification.
+    pub fn record_routes(&mut self) {
+        for b in &mut self.model.blocks {
+            if let Some(r) = b.ffn.as_mut().and_then(|f| f.routed.as_mut()) {
+                r.bank.observed = Some(Default::default());
+            }
+        }
+    }
+    /// Write one complete NCEPROF1 profile. A new path is required.
+    pub fn save_routes(&self, path: &Path) -> Result<u64> {
+        use std::io::Write;
+        let rows: Vec<_> = self
+            .model
+            .blocks
+            .iter()
+            .filter_map(|b| b.ffn.as_ref()?.routed.as_ref()?.bank.observed.as_ref())
+            .collect();
+        let (samples, data) = crate::residency::encode(&rows)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(path)
+            .context("creating a new expert profile")?;
+        file.write_all(&data)?;
+        file.sync_all()?;
+        Ok(samples)
+    }
     /// Switch subsequent passes between optimized and reference kernels.
     /// This changes dispatch, never the underlying weight representation.
     pub fn set_reference(&mut self, reference: bool) {

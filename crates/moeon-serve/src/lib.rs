@@ -238,12 +238,19 @@ pub async fn serve(
     port: u16,
     slots: usize,
     cache_mib: usize,
+    profile_out: Option<PathBuf>,
 ) -> Result<()> {
     ensure!(
         (1..=8).contains(&slots) && slots <= config.batch,
         "use 1..8 slots and at least one row per slot"
     );
     ensure!(cache_mib <= 8192, "cache budget cannot exceed 8192 MiB");
+    if let Some(path) = &profile_out {
+        ensure!(!path.try_exists()?, "--profile-out needs a new filename");
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            ensure!(parent.is_dir(), "missing profile output directory");
+        }
+    }
     let listener = tokio::net::TcpListener::bind(SocketAddr::new(host, port)).await?;
     let addr = listener.local_addr()?;
     if !host.is_loopback() {
@@ -268,7 +275,8 @@ pub async fn serve(
                     }
                 };
                 let _ = ready.send(Ok((engine.tokenizer.clone(), engine.monitor.clone())));
-                let result = Worker::new(engine, slots, cache_mib << 20, shared).run(rx);
+                let result = Worker::new(engine, slots, cache_mib << 20, shared)
+                    .run(rx, profile_out.as_deref());
                 let _ = end.send(());
                 result
             })?;

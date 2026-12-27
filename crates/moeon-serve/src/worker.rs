@@ -523,13 +523,28 @@ impl Worker {
         }
         Ok(())
     }
-    pub fn run(mut self, mut rx: mpsc::Receiver<Job>) -> Result<()> {
+    pub fn run(
+        mut self,
+        mut rx: mpsc::Receiver<Job>,
+        profile: Option<&std::path::Path>,
+    ) -> Result<()> {
+        if profile.is_some() {
+            self.model.record_routes();
+        }
         self.publish();
         loop {
             if self.pending.is_empty() && self.active.is_empty() {
                 match rx.blocking_recv() {
                     Some(j) => self.pending.push(j),
-                    None => return Ok(()),
+                    None => {
+                        if let Some(path) = profile
+                            && self.model.traffic.routed > 0
+                        {
+                            let samples = self.model.save_routes(path)?;
+                            eprintln!("saved expert frequencies for {samples} target rows");
+                        }
+                        return Ok(());
+                    }
                 }
             }
             while let Ok(j) = rx.try_recv() {

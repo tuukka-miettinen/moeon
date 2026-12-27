@@ -232,3 +232,17 @@ Run `cargo run --release --example index` on an idle GPU. This example compares 
 | 128 × 32,768 | 2,021 → 1,176 µs | 293 → 278 µs |
 
 The dispatch retains the original score kernel for fewer than four queries and for packed conversations.
+
+## Build a local expert profile
+
+You can measure which experts your workload uses and load the most frequent ones into VRAM on the next launch. Run a few representative conversations, then stop the server with Ctrl-C after requests finish.
+
+```sh
+moeon serve nemochonk --profile-out agents.eprof
+# After Ctrl-C
+MOEON_EXPERT_PROFILE=agents.eprof moeon serve nemochonk
+```
+
+Choose a new filename in an existing directory. On a clean shutdown after at least one target pass, the server writes a new file without overwriting an existing one. The profile stores a sample count and a 28 × 512 array of aggregate expert counts. It excludes text, token IDs and request order. Keep it private since the distribution describes the workload.
+
+Each evaluated target row adds ten counts to every routed layer. This includes fresh prompt rows and speculative inputs, even if a proposal is later rejected. Cached rows add nothing. A long document can dominate a short conversation, so include typical tool results and output lengths. Use separate prompts when checking whether the profile helps. The running cache continues adapting either way.

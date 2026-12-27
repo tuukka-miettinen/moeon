@@ -50,7 +50,7 @@ The API binds to loopback by default. Keep it private. There is no authenticatio
 
 Full-model runs require at least 50 GiB of available host RAM and a free 24 GiB GPU with AMD Linux temperature sensors exposed. The default cache holds 144 experts per routed layer in VRAM. Reduce `--hot` to leave more room for long conversations. The runtime starts pacing at a 76 °C hotspot for large prompts and 79 °C for lighter passes. A 90 °C sample stops inference. For a quieter server, set `MOEON_QUIET=1`. This trades speed for longer pauses and leaves the system fan curve alone. Monitor the machine independently during testing.
 
-The development host has a Ryzen 7 5700X and 96 GiB of DDR4-3200. The fast CPU path detects AVX2, FMA and F16C at runtime. The CPU model is unrestricted. The native GPU code targets gfx1100 with wave32.
+The development host has a Ryzen 7 5700X and 96 GiB of DDR4-3200. The fast CPU path detects AVX2, FMA and F16C at runtime. The CPU model is unrestricted. [Try CPU workers](docs/performance.md#keeping-some-routes-on-the-cpu) or [collect a local expert profile](docs/performance.md#build-a-local-expert-profile) to tune weight placement. The native GPU code targets gfx1100 with wave32.
 
 For offline development after fetching the locked dependencies, run `MOEON_CPU_ONLY=1 cargo test --workspace --locked --offline`. Unset `MOEON_CPU_ONLY` before building GPU binaries.
 

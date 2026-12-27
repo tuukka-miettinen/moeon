@@ -25,6 +25,9 @@ enum Cmd {
         slots: usize,
         #[arg(long, default_value_t = 1024)]
         cache_mib: usize,
+        /// Write observed expert frequencies to a new .eprof file on Ctrl-C.
+        #[arg(long)]
+        profile_out: Option<PathBuf>,
         #[arg(long, default_value_t = 2048)]
         batch: usize,
         #[arg(long, default_value_t = 32768)]
@@ -89,6 +92,7 @@ fn main() -> Result<()> {
             context,
             hot,
             cache_mib,
+            profile_out,
         } => {
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
@@ -105,6 +109,7 @@ fn main() -> Result<()> {
                     port,
                     slots,
                     cache_mib,
+                    profile_out,
                 ))?;
         }
         Cmd::Bench {
