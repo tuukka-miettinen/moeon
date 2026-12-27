@@ -2,6 +2,8 @@
 
 Start `moeon serve nemochonk --port 8080` on a free GPU. The first launch maps both checkpoint files and populates pinned host memory. Wait for a successful `curl --fail http://127.0.0.1:8080/health`. Leave `--host` on loopback. For an agent on a different machine use `ssh -N -L 8080:127.0.0.1:8080 user@server`. This server has no API authentication, TLS or tenant isolation.
 
+Read streaming events promptly. A stalled stream has a bounded queue. If 255 events are waiting and another delta arrives, moeon ends that request with an explicit error and keeps the remaining clients running. Check each event for an `error` field before parsing its choices. A length finish reason means the response reached its generation or context limit.
+
 ## Pi
 
 Merge the `providers.moeon` entry in [pi-models.json](../examples/pi-models.json) into your [Pi models configuration](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/models.md), normally `~/.pi/agent/models.json`. Preserve existing providers. Match the context limit to the server's `--context`. The string `local` satisfies clients that expect a key.

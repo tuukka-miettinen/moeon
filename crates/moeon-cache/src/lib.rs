@@ -216,7 +216,10 @@ impl<T> PrefixCache<T> {
                     };
                     let value =
                         (e.ids.len() as u64).saturating_mul(credit + u64::from(e.hits.min(6)));
-                    (value >> decay, e.last)
+                    // Completing a reply inserts a second checkpoint.
+                    // Give its just-used prompt priority over unrelated
+                    // older work, even if that work was much longer.
+                    (e.last == self.tick, value >> decay, e.last)
                 })
                 .unwrap()
                 .0;
@@ -329,6 +332,22 @@ mod tests {
         assert!(c.longest(&[1]).is_none());
         assert!(!c.insert(&[1, 2], Boundary::Tail, 30, "duplicate"));
     }
+    #[test]
+    fn short_prompt_survives_its_own_reply_after_a_long_read() {
+        let mut c = PrefixCache::new(4, 1 << 20);
+        for n in [10752, 11008, 11264] {
+            c.insert(&vec![1; n], Boundary::Page, 100, n);
+        }
+        let query = [2, 3, 4];
+        assert_eq!(c.longest(&query), None);
+        c.insert(&query, Boundary::Tail, 100, 3);
+        c.insert(&[2, 3, 4, 5, 6], Boundary::Tail, 100, 5);
+        assert_eq!(c.longest(&query), Some((3, &3)));
+        assert_eq!(c.longest(&[2, 3, 4, 5, 6, 7]), Some((5, &5)));
+        assert_eq!(c.longest(&[1; 11264]), Some((11264, &11264)));
+        assert_eq!(c.len(), 4);
+    }
+
     #[test]
     fn budgets_apply_to_tokens_and_state() {
         let mut c = PrefixCache::new(3, 48);

@@ -156,6 +156,18 @@ impl Job {
         let _ = self.sink.try_send(Packet::Error(msg.to_owned()));
     }
 }
+/// Each reply has a single writer on the model thread. The receiver can
+/// only free slots. Reserve the last slot for Done or an explicit error
+/// so a stalled local client never blocks the other conversations.
+fn send_delta(sink: &mpsc::Sender<Packet>, delta: Value) -> Result<()> {
+    ensure!(
+        sink.capacity() > 1,
+        "stream consumer fell behind, response interrupted"
+    );
+    sink.try_send(Packet::Delta(delta))
+        .map_err(|_| anyhow::anyhow!("stream consumer disconnected"))
+}
+
 struct Lane {
     job: Job,
     started: Instant,
@@ -174,23 +186,23 @@ impl Lane {
             "processed":self.state.len(),"prompt":self.input_len,"cached":self.cache_hit})
     }
 
-    fn emit(&mut self, delta: Option<Value>) {
-        if let Some(v) = delta
-            && self.job.stream
-            && self.job.sink.try_send(Packet::Delta(v)).is_err()
+    fn emit(&self, delta: Option<Value>) -> Result<()> {
+        if self.job.stream
+            && let Some(v) = delta
         {
-            self.done = true;
+            send_delta(&self.job.sink, v)?;
         }
+        Ok(())
     }
     fn advance(&mut self, tokenizer: &Tokenizer, logits: &Scores) -> Result<()> {
         let token = self.job.decoder.sample(logits)?;
         self.job.prompt.ids.push(token);
         let chunk = self.job.decoder.accept(token, tokenizer)?;
-        self.emit(chunk);
+        self.emit(chunk)?;
         self.first.get_or_insert_with(Instant::now);
         if self.job.decoder.count >= self.job.limit {
             let last = self.job.decoder.cap();
-            self.emit(last);
+            self.emit(last)?;
         }
         if let Some(finish) = self.job.decoder.finish {
             let end = Instant::now();
@@ -849,6 +861,27 @@ impl BetweenLayers for Window<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn slow_consumer_has_room_for_a_terminal_event() {
+        let (slow, mut pending) = mpsc::channel(3);
+        let (fast, mut live) = mpsc::channel(3);
+        send_delta(&slow, json!(0)).unwrap();
+        send_delta(&slow, json!(1)).unwrap();
+        let err = send_delta(&slow, json!(2)).unwrap_err();
+        assert_eq!(slow.capacity(), 1);
+        assert!(slow.try_send(Packet::Error(err.to_string())).is_ok());
+        for step in 0..10 {
+            send_delta(&fast, json!(step)).unwrap();
+            assert!(matches!(live.try_recv(),Ok(Packet::Delta(v)) if v==step));
+        }
+        for step in 0..2 {
+            assert!(matches!(pending.try_recv(),Ok(Packet::Delta(v)) if v==step));
+        }
+        assert!(matches!(pending.try_recv(),Ok(Packet::Error(e)) if e.contains("fell behind")));
+        drop(live);
+        assert!(send_delta(&fast, json!(1)).is_err());
+    }
+
     #[test]
     fn idle_bursts_observe_bounds() {
         let us = Duration::from_micros;
