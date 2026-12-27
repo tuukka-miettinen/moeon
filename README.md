@@ -47,6 +47,8 @@ python3 tools/agents.py --clients 2
 python3 tools/workflow.py --clients 2
 ```
 
+After the smoke test, owners of a 24 GiB RX 7900 XTX and an eight-core Ryzen with AVX2, FMA, F16C and k10temp can try [the tuned launch](docs/performance.md#one-launch-for-the-rx-7900-xtx-and-a-ryzen-with-avx2). Use `sh examples/xtx-avx2.sh --port 8080` in place of the serve command above. It inherits your model settings and GPU temperature limits.
+
 The default context limit is 65,536 tokens per session. Set the same value in your client. [Client checks](docs/agents.md#client-and-workflow-checks) cover a real Pi file read, a real Hermes tool call and two simulated edit and retry loops.
 
 The API binds to loopback by default. Keep it private. There is no authentication. Run standalone benchmarks and the server one at a time.
@@ -72,16 +74,16 @@ The draft consumes about 1.68 GiB of extra VRAM plus one extra KV layer. Reduce 
 
 ### Standard mode on the RX 7900 XTX
 
-On a Ryzen 7 5700X with 96 GiB DDR4-3200, the Uncensored MXFP4_MOE model gave these medians over three fresh runs. [The measured configuration](docs/performance.md#streaming-with-the-prefill-workers) used sparse expert projections, an adaptive Q8_0 draft, eight AVX2 workers, a local expert profile, [CPU prefill](docs/performance.md#sharing-prefill-across-the-5700x-and-7900-xtx), extra decode cache, blocking HIP waits and CPU pacing. These settings are opt-in. [Compare an earlier build with Pyroclast on one identical response](docs/performance.md#comparing-one-identical-4k-response).
+On a Ryzen 7 5700X with 96 GiB DDR4-3200, the Uncensored MXFP4_MOE model gave these medians over three fresh runs. [The measured configuration](docs/performance.md#one-launch-for-the-rx-7900-xtx-and-a-ryzen-with-avx2) used sparse expert projections, an adaptive Q8_0 draft, eight AVX2 workers, a local expert profile, [CPU prefill](docs/performance.md#sharing-prefill-across-the-5700x-and-7900-xtx), extra decode cache, blocking HIP waits and CPU pacing. These settings are opt-in. [Compare an earlier build with Pyroclast on one identical response](docs/performance.md#comparing-one-identical-4k-response).
 
 | Fresh tokens | Time to first token | Generation |
 | ---: | ---: | ---: |
-| 44 | 224 ms | 127.6 tok/s |
-| 1,058 | 632 ms | One-token code test |
-| 4,096 | 1.13 s | 123.1 tok/s |
-| 16,360 | 5.80 s | 118.8 tok/s |
+| 44 | 207 ms | 133.2 tok/s |
+| 1,058 | 627 ms | One-token code test |
+| 4,096 | 1.24 s | 128.8 tok/s |
+| 16,360 | 5.82 s | 123.4 tok/s |
 
-Eight clients together produced 154.1 tokens/s including prompt processing and thermal pauses. The [earlier configuration](docs/performance.md#streaming-with-sparse-projections) did better at eight clients with 181.9 tokens/s. In a separate [two-agent workflow](docs/agents.md#two-clients-using-normal-gpu-pacing) with blocking HIP waits, the two agents completed 12 turns in a median of 2.70 seconds, reusing 82% of input tokens. These are development results on one computer. Time to first token can include reasoning. The benchmark counts cooling pauses. In [quiet mode](docs/performance.md#quiet-mxfp4-with-adaptive-drafting) the same 4,096-token task generated 49.95 tokens/s.
+All three 16K generations reached the 512-token cap. Eight clients together produced 156.9 tokens/s including prompt processing and thermal pauses. The [earlier configuration](docs/performance.md#streaming-with-sparse-projections) did better at eight clients with 181.9 tokens/s. In a separate [two-agent workflow](docs/agents.md#two-clients-using-normal-gpu-pacing) with blocking HIP waits, the two agents completed 12 turns in a median of 2.53 seconds, reusing 82% of input tokens. These are development results on one computer. Time to first token can include reasoning. The benchmark counts cooling pauses. In [quiet mode](docs/performance.md#quiet-mxfp4-with-adaptive-drafting) the same 4,096-token task generated 49.95 tokens/s.
 
 For full-file changes, [the edit benchmark](docs/performance.md#rewriting-a-file-through-a-tool) checks the exact proposed file, including whitespace. Run `python3 tools/edits.py` to compare source lookup on and off without writing files.
 

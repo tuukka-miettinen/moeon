@@ -2,7 +2,7 @@
 
 moeon 0.0.1 is under development. The main question is how long a coding agent waits for the next usable answer. A raw matrix rate, a fixed-history replay and a generated tool call measure different things.
 
-For the eight-core AVX2 host, start with [the tuned launch](#streaming-with-the-prefill-workers). The [CPU placement](#automatic-placement-for-one-or-more-agents) and [seeded comparison](#comparing-seeded-replies-between-builds) sections cover the latest experiments. Older entries preserve the settings used for each measurement.
+For the eight-core AVX2 host, start with [the tuned launch](#one-launch-for-the-rx-7900-xtx-and-a-ryzen-with-avx2). The [CPU placement](#automatic-placement-for-one-or-more-agents) and [seeded comparison](#comparing-seeded-replies-between-builds) sections cover the latest experiments. Older entries preserve the settings used for each measurement.
 
 ## Standard mode on the Radeon RX 7900 XTX
 
@@ -1614,3 +1614,48 @@ The end-to-end effect is smaller because attention, CPUs and transfers run concu
 With sparse experts and CPU workers enabled, set `MOEON_DECODE_CPU_SHARE=auto` to try the two measured rules together. Up to five sessions use the CPU for groups of one to three missing experts per layer and half of larger groups, rounding up. At six or more sessions the CPU takes 56%, rounded to the nearest whole expert. This keeps transfer overhead low when agents use different experts at the same time. Pairs used by several rows have lower priority for the CPU.
 
 An integer from 1 to 100 retains the fixed percentage for all session counts. Zero still disables CPU-first placement. These rules apply to batches of up to eight rows. Stable placement and GPU-only requests bypass the CPU-first rules. Changing placement may affect scores and subsequent text.
+
+### One launch for the RX 7900 XTX and a Ryzen with AVX2
+
+For an eight-core Ryzen with k10temp, set `MOEON_MODEL` and the optional `MOEON_MTP` and `MOEON_EXPERT_PROFILE` paths as in the [standard setup](#standard-mode-on-the-radeon-rx-7900-xtx). Run [the launch script](../examples/xtx-avx2.sh) from the repository root after a release build.
+
+```sh
+sh examples/xtx-avx2.sh --port 8080
+```
+
+The script selects eight CPU workers, sparse experts, automatic decode placement, CPU prefill, extra decode cache, blocking waits, CPU pacing and adaptive drafts. It leaves GPU temperature settings alone. All its defaults accept environment overrides. For example, `MOEON_HOT=144 MOEON_CPU_WORKERS=6 sh examples/xtx-avx2.sh` reserves less space for experts and uses fewer workers. Use `MOEON_BATCH`, `MOEON_HOT` and `MOEON_CACHE_MIB` to change the three CLI settings supplied by the script. Other server flags pass through directly.
+
+[Three rounds](results/auto-placement.json) on [cea92d2](https://github.com/tuukka-miettinen/moeon/commit/cea92d2) used these settings plus a local expert profile, the matching Q8_0 MTP head and an explicit `MOEON_JUNCTION_C=84` on the test host. The baseline was [101b40d](https://github.com/tuukka-miettinen/moeon/commit/101b40d) with fixed 50% decode placement. The new build also groups sparse weight reads, adjusts two-row projections and starts CPU assistance on shorter tool results. The table shows medians including cooling.
+
+| Measurement | Previous | Updated |
+| --- | ---: | ---: |
+| 1,058 fresh code tokens, first token | 624 ms | 627 ms |
+| 44 fresh tokens, generation | 125.6 tok/s | 133.2 tok/s |
+| 4,096 fresh tokens, first token | 1.36 s | 1.24 s |
+| 4,096 fresh tokens, generation | 124.0 tok/s | 128.8 tok/s |
+| 16,360 fresh tokens, first token | 5.97 s | 5.82 s |
+| 16,360 fresh tokens, generation | 119.3 tok/s | 123.4 tok/s |
+| Eight clients combined, including prompts | 145.5 tok/s | 156.9 tok/s |
+
+Seven of the 26 sequential message hashes and ten of the 24 packed hashes changed. The 4K replies all ended normally, with 358, 393 and 353 tokens. Median time to finish fell from 4.47 to 4.11 seconds. At 16K all three replies hit the 512-token cap. Median time to finish rose from 9.64 to 9.94 seconds, even with faster generation. Use the [fixed replay](#issuing-several-sparse-reads-per-wave) to separate kernel changes from output length and CPU placement.
+
+The 12 functional checks passed. In three pairs of simulated editing sessions all 36 turns passed, reusing 82.3% of prompt tokens. Each pair took 3.35, 2.53 and 2.45 seconds respectively. The real Pi file read and Hermes tool round trip both returned the expected phrase. Running the seeded test twice with one round and 32 tokens matched all six complete messages on the same server.
+
+### How far to draft for a tool call
+
+We gave one simulated agent a six-turn read, edit and test loop, then measured two simultaneous agents doing the same tasks with different tool schemas. Each configuration ran twice per client count, in forward and reverse order, with fresh task markers. All 204 turns returned the expected answers, tool names and arguments. These timings include cooling. They are sensitive to the order in which the prompt and expert caches warm up.
+
+| Q8_0 guesses allowed per pass | One agent | Two agents | Target passes for two |
+| --- | ---: | ---: | ---: |
+| No MTP, keep lookup | — | 2.55 s | 84 |
+| 1 | 1.47 s | 2.41 s | 64 |
+| 2 | 1.31 s | 2.33 s | 54 |
+| 3 | 1.28 s | 2.36 s | 50 |
+| 4 | 1.28 s | 2.43 s | 48 |
+| Automatic | 1.33 s | 2.59 s | 61 |
+
+The second automatic run took 1.23 s alone and 2.39 s with two agents. Drafting further reduced the number of passes but added work to each. In this build automatic depth follows confidence when only one agent is decoding, proposes one token for two agents and skips neural guesses at three or more. For an explicit comparison send `moeon_mtp_depth` in the request and keep lookup enabled.
+
+In another six bursts of eight agents, each request produced 128 tokens. With automatic speculation the two bursts ran at 206.4 and 182.2 tok/s. Turning off lookup and MTP gave 217.7 and 189.5. Forcing a one-token neural draft cut the number of passes from 128 to 89 and 87, but throughput fell to 144.1 and 147.8 tok/s. The extra rows made the remaining passes longer and cooling added 1.55 and 1.22 seconds. The tests used other task markers after the main suite. The table above keeps the original eight-client comparison on identical prompts.
+
+Peak GPU hotspot was 86 °C, VRAM reached 76 °C and the CPU reached 69.5 °C. The external monitor recorded no increase in swap usage.
