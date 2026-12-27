@@ -979,3 +979,20 @@ Each `host target` line reports wall time and expert traffic for one pass. Each 
 - `elapsed_target_ms` includes target preparation, execution, cooling and output reads. It excludes draft passes and HTTP work. Adding the CPU and GPU intervals would count overlapping work twice.
 
 Tracing adds event overhead and suspends layer interleaving. Unset `MOEON_TRACE` for throughput comparisons. Run `python3 -B tools/test_timings.py` to check the report without a GPU.
+
+### Dispatching experts on the compute stream
+
+A route table holds a few small records per token, while one cold expert pair needs 3.19 MiB of weights. The compute stream can read the table from mapped host memory in a single kernel. That removes a transfer event from the path to resident work. Weight copies stay on their own stream. The event that protects the cold weights is still required. Quiet mode already used the compute stream for descriptors.
+
+Two controlled studies used the [same test settings](results/expert-dispatch.json) and real weights. We tokenized a code review request for each of eight files, consumed a 192-token prefix, then replayed 80 fixed positions. One session used three input rows per verification. Eight sessions used one row each per pass. Every path ran at every position over four rotations after one warmup cycle. The table shows mean wall time per pass including any in-pass thermal waits.
+
+| Descriptor and transfer path | One session | Eight sessions |
+| --- | ---: | ---: |
+| DMA descriptors, GPU waits for weights | 22.91 ms | 54.39 ms |
+| Compute descriptors, GPU waits for weights | 22.27 ms | **53.69 ms** |
+| Compute descriptors, CPU waits for weights | **22.22 ms** | 54.42 ms |
+| Expert kernels read mapped descriptors directly | 23.29 ms | 56.25 ms |
+
+Compute descriptors with a GPU wait beat the DMA baseline at 64 of 80 solo positions and 66 of 80 concurrent positions. In a separate experiment the GPU launched resident work before host planning. In isolation this reduced the solo mean from 23.03 to 22.88 ms, and the eight-session mean from 54.39 to 54.22 ms. Pairing repeated expert IDs on the GPU gave 22.90 and 54.69 ms. The extra routing kernels showed little benefit and were removed.
+
+Every rotation matched all 66 greedy output fields per row bit for bit, including the winning text ID and score. This check covers the compact scores returned to greedy decoding. The first attempt hit a local 72 °C CPU cutoff. We reran with cooling breaks between steps outside the timers. Both complete experiments stayed at or below 69.13 °C CPU and 79 °C GPU junction.

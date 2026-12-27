@@ -1,0 +1,224 @@
+{
+  "parent": "9d8f027",
+  "model": "NemoChonk Uncensored MXFP4_MOE",
+  "cpu": "Ryzen 7 5700X",
+  "gpu": "RX 7900 XTX",
+  "cpu_workers": 4,
+  "cpu_share": 35,
+  "blocking_sync": true,
+  "hot": 144,
+  "experiments": [
+    {
+      "paths": [
+        "dma_descriptors",
+        "compute_descriptors",
+        "compute_cpu_wait",
+        "mapped_descriptors"
+      ],
+      "profiles": [
+        {
+          "sessions": 1,
+          "rows_per_session": 3,
+          "samples_per_path": 80,
+          "results": [
+            {
+              "path": "dma_descriptors",
+              "mean_ms": 22.9088,
+              "median_ms": 21.963,
+              "mean_thermal_pause_ms": 0.0542,
+              "mean_expert_copies": 94.375,
+              "mean_cpu_rows": 61.05,
+              "faster_than_baseline_at_positions": 0,
+              "median_paired_savings_ms": 0.0
+            },
+            {
+              "path": "compute_descriptors",
+              "mean_ms": 22.2653,
+              "median_ms": 21.199,
+              "mean_thermal_pause_ms": 0.0568,
+              "mean_expert_copies": 94.5,
+              "mean_cpu_rows": 61.05,
+              "faster_than_baseline_at_positions": 64,
+              "median_paired_savings_ms": 0.5335000000000001
+            },
+            {
+              "path": "compute_cpu_wait",
+              "mean_ms": 22.2187,
+              "median_ms": 21.145,
+              "mean_thermal_pause_ms": 0.0,
+              "mean_expert_copies": 94.2125,
+              "mean_cpu_rows": 61.05,
+              "faster_than_baseline_at_positions": 69,
+              "median_paired_savings_ms": 0.6025
+            },
+            {
+              "path": "mapped_descriptors",
+              "mean_ms": 23.2925,
+              "median_ms": 22.374,
+              "mean_thermal_pause_ms": 0.0,
+              "mean_expert_copies": 94.6375,
+              "mean_cpu_rows": 61.05,
+              "faster_than_baseline_at_positions": 23,
+              "median_paired_savings_ms": -0.47650000000000003
+            }
+          ]
+        },
+        {
+          "sessions": 8,
+          "rows_per_session": 1,
+          "samples_per_path": 80,
+          "results": [
+            {
+              "path": "dma_descriptors",
+              "mean_ms": 54.3869,
+              "median_ms": 53.796,
+              "mean_thermal_pause_ms": 0.1129,
+              "mean_expert_copies": 343,
+              "mean_cpu_rows": 202.35,
+              "faster_than_baseline_at_positions": 0,
+              "median_paired_savings_ms": 0.0
+            },
+            {
+              "path": "compute_descriptors",
+              "mean_ms": 53.6921,
+              "median_ms": 53.3395,
+              "mean_thermal_pause_ms": 0.0553,
+              "mean_expert_copies": 341.5875,
+              "mean_cpu_rows": 202.35,
+              "faster_than_baseline_at_positions": 66,
+              "median_paired_savings_ms": 0.6890000000000001
+            },
+            {
+              "path": "compute_cpu_wait",
+              "mean_ms": 54.4204,
+              "median_ms": 54.156,
+              "mean_thermal_pause_ms": 0.1199,
+              "mean_expert_copies": 342.5875,
+              "mean_cpu_rows": 202.35,
+              "faster_than_baseline_at_positions": 40,
+              "median_paired_savings_ms": -0.004999999999999999
+            },
+            {
+              "path": "mapped_descriptors",
+              "mean_ms": 56.2467,
+              "median_ms": 55.6115,
+              "mean_thermal_pause_ms": 0.0596,
+              "mean_expert_copies": 341.85,
+              "mean_cpu_rows": 202.35,
+              "faster_than_baseline_at_positions": 6,
+              "median_paired_savings_ms": -2.021
+            }
+          ]
+        }
+      ],
+      "peak_cpu_c": 68.625,
+      "peak_gpu_c": 79.0
+    },
+    {
+      "paths": [
+        "dma_descriptors",
+        "early_resident",
+        "early_paired",
+        "early_paired_compute_descriptors"
+      ],
+      "profiles": [
+        {
+          "sessions": 1,
+          "rows_per_session": 3,
+          "samples_per_path": 80,
+          "results": [
+            {
+              "path": "dma_descriptors",
+              "mean_ms": 23.031,
+              "median_ms": 22.3095,
+              "mean_thermal_pause_ms": 0.1132,
+              "mean_expert_copies": 94.375,
+              "mean_cpu_rows": 61.05,
+              "faster_than_baseline_at_positions": 0,
+              "median_paired_savings_ms": 0.0
+            },
+            {
+              "path": "early_resident",
+              "mean_ms": 22.884,
+              "median_ms": 21.6915,
+              "mean_thermal_pause_ms": 0.1156,
+              "mean_expert_copies": 94.5,
+              "mean_cpu_rows": 61.05,
+              "faster_than_baseline_at_positions": 46,
+              "median_paired_savings_ms": 0.0965
+            },
+            {
+              "path": "early_paired",
+              "mean_ms": 22.9036,
+              "median_ms": 21.9365,
+              "mean_thermal_pause_ms": 0.0,
+              "mean_expert_copies": 94.2125,
+              "mean_cpu_rows": 61.05,
+              "faster_than_baseline_at_positions": 40,
+              "median_paired_savings_ms": 0.002
+            },
+            {
+              "path": "early_paired_compute_descriptors",
+              "mean_ms": 22.4273,
+              "median_ms": 21.608,
+              "mean_thermal_pause_ms": 0.0,
+              "mean_expert_copies": 94.6375,
+              "mean_cpu_rows": 61.05,
+              "faster_than_baseline_at_positions": 58,
+              "median_paired_savings_ms": 0.517
+            }
+          ]
+        },
+        {
+          "sessions": 8,
+          "rows_per_session": 1,
+          "samples_per_path": 80,
+          "results": [
+            {
+              "path": "dma_descriptors",
+              "mean_ms": 54.3908,
+              "median_ms": 53.956,
+              "mean_thermal_pause_ms": 0.1683,
+              "mean_expert_copies": 343,
+              "mean_cpu_rows": 202.35,
+              "faster_than_baseline_at_positions": 0,
+              "median_paired_savings_ms": 0.0
+            },
+            {
+              "path": "early_resident",
+              "mean_ms": 54.2219,
+              "median_ms": 53.436,
+              "mean_thermal_pause_ms": 0.1119,
+              "mean_expert_copies": 341.5875,
+              "mean_cpu_rows": 202.35,
+              "faster_than_baseline_at_positions": 48,
+              "median_paired_savings_ms": 0.1545
+            },
+            {
+              "path": "early_paired",
+              "mean_ms": 54.6883,
+              "median_ms": 54.087,
+              "mean_thermal_pause_ms": 0.0541,
+              "mean_expert_copies": 342.5875,
+              "mean_cpu_rows": 202.35,
+              "faster_than_baseline_at_positions": 36,
+              "median_paired_savings_ms": -0.134
+            },
+            {
+              "path": "early_paired_compute_descriptors",
+              "mean_ms": 54.0003,
+              "median_ms": 53.0275,
+              "mean_thermal_pause_ms": 0.056,
+              "mean_expert_copies": 341.85,
+              "mean_cpu_rows": 202.35,
+              "faster_than_baseline_at_positions": 53,
+              "median_paired_savings_ms": 0.3095
+            }
+          ]
+        }
+      ],
+      "peak_cpu_c": 69.125,
+      "peak_gpu_c": 79.0
+    }
+  ]
+}

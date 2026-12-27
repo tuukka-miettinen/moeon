@@ -212,7 +212,7 @@ struct Work {
     descriptors: Host,
     tasks: Buffer,
     routed: Fence,
-    described: Fence,
+    first_wave: Fence,
     overlap: bool,
     quiet_wait: bool,
     host: Option<host::Transport>,
@@ -268,7 +268,7 @@ impl Work {
             descriptors: d.mapped(c.batch * 360)?,
             tasks: rows(90)?,
             routed: d.fence()?,
-            described: d.fence()?,
+            first_wave: d.fence()?,
             quiet_wait: std::env::var("MOEON_QUIET").as_deref() == Ok("1"),
             host: host::Transport::open(d)?,
             host_allowed: true,
@@ -1496,31 +1496,18 @@ impl Pass<'_> {
                 );
                 size += chunk.len();
             }
-            if !b.quiet_wait {
-                b.transfer.copy(tasks, b.descriptors.addr(), size)?;
-            }
         }
-        if b.quiet_wait {
-            self.run(
-                "transfer_tasks",
-                size.div_ceil(1024),
-                1,
-                &[b.descriptors.addr(), tasks],
-                &[size / 4],
-            )?;
-        }
-        // Only wait for the descriptors before computing resident jobs.
-        // Work from this layer never evicts a resident expert with hits.
-        if !copies.is_empty()
-            && b.overlap
-            && self.use_tiles
-            && self.count >= 2
-            && plan.ready_singles + plan.ready_groups > 0
-        {
-            if !b.quiet_wait {
-                b.described.record(&b.transfer)?;
-            }
-        } else {
+        // The previous layer has consumed its descriptors before the route
+        // fence. Read this small table on the compute stream so resident
+        // jobs need no event from the independent weight transfer stream.
+        self.run(
+            "transfer_tasks",
+            size.div_ceil(1024),
+            1,
+            &[b.descriptors.addr(), tasks],
+            &[size / 4],
+        )?;
+        if copies.is_empty() || !b.overlap || !self.use_tiles || self.count < 2 {
             // The first pairs still form a prefix when the lists join.
             if plan.ready_singles > 0 {
                 plan.pairs[1] = plan.pairs[0];
@@ -1528,8 +1515,7 @@ impl Pass<'_> {
             plan.ready_singles = 0;
             plan.ready_groups = 0;
         }
-        // In quiet mode descriptors are already ordered on the compute
-        // stream. Reuse its otherwise idle event for a transfer boundary.
+        // Quiet mode can wake up after the first weight transfers.
         // Large batches usually cover the copies with attention alone.
         let mut marker = 0;
         if b.quiet_wait && b.overlap && self.use_tiles && (512..=2048).contains(&self.count) {
@@ -1542,7 +1528,7 @@ impl Pass<'_> {
                 b.transfer.copy(run.dst, run.src, run.bytes)?;
             }
             if i + 1 == marker {
-                b.described.record(&b.transfer)?;
+                b.first_wave.record(&b.transfer)?;
             }
         }
         if !b.quiet_wait {
@@ -1559,9 +1545,6 @@ impl Pass<'_> {
         let groups = tasks + (plan.jobs.len() * 24) as u64;
         let weights = groups + (plan.groups.len() * 8) as u64;
         if plan.ready_singles + plan.ready_groups > 0 {
-            if !b.quiet_wait {
-                b.described.wait_on(&self.d.stream)?;
-            }
             self.tick("descriptors")?;
             self.expert_rows(&plan, 0..plan.ready_singles, 0..plan.ready_groups)?;
         }
@@ -1575,7 +1558,7 @@ impl Pass<'_> {
         // vector tails still wait for the full transfer as before.
         let mut first = plan.ready_groups;
         if plan.early_end > first {
-            b.described.sync()?;
+            b.first_wave.sync()?;
             self.tick("first_transfer")?;
             self.expert_rows(&plan, 0..0, first..plan.early_end)?;
             first = plan.early_end;
