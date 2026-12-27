@@ -1,4 +1,6 @@
-[![moeon · MoE unleashed. Ten of 512 experts activated in NemoChonk block 3.](docs/figures/routing.svg)](docs/results/first-layer.json)
+![moeon · Ten traces fan out to the selected experts.](docs/figures/moeon-angular.svg)
+
+**MoE unleashed.**
 
 [Getting started](#getting-started-for-ai-agents) · [Engineering plan](docs/design.md) · [Benchmarks](#what-the-first-test-measures) · [MIT](LICENSE)
 
@@ -30,7 +32,9 @@ For offline development after fetching the locked dependencies, run `MOEON_CPU_O
 
 ## What the first test measures
 
-The banner replays the [three recorded routes](docs/results/first-layer.json) from left to right in rows of 32. Each bright dot is one selected expert. Run `python3 tools/routing_art.py` to regenerate the SVG.
+[![Three measured sets of ten activated experts in block 3](docs/figures/routing.svg)](docs/results/first-layer.json)
+
+Each panel plots a [recorded route](docs/results/first-layer.json) in rows of 32. Each orange square is one selected expert. Run `python3 tools/routing_art.py` to regenerate the SVG.
 
 The loader reads 1,048 tensors, including 44.62 GiB of routed experts in a 49.72 GiB checkpoint. It preserves the stored MXFP4 experts, Q8_0 dense matrices and floating-point routing weights.
 
