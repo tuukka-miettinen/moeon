@@ -1364,3 +1364,11 @@ In one 4K cold start the external supervisor stopped the process during prefill.
 Standard mode now caps the software pause thresholds at 69 °C for large batches and 72 °C for short passes whenever the fan reports zero RPM or the reading is unavailable. The engine checks more often while the fan is stationary. A lower user setting still applies. As soon as rotation is reported, the normal thresholds apply again. This changes neither the fan profile nor the power limit.
 
 On the retry, the first logged nonzero speed was 251 RPM at 67 °C. The highest logged junction sample before spin-up was 68 °C.
+
+## Keeping sparse results independent of cache placement
+
+A repeated GPU-only run on the sparse MXFP4 path exposed a numerical issue. The engine used the number of GPU jobs in each ready or waiting group to select a down-projection reduction. A warm cache changes the size of those groups. For identical input, individual routes could switch between one accumulator and eight partial sums. Small rounding differences can compound across layers and change subsequent drafts.
+
+The test compared starting a prompt twice on the same loaded model. **44 of 162 results differed** even with temporary slots disabled both times. Using the original input batch size for both groups removed that dependence. Batches of 16 or fewer rows have at most 160 routes, which fit the split reduction. Larger batches always use the direct reduction for vector jobs.
+
+After the fix, the GPU-only comparison with temporary storage off and then on matched **24,117,248 full vocabulary scores and 280 draft IDs bit for bit**. The test switched between 1–8 and 9–4,096 rows, crossed the sparse attention threshold, resized the cache, ran decoding inside a suspended prompt and finished with eight parallel lanes. GPU hotspot peaked at 84 °C and the CPU at 68.625 °C. These guarantees concern identical batching and GPU execution. Changing the batch shape or moving reductions between AVX2 and HIP can still change their rounding.

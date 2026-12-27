@@ -1684,9 +1684,11 @@ impl Pass<'_> {
                 self.run("nonzero_groups", 16, count, &[b.raw.addr(), h.addr()], &[])?;
             }
             if b.columns {
-                // The descriptor carries the final token and rank. Both
-                // ready and pending stripes start at zero in scratch.
-                if count <= 160 {
+                // Select a reduction order from the original batch size.
+                // The number of rows in this stripe varies as experts
+                // move into the cache. Both partitions must use the same
+                // summation tree even when one has very few rows.
+                if self.count <= 16 {
                     debug_assert!(count * 8 * 768 * 4 <= b.x.size());
                     self.run(
                         "column_parts",
