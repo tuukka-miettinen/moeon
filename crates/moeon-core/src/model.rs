@@ -269,8 +269,8 @@ impl Loader<'_> {
     }
 }
 impl Model {
-    pub fn load(d: &Device, w: &Weights, hot: usize) -> Result<Self> {
-        let mut l = Loader {
+    pub fn load(d: &Device, w: &mut Weights, hot: usize) -> Result<Self> {
+        let l = Loader {
             d,
             w,
             prefix: String::new(),
@@ -283,15 +283,21 @@ impl Model {
             embed.as_bytes_mut().copy_from_slice(rows);
         }
         let output = l.q("output", D, VOCAB)?;
+        w.release_window();
         let mut blocks = Vec::with_capacity(40);
         let (mut ng, mut nm) = (0, 0);
         let start = std::time::Instant::now();
         for i in 0..40 {
-            l.prefix = format!("blk.{i}.");
+            let l = Loader {
+                d,
+                w,
+                prefix: format!("blk.{i}."),
+            };
             blocks.push(
                 l.block(i, &mut ng, &mut nm, hot)
                     .with_context(|| format!("loading block {i}"))?,
             );
+            w.release_window();
             if i % 5 == 4 {
                 eprintln!(
                     "loaded {:2}/40 blocks in {:.1}s",

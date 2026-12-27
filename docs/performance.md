@@ -143,3 +143,7 @@ All fourteen single-client responses matched and the eight instruction and tool 
 ## Router scores
 
 Each wave can compute a 4 × 4 block of token and expert scores. Four tokens share each weight and each input is reused across four experts. The router stays in FP32, with the original 96 multiply-adds per lane followed by the same ordered reduction. Run `cargo run --release --example router` with `MOEON_MODEL` set. On the 2,048-row measurement, the median gate projection took 890 µs compared with 1,925 µs on the previous eight-token kernel. All logits matched the FP32 matrix-vector kernel bit for bit from one to 2,048 rows in the example. The optimized dispatch starts at eight inputs.
+
+## Loader memory
+
+On Linux the loader releases its view of consumed GGUF pages after each block. This lets the kernel reclaim the page cache as mapped expert banks grow. In one launch, resident process memory reached at least 87.6 GiB while loading the two shards. After the change, the process high-water mark was 51.4 GiB. Most of the difference is reclaimable file-backed data. These are Linux RSS figures, separate from VRAM and from free disk space. No files are modified or removed.

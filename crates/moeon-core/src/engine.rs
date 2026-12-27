@@ -255,7 +255,7 @@ impl Work {
 impl Engine {
     pub fn open(dir: &Path, config: Config) -> Result<Self> {
         config.check()?;
-        let w = Weights::open(dir)?;
+        let mut w = Weights::open(dir)?;
         let tokenizer = Arc::new(Tokenizer::from_gguf(&w.meta.tokens)?);
         if let Ok(info) = std::fs::read_to_string("/proc/meminfo")
             && let Some(n) = info
@@ -290,7 +290,7 @@ impl Engine {
             dev.free()? > 5 * 1024 * 1024 * 1024 + PAIR * config.hot * 28,
             "insufficient VRAM for this model configuration, reduce --hot"
         );
-        let mut model = Model::load(&dev, &w, config.hot)?;
+        let mut model = Model::load(&dev, &mut w, config.hot)?;
         model.draft = draft;
         if let Some(path) = std::env::var_os("MOEON_EXPERT_PROFILE") {
             let hist =

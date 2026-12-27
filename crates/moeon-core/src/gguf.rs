@@ -395,6 +395,21 @@ impl Weights {
         Ok(draft)
     }
 
+    /// Drop this process's stale page-table entries after copying a
+    /// block. Linux can reclaim file-backed pages under pressure without
+    /// walking a second live mapping of the entire checkpoint.
+    pub(crate) fn release_window(&mut self) {
+        #[cfg(target_os = "linux")]
+        for file in &mut self.files {
+            // SAFETY: all tensor views borrow this Weights. Exclusive
+            // access excludes outstanding views, and the loader copies
+            // each consumed tensor into its own storage synchronously.
+            // These are clean shared file mappings. Re-reading a page
+            // faults the data back from the same immutable GGUF.
+            let _ = unsafe { file.unchecked_advise(memmap2::UncheckedAdvice::DontNeed) };
+        }
+    }
+
     pub fn bytes(&self) -> usize {
         self.files.iter().map(|m| m.len()).sum()
     }
