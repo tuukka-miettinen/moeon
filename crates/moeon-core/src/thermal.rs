@@ -178,7 +178,7 @@ impl Monitor {
     /// Drain pending work between such blocks to bound thermal overshoot.
     pub fn pace(&mut self, d: &Device, large: bool) -> Result<()> {
         if large && self.quiet {
-            d.stream.rest()?;
+            d.stream.park()?;
         } else if large {
             d.sync()?;
         } else if Instant::now() < self.deadline {

@@ -644,3 +644,31 @@ Both runs retrieved the right code and then returned the revised answer using 12
 | `HSA_ENABLE_MWAITX=1` | 240.77 s | 540.2 | 0.93 s | 159.51 s |
 
 The second process used [ROCr's MWAITX setting](https://rocm.docs.amd.com/projects/ROCR-Runtime/en/docs-7.1.0/api-reference/environment_variables.html), which can hint that an AMD CPU should save power while waiting. The CPU reached 67.1 °C in both runs. Subtracting logged pauses from the two complete requests left 82.20 and 82.62 seconds. These are single observations and do not establish that the setting caused the difference. We left the runtime default unchanged.
+
+### Quiet prefill with HIP events
+
+On the same machine, polling a stream repeatedly kept a ROCm helper thread busy while large GPU jobs ran. Quiet prefill now records one [HIP event](https://rocm.docs.amd.com/projects/HIP/en/docs-7.1.0/reference/hip_runtime_api/modules/event_management.html) on the same stream and polls its status with the same backoff. Each stream has its own reusable event. We wait for it to complete before recording it again. Small expert copies still use the short stream wait.
+
+To compare waits without weights, run the following on an idle GPU. Each row measures 128 launches of the same sparse index kernel with 256 queries and 65,536 keys. The example rotates the test order and includes ROCm helper threads in the process CPU time. Divide ticks by the system clock ticks per second.
+
+```sh
+getconf CLK_TCK
+MOEON_QUIET=1 cargo run --release --example waits
+```
+
+| Wait | Median CPU time | Median wall time |
+| --- | ---: | ---: |
+| Stream query | 710 ms | 1,063 ms |
+| Event query | 50 ms | 1,065 ms |
+| Event synchronize | 100 ms | 1,037 ms |
+
+Below are four [fresh server runs](results/long-prompt.json) of the same 130,048-token prompt and edit. The first two are the earlier stream measurements. The event runs use the default ROCr setting. Temperatures and fan speed here are peak server readings during inference. Cooling includes both requests.
+
+| Wait | First text | Fresh tokens/s | Edit | Cooling | CPU | Junction | RPM |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| stream | 213.37 s | 609.5 | 0.95 s | 132.55 s | 67.1 °C | 70 °C | 1037 |
+| stream, MWAITX | 240.76 s | 540.2 | 0.93 s | 159.51 s | 67.1 °C | 68 °C | 1017 |
+| event | 113.47 s | 1146.2 | 0.92 s | 40.74 s | 59.0 °C | 73 °C | 918 |
+| event, repeat | 129.88 s | 1001.3 | 0.93 s | 53.74 s | 60.8 °C | 74 °C | 746 |
+
+All four runs retrieved the code and reused 129,792 tokens on the edit. The large improvement here comes mostly from shorter cooling pauses. This is a measurement of quiet mode on this host. GPU junction temperature rose a few degrees as the GPU spent more time working. The thresholds, fan policy and power settings stayed the same.

@@ -74,6 +74,7 @@ runtime! {
     hipEventDestroy(Handle)->Code;
     hipEventRecord(Handle,Handle)->Code;
     hipEventSynchronize(Handle)->Code;
+    hipEventQuery(Handle)->Code;
     hipEventElapsedTime(*mut f32,Handle,Handle)->Code;
     hipStreamWaitEvent(Handle,Handle,u32)->Code;
     hipModuleLoadData(*mut Handle,*const c_void)->Code;
@@ -180,6 +181,7 @@ pub struct Device {
     pub stream: Stream,
 }
 pub struct Stream {
+    checkpoint: Fence,
     rt: Rc<Runtime>,
     handle: Handle,
 }
@@ -384,12 +386,14 @@ impl Device {
 
 impl Stream {
     fn new(rt: &Rc<Runtime>) -> Result<Self> {
+        let checkpoint = Fence::new(rt, 2 | u32::from(quiet()))?;
         let mut handle = ptr::null_mut();
         rt.check(
             unsafe { (rt.hipStreamCreateWithFlags)(&mut handle, 1) },
             "create stream",
         )?;
         Ok(Self {
+            checkpoint,
             rt: rt.clone(),
             handle,
         })
@@ -400,21 +404,39 @@ impl Stream {
             "finish stream",
         )
     }
-    /// Quiet prefill can leave tens of milliseconds of queued work.
-    /// Even a blocking HIP wait can busy-poll for part of that interval.
-    /// Query first and let the OS park the thread between checks.
+    /// For short transfers the queue is often empty by the first check.
     pub fn rest(&self) -> Result<()> {
+        self.poll(
+            || unsafe { (self.rt.hipStreamQuery)(self.handle) },
+            "query stream",
+        )?;
+        self.sync()
+    }
+
+    /// A long prefill may otherwise make the ROCm helper thread busy
+    /// on every stream query. Record one fence and poll only its state.
+    /// The stream is confined to this thread, and the previous event
+    /// has completed before the next record.
+    pub fn park(&self) -> Result<()> {
+        self.checkpoint.record(self)?;
+        self.poll(
+            || unsafe { (self.rt.hipEventQuery)(self.checkpoint.handle) },
+            "query fence",
+        )?;
+        self.checkpoint.sync()
+    }
+    fn poll(&self, query: impl Fn() -> Code, action: &'static str) -> Result<()> {
         const NOT_READY: Code = 600;
         let mut delay = 100;
         loop {
-            let code = unsafe { (self.rt.hipStreamQuery)(self.handle) };
+            let code = query();
             match code {
-                0 => return self.sync(),
+                0 => return Ok(()),
                 NOT_READY => {
                     std::thread::sleep(std::time::Duration::from_micros(delay));
                     delay = (delay * 2).min(600);
                 }
-                _ => return self.rt.check(code, "query stream"),
+                _ => return self.rt.check(code, action),
             }
         }
     }
@@ -498,24 +520,24 @@ pub struct Fence {
 impl Device {
     pub fn fence(&self) -> Result<Fence> {
         // hipEventDisableTiming | optional hipEventBlockingSync.
-        self.event(2 | u32::from(quiet()))
+        Fence::new(&self.rt, 2 | u32::from(quiet()))
     }
     pub fn timestamp(&self) -> Result<Fence> {
-        self.event(0)
-    }
-    fn event(&self, flags: u32) -> Result<Fence> {
-        let mut handle = ptr::null_mut();
-        self.rt.check(
-            unsafe { (self.rt.hipEventCreateWithFlags)(&mut handle, flags) },
-            "create fence",
-        )?;
-        Ok(Fence {
-            rt: self.rt.clone(),
-            handle,
-        })
+        Fence::new(&self.rt, 0)
     }
 }
 impl Fence {
+    fn new(rt: &Rc<Runtime>, flags: u32) -> Result<Self> {
+        let mut handle = ptr::null_mut();
+        rt.check(
+            unsafe { (rt.hipEventCreateWithFlags)(&mut handle, flags) },
+            "create fence",
+        )?;
+        Ok(Self {
+            rt: rt.clone(),
+            handle,
+        })
+    }
     /// Both timestamps must have been recorded and have completed.
     pub fn micros_since(&self, start: &Fence) -> Result<f32> {
         let mut ms = 0.;

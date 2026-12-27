@@ -1,7 +1,6 @@
 {
   "server": {
     "model": "Uncensored MXFP4_MOE",
-    "moeon": "896e79d",
     "batch": 16384,
     "cache_mib": 2048,
     "context": 131072,
@@ -16,6 +15,8 @@
   },
   "runs": [
     {
+      "wait": "stream",
+      "moeon": "896e79d",
       "HSA_ENABLE_MWAITX": "default",
       "result": {
         "target": 130048,
@@ -82,6 +83,8 @@
       }
     },
     {
+      "wait": "stream",
+      "moeon": "896e79d",
       "HSA_ENABLE_MWAITX": "1",
       "result": {
         "target": 130048,
@@ -144,6 +147,142 @@
           "name": "cpu",
           "current_c": 65.5,
           "peak_c": 67.125
+        }
+      }
+    },
+    {
+      "wait": "event",
+      "moeon": "0c847f7 + event wait",
+      "HSA_ENABLE_MWAITX": "default",
+      "result": {
+        "target": 130048,
+        "actual": 130048,
+        "marker": 809315,
+        "percent": 5,
+        "correct": true,
+        "timing": {
+          "first_visible_ms": 113471.41801800171,
+          "turn_ms": 113654.71568799694,
+          "finish": "stop",
+          "prompt_n": 130048,
+          "cache_n": 0,
+          "predicted_n": 3,
+          "prompt_ms": 113464.80183699999,
+          "predicted_ms": 183.16046799999998,
+          "queue_ms": 1.549417,
+          "cached_text_n": 0,
+          "decode_tps": 10.919386818775765
+        },
+        "edit": {
+          "timing": {
+            "first_visible_ms": 922.586387998308,
+            "turn_ms": 1118.5136049971334,
+            "finish": "stop",
+            "prompt_n": 258,
+            "cache_n": 129792,
+            "predicted_n": 5,
+            "prompt_ms": 917.886346,
+            "predicted_ms": 195.831186,
+            "queue_ms": 0.09401100000000001,
+            "cached_text_n": 0,
+            "decode_tps": 20.425755885479855
+          },
+          "correct": true,
+          "reused": true
+        },
+        "prefill_tps": 1146.1527971187304,
+        "pause_s": 40.737914355,
+        "passes": 14,
+        "peak_rpm": 918,
+        "sensors": [
+          {
+            "name": "edge",
+            "current_c": 50.0,
+            "peak_c": 54.0
+          },
+          {
+            "name": "junction",
+            "current_c": 66.0,
+            "peak_c": 73.0
+          },
+          {
+            "name": "mem",
+            "current_c": 70.0,
+            "peak_c": 72.0
+          }
+        ],
+        "cpu": {
+          "name": "cpu",
+          "current_c": 54.25,
+          "peak_c": 59.0
+        }
+      }
+    },
+    {
+      "wait": "event",
+      "moeon": "0c847f7 + event wait",
+      "HSA_ENABLE_MWAITX": "default",
+      "result": {
+        "target": 130048,
+        "actual": 130048,
+        "marker": 809315,
+        "percent": 5,
+        "correct": true,
+        "timing": {
+          "first_visible_ms": 129884.5622650042,
+          "turn_ms": 130063.9974040023,
+          "finish": "stop",
+          "prompt_n": 130048,
+          "cache_n": 0,
+          "predicted_n": 3,
+          "prompt_ms": 129877.87281199999,
+          "predicted_ms": 179.350538,
+          "queue_ms": 1.566517,
+          "cached_text_n": 0,
+          "decode_tps": 11.151346532342156
+        },
+        "edit": {
+          "timing": {
+            "first_visible_ms": 927.7879139990546,
+            "turn_ms": 1127.2243179992074,
+            "finish": "stop",
+            "prompt_n": 258,
+            "cache_n": 129792,
+            "predicted_n": 5,
+            "prompt_ms": 923.538847,
+            "predicted_ms": 199.322163,
+            "queue_ms": 0.09220199999999999,
+            "cached_text_n": 0,
+            "decode_tps": 20.068014212749638
+          },
+          "correct": true,
+          "reused": true
+        },
+        "prefill_tps": 1001.309901250433,
+        "pause_s": 53.739321889,
+        "passes": 14,
+        "peak_rpm": 746,
+        "sensors": [
+          {
+            "name": "edge",
+            "current_c": 51.0,
+            "peak_c": 55.0
+          },
+          {
+            "name": "junction",
+            "current_c": 66.0,
+            "peak_c": 74.0
+          },
+          {
+            "name": "mem",
+            "current_c": 70.0,
+            "peak_c": 72.0
+          }
+        ],
+        "cpu": {
+          "name": "cpu",
+          "current_c": 56.5,
+          "peak_c": 60.75
         }
       }
     }

@@ -1518,7 +1518,11 @@ impl Pass<'_> {
         // output ranks. Allow them to run while DMA feeds the cold GPU list.
         self.host_jobs(&r.bank, &plan.host)?;
         if b.quiet_wait {
-            b.transfer.rest()?;
+            if self.count >= 64 {
+                b.transfer.park()?;
+            } else {
+                b.transfer.rest()?;
+            }
         } else {
             b.transferred.wait_on(&self.d.stream)?;
         }
