@@ -954,3 +954,28 @@ The first run spent 4.71 seconds generating after the first token. The two GPU w
 Moving more work to the CPU reduced transfers again, but more CPU work became visible on the GPU timeline. Going from the second to the third setting saved almost 196 ms of transfer wait and added 126 ms to the CPU expert interval. Generation changed by less than one token/s. A larger cache or more CPU workers alone did little to close the gap to [the previous engine](#comparing-the-previous-engine).
 
 Across these runs the fraction of all routes that hit VRAM ranged from 81.85% to 85.97% during generation and 46.63% to 64.53% during prefill. The cache counter measures route hits. It differs from prefix reuse, which was zero on the measured prompts. All three processes exited normally, with no observed growth in swap use. A previous attempt to start profiling immediately after loading reached the development CPU guard during warmup. We let the CPU return to 54 °C or lower before each successful run.
+
+### Timing each pass on the host and GPU
+
+To reproduce the breakdown on your own prompts, start a separate local server with tracing enabled. Set the same model, draft head, CPU worker count and cache settings you use for benchmarking. Redirect standard error to a local file.
+
+```sh
+MOEON_TRACE=1 moeon serve nemochonk --port 8181 2> "$HOME/moeon-trace.log"
+```
+
+Send your requests to that port, wait for the responses to finish and run these commands from the repository root.
+
+```sh
+python3 tools/timings.py "$HOME/moeon-trace.log"
+python3 tools/timings.py "$HOME/moeon-trace.log" --max-rows 16
+python3 tools/timings.py "$HOME/moeon-trace.log" --min-rows 17
+```
+
+Each `host target` line reports wall time and expert traffic for one pass. Each `trace target` line gives intervals between events on the compute stream. The tool pairs them, sums the microsecond counters and reports milliseconds. The row filters select the total number of input rows in a pass across all sequences. A three-row verification counts once. A one-token extension of a cached prompt can also be small. The filters alone cannot distinguish the two. The `verification_passes` count is explicit. Draft events always cover the entire log and appear under `full_log`.
+
+- `route_wait` measures how long the host waited for the routing fence. Work already queued on the GPU can account for most of this interval.
+- `plan` builds the placement plan. `submit` includes writing descriptors and submitting copies. The GPU and DMA engines can still be busy after submission.
+- `cpu_experts` includes the host's wait for worker results. `output_wait` ends at the final device synchronization before the host reads predictions.
+- `elapsed_target_ms` includes target preparation, execution, cooling and output reads. It excludes draft passes and HTTP work. Adding the CPU and GPU intervals would count overlapping work twice.
+
+Tracing adds event overhead and suspends layer interleaving. Unset `MOEON_TRACE` for throughput comparisons. Run `python3 -B tools/test_timings.py` to check the report without a GPU.

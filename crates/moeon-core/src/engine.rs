@@ -703,6 +703,10 @@ impl Engine {
                 }
             }
         }
+        let trace_start = b
+            .trace
+            .as_ref()
+            .map(|_| (std::time::Instant::now(), self.monitor.paused, self.traffic));
         let mut time = 0;
         let mut inputs = vec![];
         let mut seq = vec![];
@@ -839,7 +843,9 @@ impl Engine {
                 pass.draft_keys(&self.model, head, true, false)?;
             }
             pass.tick("draftKV")?;
+            let end = pass.host_start();
             d.sync()?;
+            pass.host_mark("output_wait", end);
             let mut predictions = vec![];
             if compact {
                 let mut rows = vec![0f32; 66 * last.len()];
@@ -864,9 +870,14 @@ impl Engine {
                     predictions.push(Scores::All(logits));
                 }
             }
-            if b.trace.is_some() {
+            if let Some((start, idle, traffic)) = trace_start {
                 pass.tick("download")?;
                 d.sync()?;
+                let elapsed_pause = pass
+                    .monitor
+                    .as_ref()
+                    .map_or_else(Default::default, |m| m.borrow().paused - idle);
+                pass.report_host(start, elapsed_pause, traffic, self.traffic, verify);
                 pass.report("target")?;
             }
             for item in batch {
@@ -1447,7 +1458,10 @@ impl Pass<'_> {
         let before = self.profile.as_ref().map(|_| std::time::Instant::now());
         // Only the shortcut must have completed. The following attention
         // and shared FFN dispatches can run concurrently with the DMA.
+        let t = self.host_start();
         b.routed.sync()?;
+        self.host_mark("route_wait", t);
+        let t = self.host_start();
         // SAFETY: the routes kernel completed on this generation of the
         // fence. Its mapped buffer has room for ten id/weight pairs per row.
         let picks = unsafe {
@@ -1460,6 +1474,8 @@ impl Pass<'_> {
             self.use_tiles && self.count >= 64,
             self.host_share(),
         )?;
+        self.host_mark("plan", t);
+        let t = self.host_start();
         let parts: [&[u8]; 3] = [
             bytemuck::cast_slice(&plan.jobs),
             bytemuck::cast_slice(&plan.groups),
@@ -1532,6 +1548,7 @@ impl Pass<'_> {
         if !b.quiet_wait {
             b.transferred.record(&b.transfer)?;
         }
+        self.host_mark("submit", t);
         self.mark("schedule", before)?;
         Ok(plan)
     }
@@ -1550,7 +1567,9 @@ impl Pass<'_> {
         }
         // CPU jobs read complete expert pairs from RAM and write distinct
         // output ranks. Allow them to run while DMA feeds the cold GPU list.
+        let t = self.host_start();
         self.host_jobs(&r.bank, &plan.host)?;
+        self.host_mark("cpu_experts", t);
         // Panel metadata is in compute order, so only the corresponding
         // weight transfers have to complete before this section. All
         // vector tails still wait for the full transfer as before.
