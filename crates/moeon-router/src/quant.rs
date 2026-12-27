@@ -7,12 +7,12 @@ use std::arch::x86_64::*;
 pub const LEVELS: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
 
 #[inline]
-pub fn half_scale(e: u8) -> f32 {
+pub const fn half_scale(e: u8) -> f32 {
     match e {
         0 => f32::from_bits(1 << 21),
         1 => f32::from_bits(1 << 22),
         255 => f32::NAN,
-        _ => f32::from_bits((u32::from(e) - 1) << 23),
+        _ => f32::from_bits((e as u32 - 1) << 23),
     }
 }
 

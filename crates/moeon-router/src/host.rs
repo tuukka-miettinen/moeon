@@ -16,6 +16,18 @@ pub struct Job {
     pub output: usize,
 }
 
+#[cfg(target_arch = "x86_64")]
+// The complete E8M0 scale map fits in one KiB for a broadcast load.
+const SCALE: [f32; 256] = {
+    let mut table = [0f32; 256];
+    let mut i = 0;
+    while i < 256 {
+        table[i] = quant::half_scale(i as u8);
+        i += 1;
+    }
+    table
+};
+
 pub struct Workers {
     pool: rayon::ThreadPool,
     mid: Vec<f32>,
@@ -174,7 +186,7 @@ unsafe fn rows<const WIDTH: usize, const UP: bool, const N: usize>(
                     _mm256_cvtph_ps(_mm_unpacklo_epi8(zero, hi)),
                     _mm256_cvtph_ps(_mm_unpackhi_epi8(zero, hi)),
                 ];
-                let scale = _mm256_set1_ps(quant::half_scale(*p));
+                let scale = _mm256_set1_ps(SCALE[*p as usize]);
                 for (&v, acc) in x.iter().zip(&mut acc) {
                     let vals = v.as_ptr().add(32 * block);
                     let mut dot = _mm256_mul_ps(levels[0], _mm256_loadu_ps(vals));
@@ -202,6 +214,14 @@ unsafe fn rows<const WIDTH: usize, const UP: bool, const N: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn scale_lookup_covers_all_packets() {
+        for (i, &v) in SCALE.iter().enumerate() {
+            assert_eq!(v.to_bits(), quant::half_scale(i as u8).to_bits());
+        }
+    }
+
     #[test]
     fn host_products_agree_and_reject_bad_routes() {
         if !quant::fast_cpu() {
