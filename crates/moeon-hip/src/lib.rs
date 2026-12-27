@@ -56,6 +56,7 @@ runtime! {
     hipDeviceGetPCIBusId(*mut c_char,c_int,c_int)->Code;
     hipDeviceTotalMem(*mut usize,c_int)->Code;
     hipSetDevice(c_int)->Code;
+    hipSetDeviceFlags(u32)->Code;
     hipMemGetInfo(*mut usize,*mut usize)->Code;
     hipMalloc(*mut Handle,usize)->Code;
     hipFree(Handle)->Code;
@@ -68,6 +69,7 @@ runtime! {
     hipStreamCreateWithFlags(*mut Handle,u32)->Code;
     hipStreamDestroy(Handle)->Code;
     hipStreamSynchronize(Handle)->Code;
+    hipStreamQuery(Handle)->Code;
     hipEventCreateWithFlags(*mut Handle,u32)->Code;
     hipEventDestroy(Handle)->Code;
     hipEventRecord(Handle,Handle)->Code;
@@ -234,6 +236,14 @@ impl Device {
             info.name
         );
         rt.check(unsafe { (rt.hipSetDevice)(0) }, "select 7900 XTX")?;
+        if quiet() {
+            // hipDeviceScheduleBlockingSync allows the host thread to
+            // yield during long stream waits on ROCm.
+            rt.check(
+                unsafe { (rt.hipSetDeviceFlags)(4) },
+                "request blocking HIP waits",
+            )?;
+        }
         let stream = Stream::new(&rt)?;
         let mut module = ptr::null_mut();
         rt.check(
@@ -390,6 +400,24 @@ impl Stream {
             "finish stream",
         )
     }
+    /// Quiet prefill can leave tens of milliseconds of queued work.
+    /// Even a blocking HIP wait can busy-poll for part of that interval.
+    /// Query first and let the OS park the thread between checks.
+    pub fn rest(&self) -> Result<()> {
+        const NOT_READY: Code = 600;
+        let mut delay = 100;
+        loop {
+            let code = unsafe { (self.rt.hipStreamQuery)(self.handle) };
+            match code {
+                0 => return self.sync(),
+                NOT_READY => {
+                    std::thread::sleep(std::time::Duration::from_micros(delay));
+                    delay = (delay * 2).min(600);
+                }
+                _ => return self.rt.check(code, "query stream"),
+            }
+        }
+    }
     /// # Safety
     /// Keep both allocations alive and free of races until sync().
     pub unsafe fn copy(&self, dst: Addr, src: Addr, bytes: usize) -> Result<()> {
@@ -458,6 +486,10 @@ impl Host {
     }
 }
 
+fn quiet() -> bool {
+    std::env::var("MOEON_QUIET").as_deref() == Ok("1")
+}
+
 /// Reusable same-device stream dependency. Timing is opt-in.
 pub struct Fence {
     rt: Rc<Runtime>,
@@ -465,7 +497,8 @@ pub struct Fence {
 }
 impl Device {
     pub fn fence(&self) -> Result<Fence> {
-        self.event(2)
+        // hipEventDisableTiming | optional hipEventBlockingSync.
+        self.event(2 | u32::from(quiet()))
     }
     pub fn timestamp(&self) -> Result<Fence> {
         self.event(0)

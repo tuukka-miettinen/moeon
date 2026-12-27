@@ -20,6 +20,7 @@ use axum::{
 use moeon_cache::ToolCache;
 use moeon_core::{
     engine::{Config, Engine},
+    thermal::Monitor,
     token::Tokenizer,
 };
 use serde_json::{Value, json};
@@ -43,6 +44,7 @@ struct Shared {
     tok: Arc<Tokenizer>,
     text: Arc<Mutex<ToolCache>>,
     status: Status,
+    probe: Arc<Monitor>,
     context: usize,
     slots: usize,
     hot: usize,
@@ -57,8 +59,38 @@ async fn models() -> Json<Value> {
         json!({"object":"list","data":[{"id":"nemochonk","object":"model","created":0,"owned_by":"moeon"}]}),
     )
 }
+fn refresh(old: &mut Value, now: &Value) {
+    let prev = old["peak_c"].as_f64().unwrap_or_default();
+    *old = now.clone();
+    if let Some(peak) = now["peak_c"].as_f64() {
+        old["peak_c"] = json!(prev.max(peak));
+    }
+}
+
+// Read the same sysfs files even when the inference worker is asleep.
+// Keep the peaks observed by the worker during and between requests.
+fn refresh_sensors(status: &mut Value, mut probe: Monitor) {
+    if let Err(e) = probe.read() {
+        status["sensor_error"] = json!(e.to_string());
+        return;
+    }
+    let fresh = json!(probe.sensors());
+    if let Some(sensors) = status["sensors"].as_array_mut() {
+        for (old, new) in sensors.iter_mut().zip(fresh.as_array().unwrap()) {
+            refresh(old, new);
+        }
+    } else {
+        status["sensors"] = fresh;
+    }
+    refresh(&mut status["cpu_sensor"], &json!(probe.cpu));
+    let rpm = status["peak_fan_rpm"].as_u64().unwrap_or(0);
+    status["fan_rpm"] = json!(probe.rpm);
+    status["peak_fan_rpm"] = json!(rpm.max(probe.peak_rpm as u64));
+}
+
 async fn stats(State(a): State<Shared>) -> Json<Value> {
     let mut status = a.status.lock().unwrap().clone();
+    refresh_sensors(&mut status, (*a.probe).clone());
     if let Some(fields) = status.as_object_mut() {
         let queued = fields
             .get("queued")
@@ -70,7 +102,13 @@ async fn stats(State(a): State<Shared>) -> Json<Value> {
         );
         fields.insert(
             "busy".into(),
-            json!(fields.get("active").and_then(Value::as_u64).unwrap_or(0) > 0),
+            json!(
+                ["active", "queued"].iter().any(|key| fields
+                    .get(*key)
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    > 0)
+            ),
         );
     }
     Json(status)
@@ -229,12 +267,12 @@ pub async fn serve(
                         return Ok(());
                     }
                 };
-                let _ = ready.send(Ok(engine.tokenizer.clone()));
+                let _ = ready.send(Ok((engine.tokenizer.clone(), engine.monitor.clone())));
                 let result = Worker::new(engine, slots, cache_mib << 20, shared).run(rx);
                 let _ = end.send(());
                 result
             })?;
-    let tok = loaded
+    let (tok, probe) = loaded
         .await
         .context("GPU worker stopped during startup")??;
     let serial = SystemTime::now()
@@ -244,6 +282,7 @@ pub async fn serve(
     let state = Shared {
         queue,
         status,
+        probe: Arc::new(probe),
         tok,
         text: Arc::new(Mutex::new(ToolCache::new(16 << 20))),
         context,
@@ -270,4 +309,27 @@ pub async fn serve(
         .join()
         .map_err(|_| anyhow::anyhow!("GPU worker panicked"))??;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn idle_refresh_keeps_the_recorded_peak() {
+        let mut v = json!({"name":"junction","current_c":66.0,"peak_c":70.0});
+        refresh(
+            &mut v,
+            &json!({"name":"junction","current_c":45.0,"peak_c":49.0}),
+        );
+        assert_eq!(v["current_c"], 45.0);
+        assert_eq!(v["peak_c"], 70.0);
+        refresh(
+            &mut v,
+            &json!({"name":"junction","current_c":71.0,"peak_c":71.0}),
+        );
+        assert_eq!(v["peak_c"], 71.0);
+        let mut empty = Value::Null;
+        refresh(&mut empty, &Value::Null);
+        assert_eq!(empty, Value::Null);
+    }
 }

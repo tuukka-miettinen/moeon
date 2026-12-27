@@ -18,8 +18,10 @@ pub struct Sensor {
     #[serde(skip)]
     path: PathBuf,
 }
+#[derive(Clone)]
 pub struct Monitor {
     sensors: Vec<Sensor>,
+    pub cpu: Option<Sensor>,
     deadline: Instant,
     pub paused: Duration,
     quiet: bool,
@@ -59,8 +61,13 @@ impl Monitor {
             "GPU hotspot reading required"
         );
         let fan = sensors[0].path.with_file_name("fan1_input");
+        let quiet = std::env::var("MOEON_QUIET").as_deref() == Ok("1");
+        // Ryzen systems normally expose Tctl as k10temp/temp1_input.
+        // Leave quiet mode usable on hosts without this driver.
+        let cpu = if quiet { Self::cpu_sensor() } else { None };
         let mut monitor = Self {
-            quiet: std::env::var("MOEON_QUIET").as_deref() == Ok("1"),
+            quiet,
+            cpu,
             fan,
             rpm: 0,
             peak_rpm: 0,
@@ -71,6 +78,20 @@ impl Monitor {
         };
         monitor.read()?;
         Ok(monitor)
+    }
+    fn cpu_sensor() -> Option<Sensor> {
+        let sys = fs::read_dir("/sys/class/hwmon").ok()?;
+        sys.flatten().find_map(|dir| {
+            let p = dir.path();
+            let name = fs::read_to_string(p.join("name")).ok()?;
+            let path = p.join("temp1_input");
+            (name.trim() == "k10temp" && path.is_file()).then(|| Sensor {
+                name: "cpu".into(),
+                path,
+                current_c: 0.,
+                peak_c: 0.,
+            })
+        })
     }
     pub fn sensors(&self) -> &[Sensor] {
         &self.sensors
@@ -84,6 +105,12 @@ impl Monitor {
             sensor.peak_c = sensor.peak_c.max(v);
             high = high.max(v);
         }
+        if let Some(s) = &mut self.cpu {
+            let v = fs::read_to_string(&s.path)?.trim().parse::<i32>()? as f32 / 1000.;
+            ensure!(v > 0. && v < 80., "CPU thermal stop at {v} °C");
+            s.current_c = v;
+            s.peak_c = s.peak_c.max(v);
+        }
         self.rpm = fs::read_to_string(&self.fan)
             .ok()
             .and_then(|s| s.trim().parse().ok())
@@ -96,23 +123,28 @@ impl Monitor {
         self.pace(d, false)
     }
     fn should_pause(&self, large: bool, margin: f32) -> bool {
-        self.sensors.iter().any(|s| {
-            let threshold = match s.name.as_str() {
-                "junction" if self.quiet => 69.,
-                "edge" if self.quiet => 57.,
-                "mem" if self.quiet => 72.,
-                "junction" if large => 76.,
-                "junction" => 79.,
-                "mem" => 83.,
-                _ => 76.,
-            };
-            s.current_c >= threshold - margin
-        })
+        self.cpu
+            .as_ref()
+            .is_some_and(|s| s.current_c >= 67. - margin.min(1.))
+            || self.sensors.iter().any(|s| {
+                let threshold = match s.name.as_str() {
+                    "junction" if self.quiet => 69.,
+                    "edge" if self.quiet => 57.,
+                    "mem" if self.quiet => 72.,
+                    "junction" if large => 76.,
+                    "junction" => 79.,
+                    "mem" => 83.,
+                    _ => 76.,
+                };
+                s.current_c >= threshold - margin
+            })
     }
     /// Long prefill dispatches can last longer than the sampling interval.
     /// Drain pending work between such blocks to bound thermal overshoot.
     pub fn pace(&mut self, d: &Device, large: bool) -> Result<()> {
-        if large {
+        if large && self.quiet {
+            d.stream.rest()?;
+        } else if large {
             d.sync()?;
         } else if Instant::now() < self.deadline {
             return Ok(());
@@ -154,7 +186,7 @@ impl Monitor {
         while self.should_pause(large, 1.) {
             ensure!(
                 start.elapsed() < Duration::from_secs(30),
-                "GPU did not cool down"
+                "temperature stayed high during the cooling pause"
             );
             thread::sleep(Duration::from_millis(4));
             self.read()?;

@@ -44,6 +44,10 @@ Reproduce the isolated comparisons with `cargo run --release --example tiles` an
 
 Run `MOEON_QUIET=1 moeon serve nemochonk --batch 2048 --cache-mib 512`. This spaces work based on sensor readings and fan RPM. It changes no hardware settings. Inspect `/stats` for sensor peaks, fan speed and time spent paused. If the driver exposes no fan tachometer the reported RPM is zero.
 
+Quiet mode asks [HIP to yield during waits](https://rocm.docs.amd.com/projects/HIP/en/docs-7.1.0/reference/hip_runtime_api/modules/device_management.html) and sleeps between checks on long prefill dispatches. On Linux systems with `k10temp`, it also reads the CPU temperature and pauses at 67 °C until that reading falls below 66 °C. These are pacing points. Readings can overshoot between samples. Time spent cooling counts toward latency and can easily outweigh a kernel improvement. Historical measurements before CPU pacing used GPU feedback alone.
+
+`/stats` reads current temperatures and fan RPM even between requests. The `sensors` array tracks the GPU. The separate `cpu_sensor` field is null when CPU monitoring is unavailable. Peaks include the worker's samples. Read failures are reported in `sensor_error`.
+
 In a separate quiet trial with 64 generated tokens the 4,096-token prompt took 5.129 s to first token and generated at 22.7 tok/s. The subsequent two-client `python3 tools/agents.py --clients 2 --rows 32 --marker phase1` run took 3.83 s wall time. Both clients called the right tool, used its result and reused 114 tokens each. The combined run peaked at 53 °C edge, 68 °C junction, 68 °C memory and 829 RPM. These observations depend on the machine, ambient temperature and fan curve.
 
 ## Verified copies

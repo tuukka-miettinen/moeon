@@ -228,7 +228,7 @@ impl Worker {
             "max_packed":self.max_packed,"slots":self.slots,"passes":self.steps,
             "prefix_cache_bytes":self.cache.bytes(),"prefix_entries":self.cache.len(),
             "prefix_hits":self.hits,"requests":self.admissions,"speculation":self.spec,"mtp":self.model.has_draft(),"traffic":self.model.traffic,
-            "fan_rpm":self.model.monitor.rpm,"peak_fan_rpm":self.model.monitor.peak_rpm,"sensors":self.model.monitor.sensors(),"thermal_pause_s":self.model.monitor.paused.as_secs_f64(),
+            "fan_rpm":self.model.monitor.rpm,"peak_fan_rpm":self.model.monitor.peak_rpm,"sensors":self.model.monitor.sensors(),"cpu_sensor":self.model.monitor.cpu,"thermal_pause_s":self.model.monitor.paused.as_secs_f64(),
             "sessions":self.active.iter().map(|l|json!({"priority":l.job.priority,"generated":l.job.decoder.count,
                 "processed":l.state.len(),"prompt":l.input_len,"cached":l.cache_hit})).collect::<Vec<_>>()});
         *self.status.lock().unwrap() = s;
