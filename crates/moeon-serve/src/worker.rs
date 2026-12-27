@@ -1,0 +1,360 @@
+use crate::{
+    decode::Decoder,
+    prompt::{Prompt, render},
+};
+use anyhow::{Context, Result, ensure};
+use moeon_cache::{Boundary, PrefixCache, ToolCache, boundaries};
+use moeon_core::{
+    engine::{Engine, Input},
+    state::State,
+    token::{END_RESULT, END_TOOLS, INST, Tokenizer},
+};
+use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+use tokio::sync::{OwnedSemaphorePermit, mpsc};
+
+pub enum Packet {
+    Delta(Value),
+    Done {
+        message: Value,
+        finish: &'static str,
+        usage: Value,
+        timings: Value,
+    },
+    Error(String),
+}
+pub struct Job {
+    prompt: Prompt,
+    decoder: Decoder,
+    limit: usize,
+    priority: i32,
+    sink: mpsc::Sender<Packet>,
+    submitted: Instant,
+    stream: bool,
+    _permit: OwnedSemaphorePermit,
+}
+impl Job {
+    pub fn parse(
+        b: &Value,
+        id: u64,
+        codec: &Tokenizer,
+        cache: &mut ToolCache,
+        limit: usize,
+        tx: mpsc::Sender<Packet>,
+        permit: OwnedSemaphorePermit,
+    ) -> Result<Self> {
+        ensure!(
+            b["model"].is_null() || b["model"] == "nemochonk",
+            "unknown model"
+        );
+        ensure!(b["n"].is_null() || b["n"] == 1, "only n=1 is supported");
+        ensure!(
+            b["response_format"].is_null() || b["response_format"]["type"] == "text",
+            "only text responses and function calling are supported"
+        );
+        let p = render(b, codec, cache)?;
+        ensure!(
+            p.ids.len() < limit,
+            "{} prompt tokens exceed the context window of {limit}",
+            p.ids.len()
+        );
+        let remaining = limit - p.ids.len();
+        let wanted = if !b["max_completion_tokens"].is_null() {
+            &b["max_completion_tokens"]
+        } else {
+            &b["max_tokens"]
+        };
+        let max = if wanted.is_null() {
+            remaining.min(8192)
+        } else {
+            wanted
+                .as_u64()
+                .context("max_tokens must be a positive integer")? as usize
+        };
+        ensure!(max > 0, "max_tokens must be positive");
+        let priority = b["priority"].as_i64().unwrap_or(0).clamp(-100, 100) as i32;
+        let decoder = Decoder::new(b, &p, codec, id)?;
+        Ok(Self {
+            prompt: p,
+            decoder,
+            limit: max.min(remaining),
+            priority,
+            sink: tx,
+            submitted: Instant::now(),
+            stream: b["stream"] == true,
+            _permit: permit,
+        })
+    }
+    fn error(&self, msg: &str) {
+        let _ = self.sink.try_send(Packet::Error(msg.to_owned()));
+    }
+}
+struct Lane {
+    job: Job,
+    started: Instant,
+    first: Option<Instant>,
+    state: State,
+    input_len: usize,
+    cache_hit: usize,
+    marks: Vec<(usize, Boundary)>,
+    done: bool,
+}
+impl Lane {
+    fn emit(&mut self, delta: Option<Value>) {
+        if let Some(v) = delta
+            && self.job.stream
+            && self.job.sink.try_send(Packet::Delta(v)).is_err()
+        {
+            self.done = true;
+        }
+    }
+    fn advance(&mut self, tokenizer: &Tokenizer, logits: &[f32]) -> Result<()> {
+        let token = self.job.decoder.sample(logits)?;
+        self.job.prompt.ids.push(token);
+        let chunk = self.job.decoder.accept(token, tokenizer)?;
+        self.emit(chunk);
+        self.first.get_or_insert_with(Instant::now);
+        if self.job.decoder.count >= self.job.limit {
+            let last = self.job.decoder.cap();
+            self.emit(last);
+        }
+        if let Some(finish) = self.job.decoder.finish {
+            let end = Instant::now();
+            let first = self.first.unwrap();
+            let ms = |b: Instant, a: Instant| b.duration_since(a).as_secs_f64() * 1000.;
+            let n = self.job.decoder.count;
+            let usage = json!({"prompt_tokens":self.input_len,"completion_tokens":n,
+                "total_tokens":self.input_len+n,"prompt_tokens_details":{"cached_tokens":self.cache_hit},
+                "completion_tokens_details":{"reasoning_tokens":self.job.decoder.reason_count}});
+            let timings = json!({"prompt_n":self.input_len-self.cache_hit,"cache_n":self.cache_hit,"predicted_n":n,
+                "prompt_ms":ms(first,self.started),"predicted_ms":ms(end,first),
+                "queue_ms":ms(self.started,self.job.submitted),"cached_text_n":self.job.prompt.reused_text_tokens});
+            let _ = self.job.sink.try_send(Packet::Done {
+                message: self.job.decoder.message(),
+                finish,
+                usage,
+                timings,
+            });
+            self.done = true;
+        }
+        Ok(())
+    }
+}
+struct Saved {
+    state: State,
+    logits: Option<Vec<f32>>,
+}
+impl Saved {
+    fn size(&self) -> usize {
+        self.state.bytes() + self.logits.as_ref().map_or(0, |l| 4 * l.len())
+    }
+}
+pub type Status = Arc<Mutex<Value>>;
+pub struct Worker {
+    model: Engine,
+    active: Vec<Lane>,
+    pending: Vec<Job>,
+    cache: PrefixCache<Saved>,
+    status: Status,
+    slots: usize,
+    steps: u64,
+    max_packed: usize,
+    hits: usize,
+    admissions: usize,
+}
+impl Worker {
+    pub fn new(model: Engine, slots: usize, cache_bytes: usize, status: Status) -> Self {
+        Self {
+            model,
+            active: vec![],
+            pending: vec![],
+            cache: PrefixCache::new(24, cache_bytes),
+            status,
+            slots,
+            steps: 0,
+            max_packed: 0,
+            hits: 0,
+            admissions: 0,
+        }
+    }
+    fn publish(&self) {
+        let s = json!({"active":self.active.len(),"queued":self.pending.len(),"running":self.active.len(),
+            "decoding":self.active.iter().filter(|l|l.first.is_some()).count(),
+            "max_packed":self.max_packed,"slots":self.slots,"passes":self.steps,
+            "prefix_cache_bytes":self.cache.bytes(),"prefix_entries":self.cache.len(),
+            "prefix_hits":self.hits,"requests":self.admissions,"traffic":self.model.traffic,
+            "sensors":self.model.monitor.sensors(),"thermal_pause_s":self.model.monitor.paused.as_secs_f64(),
+            "sessions":self.active.iter().map(|l|json!({"priority":l.job.priority,"generated":l.job.decoder.count,
+                "processed":l.state.len(),"prompt":l.input_len,"cached":l.cache_hit})).collect::<Vec<_>>()});
+        *self.status.lock().unwrap() = s;
+    }
+    fn admit(&mut self, job: Job) -> Result<()> {
+        let started = Instant::now();
+        let p = &job.prompt;
+        let input_len = p.ids.len();
+        let mut marks = boundaries(&p.ids, END_TOOLS, END_RESULT, INST);
+        let found = self.cache.longest(&p.ids);
+        let (state, cache_hit, logits) = match found {
+            Some((len, s)) if len < input_len || s.logits.is_some() => {
+                self.hits += 1;
+                (
+                    self.model.snapshot(&s.state)?,
+                    len,
+                    if len == input_len {
+                        s.logits.clone()
+                    } else {
+                        None
+                    },
+                )
+            }
+            _ => (self.model.state()?, 0, None),
+        };
+        marks.retain(|(n, _)| *n > cache_hit);
+        self.admissions += 1;
+        let mut lane = Lane {
+            state,
+            job,
+            cache_hit,
+            marks,
+            input_len,
+            started,
+            first: None,
+            done: false,
+        };
+        if let Some(logits) = logits {
+            lane.advance(&self.model.tokenizer, &logits)?;
+        }
+        self.active.push(lane);
+        Ok(())
+    }
+    fn reap(&mut self) {
+        let mut i = 0;
+        while i < self.active.len() {
+            let lane = &self.active[i];
+            if !lane.done && !lane.job.sink.is_closed() {
+                i += 1;
+                continue;
+            }
+            let lane = self.active.swap_remove(i);
+            let n = lane.state.len();
+            if n > lane.input_len && lane.job.decoder.finish.is_some() {
+                let saved = Saved {
+                    state: lane.state,
+                    logits: None,
+                };
+                self.cache.insert(
+                    &lane.job.prompt.ids[..n],
+                    Boundary::Tail,
+                    saved.size(),
+                    saved,
+                );
+            }
+        }
+        self.pending.retain(|j| !j.sink.is_closed());
+    }
+
+    fn step(&mut self) -> Result<()> {
+        if self.model.free()? < 256 << 20 {
+            self.cache.clear();
+        }
+        let n = self.active.len();
+        let mut batch = vec![];
+        let budget = self.model.config().batch;
+        // First give every live decoder its next token. Divide the rest
+        // among prefill jobs, cutting chunks at reusable prompt boundaries.
+        let decodes = self.active.iter().filter(|l| l.first.is_some()).count();
+        let per = if n == decodes {
+            1
+        } else {
+            (budget - decodes) / (n - decodes)
+        };
+        for l in &mut self.active {
+            let ids = &l.job.prompt.ids;
+            let pos = l.state.len();
+            let limit = if l.first.is_some() { 1 } else { per };
+            let mut end = ids.len().min(pos + limit);
+            if let Some(&(cut, _)) = l.marks.first() {
+                end = end.min(cut);
+            }
+            batch.push(Input {
+                state: &mut l.state,
+                ids: &ids[pos..end],
+                predict: end == ids.len(),
+            });
+        }
+        let mut out = self.model.forward(&mut batch)?.into_iter();
+        self.steps += 1;
+        self.max_packed = self.max_packed.max(n);
+        for lane in &mut self.active {
+            let pos = lane.state.len();
+            let ids = &lane.job.prompt.ids;
+            let prediction = if pos == ids.len() {
+                Some(out.next().context("missing prediction")?)
+            } else {
+                None
+            };
+            if let Some(&(cut, kind)) = lane.marks.first()
+                && cut == pos
+            {
+                if self.model.free()? > 384 << 20 {
+                    let snapshot = Saved {
+                        state: self.model.snapshot(&lane.state)?,
+                        logits: prediction.clone(),
+                    };
+                    self.cache
+                        .insert(&ids[..pos], kind, snapshot.size(), snapshot);
+                }
+                lane.marks.remove(0);
+            }
+            if let Some(logits) = prediction
+                && let Err(e) = lane.advance(&self.model.tokenizer, &logits)
+            {
+                lane.job.error(&e.to_string());
+                lane.done = true;
+            }
+        }
+        Ok(())
+    }
+    pub fn run(mut self, mut rx: mpsc::Receiver<Job>) -> Result<()> {
+        self.publish();
+        loop {
+            if self.pending.is_empty() && self.active.is_empty() {
+                match rx.blocking_recv() {
+                    Some(j) => self.pending.push(j),
+                    None => return Ok(()),
+                }
+            }
+            while let Ok(j) = rx.try_recv() {
+                self.pending.push(j)
+            }
+            self.reap();
+            self.pending
+                .sort_by_key(|j| (std::cmp::Reverse(j.priority), j.submitted));
+            while self.active.len() < self.slots && !self.pending.is_empty() {
+                let job = self.pending.remove(0);
+                let tx = job.sink.clone();
+                if let Err(e) = self.admit(job) {
+                    let _ = tx.try_send(Packet::Error(e.to_string()));
+                }
+            }
+            self.reap();
+            self.publish();
+            if !self.active.is_empty() {
+                if let Err(e) = self.step() {
+                    for l in &self.active {
+                        l.job.error(&e.to_string());
+                    }
+                    for j in &self.pending {
+                        j.error(&e.to_string());
+                    }
+                    return Err(e);
+                }
+                self.reap();
+                if self.active.is_empty() {
+                    self.publish();
+                }
+            }
+        }
+    }
+}

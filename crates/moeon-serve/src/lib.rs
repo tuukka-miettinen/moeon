@@ -1,2 +1,273 @@
-//! Agent-facing OpenAI Chat Completions protocol.
+//! OpenAI Chat Completions for local coding agents. The server never
+//! executes a tool. It returns validated function call objects to the client.
+mod decode;
 pub mod prompt;
+mod sample;
+mod worker;
+
+use anyhow::{Context, Result, ensure};
+use axum::{
+    Json, Router,
+    body::Body,
+    extract::{DefaultBodyLimit, State},
+    http::StatusCode,
+    response::{
+        IntoResponse, Response, Sse,
+        sse::{Event, KeepAlive},
+    },
+    routing::{get, post},
+};
+use moeon_cache::ToolCache;
+use moeon_core::{
+    engine::{Config, Engine},
+    token::Tokenizer,
+};
+use serde_json::{Value, json};
+use std::{
+    convert::Infallible,
+    net::{IpAddr, SocketAddr},
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio_stream::{StreamExt, wrappers::ReceiverStream};
+use worker::{Job, Packet, Status, Worker};
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+#[derive(Clone)]
+struct Shared {
+    queue: mpsc::Sender<Job>,
+    tok: Arc<Tokenizer>,
+    text: Arc<Mutex<ToolCache>>,
+    status: Status,
+    context: usize,
+    slots: usize,
+    hot: usize,
+    capacity: Arc<Semaphore>,
+    serial: Arc<AtomicU64>,
+}
+fn error(code: StatusCode, msg: &str) -> Response<Body> {
+    (code,Json(json!({"error":{"message":msg,"type":if code.is_client_error(){"invalid_request_error"}else{"server_error"},"code":code.as_u16()}}))).into_response()
+}
+async fn models() -> Json<Value> {
+    Json(
+        json!({"object":"list","data":[{"id":"nemochonk","object":"model","created":0,"owned_by":"moeon"}]}),
+    )
+}
+async fn stats(State(a): State<Shared>) -> Json<Value> {
+    let mut status = a.status.lock().unwrap().clone();
+    if let Some(fields) = status.as_object_mut() {
+        let queued = fields
+            .get("queued")
+            .and_then(Value::as_u64)
+            .unwrap_or_default();
+        fields.insert(
+            "queued".into(),
+            json!(queued + (a.queue.max_capacity() - a.queue.capacity()) as u64),
+        );
+        fields.insert(
+            "busy".into(),
+            json!(fields.get("active").and_then(Value::as_u64).unwrap_or(0) > 0),
+        );
+    }
+    Json(status)
+}
+async fn health(State(a): State<Shared>) -> Response {
+    if a.queue.is_closed() {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "model worker stopped");
+    }
+    Json(json!({"status":"ok","engine":"moeon","version":VERSION,
+        "model":"nemochonk","max_ctx":a.context,"slots":a.slots,
+        "vram_experts":a.hot*28,"total_experts":512*28}))
+    .into_response()
+}
+#[derive(Clone)]
+struct Header {
+    uid: String,
+    created: u64,
+}
+impl Header {
+    fn chunk(&self, delta: Value, finish: Option<&str>) -> Value {
+        json!({"id":self.uid,"object":"chat.completion.chunk","created":self.created,"model":"nemochonk",
+            "choices":[{"index":0,"delta":delta,"finish_reason":finish}]})
+    }
+    fn complete(&self, message: Value, finish: &str, usage: Value, timings: Value) -> Value {
+        json!({"id":self.uid,"object":"chat.completion","created":self.created,"model":"nemochonk",
+           "choices":[{"index":0,"message":message,"finish_reason":finish}],"usage":usage,"timings":timings})
+    }
+}
+async fn chat(State(a): State<Shared>, Json(body): Json<Value>) -> Response {
+    let Ok(permit) = a.capacity.clone().try_acquire_owned() else {
+        return error(StatusCode::TOO_MANY_REQUESTS, "request queue is full");
+    };
+    let (tx, mut rx) = mpsc::channel(256);
+    let id = a.serial.fetch_add(1, Ordering::Relaxed);
+    let stream = body["stream"] == true;
+    let include_usage = body["stream_options"]["include_usage"] == true;
+    let header = Header {
+        uid: format!("chatcmpl-moeon-{id:x}"),
+        created: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs(),
+    };
+    let c = a.clone();
+    let job = tokio::task::spawn_blocking(move || {
+        Job::parse(
+            &body,
+            id,
+            &c.tok,
+            &mut c.text.lock().unwrap(),
+            c.context,
+            tx,
+            permit,
+        )
+    })
+    .await;
+    let request = match job {
+        Ok(Ok(request)) => request,
+        Ok(Err(e)) => return error(StatusCode::BAD_REQUEST, &e.to_string()),
+        Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "tokenizer unavailable"),
+    };
+    if a.queue.try_send(request).is_err() {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "model unavailable");
+    }
+    if stream {
+        let first = tokio_stream::once(header.chunk(json!({"role":"assistant"}), None));
+        let updates = ReceiverStream::new(rx).map(move |p| match p {
+            Packet::Delta(v) => header.chunk(v, None),
+            Packet::Done {
+                finish,
+                usage,
+                timings,
+                ..
+            } => {
+                let mut event = header.chunk(json!({}), Some(finish));
+                if include_usage {
+                    event["usage"] = usage;
+                }
+                event["timings"] = timings;
+                event
+            }
+            Packet::Error(msg) => {
+                json!({"error":{"message":msg,"type":"server_error"},"choices":[]})
+            }
+        });
+        let events = first
+            .chain(updates)
+            .map(|v| Ok::<_, Infallible>(Event::default().data(v.to_string())))
+            .chain(tokio_stream::once(Ok(Event::default().data("[DONE]"))));
+        let mut response = Sse::new(events)
+            .keep_alive(
+                KeepAlive::new()
+                    .interval(Duration::from_secs(15))
+                    .text("moeon"),
+            )
+            .into_response();
+        response
+            .headers_mut()
+            .insert("x-accel-buffering", "no".parse().unwrap());
+        response
+    } else {
+        while let Some(p) = rx.recv().await {
+            match p {
+                Packet::Delta(_) => (),
+                Packet::Done {
+                    message,
+                    finish,
+                    usage,
+                    timings,
+                } => return Json(header.complete(message, finish, usage, timings)).into_response(),
+                Packet::Error(msg) => return error(StatusCode::INTERNAL_SERVER_ERROR, &msg),
+            }
+        }
+        error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "request ended without a result",
+        )
+    }
+}
+
+/// Serve one checkpoint for the lifetime of this process. The HIP context,
+/// loaded weights, cache and scheduler share one dedicated worker thread.
+pub async fn serve(
+    dir: PathBuf,
+    config: Config,
+    host: IpAddr,
+    port: u16,
+    slots: usize,
+    cache_mib: usize,
+) -> Result<()> {
+    ensure!(
+        (1..=8).contains(&slots) && slots <= config.batch,
+        "use 1..8 slots and at least one row per slot"
+    );
+    ensure!(cache_mib <= 8192, "cache budget cannot exceed 8192 MiB");
+    let listener = tokio::net::TcpListener::bind(SocketAddr::new(host, port)).await?;
+    let addr = listener.local_addr()?;
+    if !host.is_loopback() {
+        eprintln!("Warning: no authentication. Only expose this endpoint on a trusted network.");
+    }
+    let (queue, rx) = mpsc::channel(64);
+    let status = Arc::new(Mutex::new(json!({"active":0,"queued":0})));
+    let shared = status.clone();
+    let (ready, loaded) = oneshot::channel();
+    let context = config.context;
+    let hot = config.hot;
+    let (end, ended) = oneshot::channel();
+    let worker =
+        std::thread::Builder::new()
+            .name("moeon-hip".into())
+            .spawn(move || -> Result<()> {
+                let engine = match Engine::open(&dir, config) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        let _ = ready.send(Err(e));
+                        return Ok(());
+                    }
+                };
+                let _ = ready.send(Ok(engine.tokenizer.clone()));
+                let result = Worker::new(engine, slots, cache_mib << 20, shared).run(rx);
+                let _ = end.send(());
+                result
+            })?;
+    let tok = loaded
+        .await
+        .context("GPU worker stopped during startup")??;
+    let serial = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros() as u64;
+    let state = Shared {
+        queue,
+        status,
+        tok,
+        text: Arc::new(Mutex::new(ToolCache::new(16 << 20))),
+        context,
+        hot,
+        slots,
+        capacity: Arc::new(Semaphore::new(64)),
+        serial: Arc::new(AtomicU64::new(serial)),
+    };
+    let app = Router::new()
+        .route("/health", get(health))
+        .route("/stats", get(stats))
+        .route("/status", get(stats))
+        .route("/v1/models", get(models))
+        .route("/v1/chat/completions", post(chat))
+        .layer(DefaultBodyLimit::max(16 << 20))
+        .with_state(state);
+    eprintln!("moeon {VERSION} · nemochonk · {slots} slots · http://{addr}/v1");
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            tokio::select! { _=tokio::signal::ctrl_c()=>(), _=ended=>() }
+        })
+        .await?;
+    worker
+        .join()
+        .map_err(|_| anyhow::anyhow!("GPU worker panicked"))??;
+    Ok(())
+}

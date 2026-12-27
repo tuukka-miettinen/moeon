@@ -49,3 +49,4 @@ KERNEL void smoke(Args a){
 #include "recurrent.h"
 #include "attention.h"
 #include "index.h"
+#include "packed.h"

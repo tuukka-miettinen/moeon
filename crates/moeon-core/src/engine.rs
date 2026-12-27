@@ -253,12 +253,13 @@ impl Engine {
                 &[b.x.addr(), b.logit_rows.addr(), b.y.addr()],
                 &[],
             )?;
-            pass.run(
-                "mat8",
-                VOCAB / 8,
+            pass.q8(
+                &self.model.output,
+                b.y.addr(),
+                b.logits.addr(),
+                [D, VOCAB, VOCAB],
+                false,
                 last.len(),
-                &[self.model.output.addr(), b.y.addr(), b.logits.addr()],
-                &[D, VOCAB, VOCAB, 0],
             )?;
         }
         d.sync()?;
@@ -304,14 +305,23 @@ impl Pass<'_> {
         self.proj(w, x, y, [width, height, height], false)
     }
     fn proj(&self, w: &Buffer, x: u64, y: u64, shape: [usize; 3], act: bool) -> Result<()> {
+        self.q8(w, x, y, shape, act, self.count)
+    }
+    fn q8(&self, w: &Buffer, x: u64, y: u64, shape: [usize; 3], act: bool, n: usize) -> Result<()> {
         let [width, height, stride] = shape;
+        let (key, tile) = match n {
+            1 => ("mat8", 1),
+            2 => ("pack2", 2),
+            3 | 4 => ("pack4", 4),
+            _ => ("pack8", 8),
+        };
         debug_assert_eq!(w.size(), width * height / 32 * 34);
         self.run(
-            "mat8",
+            key,
             height.div_ceil(8),
-            self.count,
+            n.div_ceil(tile),
             &[w.addr(), x, y],
-            &[width, height, stride, act as usize],
+            &[width, height, stride, act as usize, n],
         )
     }
     fn read(&self, r: &Read) -> Result<()> {

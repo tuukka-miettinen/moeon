@@ -199,6 +199,8 @@ pub fn render(body: &Value, codec: &Tokenizer, cache: &mut ToolCache) -> Result<
             Some("assistant") => {
                 if let Some(r) = m["reasoning_content"].as_str().filter(|x| !x.is_empty()) {
                     w.block(THINK, r, END_THINK);
+                } else if effort.is_none() {
+                    w.ids.extend([THINK, END_THINK]);
                 }
                 w.put(&s);
                 if !m["tool_calls"].is_null() {
@@ -217,6 +219,9 @@ pub fn render(body: &Value, codec: &Tokenizer, cache: &mut ToolCache) -> Result<
             }
             _ => bail!("expected initial system messages, then user, assistant or tool"),
         }
+    }
+    if effort.is_none() {
+        w.ids.extend([THINK, END_THINK]);
     }
     match &choice {
         Choice::Named(n) => {

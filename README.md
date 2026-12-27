@@ -2,11 +2,11 @@
 
 **MoE unleashed.**
 
-[Getting started](#getting-started-for-ai-agents) · [Engineering plan](docs/design.md) · [Benchmarks](#what-the-first-test-measures) · [MIT](LICENSE)
+[Getting started](#getting-started-for-ai-agents) · [Pi and Hermes](docs/agents.md) · [Engineering plan](docs/design.md) · [Benchmarks](#what-the-first-test-measures) · [MIT](LICENSE)
 
 A Rust inference engine for coding agents on one AMD GPU. The first target is [NemoChonk Nano 95B A7B](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) running on a Radeon RX 7900 XTX. The goal is to keep Pi and Hermes responsive when one agent is reading a long file and another is waiting for a tool.
 
-**0.0.1 · in development.** The full 40-block model runs locally. The real-weight smoke test checks greedy generation, packed sessions, prefix restoration and retrieval beyond 2,048 tokens. The agent API is being built.
+**0.0.1 · in development.** The full 40-block model runs locally. The real-weight smoke test checks greedy generation, packed sessions, prefix restoration and retrieval beyond 2,048 tokens. [Use Pi or Hermes](docs/agents.md) through a local Chat Completions endpoint.
 
 ## Getting started for AI agents
 
@@ -26,7 +26,20 @@ moeon devices --check
 RAYON_NUM_THREADS=8 moeon bench nemochonk --layer 3 --iterations 20
 cargo run --release --locked --example smoke -- --long
 moeon bench nemochonk --prompt 512 --steps 64 --clients 1,2,8
+moeon serve nemochonk --port 8080
 ```
+
+After the server loads, run these checks from a second shell.
+
+```sh
+curl -fsS http://127.0.0.1:8080/health
+curl -fsS http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"nemochonk","messages":[{"role":"user","content":"What is 2+2?"}]}'
+python3 tools/agents.py --clients 2
+```
+
+The API binds to loopback by default. Keep it private. There is no authentication. Run standalone benchmarks and the server one at a time.
 
 Full-model runs require at least 50 GiB of available host RAM and a free 24 GiB GPU with AMD Linux temperature sensors exposed. The default cache holds 144 experts per routed layer in VRAM. Reduce `--hot` to leave more room for long conversations. The runtime pauses at 81 °C and treats a 90 °C sample as an error. Monitor the machine independently during testing.
 

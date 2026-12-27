@@ -12,6 +12,26 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Serve OpenAI-compatible Chat Completions to Pi and Hermes.
+    Serve {
+        model: String,
+        #[arg(long)]
+        model_dir: Option<PathBuf>,
+        #[arg(long, default_value_t = 8080)]
+        port: u16,
+        #[arg(long, default_value = "127.0.0.1")]
+        host: std::net::IpAddr,
+        #[arg(long, default_value_t = 8)]
+        slots: usize,
+        #[arg(long, default_value_t = 1024)]
+        cache_mib: usize,
+        #[arg(long, default_value_t = 128)]
+        batch: usize,
+        #[arg(long, default_value_t = 32768)]
+        context: usize,
+        #[arg(long, default_value_t = 144)]
+        hot: usize,
+    },
     /// Replay fixed model inputs or verify an isolated layer with --layer.
     Bench {
         model: String,
@@ -59,6 +79,34 @@ fn model_path(model: &str, explicit: Option<PathBuf>) -> Result<PathBuf> {
 
 fn main() -> Result<()> {
     match Cli::parse().cmd {
+        Cmd::Serve {
+            model,
+            model_dir,
+            host,
+            port,
+            slots,
+            batch,
+            context,
+            hot,
+            cache_mib,
+        } => {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()?
+                .block_on(moeon_serve::serve(
+                    model_path(&model, model_dir)?,
+                    moeon_core::engine::Config {
+                        batch,
+                        context,
+                        hot,
+                    },
+                    host,
+                    port,
+                    slots,
+                    cache_mib,
+                ))?;
+        }
         Cmd::Bench {
             model,
             model_dir,

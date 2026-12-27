@@ -1,0 +1,322 @@
+//! Interpret only model control tokens as markup. A literal string
+//! like "[TOOL_CALLS]" never opens a tool. Calls are emitted atomically.
+use crate::{
+    prompt::{Choice, Prompt},
+    sample::Sampler,
+};
+use anyhow::{Context, Result, bail, ensure};
+use moeon_core::token::*;
+use serde_json::{Value, json};
+
+#[derive(Debug, PartialEq, Eq)]
+enum Mode {
+    Answer,
+    Thinking,
+    Name,
+    Args,
+    Between,
+}
+pub struct Decoder {
+    mode: Mode,
+    names: Vec<(String, Vec<u32>)>,
+    name_prefix: Vec<u32>,
+    current: String,
+    arg_bytes: Vec<u8>,
+    calls: Vec<Value>,
+    content: String,
+    reasoning: String,
+    pending: Vec<u8>,
+    stop: Vec<String>,
+    can_think: bool,
+    parallel: bool,
+    sampler: Sampler,
+    request: u64,
+    pub count: usize,
+    pub reason_count: usize,
+    pub finish: Option<&'static str>,
+}
+
+fn stop_strings(value: &Value) -> Result<Vec<String>> {
+    if value.is_null() {
+        return Ok(vec![]);
+    }
+    let list = if let Some(one) = value.as_str() {
+        vec![one.to_owned()]
+    } else {
+        value
+            .as_array()
+            .context("invalid stop")?
+            .iter()
+            .map(|s| s.as_str().map(str::to_owned).context("invalid stop string"))
+            .collect::<Result<Vec<_>>>()?
+    };
+    ensure!(
+        list.len() <= 16 && list.iter().all(|s| !s.is_empty() && s.len() <= 2048),
+        "invalid stop list"
+    );
+    Ok(list)
+}
+
+fn split_output(pending: &mut Vec<u8>, stops: &[String], finalize: bool) -> (String, bool) {
+    let mut matched = None;
+    let mut keep = 0;
+    for s in stops {
+        let token = s.as_bytes();
+        if let Some(i) = pending.windows(token.len()).position(|w| w == token) {
+            matched = Some(matched.map_or(i, |n: usize| n.min(i)));
+        }
+        if !finalize {
+            let max = pending.len().min(token.len() - 1);
+            for k in (keep + 1..=max).rev() {
+                if pending.ends_with(&token[..k]) {
+                    keep = k;
+                    break;
+                }
+            }
+        }
+    }
+    let mut take = matched.unwrap_or(pending.len() - keep);
+    if !finalize
+        && matched.is_none()
+        && let Err(e) = std::str::from_utf8(&pending[..take])
+        && e.error_len().is_none()
+    {
+        take = e.valid_up_to();
+    }
+    let text = String::from_utf8_lossy(&pending[..take]).into_owned();
+    pending.drain(..take);
+    if matched.is_some() {
+        pending.clear();
+    }
+    (text, matched.is_some())
+}
+impl Decoder {
+    pub fn new(body: &Value, p: &Prompt, tok: &Tokenizer, id: u64) -> Result<Self> {
+        let mut mode = Mode::Answer;
+        let mut names = vec![];
+        let mut current = String::new();
+        if p.choice != Choice::None {
+            for n in &p.names {
+                names.push((n.clone(), tok.encode(n)));
+            }
+        }
+        match &p.choice {
+            Choice::Named(n) => {
+                mode = Mode::Args;
+                current = n.clone();
+                names.retain(|(s, _)| s == n);
+            }
+            Choice::Required => mode = Mode::Name,
+            _ => (),
+        }
+        Ok(Self {
+            mode,
+            names,
+            current,
+            name_prefix: vec![],
+            arg_bytes: vec![],
+            calls: vec![],
+            content: String::new(),
+            reasoning: String::new(),
+            pending: vec![],
+            stop: stop_strings(&body["stop"])?,
+            can_think: p.effort.is_some(),
+            parallel: body["parallel_tool_calls"].as_bool().unwrap_or(true),
+            sampler: Sampler::parse(body)?,
+            request: id,
+            count: 0,
+            reason_count: 0,
+            finish: None,
+        })
+    }
+    pub fn sample(&mut self, logits: &[f32]) -> Result<u32> {
+        let mut controls = vec![];
+        let text = match self.mode {
+            Mode::Thinking => {
+                controls.push(END_THINK);
+                true
+            }
+            Mode::Answer => {
+                controls.push(EOS);
+                if self.count == 0 && self.can_think {
+                    controls.push(THINK);
+                }
+                if !self.names.is_empty() {
+                    controls.push(CALL);
+                }
+                true
+            }
+            Mode::Name => {
+                for (_, ids) in &self.names {
+                    if ids.starts_with(&self.name_prefix) {
+                        let next = ids.get(self.name_prefix.len()).copied().unwrap_or(ARGS);
+                        if !controls.contains(&next) {
+                            controls.push(next);
+                        }
+                    }
+                }
+                ensure!(!controls.is_empty(), "no tool name continuation");
+                false
+            }
+            Mode::Args => true,
+            Mode::Between => {
+                controls.extend([EOS, CALL]);
+                false
+            }
+        };
+        Ok(self.sampler.pick(logits, text, &controls))
+    }
+    fn text(&mut self, finalize: bool) -> Option<Value> {
+        let thinking = self.mode == Mode::Thinking;
+        let stops = if thinking { &[][..] } else { &self.stop };
+        let (chunk, end) = split_output(&mut self.pending, stops, finalize);
+        if end {
+            self.finish = Some("stop");
+        }
+        if chunk.is_empty() {
+            return None;
+        }
+        if thinking {
+            self.reasoning.push_str(&chunk);
+            Some(json!({"reasoning_content":chunk}))
+        } else {
+            self.content.push_str(&chunk);
+            Some(json!({"content":chunk}))
+        }
+    }
+    fn call(&mut self, complete: &str) -> Result<Value> {
+        let fields: Value = serde_json::from_str(complete)?;
+        ensure!(fields.is_object(), "tool arguments must be a JSON object");
+        let index = self.calls.len();
+        let mut call = json!({"id":format!("call_{:x}_{index}",self.request),"type":"function",
+            "function":{"name":self.current,"arguments":complete}});
+        self.calls.push(call.clone());
+        call["index"] = json!(index);
+        self.current.clear();
+        self.arg_bytes.clear();
+        if self.parallel {
+            self.mode = Mode::Between;
+        } else {
+            self.finish = Some("tool_calls");
+        }
+        Ok(json!({"tool_calls":[call]}))
+    }
+    pub fn accept(&mut self, id: u32, tok: &Tokenizer) -> Result<Option<Value>> {
+        self.count += 1;
+        if self.mode == Mode::Thinking {
+            self.reason_count += 1;
+        }
+        match id {
+            EOS => {
+                self.finish = Some(if self.calls.is_empty() {
+                    "stop"
+                } else {
+                    "tool_calls"
+                });
+                return Ok(self.text(true));
+            }
+            THINK => {
+                self.mode = Mode::Thinking;
+                return Ok(None);
+            }
+            END_THINK => {
+                let delta = self.text(true);
+                self.mode = Mode::Answer;
+                return Ok(delta);
+            }
+            CALL => {
+                let delta = self.text(true);
+                self.name_prefix.clear();
+                self.mode = Mode::Name;
+                return Ok(delta);
+            }
+            ARGS => {
+                self.current = self
+                    .names
+                    .iter()
+                    .find(|(_, t)| *t == self.name_prefix)
+                    .context("unlisted tool")?
+                    .0
+                    .clone();
+                self.mode = Mode::Args;
+                return Ok(None);
+            }
+            _ => (),
+        }
+        let bytes = tok.bytes(id);
+        match self.mode {
+            Mode::Name => self.name_prefix.push(id),
+            Mode::Args => {
+                self.arg_bytes.extend_from_slice(bytes);
+                if bytes.contains(&b'}') {
+                    match serde_json::from_slice::<Value>(&self.arg_bytes) {
+                        Err(e) if e.is_eof() => (),
+                        Err(e) => bail!("malformed function arguments: {e}"),
+                        Ok(obj) => {
+                            ensure!(obj.is_object(), "tool arguments must be an object");
+                            let arg = std::str::from_utf8(&self.arg_bytes)?.trim().to_owned();
+                            return Ok(Some(self.call(&arg)?));
+                        }
+                    }
+                }
+            }
+            Mode::Between => bail!("unexpected content after tool call"),
+            Mode::Thinking | Mode::Answer => {
+                self.pending.extend_from_slice(bytes);
+                return Ok(self.text(false));
+            }
+        }
+        Ok(None)
+    }
+    pub fn cap(&mut self) -> Option<Value> {
+        if self.finish.is_none() {
+            self.finish = Some(if self.mode == Mode::Between {
+                "tool_calls"
+            } else {
+                "length"
+            });
+            self.text(true)
+        } else {
+            None
+        }
+    }
+    pub fn message(&self) -> Value {
+        let mut m = json!({"role":"assistant","content":self.content});
+        if !self.reasoning.is_empty() {
+            m["reasoning_content"] = json!(self.reasoning);
+        }
+        if !self.calls.is_empty() {
+            m["tool_calls"] = json!(self.calls);
+            if self.content.is_empty() {
+                m["content"] = Value::Null;
+            }
+        }
+        m
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn stop_crosses_tokens() {
+        let stops = vec!["<end>".to_owned()];
+        let mut pending = b"hello<e".to_vec();
+        assert_eq!(
+            split_output(&mut pending, &stops, false),
+            ("hello".into(), false)
+        );
+        pending.extend_from_slice(b"nd>oops");
+        assert_eq!(
+            split_output(&mut pending, &stops, false),
+            (String::new(), true)
+        );
+        assert!(pending.is_empty());
+    }
+    #[test]
+    fn preserve_partial_utf8() {
+        let mut bytes = vec![0xe2];
+        assert_eq!(split_output(&mut bytes, &[], false).0, "");
+        bytes.extend([0x82, 0xac]);
+        assert_eq!(split_output(&mut bytes, &[], false).0, "€");
+    }
+}
