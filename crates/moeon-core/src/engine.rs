@@ -916,12 +916,16 @@ impl Pass<'_> {
                     | "delta_pair"
                     | "mqa_sum"
                     | "thin_down"
+                    | "spread_down"
                     | "index_scores"
                     | "index_four"
             ) || ((key.starts_with("tile") || matches!(key, "panel22" | "panel33"))
                 && n.len() == 5
                 && n[0] * n[1] * n[4] >= 48_000_000_000))
         {
+            // Charge the kernel to compute time before waiting for a
+            // thermal reading. This only records an event in trace mode.
+            self.tick(key)?;
             self.pace(true)?;
             self.tick("pace")?;
         }
@@ -1513,22 +1517,31 @@ impl Pass<'_> {
             self.tick("vector_experts")?;
         }
         let mut first = tiles.start;
-        // Two 16-row tiles per group and half-sized intermediates.
+        // Up fills two halves of one 64-row panel. Down consumes both.
         let panel_cap = cap * 2;
-        for stripe in plan.groups[tiles.clone()].chunks((panel_cap / 32).max(1)) {
+        for stripe in plan.groups[tiles.clone()].chunks((panel_cap / 64).max(1)) {
             let table = groups + (first * 8) as u64;
             let base = stripe[0][0] as usize;
             let last = stripe.last().unwrap();
             debug_assert!(last[0] as usize + last[1] as usize - base <= panel_cap);
+            // Small groups have little weight reuse. Avoid launching a
+            // second half for each of them when it would be empty.
+            let narrow = last[0] as usize + last[1] as usize - base <= 16 * stripe.len()
+                && stripe.iter().all(|g| g[1] <= 32);
+            let (up, down, grid, halves) = if narrow {
+                ("thin_up", "thin_down", 32, 1)
+            } else {
+                ("spread_up", "spread_down", 8, 2)
+            };
             self.run(
-                "thin_up",
-                32,
-                stripe.len(),
+                up,
+                grid,
+                stripe.len() * halves,
                 &[tasks, b.latent.addr(), b.raw.addr(), table],
                 &[base],
             )?;
             self.run(
-                "thin_down",
+                down,
                 6,
                 stripe.len(),
                 &[tasks, b.raw.addr(), b.z.addr(), table],

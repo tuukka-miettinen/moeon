@@ -59,7 +59,7 @@ KERNEL void tile_down(Args a){expert_tile<false,2>(a);}
 // next 16-feature panel. Down can load both halves of a 32-feature
 // packet contiguously, with one binary16 conversion at the producer.
 // When two token tiles share a weight packet we decode it only once.
-template<bool Up,int TM,int TN> DEVICE void expert_panel(Args a,Group group){
+template<bool Up,int TM,int TN> DEVICE void expert_panel(Args a,Group group,int first=0){
     constexpr int width=Up?768:4096;
     constexpr int height=Up?4096:768;
     const int lane=tid()&31, u=lane%16;
@@ -72,7 +72,7 @@ template<bool Up,int TM,int TN> DEVICE void expert_panel(Args a,Group group){
     const h16* packed[TM];
     #pragma unroll
     for(int i=0;i<TM;i++){
-        int src=u+16*i;
+        int src=u+16*i+first;
         src=src<group.count?src:0;
         if constexpr(Up)x[i]=a.at(1)+tasks[src].input*width;
         else packed[i]=a.at<h16>(1)+base*(width/16)+src;
@@ -104,7 +104,7 @@ template<bool Up,int TM,int TN> DEVICE void expert_panel(Args a,Group group){
     for(int i=0;i<TM;i++){
         #pragma unroll
         for(int q=0;q<8;q++){
-            int t=i*16+q*2+lane/16;
+            int t=i*16+q*2+lane/16+first;
             if(t<group.count){
                 #pragma unroll
                 for(int j=0;j<TN;j++){
@@ -132,3 +132,20 @@ KERNEL void pair_up(Args a){panel_job<true,2>(a);}
 KERNEL void pair_down(Args a){panel_job<false,2>(a);}
 KERNEL void thin_up(Args a){panel_job<true,1>(a);}
 KERNEL void thin_down(Args a){panel_job<false,1>(a);}
+
+// The gather from independent tokens favors more output features per
+// wave. The contiguous down input favors more tokens per weight. Use
+// two workgroups in Y per panel to write one common 64-row layout.
+KERNEL void spread_up(Args a){
+    auto g=a.at<Group>(3)[gy()/2];
+    int first=(gy()&1)*32;
+    if(first>=g.count)return;
+    if(g.count>first+16)expert_panel<true,2,4>(a,g,first);
+    else expert_panel<true,1,4>(a,g,first);
+}
+KERNEL void spread_down(Args a){
+    auto g=a.at<Group>(3)[gy()];
+    if(g.count>32)expert_panel<false,4,1>(a,g);
+    else if(g.count>16)expert_panel<false,2,1>(a,g);
+    else expert_panel<false,1,1>(a,g);
+}

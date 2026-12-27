@@ -342,7 +342,7 @@ pub(crate) struct Plan {
 impl Plan {
     /// Counting sort directly into the descriptor array. Up to five
     /// leftover rows per expert occupy the vector prefix. The remaining
-    /// rows are grouped in tiles of up to 16. The inverse output index
+    /// rows are grouped in panels of up to 64. The inverse output index
     /// keeps the weighted sum in the target's original rank order.
     fn arrange(
         ids: &[usize],
@@ -422,7 +422,7 @@ impl Plan {
             bulk[id] = cursor;
             let end = cursor + usize::from(count) - tails[id];
             while cursor < end {
-                let size = 32.min(end - cursor);
+                let size = 64.min(end - cursor);
                 groups.push([cursor as u32, size as u32]);
                 cursor += size;
             }
@@ -689,7 +689,7 @@ mod tests {
         let mut cursor = p.singles;
         for [start, len] in p.groups {
             assert_eq!(cursor, start as usize);
-            assert!((6..=16).contains(&len) || (22..=32).contains(&len));
+            assert!((6..=64).contains(&len) && (len % 16 == 0 || len % 16 >= 6));
             let end = cursor + len as usize;
             assert!(
                 p.jobs[cursor..end]
@@ -715,9 +715,9 @@ mod tests {
         let mut ids = Vec::new();
         // Sweep every remainder and interleave experts, like rows in
         // routing order. Include experts used in several full tiles.
-        for repeat in 0..53 {
+        for repeat in 0..142 {
             for id in (0..EXPERTS).rev() {
-                if repeat < (37 * id) % 54 {
+                if repeat < (37 * id) % 143 {
                     ids.push(id);
                     counts[id] += 1;
                 }

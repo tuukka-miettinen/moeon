@@ -398,3 +398,22 @@ With a draft model and 146 slots, the capacity check dropped to 140 and then res
 For the edit check the server started with 165 slots per layer, a 4,096-token batch, a 512 MiB prefix cache and the same CPU and draft settings as the streaming test. The request followed a mix of short, concurrent and long coding requests. The earlier attempt skipped the interior snapshot under memory pressure. It needed 28.67 seconds to reread the edited prompt. With space reserved at the checkpoint the per-layer limit went from 155 to 150 and back to 155. The first read took 33.15 seconds in quiet mode. The edit reused 32,512 tokens, processed 258 new tokens and returned the correct revised answer in 0.83 seconds to first visible text.
 
 Adding more slots alone gave mixed throughput results. The default stays at 144. The benefit here is that a burst of new context can keep its checkpoints without restarting the server or permanently reducing the expert cache.
+
+## Projecting larger groups of tokens per expert
+
+A prompt can route hundreds of tokens to one expert and very few to another. For the larger groups the up projection now writes two 32-row halves of one activation panel. The down projection can reuse a decoded weight across 64 inputs. Smaller groups can still use the existing 32-row kernel. Every reduction retains the original expert ranking.
+
+`cargo run --release --example wide` exercises both projections on 144 real MXFP4 experts with synthetic inputs. The final case includes every group width from one to 64 and longer runs up to 1,350. In one run all seven sizes matched bit for bit.
+
+| Rows per expert | Previous panel | Wider panel |
+| ---: | ---: | ---: |
+| 12 | 1.58 ms | 1.79 ms |
+| 32 | 2.54 ms | 2.20 ms |
+| 48 | 4.06 ms | 2.73 ms |
+| 64 | 4.40 ms | 3.15 ms |
+| 128 | 8.58 ms | 6.88 ms |
+| Mixed | 7.90 ms | 6.71 ms |
+
+This measures the two projection kernels together with GPU-resident weights. The timing excludes transfers, routing, attention and the rest of the model. The server selects the old kernel for stripes averaging at most 16 rows per group when every group fits into 32 rows.
+
+The same 128-token cap and 4,096-token server batch gave 2.37 seconds to first token on 4,096 fresh tokens and 11.02 seconds on 16,360. Before the wider panels these were 2.39 and 10.76 seconds. All 14 single-client outputs and reasoning hashes matched. Those differences in first-token time are small enough that the microbenchmark alone is better evidence for the kernel change. Wall-clock time includes cooling pauses.
