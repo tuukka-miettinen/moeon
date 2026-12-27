@@ -96,6 +96,46 @@ impl Policy {
         }
         hosts
     }
+
+    // The transfer cost is per missing expert. Host work grows with the
+    // number of input rows, even when several share a first projection.
+    // Take small groups first and keep all rows for an expert together.
+    fn prefill_jobs(&self, counts: &[u16; EXPERTS], n: usize, limit: usize) -> [bool; EXPERTS] {
+        let mut ids = Vec::with_capacity(EXPERTS);
+        let mut budget = 0;
+        for (id, &count) in counts.iter().enumerate() {
+            if count != 0 && self.slot[id] == EMPTY {
+                budget += 100;
+                if count <= 12 {
+                    ids.push(id);
+                }
+            }
+        }
+        // Cost in hundredths of one expert transfer, measured on the
+        // eight-core AVX2 host. Longer prompts hide more CPU work behind
+        // GPU attention. The independent row limit also bounds the output.
+        let row_cost = match n {
+            0..=319 => 62,
+            320..=767 => 52,
+            768..=1535 => 45,
+            1536..=2048 => 36,
+            _ => 30,
+        };
+        ids.sort_unstable_by_key(|&id| (counts[id], self.score[id], id));
+        let mut assigned = [false; EXPERTS];
+        let mut rows = 0;
+        for id in ids {
+            let count = usize::from(counts[id]);
+            let cost = 100 + row_cost * count;
+            if rows + count > limit || cost > budget {
+                break;
+            }
+            rows += count;
+            budget -= cost;
+            assigned[id] = true;
+        }
+        assigned
+    }
     /// Keep every current hit stable until its last use. Never evict
     /// something referenced by a pending descriptor in the same dispatch.
     fn admit(&mut self, id: usize, counts: &[u16; EXPERTS]) -> Option<usize> {
@@ -221,6 +261,11 @@ impl Session {
     }
 }
 
+pub(crate) struct HostBudget {
+    pub share: usize,
+    pub decode_share: usize,
+    pub prefill_rows: usize,
+}
 pub(crate) struct Bank {
     raw: Host,
     // Host and device use the same second projection layout.
@@ -370,9 +415,13 @@ impl Bank {
         cold: &Staging,
         traffic: &mut Traffic,
         tile: bool,
-        host_share: usize,
-        decode_share: usize,
+        host: HostBudget,
     ) -> Result<(Plan, Vec<Transfer>)> {
+        let HostBudget {
+            share: host_share,
+            decode_share,
+            prefill_rows,
+        } = host;
         let n = picks.len() / SELECT;
         let mut counts = [0u16; EXPERTS];
         let mut ids = Vec::with_capacity(n * SELECT);
@@ -397,6 +446,9 @@ impl Bank {
                 self.columns && host_share > 0 && !tile && n <= super::engine::SHORT_ROWS
             );
             self.policy.short_jobs(&counts, decode_share)
+        } else if prefill_rows > 0 {
+            debug_assert!(self.columns && host_share > 0 && tile && n >= 64);
+            self.policy.prefill_jobs(&counts, n, prefill_rows)
         } else {
             budget = self.policy.host_budget(&counts, host_share, tile);
             [false; EXPERTS]
@@ -733,7 +785,7 @@ impl Plan {
         let mut jobs = vec![[0u64; 3]; cursor];
         for (i, &id) in ids.iter().enumerate() {
             if addresses[id] == 0 {
-                debug_assert!((1..=2).contains(&counts[id]));
+                debug_assert!((1..=12).contains(&counts[id]));
                 host.push(moeon_router::host::Job {
                     expert: id,
                     output: i,
@@ -749,8 +801,8 @@ impl Plan {
             jobs[*at] = record(i, id);
             *at += 1;
         }
-        // Put pairs first. This changes neither rank nor reduction order.
-        if ids.len() >= 640 * SELECT {
+        // Keep repeated experts together. The original ranks still determine the reduction.
+        if ids.len() >= 64 * SELECT {
             host.sort_unstable_by_key(|j| (counts[j.expert] == 1, j.expert));
         }
         debug_assert_eq!(jobs.len() + host.len(), ids.len());
@@ -850,6 +902,37 @@ pub(crate) fn profile(path: &std::path::Path) -> Result<Vec<u64>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefill_budget_bounds_work_and_skips_resident_experts() {
+        let mut p = Policy::new(1);
+        p.owner[0] = 0;
+        p.slot[0] = 0;
+        p.score[1] = 100;
+        let mut counts = [0u16; EXPERTS];
+        counts[..8].copy_from_slice(&[1, 2, 2, 1, 1, 13, 12, 4]);
+        let assigned = p.prefill_jobs(&counts, 1024, 4);
+        assert!(assigned[3] && assigned[4] && assigned[2]);
+        assert_eq!(assigned.iter().filter(|&&b| b).count(), 3);
+        assert!(!assigned[0] && !assigned[5]);
+        for n in [64, 128, 512, 1024, 2048, 4096] {
+            for limit in [0, 1, 64, 192, 384, 512] {
+                for (i, c) in counts.iter_mut().enumerate() {
+                    *c = (i % 19) as u16;
+                }
+                let chosen = p.prefill_jobs(&counts, n, limit);
+                let mut total = 0;
+                for (id, &is_cpu) in chosen.iter().enumerate() {
+                    if is_cpu {
+                        assert_eq!(p.slot[id], EMPTY);
+                        assert!((1..=12).contains(&counts[id]));
+                        total += usize::from(counts[id]);
+                    }
+                }
+                assert!(total <= limit);
+            }
+        }
+    }
 
     #[test]
     fn short_jobs_keep_cached_and_reused_routes_on_the_gpu() {

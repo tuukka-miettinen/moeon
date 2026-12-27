@@ -131,6 +131,14 @@ impl Workers {
                         );
                     });
             }
+            // Schedule a whole first projection per job when there is
+            // enough work for every thread. Nearby rows using the same
+            // sparse expert can share decoding of the MXFP4 packets.
+            #[cfg(target_arch = "x86_64")]
+            if columns && inputs.len() >= 64 && jobs.len() >= 16 {
+                grouped_up(w, inputs, jobs, mid);
+                return columns::apply(weights, jobs, mid, output);
+            }
             const UP: usize = 64;
             const DOWN: usize = 32;
             mid.par_chunks_mut(UP).enumerate().for_each(|(i, dst)| {
@@ -159,6 +167,42 @@ impl Workers {
         });
         Ok(())
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn grouped_up(
+    weights: &[[u8; 2 * PLANE]],
+    inputs: &[[f32; LATENT]],
+    jobs: &[Job],
+    mid: &mut [f32],
+) {
+    // Split destinations on the scheduling thread. Each worker receives
+    // disjoint storage for up to four outputs, in the original job order.
+    let mut groups = Vec::with_capacity(jobs.len());
+    let mut rest = mid;
+    let mut left = jobs;
+    while let Some(first) = left.first() {
+        let n = left
+            .iter()
+            .take(4)
+            .take_while(|j| j.expert == first.expert)
+            .count();
+        let (dst, tail) = rest.split_at_mut(n * EXPANDED);
+        groups.push((&left[..n], dst));
+        left = &left[n..];
+        rest = tail;
+    }
+    groups.into_par_iter().for_each(|(batch, dst)| {
+        let plane = &weights[batch[0].expert][..PLANE];
+        let input = |i: usize| &inputs[batch[i].output / SELECT][..];
+        match batch.len() {
+            1 => product::<LATENT, true, 1>(plane, [input(0)], dst),
+            2 => product::<LATENT, true, 2>(plane, [input(0), input(1)], dst),
+            3 => product::<LATENT, true, 3>(plane, [input(0), input(1), input(2)], dst),
+            4 => product::<LATENT, true, 4>(plane, [input(0), input(1), input(2), input(3)], dst),
+            _ => unreachable!(),
+        }
+    });
 }
 
 fn product<const WIDTH: usize, const UP: bool, const N: usize>(
@@ -249,6 +293,54 @@ mod tests {
         for (i, &v) in SCALE.iter().enumerate() {
             assert_eq!(v.to_bits(), quant::half_scale(i as u8).to_bits());
         }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn grouped_up_preserves_rows_and_tails() {
+        if !quant::fast_cpu() {
+            return;
+        }
+        let mut bytes = vec![0u8; 4 * PLANE];
+        let mut seed = 33417u32;
+        for packet in bytes.as_chunks_mut::<17>().0 {
+            packet[0] = 114 + (seed % 7) as u8;
+            for x in &mut packet[1..] {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                *x = (seed >> 24) as u8;
+            }
+        }
+        let weights = bytes.as_chunks::<{ 2 * PLANE }>().0;
+        let mut inputs = vec![[0f32; LATENT]; 5];
+        for (i, x) in inputs.as_flattened_mut().iter_mut().enumerate() {
+            *x = ((i * 7) % 29) as f32 / 64. - 0.25;
+        }
+        let jobs = [1usize, 2, 3, 4, 7]
+            .into_iter()
+            .enumerate()
+            .flat_map(|(i, n)| {
+                (0..n).map(move |j| Job {
+                    expert: i % 2,
+                    output: (j % 5) * SELECT,
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut expected = vec![0f32; EXPANDED * jobs.len()];
+        let mut result = vec![f32::NAN; expected.len()];
+        for (dst, j) in expected.as_chunks_mut::<EXPANDED>().0.iter_mut().zip(&jobs) {
+            product::<LATENT, true, 1>(
+                &weights[j.expert][..PLANE],
+                [&inputs[j.output / SELECT]],
+                dst,
+            );
+        }
+        grouped_up(weights, &inputs, &jobs, &mut result);
+        assert!(
+            expected
+                .iter()
+                .zip(&result)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
     }
 
     #[test]

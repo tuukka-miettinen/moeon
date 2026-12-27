@@ -286,7 +286,7 @@ impl Work {
             routed: d.fence()?,
             first_wave: d.fence()?,
             quiet_wait: std::env::var("MOEON_QUIET").as_deref() == Ok("1"),
-            host: host::Transport::open(d)?,
+            host: host::Transport::open(d, columns)?,
             host_allowed: true,
             columns,
             overlap: std::env::var_os("MOEON_SERIAL_EXPERTS").is_none(),
@@ -1598,8 +1598,11 @@ impl Pass<'_> {
             &b.cold,
             traffic,
             self.use_tiles && self.count >= 64,
-            self.host_share(),
-            self.decode_share(),
+            crate::residency::HostBudget {
+                share: self.host_share(),
+                decode_share: self.decode_share(),
+                prefill_rows: self.prefill_rows(),
+            },
         )?;
         self.host_mark("plan", t);
         let t = self.host_start();
@@ -1675,7 +1678,7 @@ impl Pass<'_> {
         self.mark("schedule", before)?;
         Ok(plan)
     }
-    fn experts(&self, r: &Routed, plan: Plan) -> Result<()> {
+    fn experts(&self, r: &Routed, plan: Plan, early: bool) -> Result<()> {
         let b = self.b;
         let before = self.profile.as_ref().map(|_| std::time::Instant::now());
         let tasks = b.tasks.addr();
@@ -1692,7 +1695,10 @@ impl Pass<'_> {
         // Each route has a unique output. Only combine needs every row.
         let cpu = || {
             let t = self.host_start();
-            self.host_jobs(&r.bank, &plan.host)?;
+            if !early {
+                self.calculate_host(&r.bank, &plan.host, None::<fn() -> Result<()>>)?;
+            }
+            self.merge_host(&plan.host)?;
             self.host_mark("cpu_experts", t);
             Ok::<_, anyhow::Error>(())
         };
@@ -1917,6 +1923,27 @@ impl Pass<'_> {
             self.run("routes", n, 1, &[b.router.addr(), bias.addr(), routes], &[])
         }
     }
+    fn attention_and_shared(&self, layer: &Block) -> Result<()> {
+        let b = self.b;
+        self.read(&layer.read)?;
+        match &layer.attention {
+            Attention::Delta(g) => self.delta(layer, g)?,
+            Attention::Sparse(m) => self.sparse(layer, m)?,
+        }
+        self.write(&layer.write, 0)?;
+        self.tick(match &layer.attention {
+            Attention::Delta(_) => "GDP",
+            Attention::Sparse(_) => "MQA",
+        })?;
+        if let Some(ffn) = &layer.ffn {
+            self.read(&ffn.read)?;
+            let height = if ffn.routed.is_some() { 4096 } else { 12288 };
+            self.proj(&ffn.up, b.x.addr(), b.z.addr(), [D, height, height], true)?;
+            self.mat(&ffn.down, b.z.addr(), b.y.addr(), height, D)?;
+        }
+        Ok(())
+    }
+
     fn layer(&self, layer: &mut Block, traffic: &mut Traffic) -> Result<()> {
         let b = self.b;
         let mut staged = None;
@@ -1963,28 +1990,30 @@ impl Pass<'_> {
                 staged = Some(self.stage(r, traffic)?);
             }
         }
-        self.read(&layer.read)?;
-        match &layer.attention {
-            Attention::Delta(g) => self.delta(layer, g)?,
-            Attention::Sparse(m) => self.sparse(layer, m)?,
-        }
-        self.write(&layer.write, 0)?;
-        self.tick(match &layer.attention {
-            Attention::Delta(_) => "GDP",
-            Attention::Sparse(_) => "MQA",
-        })?;
+        let core = || self.attention_and_shared(layer);
+        // Long prompts synchronize inside attention for temperature checks.
+        // Overlap those waits with CPU work and join before using b.z for
+        // expert output. The shortcut fence makes host inputs readable.
+        let early = if self.count > 2048
+            && self.prefill_rows() != 0
+            && let Some(plan) = &staged
+            && !plan.host.is_empty()
+            && let Some(r) = layer.ffn.as_ref().and_then(|f| f.routed.as_ref())
+        {
+            self.calculate_host(&r.bank, &plan.host, Some(core))?;
+            true
+        } else {
+            core()?;
+            false
+        };
         if let Some(ffn) = &mut layer.ffn {
-            self.read(&ffn.read)?;
-            let height = if ffn.routed.is_some() { 4096 } else { 12288 };
-            self.proj(&ffn.up, b.x.addr(), b.z.addr(), [D, height, height], true)?;
-            self.mat(&ffn.down, b.z.addr(), b.y.addr(), height, D)?;
             let routed = if let Some(r) = &mut ffn.routed {
                 self.tick("shared_ffn")?;
                 let plan = match staged {
                     Some(ready) => ready,
                     None => self.stage(r, traffic)?,
                 };
-                self.experts(r, plan)?;
+                self.experts(r, plan, early)?;
                 b.x.addr()
             } else {
                 0

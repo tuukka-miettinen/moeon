@@ -11,8 +11,8 @@ use moeon_router::{
 use std::cell::RefCell;
 
 const MAX_ROWS: usize = 2048;
-// Short batches can use up to 80 CPU jobs. Tiled batches can assign
-// up to 64 experts with two tokens each.
+// The prefill budget bounds the CPU rows even if every input uses a
+// different expert. Small batches need at most 8 * 10 results.
 const MAX_JOBS: usize = moeon_router::EXPERTS;
 
 pub(super) struct Transport {
@@ -21,6 +21,7 @@ pub(super) struct Transport {
     output: Host,
     share: usize,
     decode_share: usize,
+    prefill_rows: usize,
 }
 fn number(option: &str, fallback: usize) -> Result<usize> {
     std::env::var(option).map_or(Ok(fallback), |v| {
@@ -28,7 +29,7 @@ fn number(option: &str, fallback: usize) -> Result<usize> {
     })
 }
 impl Transport {
-    pub(super) fn open(d: &Device) -> Result<Option<Self>> {
+    pub(super) fn open(d: &Device, columns: bool) -> Result<Option<Self>> {
         let threads = number("MOEON_CPU_WORKERS", 0)?;
         if threads == 0 {
             return Ok(None);
@@ -44,7 +45,19 @@ impl Transport {
             "MOEON_DECODE_CPU_SHARE needs a percentage from 0 to 100"
         );
         let workers = RefCell::new(Workers::new(threads)?);
-        let input = d.mapped(MAX_ROWS * LATENT * 4)?;
+        // Stable placement replays a virtual cache. It must not depend
+        // on the live cache or the size of this prefill budget.
+        let prefill_rows = if columns && std::env::var("MOEON_CPU_STABLE").as_deref() != Ok("1") {
+            number("MOEON_PREFILL_CPU_ROWS", 0)?
+        } else {
+            0
+        };
+        ensure!(
+            prefill_rows <= MAX_JOBS,
+            "MOEON_PREFILL_CPU_ROWS needs a value from 0 to {MAX_JOBS}"
+        );
+        let max_rows = if prefill_rows > 0 { 4096 } else { MAX_ROWS };
+        let input = d.mapped(max_rows * LATENT * 4)?;
         let output = d.mapped(MAX_JOBS * (LATENT + 1) * 4)?;
         // SAFETY: private allocations. Initialize all bytes before
         // forming references or exposing either mapping to device code.
@@ -58,16 +71,16 @@ impl Transport {
             output,
             share,
             decode_share,
+            prefill_rows,
         }))
     }
 }
 
 impl Pass<'_> {
     fn host(&self) -> Option<&Transport> {
-        self.b
-            .host
-            .as_ref()
-            .filter(|_| self.b.host_allowed && self.use_tiles && self.count <= MAX_ROWS)
+        self.b.host.as_ref().filter(|h| {
+            self.b.host_allowed && self.use_tiles && self.count <= h.input.size() / (LATENT * 4)
+        })
     }
     pub(super) fn host_share(&self) -> usize {
         self.host().map_or(0, |h| h.share)
@@ -78,6 +91,12 @@ impl Pass<'_> {
         } else {
             0
         }
+    }
+    pub(super) fn prefill_rows(&self) -> usize {
+        if self.count < 64 {
+            return 0;
+        }
+        self.host().map_or(0, |h| h.prefill_rows)
     }
     pub(super) fn host_latent(&self) -> Option<u64> {
         self.host().map(|h| h.input.addr())
@@ -94,9 +113,17 @@ impl Pass<'_> {
         }
         Ok(())
     }
-    pub(super) fn host_jobs(&self, bank: &Bank, jobs: &[Job]) -> Result<()> {
+    // At most one host calculation is live. In the large prompt path
+    // submit attention and the shared FFN while the workers read experts.
+    // The calling thread retains every HIP resource and stream operation.
+    pub(super) fn calculate_host(
+        &self,
+        bank: &Bank,
+        jobs: &[Job],
+        during: Option<impl FnOnce() -> Result<()>>,
+    ) -> Result<()> {
         if jobs.is_empty() {
-            return Ok(());
+            return during.map_or(Ok(()), |f| f());
         }
         let h = self.host().context("unexpected host jobs")?;
         ensure!(
@@ -120,7 +147,29 @@ impl Pass<'_> {
         for (slot, j) in slots.iter_mut().zip(jobs) {
             *slot = j.output as u32;
         }
-        workers.execute_with_columns(bank.pairs(), bank.columns, x, jobs, dest)?;
+        let weights = bank.pairs();
+        let columns = bank.columns;
+        let workers = &mut *workers;
+        let mut work = move || workers.execute_with_columns(weights, columns, x, jobs, dest);
+        if let Some(submit) = during {
+            std::thread::scope(|scope| {
+                let active = std::thread::Builder::new().spawn_scoped(scope, work)?;
+                let result = submit();
+                active
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("prefill worker panicked"))??;
+                result
+            })
+        } else {
+            work()
+        }
+    }
+
+    pub(super) fn merge_host(&self, jobs: &[Job]) -> Result<()> {
+        if jobs.is_empty() {
+            return Ok(());
+        }
+        let h = self.host().context("missing CPU result buffer")?;
         self.tick("host_experts")?;
         self.run(
             "merge_host",

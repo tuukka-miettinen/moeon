@@ -1429,3 +1429,19 @@ A nonzero feature of an expert's second matrix occupies one 64-byte cache line a
 We rotated 18 settings through the same 193 verification groups from the 4K continuation. Each setting saw each group once, after a warmup replay. All 34,386 recorded fields per replay matched. The chosen variant lowered the mean active time of a target pass from 15.346 to 15.211 ms, a 0.9% saving. The median paired saving was 82 microseconds. The mean CPU work per routed layer with host jobs fell from 283 to 276 microseconds. Changing the first projection's work granularity alone had little effect. The hotspot peaked at 81 °C and the CPU at 69.375 °C.
 
 We also tried capturing two repeated sequences of kernels with [HIP graphs](https://rocm.docs.amd.com/projects/HIP/en/docs-7.1.1/doxygen/html/hip__runtime__api_8h_source.html). We kept model inputs, expert transfers and CPU assignments fixed, and ran each setting twice in opposite orders after a warmup. Capturing the recurrent attention and shared FFN, the router or both took 17.39, 17.50 and 17.46 ms per group respectively, versus 16.84 ms for ordinary launches. This comparison includes draft time and excludes cooling pauses. All recorded fields matched. We dropped these small graphs. The result says little about capturing an entire pass.
+
+### Sharing prefill across the 5700X and 7900 XTX
+
+The old policy mostly used the CPU for experts with just one or two tokens. Longer prompts send more than two tokens to most experts, so a lot of cold weights crossed PCIe. The new policy sorts misses by group size and then by recency score. It charges one transfer plus a length-dependent cost per row against the original transfer budget. It can assign up to twelve rows per cold expert to the CPU. AVX2 workers reuse each unpacked first projection across up to four input rows and keep the original summation order. Above 2,048 input tokens they start while the GPU is running attention. A fence protects the inputs and we join the workers before merging results.
+
+`MOEON_PREFILL_CPU_ROWS` limits the total CPU rows per routed layer, from 0 (off) to 512. The policy runs on 64 to 4,096 rows when host workers and sparse projections are enabled. Smaller groups use the existing placement rules. Stable placement and GPU-only requests bypass the new policy. The budget was tuned with eight workers. Start lower on a smaller host.
+
+| Fresh tokens | Previous time in ms | Selected trial in ms | Saved |
+| ---: | ---: | ---: | ---: |
+| 128 | 382.8 | 297.4 | 22% |
+| 256 | 553.5 | 401.2 | 28% |
+| 512 | 711.0 | 503.2 | 29% |
+| 1,058 | 816.8 | 644.0 | 21% |
+| 2,048 | 1,030.6 | 837.6 | 19% |
+
+These are isolated prefill trials on one synthetic input per length, with a warmup and two timed passes in reverse order. The sweeps varied the per-row charge and row cap. All 85 passes chose the same top token. Changes to assignment can change the scores, by up to 1.25 in these tests. Reusing the first projection and starting workers earlier preserved scores when placement was unchanged. In a separate 4,096-token trial, overlapping CPU work with attention took 1,159 ms against 1,413 ms using the original assignment. That trial used a fixed cap of 384 rows. The live configuration also checks the transfer budget.
