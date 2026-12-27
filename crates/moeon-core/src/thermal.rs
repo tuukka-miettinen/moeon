@@ -139,6 +139,41 @@ impl Monitor {
                 s.current_c >= threshold - margin
             })
     }
+    // Increase cooling gradually as we approach any thermal limit. The
+    // separate RPM term keeps a warm heatsink from oscillating between
+    // short bursts and long rests when the junction cools quickly.
+    fn cooling_ratio(&self, large: bool) -> f64 {
+        let thermal: f64 = if self.should_pause(large, 1.) {
+            1.05
+        } else if self.should_pause(large, 2.) {
+            0.65
+        } else if self.should_pause(large, 3.) {
+            0.36
+        } else if self.should_pause(large, 4.) {
+            0.20
+        } else if self.should_pause(large, 5.) {
+            0.09
+        } else if large {
+            0.06
+        } else {
+            0.02
+        };
+        let fan = match self.rpm {
+            1150.. => 1.8,
+            1050.. => 1.0,
+            950.. => 0.65,
+            850.. => 0.35,
+            _ => 0.,
+        };
+        let cpu = match self.cpu.as_ref().map(|s| s.current_c) {
+            Some(t) if t >= 66. => 1.05,
+            Some(t) if t >= 65. => 0.65,
+            Some(t) if t >= 64. => 0.35,
+            _ => 0.,
+        };
+        thermal.max(fan).max(cpu)
+    }
+
     /// Long prefill dispatches can last longer than the sampling interval.
     /// Drain pending work between such blocks to bound thermal overshoot.
     pub fn pace(&mut self, d: &Device, large: bool) -> Result<()> {
@@ -157,15 +192,7 @@ impl Monitor {
             // Give cooling time proportional to the last work interval.
             // Idle gaps between user requests must never count as work.
             let active = self.resumed.elapsed().min(Duration::from_millis(80));
-            let ratio = if self.rpm >= 1150 {
-                1.8
-            } else if self.should_pause(large, 2.) {
-                0.95
-            } else if self.should_pause(large, 5.) {
-                0.45
-            } else {
-                0.12
-            };
+            let ratio = self.cooling_ratio(large);
             let before = Instant::now();
             let pause = active.mul_f64(ratio);
             if pause >= Duration::from_micros(150) {
@@ -194,5 +221,59 @@ impl Monitor {
         self.paused += start.elapsed();
         self.resumed = Instant::now();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn sensor(name: &str, t: f32) -> Sensor {
+        Sensor {
+            name: name.into(),
+            current_c: t,
+            peak_c: t,
+            path: PathBuf::new(),
+        }
+    }
+    #[test]
+    fn cooling_increases_with_heat_or_fan_speed() {
+        let mut m = Monitor {
+            quiet: true,
+            sensors: vec![
+                sensor("junction", 59.),
+                sensor("mem", 60.),
+                sensor("edge", 49.),
+            ],
+            cpu: None,
+            deadline: Instant::now(),
+            resumed: Instant::now(),
+            fan: PathBuf::new(),
+            rpm: 0,
+            peak_rpm: 0,
+            paused: Duration::ZERO,
+        };
+        let mut last = m.cooling_ratio(false);
+        for t in 60..=68 {
+            m.sensors[0].current_c = t as f32;
+            let v = m.cooling_ratio(false);
+            assert!(v >= last);
+            assert!(!m.should_pause(false, 0.));
+            last = v;
+        }
+        m.sensors[0].current_c = 69.;
+        assert!(m.should_pause(false, 0.));
+        m.sensors[0].current_c = 60.;
+        m.sensors[1].current_c = 70.;
+        assert!(m.cooling_ratio(false) >= 0.65);
+        m.sensors[1].current_c = 60.;
+        m.cpu = Some(sensor("cpu", 66.));
+        assert!(m.cooling_ratio(false) >= 1.);
+        m.cpu = None;
+        for rpm in [800, 850, 950, 1050, 1150] {
+            let prev = m.cooling_ratio(false);
+            m.rpm = rpm;
+            assert!(m.cooling_ratio(false) >= prev);
+        }
+        assert!(m.cooling_ratio(false) >= 1.8);
     }
 }
