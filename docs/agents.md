@@ -61,6 +61,8 @@ The two simulated agents read a Python fixture, make an edit, receive a failing 
 
 We repeated both isolated real-client checks with `MOEON_BLOCKING_SYNC=1` on the [standard MXFP4 setup](performance.md#standard-mode-on-the-radeon-rx-7900-xtx). Pi read the fixture and returned its phrase. Hermes chose the ticket function, sent the expected argument and used the result. These are end-to-end checks for each client with one tool.
 
+With the RX 7900 XTX launcher, `MOEON_TOOL_DRAFT=1` enables proposals for argument keys and past values in greedy tool calls. Set it to `0` to disable those proposals. We ran [the same real clients and 126 simulated turns](performance.md#checking-the-tool-scheduler-with-real-clients) on this build. The median for two simulated agents was 2.26 seconds.
+
 The [separate two-agent simulation](results/agent-workflow.json) exercised 36 turns across three runs. Each run had two clients working at the same time and six turns per client. Both chose the correct tools, sent the right arguments and returned the expected final answers in every run.
 
 | Marker | Time for both clients | Input reused | Target passes |

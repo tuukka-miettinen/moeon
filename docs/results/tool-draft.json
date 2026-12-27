@@ -1,0 +1,123 @@
+{
+  "build": "5bac07f",
+  "model": "Uncensored MXFP4_MOE",
+  "draft": "Q8_0",
+  "system": "Radeon RX 7900 XTX 24 GiB, Ryzen 7 5700X, 96 GiB DDR4-3200",
+  "profile": "xtx-avx2.sh, MOEON_TOOL_DRAFT=1, local .eprof, MOEON_JUNCTION_C=84",
+  "workflows": [
+    {
+      "clients": 2,
+      "marker": 619010,
+      "verified_turns": 12,
+      "seconds": 2.5804,
+      "cached_fraction": 0.8228,
+      "target_passes": 59,
+      "cooling_s": 0.0318
+    },
+    {
+      "clients": 1,
+      "marker": 619011,
+      "verified_turns": 6,
+      "seconds": 1.3769,
+      "cached_fraction": 0.8242,
+      "target_passes": 35,
+      "cooling_s": 0.0269
+    },
+    {
+      "clients": 4,
+      "marker": 619012,
+      "verified_turns": 24,
+      "seconds": 3.1251,
+      "cached_fraction": 0.8228,
+      "target_passes": 95,
+      "cooling_s": 0.0721
+    },
+    {
+      "clients": 2,
+      "marker": 619013,
+      "verified_turns": 12,
+      "seconds": 2.2622,
+      "cached_fraction": 0.8228,
+      "target_passes": 59,
+      "cooling_s": 0.0548
+    },
+    {
+      "clients": 1,
+      "marker": 619014,
+      "verified_turns": 6,
+      "seconds": 1.3533,
+      "cached_fraction": 0.8242,
+      "target_passes": 35,
+      "cooling_s": 0.0088
+    },
+    {
+      "clients": 4,
+      "marker": 619015,
+      "verified_turns": 24,
+      "seconds": 3.107,
+      "cached_fraction": 0.8228,
+      "target_passes": 95,
+      "cooling_s": 0.06
+    },
+    {
+      "clients": 2,
+      "marker": 619016,
+      "verified_turns": 12,
+      "seconds": 2.2452,
+      "cached_fraction": 0.8228,
+      "target_passes": 59,
+      "cooling_s": 0.0412
+    },
+    {
+      "clients": 1,
+      "marker": 619017,
+      "verified_turns": 6,
+      "seconds": 1.4022,
+      "cached_fraction": 0.8242,
+      "target_passes": 35,
+      "cooling_s": 0.023
+    },
+    {
+      "clients": 4,
+      "marker": 619018,
+      "verified_turns": 24,
+      "seconds": 3.0977,
+      "cached_fraction": 0.8228,
+      "target_passes": 95,
+      "cooling_s": 0.0369
+    }
+  ],
+  "edits": {
+    "off": {
+      "exact": 6,
+      "decode_tokens": 1218,
+      "decode_s": 6.177974212,
+      "passes": 330,
+      "copy_accepted": 0,
+      "copy_proposals": 0,
+      "mtp_accepted": 888,
+      "mtp_proposals": 1020,
+      "cooling_s": 0.5262143339999996,
+      "requests": 6,
+      "decode_tps": 197.15200455744474
+    },
+    "auto": {
+      "exact": 6,
+      "decode_tokens": 1218,
+      "decode_s": 4.210576489,
+      "passes": 198,
+      "copy_accepted": 860,
+      "copy_proposals": 894,
+      "mtp_accepted": 160,
+      "mtp_proposals": 180,
+      "cooling_s": 0.4722947140000002,
+      "requests": 6,
+      "decode_tps": 289.2715530003996
+    }
+  },
+  "peaks": {
+    "gpu_junction_c": 85.0,
+    "cpu_c": 67.875,
+    "swap_growth_mib": 0
+  }
+}

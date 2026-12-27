@@ -1689,3 +1689,46 @@ An instrumented build ran the six-turn [editing workflow](../tools/workflow.py) 
 With two agents and 32 lines, wide verification dropped temporary expert slots six times per workflow, releasing a median of 309 occupied entries. Keeping verification within eight rows eliminated those releases. Tool results still need the workspace during prefill. The four-agent run improved even though it made more passes. The shorter passes did less work each.
 
 A single agent took a median of 1.18 s in the two runs with the new policy, compared with 1.25–1.47 s over three baseline runs. Cache warming matters here. With eight agents, a strict eight-row cap would leave no room to propose tokens when all eight are ready. It took more passes and varied from 5.05 to 5.92 seconds. We limited the change to four active sessions. All 870 turns across the 32-line and 256-line experiments returned the expected calls, arguments and final answers.
+
+### Checking the tool scheduler with real clients
+
+[The validation run](results/tool-draft.json) on [5bac07f](https://github.com/tuukka-miettinen/moeon/commit/5bac07f) used the [same machine and settings](#one-launch-for-the-rx-7900-xtx-and-a-ryzen-with-avx2) with tool drafting enabled. We interleaved two, one and four new sessions three times using the public workflow client. All 126 turns passed.
+
+| Agents | First run | Second | Third | Median | Prompt tokens reused |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 1.38 s | 1.35 s | 1.40 s | 1.38 s | 82.4% |
+| 2 | 2.58 s | 2.26 s | 2.25 s | 2.26 s | 82.3% |
+| 4 | 3.13 s | 3.11 s | 3.10 s | 3.11 s | 82.3% |
+
+Real client checks used one tool each. Pi read a file and returned its verification phrase. Hermes Agent called the test function with the correct ticket and included its result in the next reply. Each ran separately with a clean client configuration. The timed workflows in the table used simulated tools and include loopback HTTP and cooling during inference. Between invocations we waited for the CPU reading to fall to 54 °C or lower.
+
+The solo timings varied between launches, so we consider the improved results for two and four clients more reliable. To repeat, start a local server with the tuned launcher. Keep the model paths, local profile and temperature settings the same in both runs. Set `MOEON_TOOL_DRAFT=0` on a separate launch for the comparison.
+
+```sh
+marker=619010
+for clients in 2 1 4 2 1 4 2 1 4
+do
+  python3 tools/workflow.py --clients "$clients" --rows 32 --marker "$marker"
+  marker=$((marker+1))
+done
+python3 tools/edits.py --rounds 2 --pause 6
+```
+
+All twelve full-file drafts matched the expected contents byte for byte. Across six requests per setting with the Q8_0 draft head enabled, source lookup reduced target passes from 330 to 198 for 1,218 output tokens. Generation rose from 197.2 to 289.3 tokens/s, including cooling during decode. The edits repeat substantial parts of the input. This measures a different workload from generating a fresh response after a long prompt.
+
+Across this launch, including the sampling tests below, the GPU hotspot reached 85 °C, the CPU reached 67.9 °C and the monitor saw no increase in swap usage.
+
+### When sampling changes the value of speculation
+
+On the same server we varied `moeon_mtp_depth` with `moeon_lookup=false` and `reasoning_effort="none"`. Each cell combines the review and Rust prompts from [the draft benchmark](../tools/draft.py), with one warmed request per prompt. Rates count generated tokens after the first and include cooling during generation. These are short exploratory tests.
+
+| Temperature | Seed | Output cap | Off | One guess | Two guesses | Three guesses |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 0.6 | omitted | 64 | 94.9 | 125.2 | 135.3 | 125.8 |
+| 1.0 | omitted | 64 | 85.6 | 110.8 | 116.1 | 95.9 |
+| 1.3 | omitted | 64 | 68.3 | 63.3 | 58.2 | 49.3 |
+| 0.6 | 1 | 48 | 94.0 | 125.6 | 121.9 | 104.9 |
+| 1.0 | 1 | 48 | 81.7 | 102.7 | 100.1 | 73.8 |
+| 1.3 | 1 | 48 | 63.6 | 66.5 | 60.3 | 51.9 |
+
+All 18 explicitly seeded messages with guesses matched their corresponding direct draws. Supplying the seed keeps the experts on GPU to reduce rounding differences. With the seed omitted, the request still starts from the same default random state, but it can use CPU experts. At 1.3, five of six such messages differed from direct generation. Only 14 of 218 guesses were accepted at depth two. At 0.6 and 1.0 all twelve messages matched, and depth two saved time. The two groups have different token caps, so compare across each row. This small sample does not establish a universal cutoff.
