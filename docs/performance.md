@@ -110,3 +110,9 @@ In a diagnostic replay, one 48-token stream reached 48–49 tok/s with the neura
 Extra draft tokens also need expert weights. The eight-stream run copied about 1.0–1.1 GB of missing weights per target pass without MTP. With depth one it copied 1.6 GB. Switching off MTP for busy batches saves some verification work and keeps the separate source lookup path available. The [request options](agents.md) let you override the default.
 
 For prompt processing, `--batch` accepts up to 8192 rows. The engine now places expert jobs directly into their output slots with a counting pass and samples temperature between expensive operations on large batches. Try 2048 first. Larger workspaces take VRAM away from hot experts and did little for our 16K prompt.
+
+## Packing the Q8 projections
+
+For a long prompt the Q8 projection kernel reads each matrix many times. Most of the work used to include unpacking the same bytes and reading operands from distant rows. The new path packs both operands once into adjacent 16 × 16 half-precision tiles, then multiplies them with RDNA 3 wave matrix instructions. Accumulation stays in FP32. Scratch takes up to 122 MiB and the original Q8 weights remain available for decoding. Set `MOEON_DIRECT_TILES=1` to skip this step.
+
+Run `cargo run --release --example panels` with `MOEON_MODEL` set. It checks every output bit against the direct WMMA path, including a partial tile, and reports the median of five device measurements. On the 2,048 × 3,072 × 9,216 test the old kernel took 6.96 ms and the two new tile shapes took 1.78 and 2.03 ms including packing. The 4,096 × 3,072 × 768 case dropped from 1.10 to 0.52 ms. These are isolated projection timings on the RX 7900 XTX. Fewer reads of weights already on the GPU do little to reduce the time spent waiting for cold experts.

@@ -170,6 +170,7 @@ impl MqaRows {
 }
 struct Work {
     mqa: MqaRows,
+    panels: Option<Buffer>,
     undo: Option<Buffer>,
     census: Option<Buffer>,
     trace: Option<std::cell::RefCell<trace::Trace>>,
@@ -206,6 +207,12 @@ impl Work {
         let mqa = MqaRows::new(&z, c.batch);
         Ok(Self {
             undo: None,
+            panels: if c.batch >= 320 && std::env::var_os("MOEON_DIRECT_TILES").is_none() {
+                let cap = c.batch.min(2048).next_multiple_of(96);
+                Some(d.allocate(2 * 12288 * (D + cap))?)
+            } else {
+                None
+            },
             trace: std::env::var_os("MOEON_TRACE").map(|_| Default::default()),
             census: if std::env::var_os("MOEON_ACTIVATIONS").is_some() {
                 Some(d.upload(&[0u32; 33])?)
@@ -631,12 +638,64 @@ impl Pass<'_> {
             && (matches!(
                 key,
                 "delta_state" | "mqa_sum" | "tile_down" | "index_scores"
-            ) || (key.starts_with("tile")
+            ) || ((key.starts_with("tile") || matches!(key, "panel22" | "panel33"))
                 && n.len() == 5
                 && n[0] * n[1] * n[4] >= 48_000_000_000))
         {
             self.pace(true)?;
             self.tick("pace")?;
+        }
+        Ok(())
+    }
+    fn panels(
+        &self,
+        w: &Buffer,
+        x: u64,
+        y: u64,
+        shape: [usize; 3],
+        act: bool,
+        n: usize,
+    ) -> Result<()> {
+        let [width, height, stride] = shape;
+        let temp = self.b.panels.as_ref().unwrap();
+        let big = height >= 2048 && height.is_multiple_of(48);
+        let (key, cols, rows, align) = if big {
+            ("panel33", 192, 96, 48)
+        } else {
+            ("panel22", 128, 64, 32)
+        };
+        // One operand spans whole columns of a projection. Striping
+        // across prompt rows keeps scratch bounded on a large prefill.
+        assert!(width.is_multiple_of(32) && height.is_multiple_of(align));
+        let weights = 2 * width * height;
+        assert!(temp.size() > weights);
+        let cap = ((temp.size() - weights) / (2 * width)) / align * align;
+        assert!(cap > 0);
+        let xp = temp.addr() + weights as u64;
+        let xgrid = width.div_ceil(1024);
+        self.run(
+            "panel_w",
+            xgrid,
+            height / 8,
+            &[w.addr(), temp.addr()],
+            &[width, height],
+        )?;
+        for start in (0..n).step_by(cap) {
+            let count = cap.min(n - start);
+            self.run(
+                "panel_x",
+                xgrid,
+                count.next_multiple_of(align) / 8,
+                &[x + (4 * start * width) as u64, xp],
+                &[width, count],
+            )?;
+            self.run(
+                key,
+                height.div_ceil(cols),
+                count.div_ceil(rows),
+                &[temp.addr(), xp, y + (4 * start * stride) as u64],
+                &[width, height, stride, act as usize, count],
+            )?;
         }
         Ok(())
     }
@@ -648,6 +707,16 @@ impl Pass<'_> {
     }
     fn q8(&self, w: &Buffer, x: u64, y: u64, shape: [usize; 3], act: bool, n: usize) -> Result<()> {
         let [width, height, stride] = shape;
+        if self.use_tiles
+            && n >= 320
+            && self.b.panels.is_some()
+            && height >= 512
+            && height.is_multiple_of(32)
+            && width <= 12288
+            && width * height <= 12288 * D
+        {
+            return self.panels(w, x, y, shape, act, n);
+        }
         if self.use_tiles && n >= 96 && height >= 512 {
             let (key, cols, rows) = if n < 160 || (height < 2048 && n < 512) {
                 ("tile12", 128, 32)

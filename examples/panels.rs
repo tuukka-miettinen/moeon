@@ -1,0 +1,128 @@
+//! Time packing and matrix work separately against the existing WMMA path.
+use anyhow::{Result, ensure};
+use moeon_core::{
+    gguf::{Kind, Weights},
+    thermal::Monitor,
+};
+use moeon_hip::{Device, Launch};
+fn main() -> Result<()> {
+    let w = Weights::open(std::env::var("MOEON_MODEL")?.as_ref())?;
+    let d = Device::open()?;
+    let mut mon = Monitor::new(&d.info.pci)?;
+    let markers = [d.timestamp()?, d.timestamp()?, d.timestamp()?];
+    let mut seed = 1234567u32;
+    for (name, k, n, m) in [
+        ("blk.0.attn_k.weight", 3072usize, 9216usize, 2048usize),
+        ("blk.3.ffn_latent_down.weight", 3072, 768, 4096),
+        ("blk.3.ffn_down_shexp.weight", 4096, 3072, 2048),
+        ("blk.3.ffn_down_shexp.weight", 4096, 3072, 514),
+        ("blk.0.attn_k.weight", 3072, 9216, 4096),
+    ] {
+        let weight = d.upload(w.checked(name, Kind::Q8, &[k, n])?)?;
+        let x = (0..m * k)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed as i32 as f32) * 4.656613e-10
+            })
+            .collect::<Vec<_>>();
+        let input = d.upload(&x)?;
+        let dest = d.allocate(m * n * 4)?;
+        let wp = d.allocate((n + 96) * k * 2)?;
+        let xp = d.allocate((m + 96) * k * 2)?;
+        unsafe {
+            d.stream.zero(wp.addr(), wp.size())?;
+            d.stream.zero(xp.addr(), xp.size())?;
+        }
+        let mut reference = vec![0f32; n * m];
+        let mut res = vec![0f32; n * m];
+        let pack = || unsafe {
+            for (method, src, out, rows) in [
+                ("panel_w", weight.addr(), wp.addr(), n),
+                ("panel_x", input.addr(), xp.addr(), m),
+            ] {
+                d.run(
+                    method,
+                    [
+                        k.div_ceil(1024) as u32,
+                        (rows.next_multiple_of(48) / 8) as u32,
+                        1,
+                    ],
+                    256,
+                    Launch::args(&[src, out], &[k as u32, rows as u32]),
+                )?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        println!("m={m} k={k} n={n}");
+        for (name, tm, tn) in [
+            ("tile22", 64usize, 128usize),
+            ("tile42", 128, 128),
+            ("panel22", 64, 128),
+            ("panel33", 96, 192),
+        ] {
+            let use_panels = name.starts_with("panel");
+            let run = || unsafe {
+                let (u, v) = if use_panels {
+                    (wp.addr(), xp.addr())
+                } else {
+                    (weight.addr(), input.addr())
+                };
+                d.run(
+                    name,
+                    [n.div_ceil(tn) as u32, m.div_ceil(tm) as u32, 1],
+                    256,
+                    Launch::args(
+                        &[u, v, dest.addr()],
+                        &[k as u32, n as u32, n as u32, 1, m as u32],
+                    ),
+                )
+            };
+            mon.pace(&d, true)?;
+            if use_panels {
+                pack()?;
+            }
+            unsafe {
+                d.stream.zero(dest.addr(), dest.size())?;
+            }
+            run()?;
+            d.sync()?;
+            dest.read(0, &mut res)?;
+            if name == "tile22" {
+                reference.copy_from_slice(&res);
+            }
+            let wrong = res
+                .iter()
+                .zip(&reference)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            ensure!(
+                wrong == 0,
+                "{name} mismatched {wrong} values on {m}x{k}x{n}"
+            );
+            let mut times = vec![];
+            for _ in 0..5 {
+                mon.pace(&d, true)?;
+                markers[0].record(&d.stream)?;
+                if use_panels {
+                    pack()?;
+                }
+                markers[1].record(&d.stream)?;
+                run()?;
+                markers[2].record(&d.stream)?;
+                d.sync()?;
+                let prep = markers[1].micros_since(&markers[0])?;
+                let gemm = markers[2].micros_since(&markers[1])?;
+                times.push((prep + gemm, prep, gemm));
+            }
+            times.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let (total, prep, gemm) = times[2];
+            let work = (2 * m * k * n) as f32 / 1e6;
+            println!(
+                "{name:11} {prep:6.1} +{gemm:7.1}us   {:5.2}TF/s   all {:5.2}TF/s",
+                work / gemm,
+                work / total
+            );
+        }
+    }
+    Ok(())
+}
