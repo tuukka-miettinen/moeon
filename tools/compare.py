@@ -3,6 +3,7 @@
 Run on an otherwise idle server with a prefix cache of at least 256 MiB.
 """
 import argparse
+import hashlib
 import json
 import statistics
 import time
@@ -96,7 +97,10 @@ def main():
                 matches &= equal
                 count = t["predicted_n"]
                 seconds = t["predicted_ms"] / 1000
+                payload = json.dumps(choice, ensure_ascii=False, sort_keys=True).encode()
                 trial = dict(case=name, round=r+1, speculative=spec, equal=equal,
+                             choice_sha256=hashlib.sha256(payload).hexdigest(),
+                             cpu_jobs=after["traffic"]["cpu_jobs"]-before["traffic"]["cpu_jobs"],
                              cached=t["cache_n"], fresh=t["prompt_n"], generated=count,
                              finish=choice["finish_reason"], seconds=seconds,
                              tps=(count-1)/seconds if seconds > 0 else None,

@@ -216,6 +216,7 @@ struct Work {
     overlap: bool,
     quiet_wait: bool,
     host: Option<host::Transport>,
+    host_allowed: bool,
     transferred: Fence,
     transfer: Stream,
     cold: Staging,
@@ -270,6 +271,7 @@ impl Work {
             described: d.fence()?,
             quiet_wait: std::env::var("MOEON_QUIET").as_deref() == Ok("1"),
             host: host::Transport::open(d)?,
+            host_allowed: true,
             overlap: std::env::var_os("MOEON_SERIAL_EXPERTS").is_none(),
             transferred: d.fence()?,
             transfer: d.extra_stream()?,
@@ -390,11 +392,32 @@ impl Engine {
     pub fn config(&self) -> &Config {
         &self.config
     }
+    pub fn has_cpu_workers(&self) -> bool {
+        self.buf.host.is_some() && self.use_tiles
+    }
+    /// Run a batch using the GPU's reduction order on every expert.
+    /// A nested scheduling window cannot re-enable CPU execution for a
+    /// suspended request when the window returns.
+    pub fn with_gpu_experts<T>(&mut self, pass: impl FnOnce(&mut Self) -> T) -> T {
+        let saved = std::mem::replace(&mut self.buf.host_allowed, false);
+        let result = pass(self);
+        self.buf.host_allowed = saved;
+        result
+    }
     pub fn state(&self) -> Result<State> {
         State::new(&self.dev, self.model.draft.is_some())
     }
     pub fn snapshot(&self, s: &State) -> Result<State> {
         s.snapshot(&self.dev)
+    }
+    /// Save a prefix outside VRAM. Pages already backed by a live
+    /// checkpoint are shared, even for an interior prefix.
+    pub fn archive(&self, s: &State) -> Result<crate::state::Archived> {
+        crate::state::Archived::save(&self.dev, &self.instance, s)
+    }
+    /// Recreate the state for a continuation on this same engine.
+    pub fn restore(&self, s: &crate::state::Archived) -> Result<State> {
+        s.load(&self.dev, &self.instance)
     }
     /// Number of live VRAM cache slots per routed layer.
     pub fn resident_limit(&self) -> usize {

@@ -248,6 +248,13 @@ pub async fn serve(
         "use 1..8 slots and at least one row per slot"
     );
     ensure!(cache_mib <= 8192, "cache budget cannot exceed 8192 MiB");
+    let host_mib = std::env::var("MOEON_HOST_CACHE_MIB").map_or(Ok(0usize), |s| {
+        s.parse().context("invalid MOEON_HOST_CACHE_MIB")
+    })?;
+    ensure!(
+        host_mib <= 8192,
+        "host prefix cache budget cannot exceed 8192 MiB"
+    );
     if let Some(path) = &profile_out {
         ensure!(!path.try_exists()?, "--profile-out needs a new filename");
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -278,7 +285,7 @@ pub async fn serve(
                     }
                 };
                 let _ = ready.send(Ok((engine.tokenizer.clone(), engine.monitor.clone())));
-                let result = Worker::new(engine, slots, cache_mib << 20, shared)
+                let result = Worker::new(engine, slots, cache_mib << 20, host_mib << 20, shared)
                     .run(rx, profile_out.as_deref());
                 let _ = end.send(());
                 result

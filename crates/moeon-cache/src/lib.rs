@@ -162,12 +162,31 @@ impl<T> PrefixCache<T> {
         state: T,
         upgrade: impl FnOnce(&T, &T) -> bool,
     ) -> bool {
-        let Some(cost) = bytes.checked_add(size_of_val(ids)) else {
-            return false;
-        };
-        if ids.is_empty() || cost > self.max_bytes || self.limit == 0 {
+        self.insert_evicting(ids, kind, bytes, state, upgrade, |_, _, _| {})
+    }
+    /// True if the entry could fit by itself.
+    pub fn fits(&self, ids: &[u32], bytes: usize) -> bool {
+        !ids.is_empty()
+            && self.limit > 0
+            && bytes
+                .checked_add(size_of_val(ids))
+                .is_some_and(|cost| cost <= self.max_bytes)
+    }
+    /// Report whole snapshots retired for space to the second tier.
+    /// A duplicate or superseded entry does not need to be archived.
+    pub fn insert_evicting(
+        &mut self,
+        ids: &[u32],
+        kind: Boundary,
+        bytes: usize,
+        state: T,
+        upgrade: impl FnOnce(&T, &T) -> bool,
+        mut evict: impl FnMut(Arc<[u32]>, Boundary, T),
+    ) -> bool {
+        if !self.fits(ids, bytes) {
             return false;
         }
+        let cost = bytes + size_of_val(ids);
         let mut hits = 0;
         if let Some(i) = self.entries.iter().position(|e| e.ids.as_ref() == ids) {
             let old = &mut self.entries[i];
@@ -201,7 +220,8 @@ impl<T> PrefixCache<T> {
                 })
                 .unwrap()
                 .0;
-            self.entries.swap_remove(victim);
+            let old = self.entries.swap_remove(victim);
+            evict(old.ids, old.kind, old.state);
         };
         self.entries.push(Entry {
             ids: ids.into(),
@@ -271,6 +291,28 @@ impl ToolCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn spill_reports_only_displaced_entries() {
+        let mut c = PrefixCache::new(2, 88);
+        assert!(c.fits(&[1, 2], 80));
+        assert!(!c.fits(&[1, 2], 81));
+        assert!(!c.fits(&[1], usize::MAX));
+        assert!(!c.fits(&[], 1));
+        assert!(c.insert(&[1], Boundary::Catalog, 40, 1usize));
+        assert!(c.insert(&[2], Boundary::Tool, 40, 2));
+        let mut retired = vec![];
+        let mut capture = |k: Arc<[u32]>, b, v| retired.push((k[0], b, v));
+        assert!(!c.insert_evicting(&[1], Boundary::Tail, 32, 8, |_, _| false, &mut capture));
+        assert!(c.insert_evicting(&[1], Boundary::Tail, 32, 8, |_, _| true, &mut capture));
+        assert!(c.insert_evicting(&[3], Boundary::Page, 80, 3, |_, _| false, &mut capture));
+        retired.sort_by_key(|r| r.0);
+        assert_eq!(
+            retired,
+            vec![(1, Boundary::Tail, 8), (2, Boundary::Tool, 2)]
+        );
+        assert_eq!(c.bytes(), 84);
+        assert_eq!(c.longest(&[3, 4]), Some((1, &3)));
+    }
     #[test]
     fn branches_must_match_their_entire_checkpoint() {
         let mut c = PrefixCache::new(4, 4096);

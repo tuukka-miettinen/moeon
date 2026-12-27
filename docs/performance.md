@@ -113,7 +113,7 @@ In a diagnostic replay, one 48-token stream reached 48–49 tok/s with the neura
 
 Extra draft tokens also need expert weights. The eight-stream run copied about 1.0–1.1 GB of missing weights per target pass without MTP. With depth one it copied 1.6 GB. Switching off MTP for busy batches saves some verification work and keeps the separate source lookup path available. The [request options](agents.md) let you override the default.
 
-For prompt processing, `--batch` accepts up to 8192 rows. The engine now places expert jobs directly into their output slots with a counting pass and samples temperature between expensive operations on large batches. Try 2048 first. Larger workspaces take VRAM away from hot experts and did little for our 16K prompt.
+This revision raised the prompt batch limit to 8,192 rows. [Larger batches](#prompt-batch-size) are now available. The engine now places expert jobs directly into their output slots with a counting pass and samples temperature between expensive operations on large batches. Try 2048 first. Larger workspaces take VRAM away from hot experts and did little for our 16K prompt.
 
 ## Packing the Q8 projections
 
@@ -430,3 +430,40 @@ The same 128-token cap and 4,096-token server batch gave 2.37 seconds to first t
 The 16k column measures first token with the external chat client. The last two columns measure first visible text with `tools/context.py --lengths 32768 --marker 809315 --edit`. Both edits reused 32,512 tokens and produced the correct revised answer. The 16,384-row run included timing events and used less expert memory. These are individual runs in quiet mode. Cooling pauses for the two 32k reads and edits totaled 15.04 and 8.59 seconds respectively, so the apparent gain does not all come from batch size. Large batches can change the rounding of a continuation. Here all 14 single-client output hashes, including reasoning, matched between the 8k and 16k runs. The 16k prompt's reasoning hash differed from the 4,096-row run.
 
 When a short request must interrupt a large read, keep tracing off and leave room for the suspended streams. For mixed coding work start at 4,096, then measure your own largest inputs and concurrent stream gaps.
+
+## Switching between conversations
+
+By default, an evicted GPU checkpoint is discarded. Set `MOEON_HOST_CACHE_MIB` to give the server a second budget in pinned system RAM. This holds up to 64 checkpoints for the lifetime of the process. It also accepts a single prefix larger than the GPU cache budget. Use a value between 0 and 8,192 MiB, accounting for the memory already used by the model. Zero disables the feature. Setting `--cache-mib 0` disables the GPU tier. Leave both at zero to disable prefix reuse entirely.
+
+Each stored checkpoint includes its recurrent state, the full token key and any saved next-token scores. KV pages are shared between snapshots with a common history. Independent continuations can modify their last page without altering another checkpoint. Matching uses the full token prefix in both tiers. An exact endpoint needs saved scores. A tie favors VRAM. Entries stay in memory and disappear at shutdown.
+
+```sh
+cargo run --release --example archive
+MOEON_HOST_CACHE_MIB=2048 moeon serve nemochonk --batch 4096 --cache-mib 128
+# From another terminal
+python3 tools/rotate.py --marker 320771 --require-host
+```
+
+The example checks every next-token score after dropping the original GPU pages, restoring a partial page, branching, and restoring again. The 1,009-token state with MTP used 41 MiB. Saving took 18.96 ms including allocation and restoring took 2.31 ms.
+
+The HTTP test cycles through eight unrelated 1,024-token logs with a different six-digit approval code in each. The second pass repeats each prompt. The third changes only its last instruction. The GPU cache was intentionally small to force evictions. For the control, omit `--require-host` and leave `MOEON_HOST_CACHE_MIB` unset.
+
+| Median time to first visible text | 128 MiB GPU cache | Same GPU cache plus 2 GiB RAM |
+| --- | ---: | ---: |
+| First read | 1,167 ms | 1,224 ms |
+| Same prompt | 1,181 ms | 2.9 ms |
+| New instruction | 1,195 ms | 607 ms |
+
+The 24 answers were correct in both runs. The GPU-only run had zero hits. The second tier restored eight exact prompts and eight 768-token prefixes. Across all requests, summed turn times fell from 29.63 to 16.17 seconds. The RAM tier used 1,301 MiB at the end. Exact repeats benefit from having saved the prompt scores, while edits need fresh inference. Snapshot writes can add time to a first read, particularly when the conversation will never be revisited.
+
+Check `host_prefix_entries`, `host_prefix_bytes`, `host_prefix_hits` and `host_prefix_stores` in `/stats`. The two tiers have separate byte counts. Total `prefix_hits` includes both. On the same server, two concurrent tool workflows passed all 12 turns in 7.11 seconds with 82.3% of prompt tokens reused.
+
+A separate 16,384-token request exceeded the 128 MiB VRAM budget on its own. Its first read took 11.57 seconds, then the RAM tier restored 16,128 tokens for the edit. The correct revised text appeared after 674 ms.
+
+### Seeded sampling and expert placement
+
+When a request has an explicit integer seed and uses non-greedy sampling, the server now runs that batch's experts on the GPU. It only restores prefixes computed that way. Greedy requests and requests without an explicit seed can still use the CPU workers. A mixed batch follows the seeded request until the next scheduling step.
+
+The reason is reproducibility. Under changing expert placement one speculative run of a Python CSV example took a different continuation from the target-only run with seed 17, temperature 0.6, top-p 0.93 and top-k 40. Repeating the test with GPU expert math matched on six trials with the prompt in VRAM and four after restoring it from system RAM. This narrows one source of rounding differences. Different batch sizes, kernels and checkpoints can still affect a close decision.
+
+With four workers enabled, a mixed-device request ran 3,630 CPU jobs. The next seeded request for the same text bypassed that snapshot and ran zero CPU jobs. A speculative replay restored all 23 prompt tokens from the RAM tier, used zero CPU jobs and returned the identical choice. CPU work resumed for the following unseeded request. The six cases in `python3 tools/compare.py --rounds 2 --tokens 128` then matched across all 24 completions. The client prints a digest of each normalized choice for comparisons between builds.

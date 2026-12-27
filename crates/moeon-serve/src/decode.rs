@@ -158,6 +158,9 @@ impl Decoder {
         }
         out
     }
+    pub fn greedy(&self) -> bool {
+        self.sampler.greedy()
+    }
     pub fn compact(&self) -> bool {
         self.sampler.greedy() && self.mode != Mode::Name
     }

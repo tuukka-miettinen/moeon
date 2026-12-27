@@ -72,6 +72,8 @@ The draft consumes about 1.68 GiB of extra VRAM plus one extra KV layer. Reduce 
 
 [Measured performance and tradeoffs](docs/performance.md) cover time to first token, generation, kernel accuracy and quiet operation. In early tests, processing a fresh 4,096-token prompt took 2.69 seconds to first token after tuning, down from 19.16 seconds. This is a single-machine development result.
 
+For agents that switch between conversations, try `MOEON_HOST_CACHE_MIB=2048` with at least 2 GiB of extra host memory available. This optional [second prefix cache](docs/performance.md#switching-between-conversations) stores older checkpoints in RAM. Measure reuse with `python3 tools/rotate.py`.
+
 Run `python3 tools/replay.py --cases short code clients --clients 2` against the local server to measure streamed latency and combined throughput. The [HTTP benchmark guide](docs/performance.md#repeatable-http-measurements) also covers 4K and 16K inputs.
 
 `moeon bench nemochonk` measures prompt processing followed by fixed code continuations. Each step computes full logits and an argmax. Feeding known continuation tokens makes comparisons repeatable. Use the smoke test for actual generated answers. [Initial measurements](docs/results/initial-replay.json) include one cold prompt followed by one, two and eight clients sharing the prompt state.

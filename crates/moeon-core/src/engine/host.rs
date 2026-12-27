@@ -59,7 +59,7 @@ impl Pass<'_> {
         self.b
             .host
             .as_ref()
-            .filter(|_| self.use_tiles && self.count <= MAX_ROWS)
+            .filter(|_| self.b.host_allowed && self.use_tiles && self.count <= MAX_ROWS)
     }
     pub(super) fn host_share(&self) -> usize {
         self.host().map_or(0, |h| h.share)

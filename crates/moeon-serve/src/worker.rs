@@ -1,9 +1,11 @@
+mod history;
 use crate::{
     decode::Decoder,
     prompt::{Prompt, render},
 };
 use anyhow::{Context, Result, ensure};
-use moeon_cache::{Boundary, Lookup, PrefixCache, ToolCache, boundaries};
+use history::History;
+use moeon_cache::{Boundary, Lookup, ToolCache, boundaries};
 use moeon_core::{
     engine::Scores,
     engine::{BetweenLayers, Engine, Input, MAX_PROPOSALS},
@@ -46,6 +48,7 @@ pub struct Job {
     submitted: Instant,
     stream: bool,
     lookup: bool,
+    gpu_only: bool,
     mtp_depth: Option<usize>,
     _permit: OwnedSemaphorePermit,
 }
@@ -105,6 +108,10 @@ impl Job {
         };
         Ok(Self {
             prompt: p,
+            // A fixed random draw can cross a nucleus threshold after a
+            // very small CPU/GPU rounding difference. Use one stable
+            // expert implementation for explicitly seeded sampling.
+            gpu_only: b["seed"].as_i64().is_some() && !decoder.greedy(),
             decoder,
             limit: max.min(remaining),
             priority,
@@ -181,6 +188,7 @@ impl Lane {
     }
 }
 struct Saved {
+    gpu_only: bool,
     state: State,
     logits: Option<Scores>,
 }
@@ -213,7 +221,7 @@ struct Queue {
     cooperative: bool,
     active: Vec<Lane>,
     pending: Vec<Job>,
-    cache: PrefixCache<Saved>,
+    cache: History,
     status: Status,
     slots: usize,
     steps: u64,
@@ -223,7 +231,13 @@ struct Queue {
     admissions: usize,
 }
 impl Worker {
-    pub fn new(model: Engine, slots: usize, cache_bytes: usize, status: Status) -> Self {
+    pub fn new(
+        model: Engine,
+        slots: usize,
+        cache_bytes: usize,
+        host_bytes: usize,
+        status: Status,
+    ) -> Self {
         Self {
             model,
             queue: Queue {
@@ -233,7 +247,7 @@ impl Worker {
                 cooperative: std::env::var("MOEON_INTERLEAVE").as_deref() != Ok("0"),
                 active: vec![],
                 pending: vec![],
-                cache: PrefixCache::new(24, cache_bytes).with_shared(Saved::shared_bytes),
+                cache: History::new(cache_bytes, host_bytes),
                 status,
                 slots,
                 steps: 0,
@@ -251,28 +265,31 @@ impl Worker {
 impl Queue {
     fn publish(&self, model: &Engine) {
         let n = self.active.len() + self.held.len();
+        let (host_entries, host_bytes) = self.cache.ram_usage();
         let s = json!({"active":n,"queued":self.pending.len(),"running":n,
             "resident_limit":model.resident_limit(),"vram_experts":28*model.resident_limit(), "interleaved_steps":self.turns,"suspended":self.held.len(),
             "decoding":self.active.iter().filter(|l|l.first.is_some()).count(),
             "max_packed":self.max_packed,"slots":self.slots,"passes":self.steps,
-            "prefix_cache_bytes":self.cache.bytes(),"prefix_entries":self.cache.len(),
+            "prefix_cache_bytes":self.cache.gpu.bytes(),"prefix_entries":self.cache.gpu.len(),
+            "host_prefix_bytes":host_bytes,"host_prefix_entries":host_entries,"host_prefix_hits":self.cache.restored,"host_prefix_stores":self.cache.stored,
             "prefix_hits":self.hits,"prefix_captures":self.captures,"requests":self.admissions,"speculation":self.spec,"mtp":model.has_draft(),"mtp_vocab":model.draft_vocabulary(),"traffic":model.traffic,
             "fan_rpm":model.monitor.rpm,"peak_fan_rpm":model.monitor.peak_rpm,"sensors":model.monitor.sensors(),"cpu_sensor":model.monitor.cpu,"thermal_pause_s":model.monitor.paused.as_secs_f64(),
             "sessions":self.active.iter().map(Lane::status).chain(self.held.iter().cloned()).collect::<Vec<_>>()});
         *self.status.lock().unwrap() = s;
     }
-    fn admit(&mut self, model: &mut Engine, job: Job) -> Result<()> {
+    fn admit(&mut self, model: &mut Engine, mut job: Job) -> Result<()> {
         // Make room for a private recurrent state and at least one
         // attention page, even when every other slot is already full.
         let admission = STATE_BYTES + (160 << 20);
         if !model.reserve(admission)? {
-            self.cache.clear();
+            self.cache.gpu.clear();
             ensure!(
                 model.free()? >= admission,
                 "no memory for another conversation"
             );
         }
         let started = Instant::now();
+        job.gpu_only |= !model.has_cpu_workers();
         let p = &job.prompt;
         let input_len = p.ids.len();
         let mut marks = if self.cache.enabled() {
@@ -280,24 +297,8 @@ impl Queue {
         } else {
             Vec::new()
         };
-        let found = self
-            .cache
-            .longest_where(&p.ids, |len, s| len < input_len || s.logits.is_some());
-        let (state, cache_hit, logits) = match found {
-            Some((len, s)) => {
-                self.hits += 1;
-                (
-                    model.snapshot(&s.state)?,
-                    len,
-                    if len == input_len {
-                        s.logits.clone()
-                    } else {
-                        None
-                    },
-                )
-            }
-            _ => (model.state()?, 0, None),
-        };
+        let (state, cache_hit, logits) = self.cache.start(model, &p.ids, job.gpu_only)?;
+        self.hits += usize::from(cache_hit > 0);
         marks.retain(|(n, _)| *n > cache_hit);
         self.admissions += 1;
         let lookup = job.lookup.then(|| {
@@ -325,7 +326,7 @@ impl Queue {
         self.active.push(lane);
         Ok(())
     }
-    fn reap(&mut self) {
+    fn reap(&mut self, model: &Engine) {
         let mut i = 0;
         while i < self.active.len() {
             let lane = &self.active[i];
@@ -337,15 +338,12 @@ impl Queue {
             let n = lane.state.len();
             if n > lane.input_len && lane.job.decoder.finish.is_some() {
                 let saved = Saved {
+                    gpu_only: lane.job.gpu_only,
                     state: lane.state,
                     logits: None,
                 };
-                self.cache.insert(
-                    &lane.job.prompt.ids[..n],
-                    Boundary::Tail,
-                    saved.size(),
-                    saved,
-                );
+                self.cache
+                    .remember(model, &lane.job.prompt.ids[..n], Boundary::Tail, saved);
             }
         }
         self.pending.retain(|j| !j.sink.is_closed());
@@ -504,7 +502,10 @@ impl Queue {
         while let Ok(j) = rx.try_recv() {
             self.pending.push(j);
         }
-        self.reap();
+        // Completed lanes were already reaped after their last step.
+        // During a prefill window we can only see cancellations here.
+        self.active.retain(|l| !l.job.sink.is_closed());
+        self.pending.retain(|j| !j.sink.is_closed());
         self.pending
             .sort_by_key(|j| (std::cmp::Reverse(j.priority), j.submitted));
     }
@@ -514,11 +515,7 @@ impl Queue {
     fn next_short(&self) -> Option<usize> {
         self.pending.iter().position(|j| {
             let ids = &j.prompt.ids;
-            ids.len() < LONG_INPUT
-                || self
-                    .cache
-                    .matched(ids, |n, v| n < ids.len() || v.logits.is_some())
-                    .is_some_and(|n| ids.len() - n < LONG_INPUT)
+            ids.len() < LONG_INPUT || ids.len() - self.cache.matched(ids, j.gpu_only) < LONG_INPUT
         })
     }
     fn admit_jobs(&mut self, model: &mut Engine, short: bool) {
@@ -537,15 +534,22 @@ impl Queue {
                 let _ = tx.try_send(Packet::Error(e.to_string()));
             }
         }
-        self.reap();
+        self.reap(model);
     }
     fn step(&mut self, model: &mut Engine, rx: Option<&mut mpsc::Receiver<Job>>) -> Result<()> {
+        if self.active.iter().any(|lane| lane.job.gpu_only) {
+            model.with_gpu_experts(|model| self.run_step(model, rx))
+        } else {
+            self.run_step(model, rx)
+        }
+    }
+    fn run_step(&mut self, model: &mut Engine, rx: Option<&mut mpsc::Receiver<Job>>) -> Result<()> {
         // Even a full batch can add at most batch/256 whole pages,
         // two partial pages per session and one verification bank.
         let growth = (model.config().batch.div_ceil(256) + 2 * self.active.len()) * 3 * 1024 * 1024;
         let floor = growth + (384 << 20);
         if !model.reserve(floor)? {
-            self.cache.clear();
+            self.cache.gpu.clear();
             ensure!(
                 model.free()? > growth + (64 << 20),
                 "insufficient free VRAM for attention pages"
@@ -668,13 +672,11 @@ impl Queue {
                     "incorrect prefix checkpoint"
                 );
                 let snapshot = Saved {
+                    gpu_only: lane.job.gpu_only,
                     state,
                     logits: None,
                 };
-                if self
-                    .cache
-                    .insert(&ids[..cut], kind, snapshot.size(), snapshot)
-                {
+                if self.cache.remember(model, &ids[..cut], kind, snapshot) {
                     self.captures += 1;
                 }
             }
@@ -688,16 +690,11 @@ impl Queue {
             {
                 if model.reserve((256 << 20) + STATE_BYTES)? {
                     let snapshot = Saved {
+                        gpu_only: lane.job.gpu_only,
                         state: model.snapshot(&lane.state)?,
                         logits: prediction.clone(),
                     };
-                    self.cache.insert_if(
-                        &ids[..pos],
-                        kind,
-                        snapshot.size(),
-                        snapshot,
-                        |old, new| old.logits.is_none() && new.logits.is_some(),
-                    );
+                    self.cache.remember(model, &ids[..pos], kind, snapshot);
                 }
                 lane.marks.remove(0);
             }
@@ -748,7 +745,7 @@ impl Queue {
                     }
                     return Err(e);
                 }
-                self.reap();
+                self.reap(model);
                 if self.active.is_empty() {
                     self.publish(model);
                 }
@@ -786,7 +783,7 @@ impl BetweenLayers for Window<'_> {
             self.queue.publish(model);
             self.queue.step(model, None)?;
             self.queue.turns += 1;
-            self.queue.reap();
+            self.queue.reap(model);
             if start.elapsed() >= std::time::Duration::from_millis(90) {
                 break;
             }

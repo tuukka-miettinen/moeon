@@ -2,7 +2,29 @@
 //! Each page has eight MQA layers plus an optional ninth for the draft.
 use anyhow::{Result, ensure};
 use moeon_hip::{Buffer, Device};
-use std::rc::Rc;
+use std::{
+    cell::RefCell,
+    rc::{Rc, Weak},
+};
+mod archive;
+pub use archive::Archived;
+use archive::HostPage;
+
+struct Page {
+    data: Buffer,
+    host: RefCell<Weak<HostPage>>,
+}
+impl Page {
+    fn new(data: Buffer) -> Rc<Self> {
+        Rc::new(Self {
+            data,
+            host: Default::default(),
+        })
+    }
+    fn addr(&self) -> u64 {
+        self.data.addr()
+    }
+}
 
 pub const PAGE: usize = 256;
 pub const PAGE_BYTES: usize = PAGE * 640 * 2 * 8;
@@ -16,7 +38,7 @@ pub const MAX_SEQUENCES: usize = 8;
 pub struct State {
     pub(crate) memory: Buffer,
     pub(crate) identity: Rc<()>,
-    pages: Vec<Rc<Buffer>>,
+    pages: Vec<Rc<Page>>,
     page_bytes: usize,
     pub(crate) seen: usize,
 }
@@ -130,13 +152,17 @@ impl State {
                     dev.stream
                         .copy(fresh.addr(), self.pages[i].addr(), self.page_bytes)?;
                 }
-                self.pages[i] = Rc::new(fresh);
+                self.pages[i] = Page::new(fresh);
+            } else if let Some(mirror) = self.pages[i].host.take().upgrade() {
+                // The device copy is private. A parked prefix keeps the
+                // unmodified host bytes but must no longer reuse this page.
+                *mirror.device.borrow_mut() = Weak::new();
             }
         }
         let target = (self.seen + count).div_ceil(PAGE);
         self.pages.truncate(target);
         while self.pages.len() < target {
-            self.pages.push(Rc::new(dev.allocate(self.page_bytes)?));
+            self.pages.push(Page::new(dev.allocate(self.page_bytes)?));
         }
         Ok(())
     }
