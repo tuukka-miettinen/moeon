@@ -72,16 +72,16 @@ The draft consumes about 1.68 GiB of extra VRAM plus one extra KV layer. Reduce 
 
 ### Standard mode on the RX 7900 XTX
 
-On a Ryzen 7 5700X with 96 GiB DDR4-3200, the Uncensored MXFP4_MOE model gave these medians over three fresh runs. [The measured build](docs/performance.md#preparing-the-router-and-experts-together) used an adaptive Q8_0 draft, four AVX2 workers, a local expert profile, blocking HIP waits and CPU pacing. [Compare one identical response with Pyroclast](docs/performance.md#comparing-one-identical-4k-response).
+On a Ryzen 7 5700X with 96 GiB DDR4-3200, the Uncensored MXFP4_MOE model gave these medians over three fresh runs. [The measured configuration](docs/performance.md#streaming-with-sparse-projections) used sparse expert projections, an adaptive Q8_0 draft, eight AVX2 workers, a local expert profile, blocking HIP waits and CPU pacing. These settings are opt-in. [Compare an earlier build with Pyroclast on one identical response](docs/performance.md#comparing-one-identical-4k-response).
 
 | Fresh tokens | Time to first token | Generation |
 | ---: | ---: | ---: |
-| 44 | 282 ms | 94.0 tok/s |
+| 44 | 229 ms | 107.8 tok/s |
 | 1,058 | 879 ms | One-token code test |
-| 4,096 | 1.78 s | 87.0 tok/s |
-| 16,360 | 7.75 s | 82.3 tok/s |
+| 4,096 | 1.65 s | 99.5 tok/s |
+| 16,360 | 7.35 s | 91.9 tok/s |
 
-Eight clients together produced 142.6 tokens/s including prompt processing. In a separate [two-agent workflow](docs/agents.md#two-clients-using-normal-gpu-pacing) with blocking HIP waits, both agents completed all 12 turns in a median of 3.21 seconds, reusing 82% of input tokens. These are development results on one computer. Time to first token can include reasoning. The benchmark counts cooling pauses. In [quiet mode](docs/performance.md#quiet-mxfp4-with-adaptive-drafting) the same 4,096-token task generated 49.95 tokens/s.
+Eight clients together produced 181.9 tokens/s including prompt processing. In a separate [two-agent workflow](docs/agents.md#two-clients-using-normal-gpu-pacing) with blocking HIP waits, both agents completed all 12 turns in a median of 3.21 seconds, reusing 82% of input tokens. These are development results on one computer. Time to first token can include reasoning. The benchmark counts cooling pauses. In [quiet mode](docs/performance.md#quiet-mxfp4-with-adaptive-drafting) the same 4,096-token task generated 49.95 tokens/s.
 
 For full-file changes, [the edit benchmark](docs/performance.md#rewriting-a-file-through-a-tool) checks the exact proposed file, including whitespace. Run `python3 tools/edits.py` to compare source lookup on and off without writing files.
 

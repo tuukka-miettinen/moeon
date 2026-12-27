@@ -1195,3 +1195,44 @@ MOEON_SPARSE_EXPERTS=1 MOEON_CPU_WORKERS=0 cargo run --release --locked --exampl
 ```
 
 The GPU check used real weights at 0%, 1%, 16%, 50% and 100% input density. The largest relative L2 error for an individual output row was 1.36 × 10⁻⁷ compared with the regular FP32 vector kernel. Twelve matrix panels spanning 327 rows matched bit for bit. On the full model with CPU execution disabled, both speculative lanes matched direct execution at all five tested acceptance boundaries, including the corrected continuations. These tests compare numeric kernels and the verification algorithm. They do not guarantee that changing expert placement preserves generated text.
+
+### Streaming with sparse projections
+
+The [three streaming rounds](results/sparse-mxfp4.json) on [e064294](https://github.com/tuukka-miettinen/moeon/commit/e064294) used the same target, Q8_0 draft, local expert profile and prompts as the [previous run](results/short-routing.json). This configuration also increases the CPU worker count from four to eight, the CPU share from 35% to 62% of misses where eligible, and the maximum VRAM allocation from 144 to 159 experts per routed layer. It includes the [new prefill transfer schedule](results/prefill-overlap.json). The comparison measures all of these changes together.
+
+To repeat this on a free 24 GiB GPU, follow the [standard setup](#standard-mode-on-the-radeon-rx-7900-xtx) for the model, draft, profile and build. Allow extra startup time for the weight conversion. This machine had 1.47 GiB of VRAM left immediately after startup. For concurrent long contexts, the runtime can release expert slots for conversation state. Reduce `--hot` if the initial allocation fails.
+
+```sh
+unset MOEON_QUIET MOEON_REFERENCE MOEON_CPU_STABLE
+MOEON_SPARSE_EXPERTS=1 MOEON_CPU_WORKERS=8 MOEON_CPU_SHARE=62 \
+  MOEON_MTP_VOCAB=65536 MOEON_MTP_ADAPTIVE=1 \
+  MOEON_BLOCKING_SYNC=1 MOEON_CPU_PACING=1 \
+  target/release/moeon serve nemochonk --port 8080 --batch 4096 --hot 159 --cache-mib 512
+```
+
+| Median over three rounds | Previous build | Sparse configuration |
+| --- | ---: | ---: |
+| 1,058 fresh code tokens, first token | 879 ms | 802 ms |
+| Short generation | 94.0 tok/s | 107.8 tok/s |
+| 4,096 fresh tokens, first token | 1.78 s | 1.65 s |
+| 4,096 fresh tokens, generation | 87.0 tok/s | 99.5 tok/s |
+| 16,360 fresh tokens, first token | 7.75 s | 7.35 s |
+| 16,360 fresh tokens, generation | 82.3 tok/s | 91.9 tok/s |
+| Eight clients, combined including prefill | 142.6 tok/s | 181.9 tok/s |
+
+The three 4K completions had 441, 432 and 353 tokens at 112.9, 99.0 and 99.5 tokens/s. All 12 sanity checks passed. Answer and reasoning digests matched the previous run on 20 of 26 sequential requests including warmups and checks, and 17 of 24 concurrent requests. All six 4K and 16K digests changed. These are elapsed-time measurements with real generation. The [older identical-response comparison](#comparing-one-identical-4k-response) applies to that earlier build only.
+
+The GPU hotspot reached 82 °C, the CPU reached 65.625 °C and the highest observed device allocation was 24,387 MiB. Swap use did not increase. The rates include thermal pauses.
+
+### Timing the same 404-token continuation
+
+To separate text variation from compute time, a local diagnostic took the 4,096-token synthetic record prompt and the 404-token continuation from the [identical-response case](#comparing-one-identical-4k-response). The sparse configuration generated candidates from each prefix. The test recorded the candidates and how far the continuation followed them. Then both configurations ran those same 193 groups of two to five inputs, including rejected candidates. At every step the target evaluated the whole group. Only the matching prefix entered the next step. The draft ran on both sides, even if its own predictions differed from the recorded candidates.
+
+The diagnostic saved the prompt state, expert scores and slot assignments, restoring the corresponding weights for each repeat. Each configuration ran one warmup and two timed repeats. The table gives means per group across the 386 timed passes per configuration. It excludes thermal pauses, restoring the starting state, model loading and prompt processing.
+
+| Configuration on e064294 | Target verification | Draft | Both | Expert pairs transferred | CPU rows |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Rows, 144 slots per layer, four workers at 35% | 19.080 ms | 1.547 ms | 20.627 ms | 85.4 | 37.6 |
+| Sparse, 159 slots per layer, eight workers at 62% | 17.541 ms | 1.537 ms | 19.078 ms | 60.4 | 48.7 |
+
+This reduced compute time by 7.5% and transferred 29% fewer expert pairs on the fixed workload. Each configuration reproduced all 34,386 compact score fields exactly on each repeat. Between configurations the highest-scoring text token differed at 6 of 521 evaluated positions. The draft proposed different sequences on 11 of the 193 passes. This replay measures the cost of the same inputs and rollback decisions. Use the streaming table above for actual generation speed.
