@@ -7,7 +7,7 @@ use moeon_cache::{Boundary, Lookup, PrefixCache, ToolCache, boundaries};
 use moeon_core::{
     engine::Scores,
     engine::{Engine, Input, MAX_PROPOSALS},
-    state::State,
+    state::{STATE_BYTES, State},
     token::CALL,
     token::{END_RESULT, END_TOOLS, INST, Tokenizer},
 };
@@ -180,6 +180,10 @@ struct Saved {
     logits: Option<Scores>,
 }
 impl Saved {
+    fn shared_bytes(&self, seen: &mut std::collections::HashSet<u64>) -> usize {
+        self.state.page_ids().filter(|&p| !seen.insert(p)).count() * self.state.page_bytes()
+    }
+
     fn size(&self) -> usize {
         self.state.bytes() + self.logits.as_ref().map_or(0, Scores::bytes)
     }
@@ -204,6 +208,7 @@ pub struct Worker {
     steps: u64,
     max_packed: usize,
     hits: usize,
+    captures: usize,
     admissions: usize,
 }
 impl Worker {
@@ -213,12 +218,13 @@ impl Worker {
             spec: Speculation::default(),
             active: vec![],
             pending: vec![],
-            cache: PrefixCache::new(24, cache_bytes),
+            cache: PrefixCache::new(24, cache_bytes).with_shared(Saved::shared_bytes),
             status,
             slots,
             steps: 0,
             max_packed: 0,
             hits: 0,
+            captures: 0,
             admissions: 0,
         }
     }
@@ -227,7 +233,7 @@ impl Worker {
             "decoding":self.active.iter().filter(|l|l.first.is_some()).count(),
             "max_packed":self.max_packed,"slots":self.slots,"passes":self.steps,
             "prefix_cache_bytes":self.cache.bytes(),"prefix_entries":self.cache.len(),
-            "prefix_hits":self.hits,"requests":self.admissions,"speculation":self.spec,"mtp":self.model.has_draft(),"traffic":self.model.traffic,
+            "prefix_hits":self.hits,"prefix_captures":self.captures,"requests":self.admissions,"speculation":self.spec,"mtp":self.model.has_draft(),"traffic":self.model.traffic,
             "fan_rpm":self.model.monitor.rpm,"peak_fan_rpm":self.model.monitor.peak_rpm,"sensors":self.model.monitor.sensors(),"cpu_sensor":self.model.monitor.cpu,"thermal_pause_s":self.model.monitor.paused.as_secs_f64(),
             "sessions":self.active.iter().map(|l|json!({"priority":l.job.priority,"generated":l.job.decoder.count,
                 "processed":l.state.len(),"prompt":l.input_len,"cached":l.cache_hit})).collect::<Vec<_>>()});
@@ -237,10 +243,16 @@ impl Worker {
         let started = Instant::now();
         let p = &job.prompt;
         let input_len = p.ids.len();
-        let mut marks = boundaries(&p.ids, END_TOOLS, END_RESULT, INST);
-        let found = self.cache.longest(&p.ids);
+        let mut marks = if self.cache.enabled() {
+            boundaries(&p.ids, END_TOOLS, END_RESULT, INST)
+        } else {
+            Vec::new()
+        };
+        let found = self
+            .cache
+            .longest_where(&p.ids, |len, s| len < input_len || s.logits.is_some());
         let (state, cache_hit, logits) = match found {
-            Some((len, s)) if len < input_len || s.logits.is_some() => {
+            Some((len, s)) => {
                 self.hits += 1;
                 (
                     self.model.snapshot(&s.state)?,
@@ -464,7 +476,8 @@ impl Worker {
         let mut batch = vec![];
         let budget = self.model.config().batch;
         // First give every live decoder its next token. Divide the rest
-        // among prefill jobs, cutting chunks at reusable prompt boundaries.
+        // among prefill jobs. One intermediate checkpoint per sequence
+        // fits into the verification scratch space even for a full batch.
         let decodes = self.active.iter().filter(|l| l.first.is_some()).count();
         if n == decodes && self.speculate()? {
             return Ok(());
@@ -476,26 +489,65 @@ impl Worker {
         } else {
             (budget - decodes) / (n - decodes)
         };
+        let capture = decodes < n
+            && self.cache.enabled()
+            && self.model.free()? > (384 << 20) + (MAX_PROPOSALS + n) * STATE_BYTES;
+        let mut cuts = Vec::with_capacity(n);
         for l in &mut self.active {
             let ids = &l.job.prompt.ids;
             let pos = l.state.len();
             let limit = if l.first.is_some() { 1 } else { per };
             let mut end = ids.len().min(pos + limit);
-            if let Some(&(cut, _)) = l.marks.first() {
-                end = end.min(cut);
+            // The second checkpoint can be taken from the final state.
+            let mut relative = 0;
+            if capture {
+                if let Some(&(second, _)) = l.marks.get(1) {
+                    end = end.min(second);
+                }
+                if let Some(&(first, _)) = l.marks.first()
+                    && first < end
+                {
+                    relative = first - pos;
+                }
+            } else {
+                l.marks.retain(|&(cut, _)| cut >= end);
             }
+            cuts.push(relative);
             batch.push(Input {
                 state: &mut l.state,
                 ids: &ids[pos..end],
                 predict: end == ids.len(),
             });
         }
-        let mut out = self.model.forward_scores(&mut batch, greedy)?.into_iter();
+        let (scores, saved) = if cuts.iter().any(|&v| v > 0) {
+            self.model.forward_marked(&mut batch, &cuts)?
+        } else {
+            (self.model.forward_scores(&mut batch, greedy)?, Vec::new())
+        };
+        let mut saved = saved.into_iter();
+        let mut out = scores.into_iter();
         self.steps += 1;
         self.max_packed = self.max_packed.max(n);
         for lane in &mut self.active {
             let pos = lane.state.len();
             let ids = &lane.job.prompt.ids;
+            if let Some(Some(state)) = saved.next() {
+                let (cut, kind) = lane.marks.remove(0);
+                ensure!(
+                    state.len() == cut && cut < pos,
+                    "incorrect prefix checkpoint"
+                );
+                let snapshot = Saved {
+                    state,
+                    logits: None,
+                };
+                if self
+                    .cache
+                    .insert(&ids[..cut], kind, snapshot.size(), snapshot)
+                {
+                    self.captures += 1;
+                }
+            }
             let prediction = if pos == ids.len() {
                 Some(out.next().context("missing prediction")?)
             } else {
@@ -509,8 +561,13 @@ impl Worker {
                         state: self.model.snapshot(&lane.state)?,
                         logits: prediction.clone(),
                     };
-                    self.cache
-                        .insert(&ids[..pos], kind, snapshot.size(), snapshot);
+                    self.cache.insert_if(
+                        &ids[..pos],
+                        kind,
+                        snapshot.size(),
+                        snapshot,
+                        |old, new| old.logits.is_none() && new.logits.is_some(),
+                    );
                 }
                 lane.marks.remove(0);
             }

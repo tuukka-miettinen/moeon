@@ -68,8 +68,9 @@ KERNEL void advance_filter(Args a){
         if(column<12288/4)v*=invsqrt(reduce32(inner4(v,v))+1e-6f);
         a.at<f4>(3)[t*stride+column]=v;
         a0=a1;a1=a2;a2=a3;
-        if(s.undo && t+1<s.start+s.count){
-            auto record=a.at(8)+(s.undo-1+t-s.start)*RECORD+a.n[0]*MEMORY+STATE;
+        int slot=record_at(s,t-s.start);
+        if(slot>=0){
+            auto record=a.at(8)+slot*RECORD+a.n[0]*MEMORY+STATE;
             auto p=reinterpret_cast<f4*>(record)+column;
             p[0]=a0;p[stride]=a1;p[2*stride]=a2;
         }

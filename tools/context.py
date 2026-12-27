@@ -28,13 +28,23 @@ def check(args, length, marker):
     messages, answer = fixture(marker, rows, pad, args.percent)
     before = idle(args.base)
     msg, stats = complete(args.base, messages=messages, reasoning_effort="none")
+    edit = None
+    if args.edit:
+        prompt = messages[0]["content"].rsplit("\n", 1)[0]
+        prompt += "\nOutput only the word PASS, a hyphen and the six-digit build approval code."
+        revised, timing = complete(args.base, messages=[dict(role="user", content=prompt)],
+                                   reasoning_effort="none")
+        edit = dict(timing=timing, correct=revised["content"].strip() == "PASS-" + answer
+                    and timing["finish"] == "stop", reused=timing["cache_n"] > 0)
     after = idle(args.base)
     actual = stats["cache_n"] + stats["prompt_n"]
     correct = msg["content"].strip() == answer and stats["finish"] == "stop"
+    if edit:
+        correct = correct and edit["correct"] and edit["reused"]
     print(f"{actual} tokens, first visible {stats['first_visible_ms']:.0f} ms, "
           f"match {correct}", file=sys.stderr, flush=True)
     return dict(target=length, actual=actual, marker=marker, percent=args.percent,
-                correct=correct and actual == length, timing=stats,
+                correct=correct and actual == length, timing=stats, edit=edit,
                 prefill_tps=per_second(stats["prompt_n"], stats["prompt_ms"]),
                 pause_s=after["thermal_pause_s"]-before["thermal_pause_s"],
                 passes=after["passes"]-before["passes"], peak_rpm=after["peak_fan_rpm"],
@@ -45,6 +55,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", default="http://127.0.0.1:8080")
     parser.add_argument("--lengths", nargs="+", type=int, default=[8192, 32768, 64512])
+    parser.add_argument("--edit", action="store_true", help="change the last line and require a cache hit")
     parser.add_argument("--percent", type=int, choices=range(101), metavar="N", default=5)
     parser.add_argument("--marker", type=int, default=secrets.randbelow(900000))
     args = parser.parse_args()

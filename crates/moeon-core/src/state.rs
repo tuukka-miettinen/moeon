@@ -46,6 +46,9 @@ impl State {
     pub fn bytes(&self) -> usize {
         STATE_BYTES + self.page_bytes * self.pages.len()
     }
+    pub fn page_bytes(&self) -> usize {
+        self.page_bytes
+    }
     pub fn page_ids(&self) -> impl Iterator<Item = u64> + '_ {
         self.pages.iter().map(|p| p.addr())
     }
@@ -62,6 +65,38 @@ impl State {
             pages: self.pages[..self.seen.div_ceil(PAGE)].to_vec(),
             page_bytes: self.page_bytes,
             seen: self.seen,
+        })
+    }
+
+    /// The normal forward pass already filled the page table, including
+    /// later positions. Expose only pages belonging to the captured prefix.
+    pub(crate) fn restore_checkpoint(
+        &self,
+        dev: &Device,
+        records: &Buffer,
+        slot: usize,
+        len: usize,
+    ) -> Result<Self> {
+        let offset = slot
+            .checked_mul(STATE_BYTES)
+            .ok_or_else(|| anyhow::anyhow!("checkpoint offset overflow"))?;
+        ensure!(
+            len < self.seen && offset < records.size() && records.size() - offset >= STATE_BYTES,
+            "checkpoint out of range"
+        );
+        let memory = dev.allocate(STATE_BYTES)?;
+        // SAFETY: the target pass synchronized before returning. The next
+        // use of the record bank is ordered on this very same stream.
+        unsafe {
+            dev.stream
+                .copy(memory.addr(), records.addr() + offset as u64, STATE_BYTES)?;
+        }
+        Ok(Self {
+            memory,
+            identity: Rc::new(()),
+            pages: self.pages[..len.div_ceil(PAGE)].to_vec(),
+            page_bytes: self.page_bytes,
+            seen: len,
         })
     }
     pub(crate) fn shorten(&mut self, len: usize) {

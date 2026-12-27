@@ -44,7 +44,7 @@ KERNEL void remember_hidden(Args a){
     auto s=a.at<Sequence>(1)[r.sequence];
     float* dest;
     if(r.offset+1==s.count)dest=gdp_memory(s,32);
-    else if(s.undo)dest=a.at(3)+(s.undo-1+r.offset)*RECORD+32*MEMORY;
+    else if(int slot=record_at(s,r.offset);slot>=0)dest=a.at(3)+slot*RECORD+32*MEMORY;
     else return;
     dest[i]=a.at(2)[t*HIDDEN+i];
 }

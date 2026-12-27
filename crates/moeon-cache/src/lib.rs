@@ -11,11 +11,13 @@ use std::{collections::VecDeque, sync::Arc};
 pub enum Boundary {
     Catalog,
     Tool,
+    Page,
     Tail,
 }
 
-/// Token positions after complete conversation segments. Never split the
-/// serialized text of a tool result. Skip tiny initial prefixes.
+/// Endpoints of complete conversation segments. For a long unstructured
+/// tail, also retain a page boundary before the last 128 tokens so the
+/// next edit can branch without repeating most of the prefill.
 pub fn boundaries(
     ids: &[u32],
     tools_end: u32,
@@ -35,11 +37,19 @@ pub fn boundaries(
     {
         out.push((i, Boundary::Tool));
     }
+    if ids.len() >= 1024 {
+        let page = (ids.len() - 128) / 256 * 256;
+        if out.iter().all(|&(n, _)| n + 512 <= page) {
+            out.push((page, Boundary::Page));
+        }
+    }
     if !ids.is_empty() {
         out.push((ids.len(), Boundary::Tail));
     }
     out
 }
+
+type SharedBytes<T> = fn(&T, &mut std::collections::HashSet<u64>) -> usize;
 
 struct Entry<T> {
     ids: Arc<[u32]>,
@@ -55,6 +65,7 @@ struct Entry<T> {
 /// branches survive one-off prompts. No partial or approximate state hits.
 pub struct PrefixCache<T> {
     entries: Vec<Entry<T>>,
+    shared: Option<SharedBytes<T>>,
     limit: usize,
     max_bytes: usize,
     used: usize,
@@ -65,12 +76,33 @@ impl<T> PrefixCache<T> {
     pub fn new(limit: usize, max_bytes: usize) -> Self {
         Self {
             entries: vec![],
+            shared: None,
             limit,
             max_bytes,
             used: 0,
             tick: 0,
         }
     }
+    /// Keep a full-size charge per entry, but discount pages shared
+    /// between snapshots. Page identities are local to the loaded model.
+    pub fn with_shared(mut self, shared: SharedBytes<T>) -> Self {
+        self.shared = Some(shared);
+        self
+    }
+
+    // Recount the bounded set only at insertion time. Evicting a snapshot
+    // releases its private storage and the pages for which it was last owner.
+    fn cost_with(&self, state: &T, cost: usize) -> Option<usize> {
+        let mut pages = std::collections::HashSet::new();
+        if let Some(shared) = self.shared {
+            shared(state, &mut pages);
+        }
+        self.entries.iter().try_fold(cost, |total, e| {
+            let rebate = self.shared.map_or(0, |f| f(&e.state, &mut pages));
+            total.checked_add(e.bytes.checked_sub(rebate)?)
+        })
+    }
+
     pub fn bytes(&self) -> usize {
         self.used
     }
@@ -81,12 +113,26 @@ impl<T> PrefixCache<T> {
         self.entries.is_empty()
     }
 
+    pub fn enabled(&self) -> bool {
+        self.limit > 0 && self.max_bytes > 0
+    }
+
     pub fn longest(&mut self, ids: &[u32]) -> Option<(usize, &T)> {
+        self.longest_where(ids, |_, _| true)
+    }
+
+    /// Reject unusable hits before ranking by length. An exact endpoint
+    /// without next-token scores may still have a shorter usable ancestor.
+    pub fn longest_where(
+        &mut self,
+        ids: &[u32],
+        accept: impl Fn(usize, &T) -> bool,
+    ) -> Option<(usize, &T)> {
         self.tick = self.tick.saturating_add(1);
         let hit = self
             .entries
             .iter_mut()
-            .filter(|e| ids.starts_with(&e.ids))
+            .filter(|e| ids.starts_with(&e.ids) && accept(e.ids.len(), &e.state))
             .max_by_key(|e| e.ids.len())?;
         hit.last = self.tick;
         hit.hits = hit.hits.saturating_add(1);
@@ -94,17 +140,41 @@ impl<T> PrefixCache<T> {
     }
 
     pub fn insert(&mut self, ids: &[u32], kind: Boundary, bytes: usize, state: T) -> bool {
+        self.insert_if(ids, kind, bytes, state, |_, _| false)
+    }
+    /// Allow a new snapshot to upgrade an existing hit, for instance
+    /// when a repeated request provides the missing prompt logits.
+    pub fn insert_if(
+        &mut self,
+        ids: &[u32],
+        kind: Boundary,
+        bytes: usize,
+        state: T,
+        upgrade: impl FnOnce(&T, &T) -> bool,
+    ) -> bool {
         let Some(cost) = bytes.checked_add(size_of_val(ids)) else {
             return false;
         };
         if ids.is_empty() || cost > self.max_bytes || self.limit == 0 {
             return false;
         }
-        if let Some(old) = self.entries.iter_mut().find(|e| e.ids.as_ref() == ids) {
+        let mut hits = 0;
+        if let Some(i) = self.entries.iter().position(|e| e.ids.as_ref() == ids) {
+            let old = &mut self.entries[i];
             old.last = self.tick;
-            return false;
+            if !upgrade(&old.state, &state) {
+                return false;
+            }
+            hits = old.hits;
+            self.entries.swap_remove(i);
         }
-        while self.entries.len() >= self.limit || cost > self.max_bytes - self.used {
+        self.used = loop {
+            if self.entries.len() < self.limit
+                && let Some(n) = self.cost_with(&state, cost)
+                && n <= self.max_bytes
+            {
+                break n;
+            }
             let victim = self
                 .entries
                 .iter()
@@ -112,7 +182,7 @@ impl<T> PrefixCache<T> {
                 .min_by_key(|(_, e)| {
                     let decay = ((self.tick.saturating_sub(e.last)) / 2).min(16);
                     let credit = match e.kind {
-                        Boundary::Tail => 1,
+                        Boundary::Tail | Boundary::Page => 1,
                         _ => 2,
                     };
                     let value =
@@ -121,17 +191,16 @@ impl<T> PrefixCache<T> {
                 })
                 .unwrap()
                 .0;
-            self.used -= self.entries.swap_remove(victim).bytes;
-        }
+            self.entries.swap_remove(victim);
+        };
         self.entries.push(Entry {
             ids: ids.into(),
             state,
             bytes: cost,
             last: self.tick,
-            hits: 0,
+            hits,
             kind,
         });
-        self.used += cost;
         true
     }
     pub fn clear(&mut self) {
@@ -231,6 +300,61 @@ mod tests {
         assert!(c.get(&(a.clone() + " ")).is_none());
         c.put(&"c".repeat(270), Arc::new([3]));
         assert!(c.get(&b).is_none());
+    }
+    #[test]
+    fn skip_exact_and_upgrade() {
+        let mut c = PrefixCache::new(4, 96);
+        assert!(c.enabled());
+        assert!(c.insert(&[1, 2], Boundary::Catalog, 32, false));
+        assert!(c.insert(&[1, 2, 3], Boundary::Page, 36, false));
+        let key = &[1, 2, 3][..];
+        assert_eq!(
+            c.longest_where(key, |n, ready| n < 3 || *ready),
+            Some((2, &false))
+        );
+        assert!(c.insert_if(key, Boundary::Tail, 44, true, |a, b| !*a && *b));
+        assert_eq!(c.bytes(), 96);
+        assert_eq!(
+            c.longest_where(key, |n, ready| n < 3 || *ready),
+            Some((3, &true))
+        );
+        assert!(!c.insert_if(key, Boundary::Page, 28, false, |a, b| !*a && *b));
+        assert_eq!(c.bytes(), 96);
+        assert_eq!(c.longest(key), Some((3, &true)));
+        assert!(!PrefixCache::<bool>::new(1, 0).enabled());
+    }
+    #[test]
+    fn charge_shared_pages_until_last_owner_leaves() {
+        fn shared(pages: &[u64; 2], seen: &mut std::collections::HashSet<u64>) -> usize {
+            pages.iter().filter(|&&id| !seen.insert(id)).count() * 32
+        }
+        let mut c = PrefixCache::new(4, 148).with_shared(shared);
+        assert!(c.insert(&[1], Boundary::Tail, 84, [11, 12]));
+        assert!(c.insert(&[1, 2], Boundary::Tail, 84, [11, 13]));
+        assert_eq!(c.bytes(), 148);
+        // Evict the shorter branch. Page 11 is still held by [1,2].
+        assert!(c.insert(&[3], Boundary::Tail, 84, [13, 14]));
+        assert_eq!(c.bytes(), 148);
+        assert_eq!(c.len(), 2);
+        assert!(c.longest(&[1]).is_none());
+        assert_eq!(c.longest(&[1, 2]), Some((2, &[11, 13])));
+        assert!(c.insert(&[4], Boundary::Tail, 84, [15, 16]));
+        assert_eq!(c.len(), 1);
+        assert_eq!(c.bytes(), 88);
+        assert_eq!(c.longest(&[4]), Some((1, &[15, 16])));
+    }
+    #[test]
+    fn page_before_edit() {
+        let mut ids = vec![2000; 1152];
+        assert_eq!(
+            boundaries(&ids, 6, 8, 3),
+            vec![(1024, Boundary::Page), (1152, Boundary::Tail)]
+        );
+        ids[887] = 6;
+        assert_eq!(
+            boundaries(&ids, 6, 8, 3),
+            vec![(888, Boundary::Catalog), (1152, Boundary::Tail)]
+        );
     }
     #[test]
     fn checkpoint_positions() {

@@ -4,6 +4,16 @@ struct Sequence {
     u64 state, pages;
     u32 start, count, history, undo; // one-based first rollback record, zero during ordinary passes
 };
+
+// Short speculative trials save every intermediate token. A long
+// prefill can instead save one selected token in each sequence. The
+// upper halfword gives a one-based slot, the lower one a prefix length.
+DEVICE int record_at(const Sequence& s,u32 offset){
+    if(!s.undo || offset+1>=s.count)return -1;
+    const u32 slot=s.undo>>16;
+    if(slot)return offset+1==(s.undo&0xffff)?(int)slot-1:-1;
+    return s.undo-1+offset;
+}
 struct Row { u32 sequence, offset; };
 static_assert(sizeof(Sequence)==32 && sizeof(Row)==8);
 constexpr int HIDDEN=3072, LATENT=768, CHANNELS=16896, VALUES=1536;

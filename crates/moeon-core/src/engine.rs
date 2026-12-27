@@ -390,7 +390,7 @@ impl Engine {
     /// Run one packed forward pass. Returns logits only for the inputs
     /// requesting a prediction, in the same order as the batch.
     pub fn forward(&mut self, batch: &mut [Input<'_>]) -> Result<Vec<Vec<f32>>> {
-        self.execute(batch, false, false)?
+        self.execute(batch, false, false, &[])?
             .into_iter()
             .map(|row| match row {
                 Scores::All(v) => Ok(v),
@@ -399,7 +399,60 @@ impl Engine {
             .collect()
     }
     pub fn forward_scores(&mut self, batch: &mut [Input<'_>], greedy: bool) -> Result<Vec<Scores>> {
-        self.execute(batch, false, greedy)
+        self.execute(batch, false, greedy, &[])
+    }
+
+    /// Keep a prefix snapshot inside each prefill without a second
+    /// target pass. Each cut is relative to that lane's fresh inputs.
+    /// Use zero to skip an intermediate snapshot on a lane.
+    pub fn forward_marked(
+        &mut self,
+        batch: &mut [Input<'_>],
+        cuts: &[usize],
+    ) -> Result<(Vec<Scores>, Vec<Option<State>>)> {
+        ensure!(
+            cuts.len() == batch.len() && batch.len() <= MAX_PROPOSALS,
+            "one checkpoint position required per lane"
+        );
+        for (input, &cut) in batch.iter().zip(cuts) {
+            ensure!(
+                cut < input.ids.len() && cut < 1 << 16,
+                "invalid intermediate checkpoint"
+            );
+        }
+        let save = cuts.iter().any(|&v| v > 0);
+        if save {
+            self.ensure_undo()?;
+        }
+        let output = self.execute(batch, false, false, cuts)?;
+        let mut saved = Vec::with_capacity(batch.len());
+        for (i, (input, &cut)) in batch.iter().zip(cuts).enumerate() {
+            let snapshot = if cut == 0 {
+                None
+            } else {
+                let len = input.state.len() - input.ids.len() + cut;
+                let history = self
+                    .buf
+                    .undo
+                    .as_ref()
+                    .context("missing checkpoint buffer")?;
+                Some(input.state.restore_checkpoint(&self.dev, history, i, len)?)
+            };
+            saved.push(snapshot);
+        }
+        Ok((output, saved))
+    }
+    fn ensure_undo(&mut self) -> Result<()> {
+        if self.buf.undo.is_none() {
+            let records = self.dev.allocate(STATE_BYTES * MAX_PROPOSALS)?;
+            // SAFETY: private new buffer. Unused portions such as the
+            // optional draft tail also get defined initial contents.
+            unsafe {
+                self.dev.stream.zero(records.addr(), records.size())?;
+            }
+            self.buf.undo = Some(records);
+        }
+        Ok(())
     }
 
     /// Score each untrusted proposal with the full target. The caller
@@ -426,10 +479,8 @@ impl Engine {
             extra += input.ids.len() - 1;
         }
         ensure!(extra <= MAX_PROPOSALS, "too many verification rows");
-        if self.buf.undo.is_none() {
-            self.buf.undo = Some(self.dev.allocate(STATE_BYTES * MAX_PROPOSALS)?);
-        }
-        let mut logits = self.execute(batch, true, greedy)?.into_iter();
+        self.ensure_undo()?;
+        let mut logits = self.execute(batch, true, greedy, &[])?.into_iter();
         let mut start = 0;
         let mut trials = Vec::with_capacity(batch.len());
         for item in batch {
@@ -454,6 +505,7 @@ impl Engine {
         batch: &mut [Input<'_>],
         verify: bool,
         greedy: bool,
+        cuts: &[usize],
     ) -> Result<Vec<Scores>> {
         ensure!(
             !batch.is_empty() && batch.len() <= MAX_SEQUENCES,
@@ -486,6 +538,10 @@ impl Engine {
                 s.seen as u64
                     | (if verify && n > 1 {
                         ((inputs.len() - i + 1) as u64) << 32
+                    } else if let Some(&cut) = cuts.get(i)
+                        && cut > 0
+                    {
+                        (((i + 1) as u64) << 48) | ((cut as u64) << 32)
                     } else {
                         0
                     }),

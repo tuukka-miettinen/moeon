@@ -287,3 +287,33 @@ The context check asks for a six-digit approval code inserted 5% of the way thro
 | 64,512 | 60.957 s | 1,058 | 21.71 s | yes |
 
 These are single observations of retrieval with one active sequence. They do not measure reasoning quality or the number of long conversations that can run together. Pauses cover the entire request and are already included in the observed timings. The server sampled a 75 °C peak junction temperature, 70 °C memory and 833 RPM peak fan speed across this session.
+
+## Checkpoints inside prefill
+
+The server can capture one intermediate state per conversation while processing an input batch. A checkpoint stores the rolling convolution inputs, the recurrent matrices and the last hidden vector for MTP. It shares the completed attention pages with the active conversation. Appending to a shared partial page makes a private copy first.
+
+A complete tool catalog is a good place to branch. In a long prompt with no nearby boundary, the server also records a page before the final 128 tokens. A changed last line can reuse that earlier prefix. A cache entry with no logits needs at least one fresh token. On an exact repeat the search skips such entries and looks for a shorter usable prefix. A new copy with logits can replace an old one without them.
+
+The byte budget charges each shared page once, even across several branches. Each checkpoint still needs its own recurrent state of about 30 MiB. The budget limits cache storage and excludes active requests. Check `prefix_captures`, `prefix_hits` and `prefix_cache_bytes` in `/stats`. Use a fresh server for each benchmark.
+
+```sh
+# Run the GPU example before starting the server.
+cargo run --release --example checkpoints
+# With the server running, use these HTTP tests.
+python3 tools/context.py --lengths 4096 8192 --marker 809312 --edit
+python3 tools/context.py --lengths 32768 --marker 809315 --edit
+```
+
+The example checks partial and complete pages, different positions in two packed conversations, the 2,048-token attention transition and invalid offsets. The final logits of each packed input matched a pass without a checkpoint bit for bit. Short inputs and longer FP32 reference inputs also matched an independent run stopped at the checkpoint, including the logits after a correction and the next three MTP predictions. For long tiled inputs a split can select different matrix kernels, so the example only requires finite scores on the new branch and exact scores on the original branch.
+
+The HTTP test asks for the same six digits in a different format after editing only the last line. It requires both a correct response and a cache hit. These are individual runs in quiet mode with the same settings as the previous section.
+
+| Original input | First visible text | Reused tokens | New tokens in edited input | First visible text after edit |
+| ---: | ---: | ---: | ---: | ---: |
+| 4,096 | 3.452 s | 3,840 | 258 | 0.814 s |
+| 8,192 | 6.825 s | 7,936 | 258 | 0.826 s |
+| 32,768 | 29.486 s | 32,512 | 258 | 0.861 s |
+
+In the first 32K test, counting shared pages once per snapshot evicted the checkpoint from a 768 MiB cache. The edited prompt then took 30.538 seconds to first visible text. Counting the shared allocations once let the checkpoint survive within the same budget. The two shorter trials predate the change to byte accounting.
+
+The two-client workflow still passed all 12 turns. It took 62 model passes instead of 63. Its 7.31 and 7.79 second runs were slower than the earlier 7.16 seconds, so the main benefit here is the ability to reuse a partial prompt after an edit.
