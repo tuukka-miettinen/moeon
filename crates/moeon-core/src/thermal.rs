@@ -138,7 +138,14 @@ impl Monitor {
             .and_then(|s| s.trim().parse().ok())
             .unwrap_or_default();
         self.peak_rpm = self.peak_rpm.max(self.rpm);
-        self.deadline = Instant::now() + Duration::from_millis(if self.quiet { 9 } else { 15 });
+        self.deadline = Instant::now()
+            + Duration::from_millis(if self.rpm == 0 {
+                5
+            } else if self.quiet {
+                9
+            } else {
+                15
+            });
         Ok(high)
     }
     pub fn poll(&mut self, d: &Device) -> Result<()> {
@@ -156,6 +163,11 @@ impl Monitor {
                     "junction" if self.quiet => 69.,
                     "edge" if self.quiet => 57.,
                     "mem" if self.quiet => 72.,
+                    // Automatic fans can be stationary after an idle period.
+                    // Ramp up on a lower budget until the tachometer reports
+                    // rotation. A missing reading keeps the same margin.
+                    "junction" if self.rpm == 0 && large => (self.junction_c - 3.).min(69.),
+                    "junction" if self.rpm == 0 => self.junction_c.min(72.),
                     "junction" if large => self.junction_c - 3.,
                     "junction" => self.junction_c,
                     "mem" => 83.,
@@ -308,6 +320,13 @@ mod tests {
         m.quiet = false;
         assert!(!m.should_pause(false, 0.));
         m.junction_c = 85.;
+        m.rpm = 0;
+        m.sensors[0].current_c = 70.;
+        assert!(m.should_pause(true, 0.));
+        assert!(!m.should_pause(false, 0.));
+        m.sensors[0].current_c = 72.;
+        assert!(m.should_pause(false, 0.));
+        m.rpm = 450;
         m.sensors[0].current_c = 82.;
         assert!(m.should_pause(true, 0.));
         assert!(!m.should_pause(false, 0.));

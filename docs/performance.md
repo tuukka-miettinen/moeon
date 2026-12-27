@@ -1331,3 +1331,36 @@ For the 441-token reply after 4K the total time fell from 5.47 s to 4.88 s. Paus
 All 26 response digests matched, including eight simultaneous streams, and all 12 sanity tests passed. Eight-client throughput went from 161.7 to 172.3 tokens/s combined. With the 84 °C setting the supervisor and server together observed a peak of 87 °C GPU junction, 60 °C edge, 74 °C memory and 69.5 °C CPU. The system kept its 283 W cap and automatic fan profile. Of 5.83 seconds paused during the trial, 4.96 came from large GPU batches and 0.84 from CPU pacing. This is a local tuning option. Retest the complete workload when changing the threshold.
 
 We also ran the [two-client workflow](agents.md#two-clients-using-normal-gpu-pacing) on that trial server. All 36 turns passed with 82.3% prefix reuse across three runs. Completion times were 5.17, 3.23 and 2.67 s, including 1.37, 0.37 and 0.02 s of cooling respectively. The CPU reached 69.625 °C during this extra test. The larger gain in single-stream generation did not carry over to the median two-client time.
+
+## Which layers benefit from more VRAM?
+
+We measured the [404-token replay](#timing-the-same-404-token-continuation) with eight AVX2 workers, the single-copy sparse layout, 159 permanent places per layer and temporary places for 16 more. Each replay restored the same cache and recurrent state after a 4,096-token prompt. We timed 193 groups in each sweep. The table includes drafting and verification, excluding the deliberate cooling breaks between groups. The CPU percentage applies only to missing experts during short batches. The CPU takes the experts with the fewest routed rows first, then the lowest recent frequency. A copied expert can process several rows.
+
+| Share of missing experts on CPU | Pairs copied per group | CPU rows per group | Active time per group |
+| ---: | ---: | ---: | ---: |
+| 0% | 94.9 | 0 | 21.60 ms |
+| 25% | 69.8 | 26.4 | 19.19 ms |
+| 38% | 60.5 | 36.7 | 18.13 ms |
+| 50% | 44.4 | 59.0 | 17.44 ms |
+| 62% | 39.2 | 65.4 | 17.59 ms |
+| 75% | 24.7 | 94.7 | 18.19 ms |
+| 100% | 0 | 286.7 | 27.45 ms |
+
+The 50% result averages two sweeps. The others have one sweep each. In the 100% experiment all misses went to RAM and the engine never inserted new experts into the cache. Four draft proposals diverged in that experiment. The replay still fed in the recorded proposals so each row above measures the same work. The winning text token matched on all 521 verification positions in every sweep. Changing which processor handles an expert does change some scores, and a close choice can still change an entire generated response.
+
+At 50%, the first six routed layers accounted for 22.1 of the 44.4 average transfers per group. These layers took about 704 µs each from route availability to the next layer's routes, versus 409 µs for the later layers with a following route. Giving every layer an equal number of extra slots leaves much of the cost concentrated early in the model.
+
+Two other experiments helped rule out changes.
+
+- On the 5700X, six to eight workers averaged 17.31–17.42 ms per group over 12 sweeps without the per-layer tracing. Pinning workers to individual physical cores or their SMT siblings made little difference. All 34,386 compact score fields matched every time. We kept normal OS scheduling.
+- [Speculative prefetch](https://arxiv.org/abs/2510.10302) into a staging buffer was slower. Predicting from either side of the previous attention block made only 48–59% of the transfers useful. Across eight schedules the best took 18.42 ms per group versus 17.92 ms with demand loading in the same experiment. This particular test ran without the 16 temporary slots. All score fields matched and we dropped the extra prediction pass.
+
+The three experiments peaked at or below 83 °C GPU junction and 69.625 °C CPU. The supervisor recorded no increase in swap usage.
+
+## Starting after an idle period
+
+In one 4K cold start the external supervisor stopped the process during prefill. The hotspot had reached the supervisor's 82 °C check before the fan tachometer reported rotation. The last logged frame was 79 °C. Both the automatic fan profile and the 283 W cap were still active. The run produced no timing result.
+
+Standard mode now caps the software pause thresholds at 69 °C for large batches and 72 °C for short passes whenever the fan reports zero RPM or the reading is unavailable. The engine checks more often while the fan is stationary. A lower user setting still applies. As soon as rotation is reported, the normal thresholds apply again. This changes neither the fan profile nor the power limit.
+
+On the retry, the first logged nonzero speed was 251 RPM at 67 °C. The highest logged junction sample before spin-up was 68 °C.
