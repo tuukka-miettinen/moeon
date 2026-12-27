@@ -1,0 +1,419 @@
+{
+  "configuration": {
+    "model": "NemoChonk Uncensored MXFP4_MOE",
+    "cpu_workers": 4,
+    "cpu_share": 35,
+    "hot": 144,
+    "slots": 8,
+    "batch": 4096,
+    "context": 65536,
+    "cache_mib": 512,
+    "expert_profile": "local",
+    "mtp": "Q8_0",
+    "draft_vocab": 65536,
+    "adaptive": true,
+    "blocking_sync": true,
+    "quiet": false
+  },
+  "protocol": {
+    "clients": 2,
+    "rows": 32,
+    "separate_invocations": true,
+    "min_cpu_rest": "Waited for CPU at or below 54 C before each round",
+    "chosen_tools": "automatic",
+    "target_only": false
+  },
+  "rounds": [
+    {
+      "marker": 719063,
+      "seconds": 3.64211,
+      "cached_fraction": 0.8227864929540016,
+      "passes": 61,
+      "pause_s": 0.130092483,
+      "successful": 2,
+      "clients": [
+        {
+          "style": "plain",
+          "seconds": 3.64156,
+          "turns": [
+            {
+              "phase": "read",
+              "correct": true,
+              "turn_ms": 910.075,
+              "prompt_n": 331,
+              "cache_n": 0,
+              "predicted_n": 12,
+              "finish": "tool_calls"
+            },
+            {
+              "phase": "edit",
+              "correct": true,
+              "turn_ms": 1170.989,
+              "prompt_n": 236,
+              "cache_n": 342,
+              "predicted_n": 36,
+              "finish": "tool_calls"
+            },
+            {
+              "phase": "test",
+              "correct": true,
+              "turn_ms": 341.311,
+              "prompt_n": 17,
+              "cache_n": 613,
+              "predicted_n": 16,
+              "finish": "tool_calls"
+            },
+            {
+              "phase": "fix",
+              "correct": true,
+              "turn_ms": 655.446,
+              "prompt_n": 35,
+              "cache_n": 645,
+              "predicted_n": 36,
+              "finish": "tool_calls"
+            },
+            {
+              "phase": "retry",
+              "correct": true,
+              "turn_ms": 315.252,
+              "prompt_n": 17,
+              "cache_n": 715,
+              "predicted_n": 16,
+              "finish": "tool_calls"
+            },
+            {
+              "phase": "answer",
+              "correct": true,
+              "turn_ms": 247.932,
+              "prompt_n": 17,
+              "cache_n": 747,
+              "predicted_n": 7,
+              "finish": "stop"
+            }
+          ]
+        },
+        {
+          "style": "escaped",
+          "seconds": 3.6416,
+          "turns": [
+            {
+              "phase": "read",
+              "correct": true,
+              "turn_ms": 910.437,
+              "prompt_n": 333,
+              "cache_n": 0,
+              "predicted_n": 13,
+              "finish": "tool_calls"
+            },
+            {
+              "phase": "edit",
+              "correct": true,
+              "turn_ms": 1147.959,
+              "prompt_n": 241,
+              "cache_n": 345,
+              "predicted_n": 36,
+              "finish": "tool_calls"
+            },
+            {
+              "phase": "test",
+              "correct": true,
+              "turn_ms": 334.692,
+              "prompt_n": 22,
+              "cache_n": 621,
+              "predicted_n": 16,
+              "finish": "tool_calls"
+            },
+            {
+              "phase": "fix",
+              "correct": true,
+              "turn_ms": 667.072,
+              "prompt_n": 40,
+              "cache_n": 658,
+              "predicted_n": 36,
+              "finish": "tool_calls"
+            },
+            {
+              "phase": "retry",
+              "correct": true,
+              "turn_ms": 306.071,
+              "prompt_n": 22,
+              "cache_n": 733,
+              "predicted_n": 16,
+              "finish": "tool_calls"
+            },
+            {
+              "phase": "answer",
+              "correct": true,
+              "turn_ms": 274.806,
+              "prompt_n": 22,
+              "cache_n": 770,
+              "predicted_n": 7,
+              "finish": "stop"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "marker": 719064,
+      "seconds": 3.20048,
+      "cached_fraction": 0.8227864929540016,
+      "passes": 61,
+      "pause_s": 0.17961837899999997,
+      "successful": 2,
+      "clients": [
+        {
+          "style": "plain",
+          "seconds": 3.19984,
+          "turns": [
+            {
+              "phase": "read",
+              "correct": true,
+              "turn_ms": 753.541,
+              "prompt_n": 331,
+              "cache_n": 0,
+              "predicted_n": 12,
+              "finish": "tool_calls"
+            },
+            {
+              "phase": "edit",
+              "correct": true,
+              "turn_ms": 921.976,
+              "prompt_n": 236,
+              "cache_n": 342,
+              "predicted_n": 36,
+              "finish": "tool_calls"
+            },
+            {
+              "phase": "test",
+              "correct": true,
+              "turn_ms": 311.301,
+              "prompt_n": 17,
+              "cache_n": 613,
+              "predicted_n": 16,
+              "finish": "tool_calls"
+            },
+            {
+              "phase": "fix",
+              "correct": true,
+              "turn_ms": 632.786,
+              "prompt_n": 35,
+              "cache_n": 645,
+              "predicted_n": 36,
+              "finish": "tool_calls"
+            },
+            {
+              "phase": "retry",
+              "correct": true,
+              "turn_ms": 311.399,
+              "prompt_n": 17,
+              "cache_n": 715,
+              "predicted_n": 16,
+              "finish": "tool_calls"
+            },
+            {
+              "phase": "answer",
+              "correct": true,
+              "turn_ms": 268.28,
+              "prompt_n": 17,
+              "cache_n": 747,
+              "predicted_n": 7,
+              "finish": "stop"
+            }
+          ]
+        },
+        {
+          "style": "escaped",
+          "seconds": 3.20013,
+          "turns": [
+            {
+              "phase": "read",
+              "correct": true,
+              "turn_ms": 753.452,
+              "prompt_n": 333,
+              "cache_n": 0,
+              "predicted_n": 13,
+              "finish": "tool_calls"
+            },
+            {
+              "phase": "edit",
+              "correct": true,
+              "turn_ms": 940.985,
+              "prompt_n": 241,
+              "cache_n": 345,
+              "predicted_n": 36,
+              "finish": "tool_calls"
+            },
+            {
+              "phase": "test",
+              "correct": true,
+              "turn_ms": 320.727,
+              "prompt_n": 22,
+              "cache_n": 621,
+              "predicted_n": 16,
+              "finish": "tool_calls"
+            },
+            {
+              "phase": "fix",
+              "correct": true,
+              "turn_ms": 626.345,
+              "prompt_n": 40,
+              "cache_n": 658,
+              "predicted_n": 36,
+              "finish": "tool_calls"
+            },
+            {
+              "phase": "retry",
+              "correct": true,
+              "turn_ms": 313.931,
+              "prompt_n": 22,
+              "cache_n": 733,
+              "predicted_n": 16,
+              "finish": "tool_calls"
+            },
+            {
+              "phase": "answer",
+              "correct": true,
+              "turn_ms": 244.154,
+              "prompt_n": 22,
+              "cache_n": 770,
+              "predicted_n": 7,
+              "finish": "stop"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "marker": 719065,
+      "seconds": 3.21254,
+      "cached_fraction": 0.8227864929540016,
+      "passes": 61,
+      "pause_s": 0.190668363,
+      "successful": 2,
+      "clients": [
+        {
+          "style": "plain",
+          "seconds": 3.21191,
+          "turns": [
+            {
+              "phase": "read",
+              "correct": true,
+              "turn_ms": 756.156,
+              "prompt_n": 331,
+              "cache_n": 0,
+              "predicted_n": 12,
+              "finish": "tool_calls"
+            },
+            {
+              "phase": "edit",
+              "correct": true,
+              "turn_ms": 918.505,
+              "prompt_n": 236,
+              "cache_n": 342,
+              "predicted_n": 36,
+              "finish": "tool_calls"
+            },
+            {
+              "phase": "test",
+              "correct": true,
+              "turn_ms": 299.634,
+              "prompt_n": 17,
+              "cache_n": 613,
+              "predicted_n": 16,
+              "finish": "tool_calls"
+            },
+            {
+              "phase": "fix",
+              "correct": true,
+              "turn_ms": 648.466,
+              "prompt_n": 35,
+              "cache_n": 645,
+              "predicted_n": 36,
+              "finish": "tool_calls"
+            },
+            {
+              "phase": "retry",
+              "correct": true,
+              "turn_ms": 305.941,
+              "prompt_n": 17,
+              "cache_n": 715,
+              "predicted_n": 16,
+              "finish": "tool_calls"
+            },
+            {
+              "phase": "answer",
+              "correct": true,
+              "turn_ms": 282.628,
+              "prompt_n": 17,
+              "cache_n": 747,
+              "predicted_n": 7,
+              "finish": "stop"
+            }
+          ]
+        },
+        {
+          "style": "escaped",
+          "seconds": 3.21218,
+          "turns": [
+            {
+              "phase": "read",
+              "correct": true,
+              "turn_ms": 756.075,
+              "prompt_n": 333,
+              "cache_n": 0,
+              "predicted_n": 13,
+              "finish": "tool_calls"
+            },
+            {
+              "phase": "edit",
+              "correct": true,
+              "turn_ms": 936.572,
+              "prompt_n": 241,
+              "cache_n": 345,
+              "predicted_n": 36,
+              "finish": "tool_calls"
+            },
+            {
+              "phase": "test",
+              "correct": true,
+              "turn_ms": 318.692,
+              "prompt_n": 22,
+              "cache_n": 621,
+              "predicted_n": 16,
+              "finish": "tool_calls"
+            },
+            {
+              "phase": "fix",
+              "correct": true,
+              "turn_ms": 629.001,
+              "prompt_n": 40,
+              "cache_n": 658,
+              "predicted_n": 36,
+              "finish": "tool_calls"
+            },
+            {
+              "phase": "retry",
+              "correct": true,
+              "turn_ms": 312.693,
+              "prompt_n": 22,
+              "cache_n": 733,
+              "predicted_n": 16,
+              "finish": "tool_calls"
+            },
+            {
+              "phase": "answer",
+              "correct": true,
+              "turn_ms": 258.596,
+              "prompt_n": 22,
+              "cache_n": 770,
+              "predicted_n": 7,
+              "finish": "stop"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "median_s": 3.21254
+}

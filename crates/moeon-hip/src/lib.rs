@@ -238,7 +238,7 @@ impl Device {
             info.name
         );
         rt.check(unsafe { (rt.hipSetDevice)(0) }, "select 7900 XTX")?;
-        if quiet() {
+        if blocking_wait() {
             // hipDeviceScheduleBlockingSync allows the host thread to
             // yield during long stream waits on ROCm.
             rt.check(
@@ -386,7 +386,7 @@ impl Device {
 
 impl Stream {
     fn new(rt: &Rc<Runtime>) -> Result<Self> {
-        let checkpoint = Fence::new(rt, 2 | u32::from(quiet()))?;
+        let checkpoint = Fence::new(rt, 2 | u32::from(blocking_wait()))?;
         let mut handle = ptr::null_mut();
         rt.check(
             unsafe { (rt.hipStreamCreateWithFlags)(&mut handle, 1) },
@@ -508,8 +508,9 @@ impl Host {
     }
 }
 
-fn quiet() -> bool {
+fn blocking_wait() -> bool {
     std::env::var("MOEON_QUIET").as_deref() == Ok("1")
+        || std::env::var("MOEON_BLOCKING_SYNC").as_deref() == Ok("1")
 }
 
 /// Reusable same-device stream dependency. Timing is opt-in.
@@ -520,7 +521,7 @@ pub struct Fence {
 impl Device {
     pub fn fence(&self) -> Result<Fence> {
         // hipEventDisableTiming | optional hipEventBlockingSync.
-        Fence::new(&self.rt, 2 | u32::from(quiet()))
+        Fence::new(&self.rt, 2 | u32::from(blocking_wait()))
     }
     pub fn timestamp(&self) -> Result<Fence> {
         Fence::new(&self.rt, 0)

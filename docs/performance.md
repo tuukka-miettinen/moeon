@@ -912,3 +912,21 @@ The 56 fresh passes used the [adaptive quiet setup](#quiet-mxfp4-with-adaptive-d
 | 4,096 | 1,623 | 1,817 | 1,650 |
 
 At 4,096 tokens the two experimental paths transferred 7,456 expert pairs compared with 8,294 for the original. Early dispatch hid most of the extra CPU work, but both variants took longer outside cooling pauses. Wall time with cooling fluctuated more, with medians of 3,006, 3,109 and 2,969 ms respectively. The small differences on the two shorter prompts did not justify adding a thread per dispatch. We kept the original implementation.
+
+### Letting the CPU sleep without extra GPU rest periods
+
+Set `MOEON_BLOCKING_SYNC=1` before starting the process to request blocking HIP device waits and blocking event synchronization. The CPU can yield while it waits for GPU work. Quiet mode already requests these flags. Used on its own, the option keeps normal GPU temperature targets and the standard transfer schedule.
+
+On the [standard setup](#standard-mode-on-the-radeon-rx-7900-xtx), the [new run](results/blocking-mxfp4.json) loaded successfully, passed both [real-client checks and all 36 simulated turns](agents.md#two-clients-using-normal-gpu-pacing), finished the full three-round comparison and shut down cleanly. The CPU started at 54.75 °C. Its hottest recorded sample during the first 46 seconds was 61.9 °C. The two previous starts began at 59 and 56.5 °C and peaked at 70.4 and 71.8 °C in the same interval. These observations have different starting conditions. They do not establish a specific temperature reduction. Over the complete new process the CPU reached 71.875 °C, the GPU hotspot reached 82 °C and the fan peaked at 1,165 RPM. Swap use stayed flat.
+
+| Measurement | Standard waits | Blocking waits |
+| --- | ---: | ---: |
+| 1,058 tokens of code to first token | 879 ms | 829 ms |
+| 4,096 tokens to first token | 1.83 s | 1.86 s |
+| 16,360 tokens to first token | 7.96 s | 8.15 s |
+| Short generation, tok/s | 87.79 | 87.12 |
+| Generation after 4,096 tokens, tok/s | 82.28 | 80.33 |
+| Generation after 16,360 tokens, tok/s | 78.20 | 78.07 |
+| Eight clients combined, tok/s | 143.17 | 141.33 |
+
+Both suites passed all 12 sanity tests. The blocking run started after 40 client and workflow requests, so its expert residency differed even though all timed inputs were uncached. Of 26 individual responses including warmups, 25 agreed on visible text and tool arguments. The first short explanation changed. In concurrent generation 20 of 24 text hashes matched. The results show similar speed with different CPU waiting behavior. Standard waits remain the default.

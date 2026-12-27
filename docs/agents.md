@@ -57,6 +57,29 @@ python3 tools/workflow.py --clients 2 --rows 32 --marker 719063
 
 The two simulated agents read a Python fixture, make an edit, receive a failing test, apply the suggested fix, run the test again and report a code. One uses plain tool output, the other uses JSON strings. The client checks every function name, argument and final answer. It never writes a project file or executes a command. By default the model chooses the tool. Use `--named` to constrain each call, or `--target-only` for direct decoding. Use separate fresh processes with the same marker for comparisons.
 
+### Two clients using normal GPU pacing
+
+We repeated both isolated real-client checks with `MOEON_BLOCKING_SYNC=1` on the [standard MXFP4 setup](performance.md#standard-mode-on-the-radeon-rx-7900-xtx). Pi read the fixture and returned its phrase. Hermes chose the ticket function, sent the expected argument and used the result. These are end-to-end checks for each client with one tool.
+
+The [separate two-agent simulation](results/agent-workflow.json) exercised 36 turns across three runs. Each run had two clients working at the same time and six turns per client. Both chose the correct tools, sent the right arguments and returned the expected final answers in every run.
+
+| Marker | Time for both clients | Input reused | Target passes |
+| ---: | ---: | ---: | ---: |
+| 719063 | 3.64 s | 82.3% | 61 |
+| 719064 | 3.20 s | 82.3% | 61 |
+| 719065 | 3.21 s | 82.3% | 61 |
+
+The median was **3.21 seconds**. The first run used a freshly loaded server. The remaining two reused the same process, with different markers so the initial reads started uncached. Between invocations we waited for the CPU reading to fall to 54 °C or lower. These gaps are outside the measured times. The recorded times include model work and loopback HTTP. Real tool execution would add time.
+
+```sh
+for marker in 719063 719064 719065
+do
+  python3 tools/workflow.py --clients 2 --rows 32 --marker "$marker"
+done
+```
+
+The loop runs back to back. Run each command separately for the same cooling conditions.
+
 ## Protocol
 
 - `GET /health`, `GET /stats`, `GET /status` and `GET /v1/models` are read-only. Stats omit prompt text.
