@@ -11,7 +11,7 @@ use moeon_router::{
 use std::cell::RefCell;
 
 const MAX_ROWS: usize = 2048;
-// Decode uses at most one job per expert. Tiled batches can assign
+// Short batches can use up to 80 CPU jobs. Tiled batches can assign
 // up to 64 experts with two tokens each.
 const MAX_JOBS: usize = moeon_router::EXPERTS;
 
@@ -106,7 +106,7 @@ impl Pass<'_> {
         for (slot, j) in slots.iter_mut().zip(jobs) {
             *slot = j.output as u32;
         }
-        workers.execute(bank.pairs(), x, jobs, dest)?;
+        workers.execute_with_columns(bank.pairs(), bank.columns, x, jobs, dest)?;
         self.tick("host_experts")?;
         self.run(
             "merge_host",

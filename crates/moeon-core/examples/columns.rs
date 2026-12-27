@@ -1,0 +1,162 @@
+//! Real-weight checks for the CPU/GPU column layout. The decode kernel
+//! rearranges FP32 sums, so compare it numerically. The WMMA projection
+//! keeps the original multiplication order and must match bit for bit.
+use anyhow::{Result, ensure};
+use moeon_core::{gguf::Weights, thermal::Monitor};
+use moeon_hip::{Device, Launch};
+use moeon_router::{EXPANDED, LATENT, PLANE, host::pack_columns};
+
+const OFFSET: usize = 7;
+fn main() -> Result<()> {
+    let weights = Weights::open(std::env::var("MOEON_MODEL")?.as_ref())?;
+    let dev = Device::open()?;
+    let mut monitor = Monitor::new(&dev.info.pci)?;
+    let widths = [1usize, 2, 7, 15, 16, 17, 28, 32, 33, 49, 63, 64];
+    let n: usize = widths.iter().sum();
+    let raw = &weights.data("blk.3.ffn_down_exps.weight")?[..PLANE * widths.len()];
+    let rows = dev.upload(raw)?;
+    let mut packed = vec![0u8; raw.len()];
+    for (a, b) in raw
+        .as_chunks::<PLANE>()
+        .0
+        .iter()
+        .zip(packed.as_chunks_mut::<PLANE>().0.iter_mut())
+    {
+        pack_columns(a, b)?;
+    }
+    let columns = dev.upload(&packed)?;
+    let mut tasks = vec![[0u64; 3]; OFFSET];
+    let mut groups = Vec::new();
+    for (bank, base) in [rows.addr(), columns.addr()].into_iter().enumerate() {
+        let mut i = 0;
+        for (expert, count) in widths.into_iter().enumerate() {
+            if bank == 0 {
+                groups.push([(i + OFFSET) as u32, count as u32]);
+            }
+            for _ in 0..count {
+                // Both kernels must honor noncontiguous result ranks.
+                tasks.push([
+                    0,
+                    base + (expert * PLANE) as u64,
+                    ((n - 1 - i) as u64) << 32,
+                ]);
+                i += 1;
+            }
+        }
+        if bank == 0 {
+            tasks.extend([[0; 3]; OFFSET]);
+        }
+    }
+    let descriptors = dev.upload(&tasks)?;
+    let groups = dev.upload(&groups)?;
+    let mut seed = 0x5f715u32;
+    let mut next = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        seed
+    };
+    let mut input = vec![0f32; n * EXPANDED];
+    let x = dev.allocate(input.len() * 4)?;
+    let dst = dev.allocate(n * LATENT * 4)?;
+    let scratch = dev.allocate(n * LATENT * 8 * 4)?;
+    let mut reference = vec![0f32; n * LATENT];
+    let mut out = reference.clone();
+    for pct in [0, 1, 16, 50, 100] {
+        for v in &mut input {
+            *v = if next() % 100 < pct {
+                (next() >> 8) as f32 / 16777216.
+            } else {
+                0.
+            };
+        }
+        x.write(0, &input)?;
+        for (kernel, grid) in [("fast_down", 96), ("column_parts", 48), ("column_down", 6)] {
+            monitor.pace(&dev, true)?;
+            let id = usize::from(kernel != "fast_down");
+            let list = descriptors.addr() + ((id * (n + OFFSET) + OFFSET) * 24) as u64;
+            let split = kernel == "column_parts";
+            let dest = if split { scratch.addr() } else { dst.addr() };
+            // SAFETY: n valid descriptors point at complete expert planes.
+            // Each writes either eight private partials or one unique rank.
+            unsafe {
+                dev.stream.zero(dst.addr(), dst.size())?;
+                dev.run(
+                    kernel,
+                    [grid, n as u32, 1],
+                    256,
+                    Launch::args(&[list, x.addr(), dest], &[]),
+                )?;
+                if split {
+                    dev.run(
+                        "column_sum",
+                        [3, n as u32, 1],
+                        256,
+                        Launch::args(&[scratch.addr(), dst.addr(), list], &[]),
+                    )?;
+                }
+            }
+            dev.sync()?;
+            dst.read(0, &mut out)?;
+            if id == 0 {
+                ensure!(out.iter().all(|v| v.is_finite()));
+                reference.copy_from_slice(&out);
+                continue;
+            }
+            let mut max_error = 0f64;
+            for (a, b) in reference
+                .as_chunks::<LATENT>()
+                .0
+                .iter()
+                .zip(out.as_chunks::<LATENT>().0)
+            {
+                let error: f64 = a
+                    .iter()
+                    .zip(b)
+                    .map(|(&x, &y)| f64::from(x - y).powi(2))
+                    .sum();
+                let signal: f64 = a.iter().map(|&v| f64::from(v).powi(2)).sum();
+                let delta = (error / signal.max(1e-20)).sqrt();
+                ensure!(delta < 2e-6, "{kernel} relative error {delta}");
+                max_error = max_error.max(delta);
+            }
+            println!("{kernel} {pct}% active, maximum relative error {max_error:.2e}");
+        }
+    }
+    let halves: Vec<u16> = input
+        .iter()
+        .map(|&v| half::f16::from_f32(v).to_bits())
+        .collect();
+    x.write(0, &halves)?;
+    for (id, key) in ["staged_down", "column_prefill"].into_iter().enumerate() {
+        monitor.pace(&dev, true)?;
+        let base = descriptors.addr() + (id * (n + OFFSET) * 24) as u64;
+        // SAFETY: all groups fit in the activation buffer and exactly
+        // partition n output rows, in panels of at most 64 tokens.
+        unsafe {
+            dev.stream.zero(dst.addr(), dst.size())?;
+            dev.run(
+                key,
+                [3, widths.len() as u32, 1],
+                256,
+                Launch::args(
+                    &[base, x.addr(), dst.addr(), groups.addr()],
+                    &[OFFSET as u32],
+                ),
+            )?;
+        }
+        dev.sync()?;
+        dst.read(0, &mut out)?;
+        if id == 0 {
+            ensure!(out.iter().all(|v| v.is_finite()) && out.iter().any(|&v| v != 0.));
+            reference.copy_from_slice(&out);
+        } else {
+            ensure!(
+                out.iter()
+                    .zip(&reference)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "WMMA scores changed"
+            );
+        }
+    }
+    println!("{} panels and {n} rows matched bit for bit", widths.len());
+    Ok(())
+}

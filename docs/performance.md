@@ -1172,3 +1172,26 @@ We timed a fresh forward pass including the final vocabulary scores, without the
 | 4,096 | 1,805 ms | 1,790 ms | 1,788 ms | **1,772 ms** |
 
 At each input size all 14 passes returned bitwise-identical final-position scores. The ordinary 85% split saved 5.6% at 1,058 tokens and 5.7% at 2,048. At 4,096 the 0.8% change was smaller than run-to-run variation. We kept the original transfer order. The GPU hotspot peaked at 80 °C and the CPU at 64.9 °C with no swap growth. [All 56 measurements](results/prefill-overlap.json) include both elapsed time and time after subtracting cooling pauses.
+
+### Sharing sparse expert weights between the CPU and GPU
+
+Set `MOEON_SPARSE_EXPERTS=1` before loading the model to try this path. It requires AVX2, FMA and F16C on the host. A GPU-only dispatch can use the layout too. The default remains row storage, and `MOEON_REFERENCE` at startup takes precedence. The GGUF stays unchanged.
+
+In the routed feed-forward block the first matrix expands a token to 4,096 features, and the second projects them back to 768. A squared ReLU produces many exact zeros. For a zero input, the corresponding column of the second matrix contributes nothing. Storing that column together lets us avoid reading it. This follows the same broad approach as [Pyroclast](https://github.com/AlienTekOrigin/Pyroclast), with independently implemented Rust and HIP kernels.
+
+* The loader rearranges the second matrix into 128-output stripes. Each 32-feature block has 128 exponents followed by 32 cache lines of packed MXFP4. One host copy serves both AVX2 workers and PCIe transfers. There is no extra copy of all the down projections.
+* On the CPU, each activation mask identifies the columns to read. A worker prefetches the next live columns while it accumulates the current block. For batches through eight rows, CPU workers can take a repeated expert with two inputs as well as a single input. Stable CPU placement keeps its original assignment rule.
+* On the GPU, a wave of 32 lanes identifies nonzero inputs, reads their columns and accumulates in FP32. Short dispatches split the projection into eight parts and finish in the original route order. The extra workspace reuses the shared feed-forward input buffer.
+* For matrix batches, threads transpose columns in shared memory as they load the next weight tile. The matrix units then see the same values in the same order. Host and GPU expert work can overlap even when the CPU handles every miss.
+
+The input, scales and nibbles are preserved. Changing a floating-point summation order can change a close token choice and subsequent text. An earlier prototype converted weights back to rows during PCIe transfers. Its 4K first token took 2.02 seconds and it handled eight streams at 158 tokens/s combined. Keeping the same format on both sides removed that conversion.
+
+To check the packed data and kernels locally with `MOEON_MODEL` set, run
+
+```sh
+cargo test --locked -p moeon-router
+cargo run --release --locked -p moeon-core --example columns
+MOEON_SPARSE_EXPERTS=1 MOEON_CPU_WORKERS=0 cargo run --release --locked --example verify
+```
+
+The GPU check used real weights at 0%, 1%, 16%, 50% and 100% input density. The largest relative L2 error for an individual output row was 1.36 × 10⁻⁷ compared with the regular FP32 vector kernel. Twelve matrix panels spanning 327 rows matched bit for bit. On the full model with CPU execution disabled, both speculative lanes matched direct execution at all five tested acceptance boundaries, including the corrected continuations. These tests compare numeric kernels and the verification algorithm. They do not guarantee that changing expert placement preserves generated text.

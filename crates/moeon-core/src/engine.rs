@@ -214,6 +214,7 @@ struct Work {
     routed: Fence,
     first_wave: Fence,
     overlap: bool,
+    columns: bool,
     quiet_wait: bool,
     host: Option<host::Transport>,
     host_allowed: bool,
@@ -223,6 +224,12 @@ struct Work {
 }
 impl Work {
     fn new(d: &Device, c: &Config) -> Result<Self> {
+        let columns = std::env::var("MOEON_SPARSE_EXPERTS").as_deref() == Ok("1")
+            && std::env::var_os("MOEON_REFERENCE").is_none();
+        ensure!(
+            !columns || moeon_router::quant::fast_cpu(),
+            "sparse expert layout needs AVX2, FMA and F16C"
+        );
         let rows = |width| d.allocate(c.batch * width * 4);
         let z = rows(16896)?;
         let mqa = MqaRows::new(&z, c.batch);
@@ -253,7 +260,15 @@ impl Work {
             rows: rows(2)?,
             logit_rows: d.allocate(4 * (MAX_SEQUENCES + MAX_PROPOSALS))?,
             streams: rows(3 * D)?,
-            x: rows(4096)?, // also holds attention heads, then routed output
+            // Short column reductions write eight partials for each of
+            // ten routes. The shared FFN is finished with x at that point.
+            x: d.allocate(
+                4 * (4096 * c.batch).max(if columns {
+                    160.min(c.batch * 10) * 8 * 768
+                } else {
+                    0
+                }),
+            )?,
             y: rows(D)?,
             raw: d.allocate(4 * (16896 * c.batch).max(c.context).max(40960 * c.batch.min(8)))?,
             z,
@@ -272,6 +287,7 @@ impl Work {
             quiet_wait: std::env::var("MOEON_QUIET").as_deref() == Ok("1"),
             host: host::Transport::open(d)?,
             host_allowed: true,
+            columns,
             overlap: std::env::var_os("MOEON_SERIAL_EXPERTS").is_none(),
             transferred: d.fence()?,
             transfer: d.extra_stream()?,
@@ -317,7 +333,10 @@ impl Engine {
             dev.free()? > 5 * 1024 * 1024 * 1024 + PAIR * config.hot * 28,
             "insufficient VRAM for this model configuration, reduce --hot"
         );
-        let mut model = Model::load(&dev, &mut w, config.hot)?;
+        let mut model = Model::load(&dev, &mut w, config.hot, buf.columns)?;
+        if buf.columns {
+            eprintln!("sparse MXFP4 down projections enabled for CPU and GPU");
+        }
         model.draft = draft;
         if let Some(path) = std::env::var_os("MOEON_EXPERT_PROFILE") {
             let hist =
@@ -1507,7 +1526,13 @@ impl Pass<'_> {
             &[b.descriptors.addr(), tasks],
             &[size / 4],
         )?;
-        if copies.is_empty() || !b.overlap || !self.use_tiles || self.count < 2 {
+        debug_assert_eq!(plan.needs_transfer, !copies.is_empty());
+        // A CPU-only miss can still overlap the resident prefix.
+        if (copies.is_empty() && plan.host.is_empty())
+            || !b.overlap
+            || !self.use_tiles
+            || (self.count < 2 && plan.host.is_empty())
+        {
             // The first pairs still form a prefix when the lists join.
             if plan.ready_singles > 0 {
                 plan.pairs[1] = plan.pairs[0];
@@ -1535,7 +1560,7 @@ impl Pass<'_> {
                 b.first_wave.record(&b.transfer)?;
             }
         }
-        if !b.quiet_wait {
+        if plan.needs_transfer && !b.quiet_wait {
             b.transferred.record(&b.transfer)?;
         }
         self.host_mark("submit", t);
@@ -1571,14 +1596,16 @@ impl Pass<'_> {
             self.expert_rows(&plan, 0..0, first..plan.early_end)?;
             first = plan.early_end;
         }
-        if b.quiet_wait {
-            if self.count >= 64 {
-                b.transfer.park()?;
+        if plan.needs_transfer {
+            if b.quiet_wait {
+                if self.count >= 64 {
+                    b.transfer.park()?;
+                } else {
+                    b.transfer.rest()?;
+                }
             } else {
-                b.transfer.rest()?;
+                b.transferred.wait_on(&self.d.stream)?;
             }
-        } else {
-            b.transferred.wait_on(&self.d.stream)?;
         }
         self.tick("wait_experts")?;
         self.mark("place", before)?;
@@ -1636,13 +1663,43 @@ impl Pass<'_> {
             if let Some(h) = &b.census {
                 self.run("nonzero_groups", 16, count, &[b.raw.addr(), h.addr()], &[])?;
             }
-            self.run(
-                down,
-                96,
-                count - 2 * used + used.div_ceil(2),
-                &[records, b.raw.addr(), b.z.addr()],
-                &[used],
-            )?;
+            if b.columns {
+                // The descriptor carries the final token and rank. Both
+                // ready and pending stripes start at zero in scratch.
+                if count <= 160 {
+                    debug_assert!(count * 8 * 768 * 4 <= b.x.size());
+                    self.run(
+                        "column_parts",
+                        48,
+                        count,
+                        &[records, b.raw.addr(), b.x.addr()],
+                        &[],
+                    )?;
+                    self.run(
+                        "column_sum",
+                        3,
+                        count,
+                        &[b.x.addr(), b.z.addr(), records],
+                        &[],
+                    )?;
+                } else {
+                    self.run(
+                        "column_down",
+                        6,
+                        count,
+                        &[records, b.raw.addr(), b.z.addr()],
+                        &[],
+                    )?;
+                }
+            } else {
+                self.run(
+                    down,
+                    96,
+                    count - 2 * used + used.div_ceil(2),
+                    &[records, b.raw.addr(), b.z.addr()],
+                    &[used],
+                )?;
+            }
         }
         if !singles.is_empty() {
             self.tick("vector_experts")?;
@@ -1682,8 +1739,8 @@ impl Pass<'_> {
                 &[base],
             )?;
             self.run(
-                down,
-                grid / 16 * 3,
+                if b.columns { "column_prefill" } else { down },
+                if b.columns { 3 } else { grid / 16 * 3 },
                 stripe.len(),
                 &[tasks, b.raw.addr(), b.z.addr(), table],
                 &[base],

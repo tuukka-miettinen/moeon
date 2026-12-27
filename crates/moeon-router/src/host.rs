@@ -28,6 +28,15 @@ const SCALE: [f32; 256] = {
     table
 };
 
+#[cfg(target_arch = "x86_64")]
+mod columns;
+#[cfg(target_arch = "x86_64")]
+pub use columns::pack_columns;
+#[cfg(not(target_arch = "x86_64"))]
+pub fn pack_columns(_: &[u8], _: &mut [u8]) -> Result<()> {
+    anyhow::bail!("sparse columns require AVX2, FMA and F16C")
+}
+
 pub struct Workers {
     pool: rayon::ThreadPool,
     mid: Vec<f32>,
@@ -56,6 +65,22 @@ impl Workers {
         jobs: &[Job],
         output: &mut [f32],
     ) -> Result<()> {
+        self.execute_with_columns(weights, false, x, jobs, output)
+    }
+    /// With columns enabled, the input must contain unmodified first
+    /// projections paired with down projections from pack_columns.
+    pub fn execute_with_columns(
+        &mut self,
+        weights: &[u8],
+        columns: bool,
+        x: &[f32],
+        jobs: &[Job],
+        output: &mut [f32],
+    ) -> Result<()> {
+        ensure!(
+            !columns || cfg!(target_arch = "x86_64"),
+            "invalid sparse worker architecture"
+        );
         let w = weights.as_chunks::<{ 2 * PLANE }>().0;
         let inputs = x.as_chunks::<LATENT>().0;
         ensure!(
@@ -72,7 +97,7 @@ impl Workers {
 
         // Large batches may start with a run of pairs. Split these
         // between workers by expert. The output rank stays in job order.
-        let paired = if jobs.len() >= 16 {
+        let paired = if !columns && jobs.len() >= 16 {
             jobs.as_chunks::<2>()
                 .0
                 .iter()
@@ -114,6 +139,10 @@ impl Workers {
                 let src = &w[job.expert][off..off + UP * (PLANE / EXPANDED)];
                 product::<LATENT, true, 1>(src, [&inputs[job.output / SELECT][..]], dst);
             });
+            #[cfg(target_arch = "x86_64")]
+            if columns {
+                return columns::apply(weights, jobs, mid, output);
+            }
             output
                 .par_chunks_mut(DOWN)
                 .enumerate()

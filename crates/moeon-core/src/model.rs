@@ -112,6 +112,7 @@ impl Draft {
             d: dev,
             w,
             prefix: "blk.40.".into(),
+            columns: false,
         };
         Ok(Self {
             eh: l.q("nextn.eh_proj", D * 2, D)?,
@@ -143,6 +144,7 @@ struct Loader<'a> {
     d: &'a Device,
     w: &'a Weights,
     prefix: String,
+    columns: bool,
 }
 impl Loader<'_> {
     fn tensor(&self, name: &str, kind: Kind, dims: &[usize]) -> Result<&[u8]> {
@@ -215,6 +217,7 @@ impl Loader<'_> {
             bank: Bank::new(
                 self.d,
                 hot,
+                self.columns,
                 self.tensor("ffn_up_exps", Kind::Mx4, &[768, 4096, 512])?,
                 self.tensor("ffn_down_exps", Kind::Mx4, &[4096, 768, 512])?,
             )?,
@@ -270,11 +273,12 @@ impl Loader<'_> {
     }
 }
 impl Model {
-    pub fn load(d: &Device, w: &mut Weights, hot: usize) -> Result<Self> {
+    pub fn load(d: &Device, w: &mut Weights, hot: usize, columns: bool) -> Result<Self> {
         let l = Loader {
             d,
             w,
             prefix: String::new(),
+            columns,
         };
         let head = l.read("head", "output_norm")?;
         let rows = l.tensor("token_embd", Kind::Q8, &[D, VOCAB])?;
@@ -307,6 +311,7 @@ impl Model {
                 d,
                 w,
                 prefix: format!("blk.{i}."),
+                columns,
             };
             blocks.push(
                 l.block(i, &mut ng, &mut nm, hot)

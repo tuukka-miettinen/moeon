@@ -12,7 +12,7 @@ This checklist covers the Uncensored MXFP4_MOE NemoChonk path on one Radeon RX 7
 | Asynchronous PCIe transfers | [Active](performance.md#computing-while-weights-move). One HIP stream stages missing weights while another computes. Some layers still have to wait. |
 | Adaptive workload balancing | Partial. The planner changes its assignment based on misses, batch size, repeated routes and the CPU budget. Worker count and target share stay fixed during a run. |
 | AVX2 and AVX-512 | [AVX2, FMA and F16C](../crates/moeon-router/src/host.rs) are used on the Ryzen 7 5700X. There is no AVX-512 implementation. |
-| Activation sparsity | [Measured and prototyped](performance.md#exact-zeros-in-the-down-projection). One vector-path sweep saw about 84% exact zeros, but most groups of 32 still had live values. Sparse CPU layouts failed to improve end-to-end speed consistently. Production kernels retain the full computation. |
+| Activation sparsity | [Optional](performance.md#sharing-sparse-expert-weights-between-the-cpu-and-gpu). `MOEON_SPARSE_EXPERTS=1` packs MXFP4 down projections by column. The AVX2 and HIP vector paths skip exact zeros. Matrix batches keep the WMMA calculation. |
 | SSD expert offload | Unsupported. The GGUF lives on disk. Its 44.62 GiB of expert weights stay in host RAM during inference. |
 
 ## GPU work and model precision

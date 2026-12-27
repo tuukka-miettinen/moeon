@@ -201,13 +201,21 @@ impl Session {
 
 pub(crate) struct Bank {
     raw: Host,
+    // Host and device use the same second projection layout.
+    pub(crate) columns: bool,
     hot: Vec<Buffer>,
     policy: Policy,
     session: Option<Box<Session>>,
     pub(crate) observed: Option<Histogram>,
 }
 impl Bank {
-    pub fn new(dev: &Device, capacity: usize, up: &[u8], down: &[u8]) -> Result<Self> {
+    pub fn new(
+        dev: &Device,
+        capacity: usize,
+        columns: bool,
+        up: &[u8],
+        down: &[u8],
+    ) -> Result<Self> {
         ensure!(
             capacity <= EXPERTS && up.len() == PLANE * EXPERTS && down.len() == up.len(),
             "incorrect expert shape"
@@ -226,7 +234,11 @@ impl Bank {
                 .zip(down.as_chunks::<PLANE>().0.iter())
             {
                 pair[..PLANE].copy_from_slice(a);
-                pair[PLANE..].copy_from_slice(b);
+                if columns {
+                    moeon_router::host::pack_columns(b, &mut pair[PLANE..])?;
+                } else {
+                    pair[PLANE..].copy_from_slice(b);
+                }
             }
         }
         let hot = (0..capacity)
@@ -235,6 +247,7 @@ impl Bank {
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             raw,
+            columns,
             hot,
             policy: Policy::new(capacity),
             session: None,
@@ -355,7 +368,10 @@ impl Bank {
             let dest = if let Some(index) = self.policy.admit(id, &counts) {
                 traffic.promotions += 1;
                 address(&self.hot, index)
-            } else if budget > 0 && Policy::host_ok(n, count, tile) {
+            } else if budget > 0
+                && (Policy::host_ok(n, count, tile)
+                    || (self.columns && !tile && n <= 8 && count == 2))
+            {
                 // A zero address marks a CPU expert. The budget counts
                 // experts while traffic records each activated row.
                 budget -= 1;
@@ -403,6 +419,8 @@ pub(crate) struct Transfer {
 
 pub(crate) struct Plan {
     /// Prefix lengths that can run before the last weight arrives.
+    // False for an all-resident layer or when every miss ran on the CPU.
+    pub needs_transfer: bool,
     pub ready_singles: usize,
     /// Number of leading two-token pairs on the ready and pending sides.
     pub pairs: [usize; 2],
@@ -527,6 +545,7 @@ impl Plan {
                 }
             }
             return Self {
+                needs_transfer: cold.iter().any(|&v| v),
                 singles: jobs.len(),
                 pairs: [
                     pair(&mut jobs[..ready_singles]),
@@ -606,6 +625,7 @@ impl Plan {
         }
         debug_assert_eq!(jobs.len() + host.len(), ids.len());
         Self {
+            needs_transfer: cold.iter().any(|&v| v),
             pairs: [
                 pair(&mut jobs[..ready_singles]),
                 pair(&mut jobs[ready_singles..singles]),
