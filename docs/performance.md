@@ -246,3 +246,21 @@ MOEON_EXPERT_PROFILE=agents.eprof moeon serve nemochonk
 Choose a new filename in an existing directory. On a clean shutdown after at least one target pass, the server writes a new file without overwriting an existing one. The profile stores a sample count and a 28 × 512 array of aggregate expert counts. It excludes text, token IDs and request order. Keep it private since the distribution describes the workload.
 
 Each evaluated target row adds ten counts to every routed layer. This includes fresh prompt rows and speculative inputs, even if a proposal is later rejected. Cached rows add nothing. A long document can dominate a short conversation, so include typical tool results and output lengths. Use separate prompts when checking whether the profile helps. The running cache continues adapting either way.
+
+## Loading several weight packets per wave
+
+The Q8_0 vector kernel processes four independent 128-element stripes in the inner loop when the width is a multiple of 512. The 768-wide expert projection consumes three sets of packets and the 4,096-wide projection consumes four at a time. This gives the compiler more loads that it can issue ahead of the arithmetic while preserving each accumulator's evaluation order.
+
+Run `cargo run --release --example stripe` and `cargo run --release --example vectors` to check the vector kernels against the scalar-in-token implementation. On a three-token batch the packed Q8_0 projection of the first 65,536 vocabulary rows fell from 356 µs to 299 µs in the development sweep. Moving scales into a separate array had little additional effect and would have required another layout.
+
+Two full-model runs used the local histogram, MTP, four CPU workers, 35% CPU share, 4,096 rows per pass, 144 experts per layer, a 512 MiB cache, 128-token answer caps and quiet mode. The measurements below are single observations. Fourteen single-client responses matched, including reasoning and tool arguments.
+
+| Measurement | Before | After |
+| --- | ---: | ---: |
+| 1,058-token first delta | 1.350 s | 1.286 s |
+| 4,096-token first delta | 2.606 s | 2.447 s |
+| 16,360-token first delta | 11.760 s | 11.110 s |
+| Short decode | 45.8 tok/s | 50.6 tok/s |
+| 4,096-token decode | 42.1 tok/s | 47.5 tok/s |
+| 16,360-token decode | 32.9 tok/s | 38.0 tok/s |
+| Eight clients combined, including input | 71.5 tok/s | 75.3 tok/s |

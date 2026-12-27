@@ -11,22 +11,28 @@ DEVICE f4 unpack_levels(u32 code){
     return v;
 }
 
-DEVICE float mx_packed_row(const u8* w,const float* x,int width){
+// The 768-wide up projection has exactly three iterations. Read four
+// packets per lane at a time for the 4096-wide down projection.
+template<int Steps> DEVICE float mx_packed_row(const u8* w,const float* x,int width){
     const int lane=tid()&31,q=(lane&3)*4;
     float total=0;
-    for(int b=lane>>2;b<width/32;b+=8){
-        const auto packet=w+17*b;
-        u32 code=load4(packet+1+q);
-        f4 lo=unpack_levels(code),hi=unpack_levels(code>>4);
-        f4 xx=*reinterpret_cast<const f4*>(x+b*32+q);
-        f4 yy=*reinterpret_cast<const f4*>(x+b*32+q+16);
-        float a=0,bv=0;
+    for(int start=lane>>2;start<width/32;start+=8*Steps){
         #pragma unroll
-        for(int i=0;i<4;i++){
-            a=fma(lo[i],xx[i],a);
-            bv=fma(hi[i],yy[i],bv);
+        for(int p=0;p<Steps;p++){
+            int b=start+8*p;
+            const auto packet=w+17*b;
+            u32 code=load4(packet+1+q);
+            f4 lo=unpack_levels(code),hi=unpack_levels(code>>4);
+            f4 xx=*reinterpret_cast<const f4*>(x+b*32+q);
+            f4 yy=*reinterpret_cast<const f4*>(x+b*32+q+16);
+            float a=0,bv=0;
+            #pragma unroll
+            for(int i=0;i<4;i++){
+                a=fma(lo[i],xx[i],a);
+                bv=fma(hi[i],yy[i],bv);
+            }
+            total=fma(a+bv,mxscale(*packet),total);
         }
-        total=fma(a+bv,mxscale(*packet),total);
     }
     return reduce32(total);
 }
@@ -36,7 +42,7 @@ template<bool Up> DEVICE void fast_experts(Args a){
     constexpr int width=Up?768:4096;
     auto w=reinterpret_cast<const u8*>(Up?job.up:job.down);
     auto x=a.at(1)+(Up?job.input:gy())*width;
-    float v=mx_packed_row(w+r*(width/32*17),x,width);
+    float v=mx_packed_row<Up?3:4>(w+r*(width/32*17),x,width);
     if(!(tid()&31))a.at(2)[(Up?gy():job.output)*(Up?4096:768)+r]=Up?square_relu(v):v;
 }
 KERNEL void fast_up(Args a){fast_experts<true>(a);}

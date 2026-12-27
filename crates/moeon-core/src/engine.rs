@@ -777,6 +777,7 @@ impl Pass<'_> {
             );
         }
         let (key, tile) = match n {
+            1 if self.use_tiles => ("pack1", 1),
             1 => ("mat8", 1),
             2 => ("pack2", 2),
             3 if self.use_tiles => ("pack3", 3),

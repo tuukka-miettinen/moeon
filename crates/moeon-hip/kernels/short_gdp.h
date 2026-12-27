@@ -23,7 +23,7 @@ template<int Batch> DEVICE void project_gdp(Args a){
     }
     a.p[0]=w;a.p[1]=a.p[6];a.p[2]=dst;
     a.n[0]=HIDDEN;a.n[1]=rows;a.n[2]=stride;a.n[3]=0;
-    packed_row<Batch>(a,row);
+    packed_row<Batch,4>(a,row);
 }
 KERNEL void gdp1(Args a){project_gdp<1>(a);}
 KERNEL void gdp2(Args a){project_gdp<2>(a);}
