@@ -42,6 +42,8 @@ def main():
     parser.add_argument("--base", default="http://127.0.0.1:8080")
     parser.add_argument("--tokens", type=int, default=128)
     parser.add_argument("--rounds", type=int, default=2)
+    parser.add_argument("--mtp-depth", type=int, choices=range(5))
+    parser.add_argument("--no-lookup", action="store_true")
     parser.add_argument("--cases", default="copy,escaped,write,sample,call,stop")
     args = parser.parse_args()
     base = args.base.rstrip("/")
@@ -59,6 +61,9 @@ def main():
     def complete(payload, spec, limit):
         request = dict(model="nemochonk", temperature=0, seed=1)
         request.update(payload, max_tokens=limit, moeon_speculation=spec)
+        request["moeon_lookup"] = not args.no_lookup
+        if args.mtp_depth is not None:
+            request["moeon_mtp_depth"] = args.mtp_depth
         req = urllib.request.Request(
             base + "/v1/chat/completions", json.dumps(request).encode(),
             {"Content-Type": "application/json"})

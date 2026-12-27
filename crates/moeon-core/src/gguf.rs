@@ -346,6 +346,55 @@ impl Weights {
         Ok(w)
     }
 
+    /// One extra NemoChonk prediction block in a separate, unsplit GGUF.
+    /// The two large Q8 vocab matrices are shared only after a byte check.
+    pub(crate) fn draft(path: &Path, target: &Self) -> Result<Self> {
+        // SAFETY: the draft has the same read-only lifetime as other weights.
+        let file = unsafe { Mmap::map(&File::open(path)?)? };
+        let h = parse(&file, 0)?;
+        ensure!(
+            h.meta
+                .text
+                .get("general.architecture")
+                .is_some_and(|s| s == "nemochonk"),
+            "not a NemoChonk draft"
+        );
+        for (k, v) in [
+            ("block_count", 41),
+            ("nextn_predict_layers", 1),
+            ("embedding_length", 3072),
+            ("expert_count", 512),
+            ("expert_used_count", 10),
+            ("moe_latent_size", 768),
+            ("attention.head_count", 16),
+            ("attention.indexer.top_k", 2048),
+            ("vocab_size", 262144),
+        ] {
+            h.meta.require(&format!("nemochonk.{k}"), v)?;
+        }
+        ensure!(
+            h.meta.tokens == target.meta.tokens,
+            "draft tokenizer mismatch"
+        );
+        let mut tensors = BTreeMap::new();
+        for (name, t) in h.tensors {
+            ensure!(tensors.insert(name, t).is_none(), "duplicate draft tensor");
+        }
+        let draft = Self {
+            files: vec![file],
+            meta: h.meta,
+            tensors,
+        };
+        for name in ["token_embd.weight", "output.weight"] {
+            let matrix = draft.checked(name, Kind::Q8, &[3072, 262144])?;
+            ensure!(
+                matrix == target.data(name)?,
+                "{name} does not match the main checkpoint"
+            );
+        }
+        Ok(draft)
+    }
+
     pub fn bytes(&self) -> usize {
         self.files.iter().map(|m| m.len()).sum()
     }

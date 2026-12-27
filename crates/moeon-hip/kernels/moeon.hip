@@ -55,3 +55,4 @@ KERNEL void smoke(Args a){
 #include "routing.h"
 #include "split.h"
 #include "mqa_tiles.h"
+#include "draft.h"

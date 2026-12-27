@@ -41,6 +41,7 @@ fn main() -> Result<()> {
     run(&mut engine, &mut left, &ids[..254])?;
     run(&mut engine, &mut right, &ids[..2046])?;
     let mut refs = [vec![], vec![]];
+    let mut guesses = [vec![], vec![]];
     let mut follow = [vec![], vec![]];
     let inputs = [&ids[51..56], &ids[716..721]];
     let correct = [1552, 1250, 1824, 2535];
@@ -48,6 +49,17 @@ fn main() -> Result<()> {
         let mut state = engine.snapshot(prefix)?;
         for (row, id) in inputs[i].iter().enumerate() {
             refs[i].push(run(&mut engine, &mut state, &[*id])?);
+            if engine.has_draft() {
+                let draft = engine.propose(
+                    &mut [Input {
+                        state: &mut state,
+                        ids: &correct[..1],
+                        predict: false,
+                    }],
+                    3,
+                )?;
+                guesses[i].push(draft[0].clone());
+            }
             let mut branch = engine.snapshot(&state)?;
             follow[i].push(run(&mut engine, &mut branch, &correct[..=row.min(3)])?);
         }
@@ -78,6 +90,20 @@ fn main() -> Result<()> {
         }
         for (i, state) in [&mut a, &mut b].into_iter().enumerate() {
             let n = if i == 0 { keep } else { 6 - keep };
+            if engine.has_draft() {
+                let draft = engine.propose(
+                    &mut [Input {
+                        state,
+                        ids: &correct[..1],
+                        predict: false,
+                    }],
+                    3,
+                )?;
+                ensure!(
+                    draft[0] == guesses[i][n - 1],
+                    "draft state drift after rollback"
+                );
+            }
             let actual = run(&mut engine, state, &correct[..n.min(4)])?;
             compare(&actual, &follow[i][n - 1], n)?;
         }

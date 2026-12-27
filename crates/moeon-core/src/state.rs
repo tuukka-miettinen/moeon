@@ -1,5 +1,5 @@
 //! Sequence-local GDP state and copy-on-write attention pages.
-//! One page includes all eight MQA layers, so a sequence needs one table.
+//! Each page has eight MQA layers plus an optional ninth for the draft.
 use anyhow::{Result, ensure};
 use moeon_hip::{Buffer, Device};
 use std::rc::Rc;
@@ -17,11 +17,12 @@ pub struct State {
     pub(crate) memory: Buffer,
     pub(crate) identity: Rc<()>,
     pages: Vec<Rc<Buffer>>,
+    page_bytes: usize,
     pub(crate) seen: usize,
 }
 
 impl State {
-    pub(crate) fn new(dev: &Device) -> Result<Self> {
+    pub(crate) fn new(dev: &Device, draft: bool) -> Result<Self> {
         let memory = dev.allocate(STATE_BYTES)?;
         // SAFETY: the entire fresh buffer belongs to this stream.
         unsafe {
@@ -31,6 +32,7 @@ impl State {
             memory,
             identity: Rc::new(()),
             pages: vec![],
+            page_bytes: PAGE_BYTES + (draft as usize) * (PAGE_BYTES / 8),
             seen: 0,
         })
     }
@@ -42,7 +44,7 @@ impl State {
     }
     /// Conservative charge for prefix admission, including shared pages.
     pub fn bytes(&self) -> usize {
-        STATE_BYTES + PAGE_BYTES * self.pages.len()
+        STATE_BYTES + self.page_bytes * self.pages.len()
     }
     pub fn page_ids(&self) -> impl Iterator<Item = u64> + '_ {
         self.pages.iter().map(|p| p.addr())
@@ -57,7 +59,8 @@ impl State {
         Ok(Self {
             memory,
             identity: Rc::new(()),
-            pages: self.pages.clone(),
+            pages: self.pages[..self.seen.div_ceil(PAGE)].to_vec(),
+            page_bytes: self.page_bytes,
             seen: self.seen,
         })
     }
@@ -68,7 +71,17 @@ impl State {
         self.seen = len;
         self.pages.truncate(len.div_ceil(PAGE));
     }
-    pub(crate) fn prepare(&mut self, dev: &Device, count: usize, limit: usize) -> Result<()> {
+    pub(crate) fn prepare(
+        &mut self,
+        dev: &Device,
+        count: usize,
+        limit: usize,
+        draft: bool,
+    ) -> Result<()> {
+        ensure!(
+            draft == (self.page_bytes > PAGE_BYTES),
+            "draft page layout mismatch"
+        );
         ensure!(
             count > 0 && self.seen + count <= limit && limit <= MAX_CONTEXT,
             "context limit exceeded"
@@ -76,18 +89,19 @@ impl State {
         if !self.seen.is_multiple_of(PAGE) {
             let i = self.seen / PAGE;
             if Rc::strong_count(&self.pages[i]) > 1 {
-                let fresh = dev.allocate(PAGE_BYTES)?;
+                let fresh = dev.allocate(self.page_bytes)?;
                 // SAFETY: copy from the old page while its other owner is alive.
                 unsafe {
                     dev.stream
-                        .copy(fresh.addr(), self.pages[i].addr(), PAGE_BYTES)?;
+                        .copy(fresh.addr(), self.pages[i].addr(), self.page_bytes)?;
                 }
                 self.pages[i] = Rc::new(fresh);
             }
         }
         let target = (self.seen + count).div_ceil(PAGE);
+        self.pages.truncate(target);
         while self.pages.len() < target {
-            self.pages.push(Rc::new(dev.allocate(PAGE_BYTES)?));
+            self.pages.push(Rc::new(dev.allocate(self.page_bytes)?));
         }
         Ok(())
     }

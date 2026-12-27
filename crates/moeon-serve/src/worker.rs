@@ -32,7 +32,8 @@ pub struct Job {
     sink: mpsc::Sender<Packet>,
     submitted: Instant,
     stream: bool,
-    speculate: bool,
+    lookup: bool,
+    mtp_depth: usize,
     _permit: OwnedSemaphorePermit,
 }
 impl Job {
@@ -76,6 +77,17 @@ impl Job {
         ensure!(max > 0, "max_tokens must be positive");
         let priority = b["priority"].as_i64().unwrap_or(0).clamp(-100, 100) as i32;
         let decoder = Decoder::new(b, &p, codec, id)?;
+        let speculate = b["moeon_speculation"] != false;
+        let mtp_depth = if !speculate {
+            0
+        } else if b["moeon_mtp_depth"].is_null() {
+            2
+        } else {
+            b["moeon_mtp_depth"]
+                .as_u64()
+                .filter(|n| *n <= 4)
+                .context("moeon_mtp_depth must be 0..4")? as usize
+        };
         Ok(Self {
             prompt: p,
             decoder,
@@ -84,7 +96,9 @@ impl Job {
             sink: tx,
             submitted: Instant::now(),
             stream: b["stream"] == true,
-            speculate: b["moeon_speculation"] != false
+            mtp_depth,
+            lookup: speculate
+                && b["moeon_lookup"] != false
                 && std::env::var("MOEON_LOOKUP").as_deref() != Ok("0"),
             _permit: permit,
         })
@@ -161,6 +175,8 @@ struct Speculation {
     passes: u64,
     proposed: u64,
     accepted: u64,
+    mtp_proposed: u64,
+    mtp_accepted: u64,
 }
 pub struct Worker {
     spec: Speculation,
@@ -196,7 +212,7 @@ impl Worker {
             "decoding":self.active.iter().filter(|l|l.first.is_some()).count(),
             "max_packed":self.max_packed,"slots":self.slots,"passes":self.steps,
             "prefix_cache_bytes":self.cache.bytes(),"prefix_entries":self.cache.len(),
-            "prefix_hits":self.hits,"requests":self.admissions,"speculation":self.spec,"traffic":self.model.traffic,
+            "prefix_hits":self.hits,"requests":self.admissions,"speculation":self.spec,"mtp":self.model.has_draft(),"traffic":self.model.traffic,
             "fan_rpm":self.model.monitor.rpm,"peak_fan_rpm":self.model.monitor.peak_rpm,"sensors":self.model.monitor.sensors(),"thermal_pause_s":self.model.monitor.paused.as_secs_f64(),
             "sessions":self.active.iter().map(|l|json!({"priority":l.job.priority,"generated":l.job.decoder.count,
                 "processed":l.state.len(),"prompt":l.input_len,"cached":l.cache_hit})).collect::<Vec<_>>()});
@@ -225,7 +241,7 @@ impl Worker {
         };
         marks.retain(|(n, _)| *n > cache_hit);
         self.admissions += 1;
-        let lookup = job.speculate.then(|| {
+        let lookup = job.lookup.then(|| {
             let mut cache = Lookup::new(input_len);
             for s in &p.sources {
                 cache.source(s)
@@ -294,6 +310,7 @@ impl Worker {
         });
         let mut budget = spare;
         let mut inputs = vec![vec![]; n];
+        let mut use_draft = vec![0usize; n];
         for i in order {
             let lane = &mut self.active[i];
             let j = &lane.job;
@@ -304,16 +321,57 @@ impl Worker {
                 .min(spare.div_ceil(n))
                 .min(6)
                 .min((j.limit - j.decoder.count).saturating_sub(1));
-            if cap == 0 || lane.lookup.is_none() {
+            if cap == 0 {
                 continue;
             }
-            let mut candidates = j.decoder.forced_suffix(cap);
-            if candidates.is_empty() {
-                let min = if lane.rejections >= 2 { 7 } else { 4 };
-                candidates = lane.lookup.as_mut().unwrap().suggest(ids, cap, min);
+            let mut candidates = vec![];
+            if let Some(index) = &mut lane.lookup {
+                candidates = j.decoder.forced_suffix(cap);
+                if candidates.is_empty() {
+                    let min = if lane.rejections >= 2 { 7 } else { 4 };
+                    candidates = index.suggest(ids, cap, min);
+                }
             }
-            budget -= candidates.len();
-            inputs[i].extend(candidates);
+            if candidates.is_empty() && j.mtp_depth > 0 && self.model.has_draft() {
+                use_draft[i] = cap.min(j.mtp_depth);
+                budget -= use_draft[i];
+            } else {
+                budget -= candidates.len();
+                inputs[i].extend(candidates);
+            }
+        }
+        // Use the neural prediction layer for lanes without a copy.
+        // Draft steps share vocabulary weights across all selected lanes.
+        let depth = use_draft.iter().copied().max().unwrap_or(0);
+        if depth > 0 {
+            let mut active = self
+                .active
+                .iter_mut()
+                .enumerate()
+                .filter(|(i, _)| use_draft[*i] > 0)
+                .map(|(i, lane)| Input {
+                    state: &mut lane.state,
+                    ids: &inputs[i][..1],
+                    predict: false,
+                })
+                .collect::<Vec<_>>();
+            // Avoid writing speculative keys beyond a shorter lane's
+            // remaining window even when a peer allows a deeper guess.
+            let common = active.iter().fold(depth, |d, l| {
+                d.min(self.model.config().context - l.state.len())
+            });
+            let proposed = self.model.propose(&mut active, common)?;
+            for ((i, &count), row) in use_draft
+                .iter()
+                .enumerate()
+                .filter(|(_, count)| **count > 0)
+                .zip(proposed)
+            {
+                let keep = count.min(common);
+                self.spec.mtp_proposed += keep as u64;
+                budget += count - keep;
+                inputs[i].extend_from_slice(&row[..keep]);
+            }
         }
         if budget == spare {
             return Ok(false);
@@ -334,7 +392,13 @@ impl Worker {
         let trials = self.model.verify(&mut batch)?;
         self.steps += 1;
         self.max_packed = self.max_packed.max(n);
-        for ((lane, trial), ids) in self.active.iter_mut().zip(trials).zip(inputs) {
+        for (((lane, trial), ids), neural) in self
+            .active
+            .iter_mut()
+            .zip(trials)
+            .zip(inputs)
+            .zip(use_draft)
+        {
             let mut keep = 0;
             for (row, logits) in trial.logits.iter().enumerate() {
                 keep = row + 1;
@@ -352,13 +416,17 @@ impl Worker {
                     break;
                 };
                 if lane.job.prompt.ids.last() != Some(&guess) {
-                    if row == 0 {
+                    if row == 0 && neural == 0 {
                         lane.rejections = lane.rejections.saturating_add(1);
                     }
                     break;
                 }
                 self.spec.accepted += 1;
-                lane.rejections = 0;
+                if neural > 0 {
+                    self.spec.mtp_accepted += 1;
+                } else {
+                    lane.rejections = 0;
+                }
             }
             trial.commit(&mut lane.state, keep)?;
         }

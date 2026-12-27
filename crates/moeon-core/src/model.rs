@@ -70,10 +70,70 @@ pub(crate) struct Block {
     pub ffn: Option<Ffn>,
 }
 pub(crate) struct Model {
+    pub draft: Option<Draft>,
     pub embed: Buffer,
     pub blocks: Vec<Block>,
     pub head: Read,
     pub output: Buffer,
+}
+
+/// A single in-VRAM prediction block. It has one residual stream and
+/// shares the token embedding and vocabulary head with the target.
+pub(crate) struct Draft {
+    pub eh: Buffer,
+    pub en: Buffer,
+    pub hn: Buffer,
+    pub head: Buffer,
+    pub attn: Buffer,
+    pub q: Buffer,
+    pub k: Buffer,
+    pub v: Buffer,
+    pub out: Buffer,
+    pub indexer: Mqa,
+    pub ffn: Buffer,
+    pub shortcut: Buffer,
+    pub gate: Buffer,
+    pub bias: Buffer,
+    pub shrink: Buffer,
+    pub expand: Buffer,
+    pub norm: Buffer,
+    pub up: Buffer,
+    pub down: Buffer,
+    pub shared_up: Buffer,
+    pub shared_down: Buffer,
+}
+
+impl Draft {
+    pub fn load(dev: &Device, w: &Weights) -> Result<Self> {
+        let l = Loader {
+            d: dev,
+            w,
+            prefix: "blk.40.".into(),
+        };
+        Ok(Self {
+            eh: l.q("nextn.eh_proj", D * 2, D)?,
+            en: l.vector("nextn.enorm", D)?,
+            hn: l.vector("nextn.hnorm", D)?,
+            head: l.vector("nextn.shared_head_norm", D)?,
+            attn: l.vector("attn_norm", D)?,
+            q: l.q("attn_q", D, 4096)?,
+            k: l.q("attn_k", D, 256)?,
+            v: l.q("attn_v", D, 256)?,
+            out: l.q("attn_output", 4096, D)?,
+            indexer: l.mqa(8)?,
+            ffn: l.vector("ffn_norm", D)?,
+            shortcut: l.vector("ffn_pre_exp_norm", D)?,
+            gate: l.upload("ffn_gate_inp", Kind::F32, &[D, 512])?,
+            bias: l.vector("exp_probs_b.bias", 512)?,
+            shrink: l.q("ffn_latent_down", D, 768)?,
+            expand: l.q("ffn_latent_up", 768, D)?,
+            norm: l.vector("ffn_routed_norm", 768)?,
+            up: l.upload("ffn_up_exps", Kind::Mx4, &[768, 4096, 512])?,
+            down: l.upload("ffn_down_exps", Kind::Mx4, &[4096, 768, 512])?,
+            shared_up: l.q("ffn_up_shexp", D, 4096)?,
+            shared_down: l.q("ffn_down_shexp", 4096, D)?,
+        })
+    }
 }
 
 struct Loader<'a> {
@@ -128,7 +188,11 @@ impl Loader<'_> {
         Ok(Mqa {
             key: self.q("indexer.attn_k", D, 128)?,
             query: self.q("indexer.attn_q_b", D, 512)?,
-            proj: self.q("indexer.proj", D, 4)?,
+            proj: if index == 8 {
+                self.upload("indexer.proj", Kind::F32, &[D, 4])?
+            } else {
+                self.q("indexer.proj", D, 4)?
+            },
             kn: self.vector("indexer.k_norm", 128)?,
             kb: self.vector("indexer.k_norm.bias", 128)?,
             qn: self.vector("indexer.q_norm", D)?,
@@ -231,6 +295,7 @@ impl Model {
         }
         ensure!(ng == 32 && nm == 8, "invalid attention layout");
         Ok(Model {
+            draft: None,
             embed,
             head,
             output,

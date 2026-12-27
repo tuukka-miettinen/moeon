@@ -64,3 +64,17 @@ Run `python3 tools/compare.py --rounds 2 --tokens 128` on an otherwise idle serv
 | Stop string inside a copied block | 1.253 s | 0.556 s | 2.25× |
 
 All six response comparisons matched. Copying six functions required 21 decoding passes instead of 108. New Rust code used 127 passes in both modes. Small timing differences on the latter are within run-to-run variation. This benchmark checks output agreement, not whether an arbitrary generated program passes its tests.
+
+## Neural proposals
+
+A separate Q8_0 MTP checkpoint adds a one-layer predictor. It receives the latest target hidden vector and the next token. Its attention KV is rebuilt from the target on verification and restored with the accepted prefix. The response still uses target scores, including for seeded sampling. The packed rollback example also checks that the next three draft tokens match after a correction.
+
+On a quiet 2,048-row server with 144 resident experts per layer and a 512 MiB prefix cache, a sweep over one through four guesses favored two on each of three prompts. The table shows generated tok/s after the first token. The 96-token cap, warmed prompt, greedy sampler and running server were held fixed. Each column ran once in order, so expert residency and temperatures can change. Source lookup was disabled to isolate the prediction layer. The control had the MTP weights loaded but made no guesses.
+
+| Prompt | Control | One | Two | Three | Four |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Rust merge routine, 23 tokens | 33.5 | 40.7 | 42.6 | 39.6 | 36.3 |
+| Python report, 41 tokens | 29.3 | 39.3 | 44.0 | 43.5 | 39.6 |
+| Rust parser, 3,940 tokens | 26.1 | 36.3 | 39.5 | 37.4 | 32.8 |
+
+All depths returned identical messages on these prompts. To compare on your system run `python3 tools/compare.py --no-lookup --mtp-depth 2` with MTP loaded. The public suite also covers sampling and tools. One eight-client read and resume check took 6.67 seconds with source lookup alone and 7.01 seconds with both predictors. All 16 answers were correct. More concurrent work leaves less room for useful guesses, so the single-client gains do not predict multi-client throughput.

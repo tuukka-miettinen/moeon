@@ -1,4 +1,5 @@
 //! Compute and transfer streams per engine. Device resources never cross worker threads.
+mod draft;
 use crate::{
     gguf::Weights,
     model::*,
@@ -96,6 +97,7 @@ impl Trial<'_> {
 struct Work {
     undo: Option<Buffer>,
     ids: Buffer,
+    guesses: Buffer,
     seq: Buffer,
     pages: Buffer,
     rows: Buffer,
@@ -135,6 +137,7 @@ impl Work {
         Ok(Self {
             undo: None,
             ids: rows(1)?,
+            guesses: d.allocate(4 * MAX_SEQUENCES * MAX_PROPOSALS)?,
             seq: d.allocate(32 * MAX_SEQUENCES)?,
             pages: d.allocate(8 * MAX_SEQUENCES * c.context.div_ceil(PAGE))?,
             rows: rows(2)?,
@@ -197,7 +200,21 @@ impl Engine {
             dev.free()? > 5 * 1024 * 1024 * 1024 + PAIR * config.hot * 28,
             "insufficient VRAM, reduce the resident expert count"
         );
+        let draft = if let Some(path) = std::env::var_os("MOEON_MTP") {
+            let weights =
+                Weights::draft(Path::new(&path), &w).context("validating MTP checkpoint")?;
+            let result = Draft::load(&dev, &weights)?;
+            eprintln!("MTP prediction layer loaded, embedding and output matrices shared");
+            Some(result)
+        } else {
+            None
+        };
+        ensure!(
+            dev.free()? > 5 * 1024 * 1024 * 1024 + PAIR * config.hot * 28,
+            "insufficient VRAM for this model configuration, reduce --hot"
+        );
         let mut model = Model::load(&dev, &w, config.hot)?;
+        model.draft = draft;
         if let Some(path) = std::env::var_os("MOEON_EXPERT_PROFILE") {
             let hist =
                 crate::residency::profile(Path::new(&path)).context("loading expert profile")?;
@@ -232,7 +249,7 @@ impl Engine {
         &self.config
     }
     pub fn state(&self) -> Result<State> {
-        State::new(&self.dev)
+        State::new(&self.dev, self.model.draft.is_some())
     }
     pub fn snapshot(&self, s: &State) -> Result<State> {
         s.snapshot(&self.dev)
@@ -317,7 +334,7 @@ impl Engine {
                 "token outside vocabulary"
             );
             let s = &mut item.state;
-            s.prepare(d, n, c.context)?;
+            s.prepare(d, n, c.context, self.model.draft.is_some())?;
             let table = b.pages.addr() + (pages.len() * 8) as u64;
             pages.extend(s.page_ids());
             seq.push([
@@ -373,8 +390,10 @@ impl Engine {
             pass.layer(block, &mut self.traffic)
                 .with_context(|| format!("running block {i}"))?;
         }
-        if !last.is_empty() {
+        if !last.is_empty() || self.model.draft.is_some() {
             pass.read(&self.model.head)?;
+        }
+        if !last.is_empty() {
             pass.run(
                 "gather_hidden",
                 12,
@@ -390,6 +409,9 @@ impl Engine {
                 false,
                 last.len(),
             )?;
+        }
+        if let Some(head) = &self.model.draft {
+            pass.draft_keys(&self.model, head, true, false)?;
         }
         d.sync()?;
         let mut predictions = vec![];
@@ -585,8 +607,14 @@ impl Pass<'_> {
         let b = self.b;
         let x = b.x.addr();
         self.mat(&layer.q, x, b.raw.addr(), D, 4096)?;
-        self.mat(&layer.k, x, b.gate.addr(), D, 256)?;
-        self.mat(&layer.v, x, b.z.addr(), D, 256)?;
+        self.keys(&layer.k, &layer.v, m)?;
+        self.attend(&layer.out, m)
+    }
+    fn keys(&self, k: &Buffer, v: &Buffer, m: &Mqa) -> Result<()> {
+        let b = self.b;
+        let x = b.x.addr();
+        self.mat(k, x, b.gate.addr(), D, 256)?;
+        self.mat(v, x, b.z.addr(), D, 256)?;
         self.mat(&m.key, x, b.idx.addr(), D, 128)?;
         self.run(
             "center_index",
@@ -608,6 +636,11 @@ impl Pass<'_> {
             ],
             &[m.index],
         )?;
+        Ok(())
+    }
+    fn attend(&self, out: &Buffer, m: &Mqa) -> Result<()> {
+        let b = self.b;
+        let x = b.x.addr();
         if self.time > 2048 {
             self.run(
                 "center_query",
@@ -617,7 +650,17 @@ impl Pass<'_> {
                 &[],
             )?;
             self.mat(&m.query, b.inq.addr(), b.query.addr(), D, 512)?;
-            self.mat(&m.proj, x, b.proj.addr(), D, 4)?;
+            if m.proj.size() == D * 4 * 4 {
+                self.run(
+                    "mat32",
+                    1,
+                    self.count,
+                    &[m.proj.addr(), x, b.proj.addr()],
+                    &[D, 4, 4, 0],
+                )?;
+            } else {
+                self.mat(&m.proj, x, b.proj.addr(), D, 4)?;
+            }
             let grid = self.time.div_ceil(8).min(1024);
             // Stripe by actual history. This bounds scratch at max(expert
             // workspace, one score row) even for a million-token capacity.
@@ -717,7 +760,7 @@ impl Pass<'_> {
                 &[m.index],
             )?;
         }
-        self.mat(&layer.out, b.heads.addr(), b.y.addr(), 4096, D)
+        self.mat(out, b.heads.addr(), b.y.addr(), 4096, D)
     }
     fn experts(&self, r: &mut Routed, traffic: &mut Traffic) -> Result<()> {
         let b = self.b;

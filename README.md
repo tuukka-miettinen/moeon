@@ -54,6 +54,17 @@ The development host has a Ryzen 7 5700X and 96 GiB of DDR4-3200. The fast CPU p
 
 For offline development after fetching the locked dependencies, run `MOEON_CPU_ONLY=1 cargo test --workspace --locked --offline`. Unset `MOEON_CPU_ONLY` before building GPU binaries.
 
+### Optional multi-token prediction
+
+The compatible Q8_0 MTP head can suggest new code when no source text matches. Keep the primary checkpoint selected. Set `MOEON_MTP` to the separate 41-block-layout GGUF containing the prediction layer at block 40. The loader verifies the tokenizer and the contents of both shared vocabulary matrices.
+
+```sh
+export MOEON_MTP=/path/to/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf
+moeon serve nemochonk --hot 144 --batch 2048 --cache-mib 512
+```
+
+The draft consumes about 1.68 GiB of extra VRAM plus one extra KV layer. Reduce `--hot` for concurrent long prompts. Unset `MOEON_MTP` to run with source lookup alone. Every emitted token is sampled from the original model.
+
 ## Benchmarks
 
 [Measured performance and tradeoffs](docs/performance.md) cover time to first token, generation, kernel accuracy and quiet operation. In early tests, processing a fresh 4,096-token prompt took 2.69 seconds to first token after tuning, down from 19.16 seconds. This is a single-machine development result.

@@ -52,3 +52,5 @@ For a repeatable API check without any client-side tool execution, run `python3 
 ## Checking speculative output
 
 The server can propose continuations from the current conversation and unambiguous portions of a tool name. All proposals go through the target model and normal sampler. To compare with ordinary generation, set `"moeon_speculation": false` on an individual request. Set `MOEON_LOOKUP=0` to disable lookup at server start. Check `speculation` in `/stats` for passes, proposed positions and accepted positions. Run `python3 tools/compare.py` for six controlled comparisons after warming the prompt cache.
+
+With [the optional MTP head](../README.md#optional-multi-token-prediction), the server proposes two tokens for an isolated decoder and splits up to eight extra verification positions between active lanes. `moeon_mtp_depth` sets a per-request depth between 0 and 4. Set `moeon_lookup` to false to measure neural proposals alone. The server prioritizes fresh prompt rows over speculation. When comparing modes on one live server, switching speculation off disables proposals while the same draft KV remains up to date.
