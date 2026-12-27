@@ -33,7 +33,7 @@ This checklist covers the Uncensored MXFP4_MOE NemoChonk path on one Radeon RX 7
 | --- | --- |
 | Multi-token prediction | [Optional Q8_0 prediction head](performance.md#neural-proposals). With `MOEON_MTP_ADAPTIVE=1`, confidence can vary proposal depth for a single greedy stream. The target model verifies proposals. |
 | Prompt lookup | [Enabled for eligible requests](performance.md#verified-copies). Matches can come from the prompt or recent output. Use `"moeon_lookup": false` to disable it for a request. |
-| Repeated source code | [Included in lookup](../crates/moeon-cache/src/lookup.rs). Decoded file contents can supply matching spans. This is token matching with source boundaries. |
+| Repeated source code | [Included in lookup](../crates/moeon-cache/src/lookup.rs). The engine can use decoded contents and [JSON-escaped file text](performance.md#rewriting-a-file-through-a-tool) when proposing a continuation. A match cannot cross a source boundary. |
 | Prefix reuse | [Active](performance.md#checkpoints-inside-prefill). The cache matches exact token prefixes and checkpoints both recurrent state and attention pages. |
 | KV cache quantization | Active attention pages store [FP16 keys and values](../crates/moeon-hip/kernels/attention.h). There is no integer KV quantization. |
 | KV offload to host RAM | [Optional checkpoint storage](performance.md#switching-between-conversations). `MOEON_HOST_CACHE_MIB` stores evicted conversation prefixes for restoration. Active attention reads VRAM. |

@@ -46,13 +46,24 @@ impl Lookup {
     /// Supply the append-only, unmodified model input and emitted tokens.
     /// Grow the index by just the part emitted since the last call.
     pub fn suggest(&mut self, history: &[u32], limit: usize, minimum: usize) -> Vec<u32> {
+        self.continuation(history, limit, minimum).1.to_vec()
+    }
+
+    /// Return the matched suffix length as well as a bounded continuation.
+    /// The caller can shorten less certain proposals before allocating.
+    pub fn continuation(
+        &mut self,
+        history: &[u32],
+        limit: usize,
+        minimum: usize,
+    ) -> (usize, &[u32]) {
         if limit == 0 || history.len() < self.cursor {
-            return vec![];
+            return (0, &[]);
         }
         self.extend(&history[self.cursor..]);
         self.cursor = history.len();
         if history.len() < MIN {
-            return vec![];
+            return (0, &[]);
         }
         let n = self.tokens.len();
         let mut best = minimum.max(MIN) - 1;
@@ -80,7 +91,11 @@ impl Lookup {
                     .unwrap_or(suffix.len())];
             }
         }
-        result.to_vec()
+        if result.is_empty() {
+            (0, &[])
+        } else {
+            (best, result)
+        }
     }
 }
 #[cfg(test)]
@@ -104,6 +119,19 @@ mod tests {
         assert_eq!(a.suggest(&[1, 2, 3], 8, 3), [4, 5]);
         assert!(a.suggest(&[1, 2, 3, 4, 5], 8, 3).is_empty());
         assert!(a.suggest(&[1, 2, 3, 4, 5, 5, 4], 8, 3).is_empty());
+    }
+    #[test]
+    fn reports_match_length_even_when_the_continuation_is_shorter() {
+        let mut lookup = Lookup::new(0);
+        let source = (1..=16).collect::<Vec<_>>();
+        lookup.source(&source);
+        assert_eq!(lookup.continuation(&source[..7], 7, 8), (0, &[][..]));
+        assert_eq!(lookup.continuation(&source[..8], 7, 8), (8, &source[8..15]));
+        assert_eq!(
+            lookup.continuation(&source[..14], 7, 8),
+            (14, &source[14..])
+        );
+        assert_eq!(lookup.continuation(&source, 7, 8), (0, &[][..]));
     }
     #[test]
     fn no_cross_request_source() {

@@ -430,9 +430,19 @@ impl Queue {
             let ids = &j.prompt.ids;
             debug_assert_eq!(ids.len(), lane.state.len() + 1);
             inputs[i].push(*ids.last().unwrap());
+            // Escaped file contents can supply long runs of argument
+            // tokens. Keep the existing fallback for every other request.
+            let writing_source = n == 1
+                && j.decoder.greedy()
+                && j.decoder.in_arguments()
+                && !j.prompt.sources.is_empty()
+                && j.mtp_depth != Some(0)
+                && model.has_draft();
             let cap = budget
                 .min(spare.div_ceil(n))
-                .min(6)
+                // One pending row plus seven proposals fits the eight-row
+                // decode kernels.
+                .min(if writing_source { 7 } else { 6 })
                 .min((j.limit - j.decoder.count).saturating_sub(1));
             if cap == 0 {
                 continue;
@@ -441,8 +451,21 @@ impl Queue {
             if let Some(index) = &mut lane.lookup {
                 candidates = j.decoder.forced_suffix(cap);
                 if candidates.is_empty() {
-                    let min = if lane.rejections >= 2 { 7 } else { 4 };
-                    candidates = index.suggest(ids, cap, min);
+                    if writing_source {
+                        // Quotes and punctuation repeat often in JSON. Give
+                        // short matches to the neural draft, then lengthen
+                        // copies as the matching file span grows.
+                        let (matched, span) = index.continuation(ids, cap, 8);
+                        let take = if matched >= 14 {
+                            span.len()
+                        } else {
+                            span.len().min(4)
+                        };
+                        candidates.extend_from_slice(&span[..take]);
+                    } else {
+                        let min = if lane.rejections >= 2 { 7 } else { 4 };
+                        candidates = index.suggest(ids, cap, min);
+                    }
                 }
             }
             let limit = if adaptive {

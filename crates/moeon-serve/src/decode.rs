@@ -158,6 +158,9 @@ impl Decoder {
         }
         out
     }
+    pub fn in_arguments(&self) -> bool {
+        self.mode == Mode::Args
+    }
     pub fn greedy(&self) -> bool {
         self.sampler.greedy()
     }

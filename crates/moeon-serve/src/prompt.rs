@@ -160,6 +160,31 @@ fn source_text(s: &str) -> Vec<String> {
     out
 }
 
+// A write_file argument contains JSON string escapes. Index that spelling
+// separately so a match can continue across quotes and newlines without
+// changing the original tool message, tokenizer input or prefix cache key.
+fn argument_sources(s: &str, decoded: &[String], budget: &mut usize) -> Vec<String> {
+    let mut out = vec![];
+    // JSON-wrapped file contents have already been escaped in the
+    // prompt. Use the plain text too when a tool returns raw lines.
+    let wrapper = s.trim_start().starts_with('{') && !decoded.is_empty();
+    let raw = (!wrapper).then_some(s);
+    for text in decoded.iter().map(String::as_str).chain(raw) {
+        if text.len() < 40 || text.len() > *budget || !text.contains('\n') {
+            continue;
+        }
+        let Ok(value) = serde_json::to_string(text) else {
+            continue;
+        };
+        let escaped = &value[1..value.len() - 1];
+        if escaped.len() <= *budget && !s.contains(escaped) {
+            *budget -= escaped.len();
+            out.push(escaped.to_owned());
+        }
+    }
+    out
+}
+
 struct Writer<'a> {
     codec: &'a Tokenizer,
     blocks: &'a mut ToolCache,
@@ -244,15 +269,25 @@ pub fn render(body: &Value, codec: &Tokenizer, cache: &mut ToolCache) -> Result<
     }
     let mut sources = vec![];
     let mut source_budget = 1 << 20;
+    let copy_enabled = body["moeon_lookup"] != false
+        && body["moeon_speculation"] != false
+        && std::env::var("MOEON_LOOKUP").as_deref() != Ok("0");
+    let mut escaped_budget = if choice != Choice::None { 1 << 20 } else { 0 };
     for m in rest {
         let s = text(&m["content"])?;
         match m["role"].as_str() {
             Some("user") => w.block(INST, &s, END_INST),
             Some("tool") => {
                 w.block(RESULT, &s, END_RESULT);
-                if s.len() <= source_budget && sources.len() < 32 {
+                if copy_enabled && s.len() <= source_budget && sources.len() < 32 {
                     source_budget -= s.len();
-                    for raw in source_text(&s) {
+                    let decoded = source_text(&s);
+                    let escaped = if escaped_budget > 0 {
+                        argument_sources(&s, &decoded, &mut escaped_budget)
+                    } else {
+                        Vec::new()
+                    };
+                    for raw in decoded.into_iter().chain(escaped).take(32 - sources.len()) {
                         let ids = w.blocks.get(&raw).unwrap_or_else(|| {
                             let tokens: std::sync::Arc<[u32]> = w.codec.encode(&raw).into();
                             w.blocks.put(&raw, tokens.clone());
@@ -325,6 +360,29 @@ mod tests {
             "first\n  second"
         );
         assert!(source_text("log output\n12:55 pm").is_empty());
+    }
+    #[test]
+    fn copied_files_can_cross_json_escapes() {
+        let src = "1 | def now():\n2 |     return data.get(\"current_time\", \"unavailable\")\n";
+        let raw = "def now():\n    return data.get(\"current_time\", \"unavailable\")\n";
+        let quoted = serde_json::to_string(raw).unwrap();
+        let spelling = &quoted[1..quoted.len() - 1];
+        for s in [
+            src.to_owned(),
+            raw.to_owned(),
+            json!({"content":src}).to_string(),
+        ] {
+            let mut budget = spelling.len();
+            assert_eq!(
+                argument_sources(&s, &source_text(&s), &mut budget),
+                [spelling]
+            );
+            assert_eq!(budget, 0);
+            assert!(argument_sources(&s, &source_text(&s), &mut budget).is_empty());
+        }
+        let wrapper = json!({"content":raw}).to_string();
+        let mut budget = 4096;
+        assert!(argument_sources(&wrapper, &source_text(&wrapper), &mut budget).is_empty());
     }
     #[test]
     fn separators_are_outside_strings() {

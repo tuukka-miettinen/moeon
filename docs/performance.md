@@ -1022,7 +1022,7 @@ The first HTTP run completed the 26 sequential requests, all 12 sanity checks wi
 
 Set `MOEON_CPU_PACING=1` to read the Linux AMD k10temp sensor alongside the GPU sensors. The server pauses at 69.5 °C CPU and resumes below 69 °C once the GPU has also cooled. For large batches the CPU sleeps briefly between HIP event queries. This option requires a readable CPU sensor. Quiet mode keeps its own 67 °C CPU threshold when a sensor is available. Both modes leave system power and fan settings unchanged. The guard checks temperatures periodically, so actual peaks may exceed the pause thresholds. In particular, model loading and shutdown occur outside generation pacing.
 
-The first pacing experiment used a 68 °C CPU threshold and a full synchronization on large batches. The next experiment used the settings above. Each completed all three rounds and returned the same 50 response hashes as [compute descriptors](#dispatching-experts-on-the-compute-stream), including all 12 sanity responses.
+The first pacing experiment used a 68 °C CPU threshold and a full synchronization on large batches. The [next experiment](results/cpu-pacing.json) used the settings above. Each completed all three rounds and returned the same 50 response hashes as [compute descriptors](#dispatching-experts-on-the-compute-stream), including all 12 sanity responses.
 
 | Pacing experiment | Total cooling | 1,058-token first token | 4K generation | 16K first token | Eight clients together |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -1030,3 +1030,31 @@ The first pacing experiment used a 68 °C CPU threshold and a full synchronizati
 | 69.5 °C and event polling | 28.64 s | 0.879 s | 80.99 tok/s | 8.21 s | 126.67 tok/s |
 
 Cooling totals include all prompts and warmups. The other columns are medians. CPU pacing is opt-in. The earlier unpaced run could complete eight simultaneous streams faster, at 143.05 tokens/s combined. The later experiment also changed the expert kernels, so the two paced runs are the more direct comparison. The CPU and GPU readings describe this one system. The second run peaked at 69.5 °C on the CPU and 82 °C at the GPU junction. Neither run showed growth in swap use.
+
+### Rewriting a file through a tool
+
+An agent often reads a file and returns most of it unchanged in a `write_file` argument. In a JSON string the quotes and newlines have a second spelling. Indexing the original text alone breaks long matches at those positions. When tools and lookup are enabled, moeon also indexes escaped multiline tool output, including a version with line numbers removed when available. It keeps at most 32 source variants per request and budgets up to 1 MiB for the extra escaped strings. This leaves the actual prompt and its prefix key untouched.
+
+For a single greedy stream generating arguments with source variants and a neural draft available, a match of 8 to 13 tokens can supply up to four proposals. At 14 or more it can supply seven. Shorter matches fall back to the draft head. The target model and normal decoder still verify each token. Ordinary messages retain the six-token lookup limit.
+
+Run this on an idle server with the [standard settings](#standard-mode-on-the-radeon-rx-7900-xtx), blocking HIP waits and CPU pacing. Use the same model and draft for both modes. The test warms each prompt with one token, then alternates the order of the two modes across rounds.
+
+```sh
+python3 tools/edits.py --rounds 2 --tokens 384 --pause 3
+```
+
+The [test fixture](../tools/edits.py) asks for one change from `PUT` to `PATCH` in a Python file. It supplies the file as plain text, numbered lines, or numbered lines wrapped in JSON. It checks the complete decoded argument including trailing whitespace, the function name and the finish reason. No generated code runs. Each mode generated 1,218 tokens after the first token of each response. These are pooled decode rates on cached prompts. They exclude prefill, tool execution and time to the first token.
+
+| Experiment | Lookup rule | Target passes | Accepted copies | Decode time | Tokens/s |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Instrumented | Previous | 318 | 362 / 768 | 7.98 s | 152.6 |
+| Instrumented | Add escaped text | 216 | 924 / 1,062 | 5.53 s | 220.1 |
+| Instrumented | Escaped text and length rule | 204 | 842 / 862 | 5.12 s | 237.9 |
+| Release build | Lookup off, neural draft on | 328 | 0 / 0 | 7.27 s | 167.6 |
+| Release build | Lookup and neural draft on | 204 | 842 / 874 | 5.11 s | 238.4 |
+
+All 30 requests proposed exactly the expected file. The instrumented server let us change the rule per request and recorded expert counters. The release build restricts the length rule to tool arguments and keeps its normal proposal limits elsewhere. Compare rows within the same experiment. The release build used 38% fewer verification passes with lookup and took 30% less decode time. Neither release row needed thermal pauses during timed decoding.
+
+The improvement depends on copying long spans. In [the same data](results/agent-edits.json), a separate test used five held-out text prompts, two rounds and three lookup rules. All three produced matching choices on every prompt. Their pooled rates were 149.0, 148.9 and 149.4 tokens/s. This is why the new length rule applies to arguments only. Use the [fresh 4K and 16K results](#standard-mode-on-the-radeon-rx-7900-xtx) for general chat performance.
+
+The same server passed all six checks in `tools/compare.py --rounds 1` with identical choices after ignoring generated call IDs. Two rounds of `tools/workflow.py --clients 2 --rows 36 --rounds 2` completed all four simulated workflows correctly. The GPU hotspot reached 82 °C, the CPU reached 69 °C and swap use stayed flat.
