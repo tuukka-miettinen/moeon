@@ -1488,11 +1488,21 @@ impl Pass<'_> {
             plan.ready_singles = 0;
             plan.ready_groups = 0;
         }
-        for run in copies {
+        // In quiet mode descriptors are already ordered on the compute
+        // stream. Reuse its otherwise idle event for a transfer boundary.
+        // Large batches usually cover the copies with attention alone.
+        let mut marker = 0;
+        if b.quiet_wait && b.overlap && self.use_tiles && (512..=2048).contains(&self.count) {
+            (marker, plan.early_end) = plan.first_wave(&copies);
+        }
+        for (i, run) in copies.into_iter().enumerate() {
             // SAFETY: every run is made up of consecutive in-bounds
             // expert pairs. Both allocations live through this pass.
             unsafe {
                 b.transfer.copy(run.dst, run.src, run.bytes)?;
+            }
+            if i + 1 == marker {
+                b.described.record(&b.transfer)?;
             }
         }
         if !b.quiet_wait {
@@ -1517,6 +1527,16 @@ impl Pass<'_> {
         // CPU jobs read complete expert pairs from RAM and write distinct
         // output ranks. Allow them to run while DMA feeds the cold GPU list.
         self.host_jobs(&r.bank, &plan.host)?;
+        // Panel metadata is in compute order, so only the corresponding
+        // weight transfers have to complete before this section. All
+        // vector tails still wait for the full transfer as before.
+        let mut first = plan.ready_groups;
+        if plan.early_end > first {
+            b.described.sync()?;
+            self.tick("first_transfer")?;
+            self.expert_rows(&plan, 0..0, first..plan.early_end)?;
+            first = plan.early_end;
+        }
         if b.quiet_wait {
             if self.count >= 64 {
                 b.transfer.park()?;
@@ -1531,7 +1551,7 @@ impl Pass<'_> {
         self.expert_rows(
             &plan,
             plan.ready_singles..plan.singles,
-            plan.ready_groups..plan.groups.len(),
+            first..plan.groups.len(),
         )?;
         self.run(
             "combine",

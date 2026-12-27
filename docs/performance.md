@@ -721,3 +721,17 @@ The fixed path verified 924 guesses and accepted 550. The adaptive path verified
 On a separate fresh-prompt replay with source lookup enabled, all fourteen single-client response hashes matched the fixed setup, including the tool checks. Seven of the eight simultaneous client responses matched. The adaptive rule only applies to a single greedy stream. Earlier choices can affect later placement of CPU and GPU jobs, and a generated answer may change. The setting is opt-in. See [CPU placement](#keeping-cpu-choices-consistent-on-fresh-prompts) for the numerical limitations.
 
 Two rounds of `python3 tools/compare.py --rounds 2 --tokens 128` on this server matched the target-only choices in all 24 calls, including a seeded sample, a tool call and a stop string. A two-client `python3 tools/workflow.py --marker 719063` replay passed all twelve turns in 5.66 seconds with 82.3% prefix reuse. The server sampled a 71 °C junction peak. An independent monitor covering loading through shutdown recorded a peak fan speed of 965 RPM and a CPU peak of 65.8 °C.
+
+### Starting expert panels during the final transfers
+
+Quiet prefills of 512 to 2,048 rows now record an intermediate HIP event after at least 85% of the missing expert pairs have been copied in stream order. Only matrix panels whose complete weights precede that event are eligible. The GPU can run them while the last transfers finish. All vector tails and remaining panels still wait for the full transfer. This applies when overlap is enabled and at least 64 missing experts and eight early panels qualify.
+
+We alternated the original and new schedules in one process. Each run started with an empty conversation. We held CPU selection stable, kept the live weight cache warm, and compared the entire next-token score vector. The [42 passes](results/prefill-staging.json) used source files from revision `23fce2c`, a 4,096-row batch, 144 experts per layer, the local profile, four CPU workers at a 35% target and the Q8_0 draft. Two warmups at each length preceded three rounds in original, new, new, original order. Each score matched bit for bit at its length.
+
+| Fresh tokens | Median original | Median early start | Original excluding cooling | Early start excluding cooling |
+| --- | ---: | ---: | ---: | ---: |
+| 1,058 | 1,143 ms | 1,080 ms | 916 ms | 865 ms |
+| 2,048 | 1,670 ms | 1,602 ms | 1,245 ms | 1,164 ms |
+| 4,096 | 3,137 ms | 3,151 ms | 1,652 ms | 1,647 ms |
+
+At 4,096 rows the existing work already covered much of the transfer time. The runtime keeps the original scheduling at that size. The first two columns include cooling and time the forward pass directly. They exclude loading, tokenization and HTTP.

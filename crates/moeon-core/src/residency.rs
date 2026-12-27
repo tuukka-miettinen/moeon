@@ -407,6 +407,8 @@ pub(crate) struct Plan {
     /// Number of leading two-token pairs on the ready and pending sides.
     pub pairs: [usize; 2],
     pub ready_groups: usize,
+    /// Exclusive end of a cold panel range released by an intermediate event.
+    pub early_end: usize,
     pub jobs: Vec<[u64; 3]>,
     pub host: Vec<moeon_router::host::Job>,
     pub weights: Vec<f32>,
@@ -415,6 +417,41 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
+    // Each run holds whole consecutive expert pairs. The pending groups
+    // are in expert ID order, but the GPU addresses need not be sorted.
+    // Check each panel against the destinations before the marker.
+    pub fn first_wave(&self, copies: &[Transfer]) -> (usize, usize) {
+        if self.ready_groups == self.groups.len() {
+            return (0, 0);
+        }
+        let total = copies.iter().map(|r| r.bytes / PAIR).sum::<usize>();
+        if total < 64 {
+            return (0, 0);
+        }
+        // The last 15% of copies can overlap these panels. Finish a whole
+        // contiguous run even if it straddles the chosen split.
+        let need = total * 85 / 100;
+        let mut ready = std::collections::HashSet::with_capacity(total);
+        for (i, copy) in copies.iter().enumerate() {
+            ready.extend((0..copy.bytes / PAIR).map(|p| copy.dst + (p * PAIR) as u64));
+            if ready.len() >= need {
+                if i + 1 == copies.len() {
+                    break;
+                }
+                let pending = &self.groups[self.ready_groups..];
+                let take = pending
+                    .iter()
+                    .take_while(|g| ready.contains(&self.jobs[g[0] as usize][0]))
+                    .count();
+                if take < 8 {
+                    break;
+                }
+                return (i + 1, self.ready_groups + take);
+            }
+        }
+        (0, 0)
+    }
+
     /// Counting sort directly into the descriptor array. Up to five
     /// leftover rows per expert occupy the vector prefix. The remaining
     /// rows are grouped in panels of up to 64. The inverse output index
@@ -501,6 +538,7 @@ impl Plan {
                 ready_singles,
                 groups: vec![],
                 ready_groups: 0,
+                early_end: 0,
             };
         }
 
@@ -579,6 +617,7 @@ impl Plan {
             ready_singles,
             groups,
             ready_groups,
+            early_end: 0,
         }
     }
 }
@@ -661,6 +700,47 @@ pub(crate) fn profile(path: &std::path::Path) -> Result<Vec<u64>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn early_panels_require_the_whole_transfer_prefix() {
+        // Four resident experts and 80 cold ones. The first 68 cold
+        // experts are split over two runs with reversed address order.
+        let mut counts = [0u16; EXPERTS];
+        counts[..84].fill(16);
+        counts[6] = 80; // two panels for one transferred pair
+        let mut addresses = std::array::from_fn(|i| (4096 + (i + 100) * PAIR) as u64);
+        let cold = std::array::from_fn(|i| i >= 4);
+        let mut runs = Vec::new();
+        for (start, len, slot) in [(4, 12, 56), (16, 56, 0), (72, 12, 68)] {
+            for p in 0..len {
+                addresses[start + p] = (4096 + (slot + p) * PAIR) as u64;
+            }
+            runs.push(Transfer {
+                dst: addresses[start],
+                src: 0,
+                bytes: len * PAIR,
+            });
+        }
+        let ids = counts
+            .iter()
+            .enumerate()
+            .flat_map(|(id, &n)| std::iter::repeat_n(id, n as usize))
+            .collect::<Vec<_>>();
+        let mut p = Plan::arrange(&ids, &counts, &addresses, vec![1.; ids.len()], true, &cold);
+        assert_eq!(p.ready_groups, 4);
+        assert_eq!(p.groups.len(), 85);
+        assert_eq!(p.first_wave(&runs), (2, 73));
+        // A missing address ends the eligible range even if subsequent
+        // groups have already arrived. The pending suffix stays intact.
+        let mid = p.groups[30][0] as usize;
+        p.jobs[mid][0] = addresses[83];
+        assert_eq!(p.first_wave(&runs), (2, 30));
+        assert_eq!(p.first_wave(&runs[1..]), (0, 0));
+        assert_eq!(p.first_wave(&runs[..1]), (0, 0));
+        let first_pending = p.groups[4][0] as usize;
+        p.jobs[first_pending][0] = addresses[80];
+        assert_eq!(p.first_wave(&runs), (0, 0));
+    }
+
     #[test]
     fn replay_chooses_only_singletons_and_resets_to_initial_scores() {
         let p = Policy::new(4);
