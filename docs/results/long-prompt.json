@@ -152,7 +152,7 @@
     },
     {
       "wait": "event",
-      "moeon": "0c847f7 + event wait",
+      "moeon": "8663154",
       "HSA_ENABLE_MWAITX": "default",
       "result": {
         "target": 130048,
@@ -220,7 +220,7 @@
     },
     {
       "wait": "event",
-      "moeon": "0c847f7 + event wait",
+      "moeon": "8663154",
       "HSA_ENABLE_MWAITX": "default",
       "result": {
         "target": 130048,
@@ -284,6 +284,90 @@
           "current_c": 56.5,
           "peak_c": 60.75
         }
+      },
+      "after_requests": {
+        "shutdown": "supervisor stopped idle server during teardown",
+        "cpu_peak_c": 72.125,
+        "build_check_overlap": true
+      }
+    },
+    {
+      "wait": "event",
+      "moeon": "8663154 + grouped attention pages",
+      "HSA_ENABLE_MWAITX": "default",
+      "result": {
+        "target": 130048,
+        "actual": 130048,
+        "marker": 809315,
+        "percent": 5,
+        "correct": true,
+        "timing": {
+          "first_visible_ms": 113220.57157800009,
+          "turn_ms": 113400.52999400359,
+          "finish": "stop",
+          "prompt_n": 130048,
+          "cache_n": 0,
+          "predicted_n": 3,
+          "prompt_ms": 113214.341558,
+          "predicted_ms": 179.84956499999998,
+          "queue_ms": 1.564898,
+          "cached_text_n": 0,
+          "decode_tps": 11.120404989581155
+        },
+        "edit": {
+          "timing": {
+            "first_visible_ms": 914.3605069984915,
+            "turn_ms": 1109.8921279990464,
+            "finish": "stop",
+            "prompt_n": 258,
+            "cache_n": 129792,
+            "predicted_n": 5,
+            "prompt_ms": 909.735355,
+            "predicted_ms": 195.43643,
+            "queue_ms": 0.092891,
+            "cached_text_n": 0,
+            "decode_tps": 20.467013238012996
+          },
+          "correct": true,
+          "reused": true
+        },
+        "prefill_tps": 1148.688392392196,
+        "pause_s": 41.725677726,
+        "passes": 14,
+        "peak_rpm": 748,
+        "sensors": [
+          {
+            "name": "edge",
+            "current_c": 50.0,
+            "peak_c": 54.0
+          },
+          {
+            "name": "junction",
+            "current_c": 66.0,
+            "peak_c": 75.0
+          },
+          {
+            "name": "mem",
+            "current_c": 70.0,
+            "peak_c": 72.0
+          }
+        ],
+        "cpu": {
+          "name": "cpu",
+          "current_c": 55.25,
+          "peak_c": 60.125
+        }
+      },
+      "resident_limit_after_edit": 115,
+      "process_peak": {
+        "cpu_c": 62.375,
+        "rpm": 867,
+        "gpu_c": {
+          "edge": 54.0,
+          "junction": 75.0,
+          "mem": 72.0
+        },
+        "vram_mib": 24534
       }
     }
   ]

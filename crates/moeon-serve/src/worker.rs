@@ -233,10 +233,17 @@ struct Saved {
 }
 impl Saved {
     fn shared_bytes(&self, seen: &mut std::collections::HashSet<u64>) -> usize {
-        self.state.page_ids().filter(|&p| !seen.insert(p)).count() * self.state.page_bytes()
+        self.state
+            .allocations()
+            .filter_map(|(base, bytes)| (!seen.insert(base)).then_some(bytes))
+            .sum()
     }
 
     fn size(&self) -> usize {
+        self.state.retained_bytes() + self.logits.as_ref().map_or(0, Scores::bytes)
+    }
+
+    fn archive_size(&self) -> usize {
         self.state.bytes() + self.logits.as_ref().map_or(0, Scores::bytes)
     }
 }

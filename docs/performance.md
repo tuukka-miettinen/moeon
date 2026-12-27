@@ -672,3 +672,20 @@ Below are four [fresh server runs](results/long-prompt.json) of the same 130,048
 | event, repeat | 129.88 s | 1001.3 | 0.93 s | 53.74 s | 60.8 °C | 74 °C | 746 |
 
 All four runs retrieved the code and reused 129,792 tokens on the edit. The large improvement here comes mostly from shorter cooling pauses. This is a measurement of quiet mode on this host. GPU junction temperature rose a few degrees as the GPU spent more time working. The thresholds, fan policy and power settings stayed the same.
+
+For the event repeat, a build check overlapped server teardown after the two completed requests. The external supervisor terminated the idle process at a CPU reading of 72.1 °C. Both responses and the inference counters above had already been recorded. Subsequent builds wait for the test process to exit and the CPU to cool.
+
+### Sharing GPU allocations across attention pages
+
+On this XTX the driver reports 4 MiB reserved for one 256-token attention page. The logical payload is 2.5 MiB for eight target layers and 2.8125 MiB with the extra draft layer. Allocating small groups of consecutive pages reduces this padding.
+
+| 16,384 new positions | One allocation per page | Grouped | Group size |
+| --- | ---: | ---: | ---: |
+| Target only | 256 MiB | 160 MiB | 4 |
+| With draft | 256 MiB | 184 MiB | 7 |
+
+Run `cargo run --release --example page_alloc` on an idle GPU to measure the difference. With the draft layer, bigger groups can save a few more MiB, but small groups limit how much memory a short checkpoint can keep alive. Only pages needed by this append are allocated. A branch still copies a single partial page. The device prefix budget counts the full requested size of each retained allocation once, including the unused tail of a shared group. The optional RAM archive keeps individual pages.
+
+`cargo run --release --example archive` checks that saving, restoring, branching and extending a shared prefix return exactly the same logits as the original continuations. Test with and without `MOEON_MTP`. The `checkpoints`, `capacity` and `verify` examples cover interior snapshots, changing expert capacity and speculative rollback.
+
+With the same 130,048-token prompt and event wait as above, the [grouped run](results/long-prompt.json) ended with capacity for 115 resident experts in each routed layer, up from 110. That is room for 140 more expert pairs across 28 layers. The first response took 113.22 seconds and the edit took 0.91 seconds, reusing 129,792 tokens. Both answers were correct. The gain is in capacity. Timing was close to the faster of the two previous event runs. Process-wide peaks including shutdown were 75 °C GPU junction, 62.4 °C CPU and 867 RPM. Peak VRAM stayed near the limit because the runtime used the available space for more experts.

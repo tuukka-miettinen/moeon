@@ -11,21 +11,43 @@ pub use archive::Archived;
 use archive::HostPage;
 
 struct Page {
-    data: Buffer,
+    data: Rc<Buffer>,
+    offset: usize,
     host: RefCell<Weak<HostPage>>,
 }
 impl Page {
-    fn new(data: Buffer) -> Rc<Self> {
+    fn new(data: Rc<Buffer>, offset: usize) -> Rc<Self> {
         Rc::new(Self {
             data,
+            offset,
             host: Default::default(),
         })
     }
+    fn allocate(dev: &Device, bytes: usize, mut count: usize) -> Result<Vec<Rc<Self>>> {
+        let mut pages = Vec::with_capacity(count);
+        while count != 0 {
+            let group = count.min(group_size(bytes));
+            let data = Rc::new(dev.allocate(group * bytes)?);
+            for i in 0..group {
+                pages.push(Self::new(data.clone(), i * bytes));
+            }
+            count -= group;
+        }
+        Ok(pages)
+    }
+
     fn addr(&self) -> u64 {
-        self.data.addr()
+        self.data.addr() + self.offset as u64
     }
 }
 
+// hipMalloc rounds a 2.5 or 2.8125 MiB page up to 4 MiB on the XTX.
+// Four base pages occupy 10 MiB. Seven pages with a ninth draft layer
+// occupy 19.6875 MiB (20 MiB rounded). Group only this append, with no
+// spare pages. A checkpoint that ends inside a group keeps it alive.
+fn group_size(bytes: usize) -> usize {
+    if bytes == PAGE_BYTES { 4 } else { 7 }
+}
 pub const PAGE: usize = 256;
 pub const PAGE_BYTES: usize = PAGE * 640 * 2 * 8;
 // The last row holds the final hidden vector for a future draft step.
@@ -64,10 +86,25 @@ impl State {
     pub fn is_empty(&self) -> bool {
         self.seen == 0
     }
-    /// Conservative charge for prefix admission, including shared pages.
+    /// Logical payload size. A host archive stores each page individually.
     pub fn bytes(&self) -> usize {
         STATE_BYTES + self.page_bytes * self.pages.len()
     }
+
+    /// One entry per live GPU allocation, even if a checkpoint references
+    /// only some of its pages. Sizes exclude any driver alignment overhead.
+    pub fn allocations(&self) -> impl Iterator<Item = (u64, usize)> + '_ {
+        let mut seen = std::collections::HashSet::new();
+        self.pages.iter().filter_map(move |p| {
+            let base = p.data.addr();
+            seen.insert(base).then_some((base, p.data.size()))
+        })
+    }
+
+    pub fn retained_bytes(&self) -> usize {
+        STATE_BYTES + self.allocations().map(|(_, size)| size).sum::<usize>()
+    }
+
     pub fn page_bytes(&self) -> usize {
         self.page_bytes
     }
@@ -146,13 +183,13 @@ impl State {
         if !self.seen.is_multiple_of(PAGE) {
             let i = self.seen / PAGE;
             if Rc::strong_count(&self.pages[i]) > 1 {
-                let fresh = dev.allocate(self.page_bytes)?;
+                let fresh = Page::new(Rc::new(dev.allocate(self.page_bytes)?), 0);
                 // SAFETY: copy from the old page while its other owner is alive.
                 unsafe {
                     dev.stream
                         .copy(fresh.addr(), self.pages[i].addr(), self.page_bytes)?;
                 }
-                self.pages[i] = Page::new(fresh);
+                self.pages[i] = fresh;
             } else if let Some(mirror) = self.pages[i].host.take().upgrade() {
                 // The device copy is private. A parked prefix keeps the
                 // unmodified host bytes but must no longer reuse this page.
@@ -161,8 +198,12 @@ impl State {
         }
         let target = (self.seen + count).div_ceil(PAGE);
         self.pages.truncate(target);
-        while self.pages.len() < target {
-            self.pages.push(Page::new(dev.allocate(self.page_bytes)?));
+        if self.pages.len() < target {
+            self.pages.extend(Page::allocate(
+                dev,
+                self.page_bytes,
+                target - self.pages.len(),
+            )?);
         }
         Ok(())
     }

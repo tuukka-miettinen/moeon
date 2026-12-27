@@ -96,7 +96,7 @@ impl History {
     }
 
     fn store(&mut self, model: &Engine, ids: &[u32], kind: Boundary, old: Saved) -> bool {
-        let size = old.size();
+        let size = old.archive_size();
         if !self.ram.fits(ids, size)
             || self
                 .ram

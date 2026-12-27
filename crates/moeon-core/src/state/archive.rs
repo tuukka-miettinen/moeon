@@ -28,14 +28,14 @@ impl Archived {
     pub fn page_ids(&self) -> impl Iterator<Item = u64> + '_ {
         self.pages.iter().map(|p| p.data.addr())
     }
+    fn missing(&self) -> usize {
+        self.pages
+            .iter()
+            .filter(|p| p.device.borrow().strong_count() == 0)
+            .count()
+    }
     pub fn restore_bytes(&self) -> usize {
-        STATE_BYTES
-            + self.page_bytes
-                * self
-                    .pages
-                    .iter()
-                    .filter(|p| p.device.borrow().strong_count() == 0)
-                    .count()
+        STATE_BYTES + self.page_bytes * self.missing()
     }
     pub(crate) fn save(dev: &Device, owner: &Rc<()>, source: &State) -> Result<Self> {
         let memory = dev.mapped(STATE_BYTES)?;
@@ -79,12 +79,15 @@ impl Archived {
         let memory = dev.allocate(STATE_BYTES)?;
         let mut pages = Vec::with_capacity(self.pages.len());
         let mut copies = vec![(memory.addr(), self.memory.addr(), STATE_BYTES)];
+        // This worker owns all weak links. Allocate the missing pages as
+        // one batch before publishing any mirrors or starting the copies.
+        let mut missing = Page::allocate(dev, self.page_bytes, self.missing())?.into_iter();
         for page in &self.pages {
             let existing = page.device.borrow().upgrade();
             let live = if let Some(other) = existing {
                 other
             } else {
-                let fresh = Page::new(dev.allocate(self.page_bytes)?);
+                let fresh = missing.next().expect("counted missing mirror");
                 copies.push((fresh.addr(), page.data.addr(), self.page_bytes));
                 *fresh.host.borrow_mut() = Rc::downgrade(page);
                 *page.device.borrow_mut() = Rc::downgrade(&fresh);
@@ -92,7 +95,7 @@ impl Archived {
             };
             pages.push(live);
         }
-        // SAFETY: every new device allocation receives one in-bounds
+        // SAFETY: every new device page receives one in-bounds
         // host copy. No buffer is exposed until the stream completes.
         unsafe {
             transfer(dev, copies)?;

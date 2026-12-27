@@ -28,6 +28,14 @@ fn main() -> Result<()> {
     append(&mut m, &mut state, &ids[..1009])?;
     let bytes = state.bytes();
     let page = state.page_bytes();
+    // Four 256-token pages fit in one slab, with or without a draft.
+    ensure!(state.allocations().count() == 1 && state.retained_bytes() == bytes);
+    ensure!(
+        state
+            .page_ids()
+            .zip(state.page_ids().skip(1))
+            .all(|(a, b)| b - a == page as u64)
+    );
     let t = Instant::now();
     let first = m.archive(&state)?;
     println!("saved {} MiB in {:?}", bytes >> 20, t.elapsed());
@@ -43,6 +51,7 @@ fn main() -> Result<()> {
     let t = Instant::now();
     let mut fork = m.restore(&first)?;
     println!("restored {} MiB in {:?}", bytes >> 20, t.elapsed());
+    ensure!(fork.allocations().count() == 1 && fork.retained_bytes() == bytes);
     let mut other = m.restore(&mirror)?;
     ensure!(fork.page_ids().eq(other.page_ids()));
     let original = other.page_ids().collect::<Vec<_>>();
@@ -50,7 +59,13 @@ fn main() -> Result<()> {
     ensure!(actual == expected, "restored prefix changed logits");
     ensure!(other.len() == 1009 && other.page_ids().eq(original));
     ensure!(fork.page_ids().nth(3) != other.page_ids().nth(3));
+    // The branch still retains all four original pages, plus one
+    // private copy of its tail and the new continuation page.
+    ensure!(fork.retained_bytes() == bytes + 2 * page);
+    ensure!(fork.allocations().count() == 3);
+    ensure!(other.allocations().next() == fork.allocations().next());
     let branch = m.archive(&fork)?;
+    ensure!(branch.bytes() == bytes + page);
     ensure!(branch.page_ids().take(3).eq(first.page_ids().take(3)));
     ensure!(branch.page_ids().nth(3) != first.page_ids().nth(3));
     let mut different = tail[..tail.len() - 20].to_vec();
