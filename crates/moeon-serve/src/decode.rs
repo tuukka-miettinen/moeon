@@ -16,7 +16,78 @@ enum Mode {
     Args,
     Between,
 }
+// A proposal never constrains the decoder. A previous argument can have
+// different keys, values or whitespace. The target checks every token.
+const HISTORY_SCAN: usize = 16_384;
+const ARG_PREVIEW: usize = 12;
+
+fn argument_opening(function: &Value) -> Option<String> {
+    let p = &function["parameters"];
+    let key = p["required"].as_array()?.first()?.as_str()?;
+    if key.is_empty() || key.len() > 96 {
+        return None;
+    }
+    let kind = p["properties"].get(key)?.get("type")?.as_str()?;
+    let suffix = match kind {
+        "string" => "\"",
+        "array" => "[",
+        "object" => "{",
+        "integer" | "number" | "boolean" => "",
+        _ => return None,
+    };
+    Some(format!(
+        "{{{}: {}",
+        serde_json::to_string(key).ok()?,
+        suffix
+    ))
+}
+
+// Record only offsets inside this request. A named tool choice can end
+// the prompt with ARGS and no argument text yet.
+fn recent_arguments(prompt: &[u32]) -> Vec<usize> {
+    prompt
+        .iter()
+        .enumerate()
+        .rev()
+        .take(HISTORY_SCAN)
+        .filter_map(|(i, &t)| {
+            (t == ARGS && prompt.get(i + 1).is_some_and(|&v| v >= TEXT)).then_some(i)
+        })
+        .collect()
+}
+
+fn argument_guess(prompt: &[u32], recent: &[usize], name: &[u32], opening: Vec<u32>) -> Vec<u32> {
+    let mut shared = None;
+    for &at in recent {
+        let following = &prompt[at + 1..];
+        if at > name.len()
+            && prompt[at - name.len() - 1] == CALL
+            && &prompt[at - name.len()..at] == name
+        {
+            // Prefer a previous call to the same function.
+            shared = Some(following);
+            break;
+        }
+        // A read and an edit can have the same first field.
+        if shared.is_none() && !opening.is_empty() && following.starts_with(&opening) {
+            shared = Some(following);
+        }
+    }
+    if let Some(span) = shared {
+        span.iter()
+            .copied()
+            .take(ARG_PREVIEW)
+            .take_while(|&v| v >= TEXT)
+            .collect()
+    } else {
+        opening
+    }
+}
+
 pub struct Decoder {
+    openings: Vec<(String, Vec<u32>)>,
+    argument_offset: Option<usize>,
+
     mode: Mode,
     names: Vec<(String, Vec<u32>)>,
     name_prefix: Vec<u32>,
@@ -94,6 +165,9 @@ impl Decoder {
     pub fn new(body: &Value, p: &Prompt, tok: &Tokenizer, id: u64) -> Result<Self> {
         let mut mode = Mode::Answer;
         let mut names = vec![];
+
+        let sampler = Sampler::parse(body)?;
+        let mut openings = Vec::new();
         let mut current = String::new();
         if p.choice != Choice::None {
             for n in &p.names {
@@ -109,7 +183,29 @@ impl Decoder {
             Choice::Required => mode = Mode::Name,
             _ => (),
         }
+
+        if sampler.greedy()
+            && !names.is_empty()
+            && body["moeon_lookup"] != false
+            && body["moeon_speculation"] != false
+            && std::env::var("MOEON_TOOL_DRAFT").as_deref() == Ok("1")
+        {
+            let recent = recent_arguments(&p.ids);
+            for item in body["tools"].as_array().into_iter().flatten() {
+                let f = &item["function"];
+                if let Some((name, ids)) = names
+                    .iter()
+                    .find(|(name, _)| f["name"].as_str() == Some(name.as_str()))
+                    && let Some(prefix) = argument_opening(f)
+                {
+                    let guess = argument_guess(&p.ids, &recent, ids, tok.encode(&prefix));
+                    openings.push((name.clone(), guess));
+                }
+            }
+        }
         Ok(Self {
+            openings,
+            argument_offset: Some(0),
             mode,
             names,
             current,
@@ -122,16 +218,37 @@ impl Decoder {
             stop: stop_strings(&body["stop"])?,
             can_think: p.effort.is_some(),
             parallel: body["parallel_tool_calls"].as_bool().unwrap_or(true),
-            sampler: Sampler::parse(body)?,
+            sampler,
             request: id,
             count: 0,
             reason_count: 0,
             finish: None,
         })
     }
-    /// Unambiguous prefix of the remaining tool name, including [ARGS]
-    /// if every surviving option ends at the same place.
-    pub fn forced_suffix(&self, limit: usize) -> Vec<u32> {
+    fn follow_argument(&mut self, id: u32) {
+        self.argument_offset = self.argument_offset.and_then(|n| {
+            self.openings
+                .iter()
+                .find(|t| t.0 == self.current)
+                .and_then(|(_, ids)| (ids.get(n) == Some(&id)).then_some(n + 1))
+        });
+    }
+    pub fn tool_draft(&self) -> bool {
+        !self.openings.is_empty()
+    }
+
+    /// Common part of the permitted names, optionally followed by
+    /// the beginning of a proposed argument. No user choice is forced.
+    pub fn tool_suffix(&self, limit: usize, with_args: bool) -> Vec<u32> {
+        if with_args
+            && self.mode == Mode::Args
+            && limit > 0
+            && self.greedy()
+            && let Some(n) = self.argument_offset
+            && let Some((_, ids)) = self.openings.iter().find(|t| t.0 == self.current)
+        {
+            return ids.iter().skip(n).take(limit).copied().collect();
+        }
         if self.mode != Mode::Name || limit == 0 {
             return vec![];
         }
@@ -155,6 +272,18 @@ impl Decoder {
             if out.is_empty() {
                 break;
             }
+        }
+        if with_args
+            && self.greedy()
+            && out.last() == Some(&ARGS)
+            && out.len() < limit
+            && let Some((name, _)) = self
+                .names
+                .iter()
+                .find(|(_, s)| s.starts_with(&self.name_prefix))
+            && let Some((_, ids)) = self.openings.iter().find(|t| &t.0 == name)
+        {
+            out.extend(ids.iter().take(limit - out.len()));
         }
         out
     }
@@ -282,6 +411,7 @@ impl Decoder {
                     .context("unlisted tool")?
                     .0
                     .clone();
+                self.argument_offset = Some(0);
                 self.mode = Mode::Args;
                 return Ok(None);
             }
@@ -291,6 +421,7 @@ impl Decoder {
         match self.mode {
             Mode::Name => self.name_prefix.push(id),
             Mode::Args => {
+                self.follow_argument(id);
                 self.arg_bytes.extend_from_slice(bytes);
                 if bytes.contains(&b'}') {
                     match serde_json::from_slice::<Value>(&self.arg_bytes) {
@@ -341,6 +472,87 @@ impl Decoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn schema_draft_escapes_keys_and_skips_missing_or_untyped_arguments() {
+        let mut f =
+            json!({"parameters":{"required":["a\"b"],"properties":{"a\"b":{"type":"string"}}}});
+        assert_eq!(argument_opening(&f).unwrap(), r#"{"a\"b": ""#);
+        f["parameters"]["properties"]["a\"b"]["type"] = json!("integer");
+        assert_eq!(argument_opening(&f).unwrap(), r#"{"a\"b": "#);
+        f["parameters"]["properties"]["a\"b"] = json!({});
+        assert_eq!(argument_opening(&f), None);
+        assert!(argument_opening(&json!({})).is_none());
+    }
+    #[test]
+    fn argument_guesses_use_only_the_local_transcript() {
+        let p = [
+            CALL, 1211, ARGS, 1200, 1203, EOS, CALL, 1212, ARGS, 1200, 1204, CALL, 1211, ARGS,
+        ];
+        let recent = recent_arguments(&p);
+        assert_eq!(recent, vec![8, 2]);
+        assert_eq!(
+            argument_guess(&p, &recent, &[1211], vec![1200]),
+            vec![1200, 1203]
+        );
+        assert_eq!(
+            argument_guess(&p, &recent, &[1222], vec![1200]),
+            vec![1200, 1204]
+        );
+        assert_eq!(argument_guess(&p, &recent, &[1222], vec![1201]), vec![1201]);
+        assert_eq!(argument_guess(&[], &[], &[1211], vec![1200]), vec![1200]);
+    }
+    #[test]
+    fn argument_copy_is_bounded() {
+        let mut p = vec![CALL, 1211, ARGS];
+        p.extend([1200; 32]);
+        assert_eq!(
+            argument_guess(&p, &recent_arguments(&p), &[1211], vec![]).len(),
+            ARG_PREVIEW
+        );
+        p.extend(std::iter::repeat_n(1299, HISTORY_SCAN));
+        assert!(recent_arguments(&p).is_empty());
+    }
+
+    #[test]
+    fn proposals_respect_name_ambiguity_and_stop_on_divergence() {
+        let mut d = Decoder {
+            openings: vec![("read".into(), vec![1401, 1402, 1403])],
+            argument_offset: Some(0),
+            mode: Mode::Name,
+            names: vec![
+                ("read".into(), vec![1201, 1202]),
+                ("run".into(), vec![1201, 1203]),
+            ],
+            name_prefix: vec![],
+            current: String::new(),
+            arg_bytes: vec![],
+            calls: vec![],
+            content: String::new(),
+            reasoning: String::new(),
+            pending: vec![],
+            stop: vec![],
+            can_think: false,
+            parallel: false,
+            sampler: Sampler::parse(&json!({})).unwrap(),
+            request: 0,
+            count: 0,
+            reason_count: 0,
+            finish: None,
+        };
+        assert_eq!(d.tool_suffix(6, true), vec![1201]);
+        d.name_prefix = vec![1201, 1202];
+        assert_eq!(d.tool_suffix(3, true), vec![ARGS, 1401, 1402]);
+        assert_eq!(d.tool_suffix(3, false), vec![ARGS]);
+        d.mode = Mode::Args;
+        d.current = "read".into();
+        assert_eq!(d.tool_suffix(0, true), Vec::<u32>::new());
+        assert_eq!(d.tool_suffix(2, true), vec![1401, 1402]);
+        d.follow_argument(1401);
+        assert_eq!(d.tool_suffix(2, true), vec![1402, 1403]);
+        d.follow_argument(1302);
+        d.follow_argument(1402);
+        assert!(d.tool_suffix(3, true).is_empty());
+    }
     #[test]
     fn stop_crosses_tokens() {
         let stops = vec!["<end>".to_owned()];

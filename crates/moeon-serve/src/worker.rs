@@ -28,6 +28,17 @@ pub enum Packet {
     },
     Error(String),
 }
+// A verification batch has one pending input per decoder. With two
+// to four agents, split the remaining short rows evenly so the next
+// tool call can reuse the experts in the prefill buffers.
+fn tool_limit(lanes: usize, ordinary: usize) -> usize {
+    match lanes {
+        1 => 7,
+        2..=4 => ordinary.min((8 - lanes) / lanes),
+        _ => ordinary,
+    }
+}
+
 fn adaptive_enabled() -> bool {
     std::env::var("MOEON_MTP_ADAPTIVE").as_deref() == Ok("1")
 }
@@ -438,18 +449,26 @@ impl Queue {
                 && !j.prompt.sources.is_empty()
                 && j.mtp_depth != Some(0)
                 && model.has_draft();
+            let ordinary = if writing_source { 7 } else { 6 };
+            let with_args =
+                n <= 4 && j.mtp_depth.is_none() && lane.lookup.is_some() && j.decoder.tool_draft();
+            let limit = if with_args {
+                tool_limit(n, ordinary)
+            } else {
+                ordinary
+            };
             let cap = budget
                 .min(spare.div_ceil(n))
                 // One pending row plus seven proposals fits the eight-row
                 // decode kernels.
-                .min(if writing_source { 7 } else { 6 })
+                .min(limit)
                 .min((j.limit - j.decoder.count).saturating_sub(1));
             if cap == 0 {
                 continue;
             }
             let mut candidates = vec![];
             if let Some(index) = &mut lane.lookup {
-                candidates = j.decoder.forced_suffix(cap);
+                candidates = j.decoder.tool_suffix(cap, with_args);
                 if candidates.is_empty() {
                     if writing_source {
                         // Quotes and punctuation repeat often in JSON. Give
@@ -940,6 +959,17 @@ mod tests {
         assert_eq!(gather_delay(8, 1, 2, us(1800)), us(300));
         assert_eq!(gather_delay(8, 1, 2, us(4900)), us(100));
         assert_eq!(gather_delay(8, 1, 2, us(5000)), us(0));
+    }
+
+    #[test]
+    fn tool_trials_share_the_short_batch() {
+        assert_eq!(tool_limit(1, 6), 7);
+        for n in 2..=4 {
+            let k = tool_limit(n, 6);
+            assert!(k >= 1);
+            assert!(n * (1 + k) <= 8);
+        }
+        assert_eq!(tool_limit(8, 6), 6);
     }
 
     #[test]

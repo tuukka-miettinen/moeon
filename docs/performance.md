@@ -1659,3 +1659,33 @@ The second automatic run took 1.23 s alone and 2.39 s with two agents. Drafting 
 In another six bursts of eight agents, each request produced 128 tokens. With automatic speculation the two bursts ran at 206.4 and 182.2 tok/s. Turning off lookup and MTP gave 217.7 and 189.5. Forcing a one-token neural draft cut the number of passes from 128 to 89 and 87, but throughput fell to 144.1 and 147.8 tok/s. The extra rows made the remaining passes longer and cooling added 1.55 and 1.22 seconds. The tests used other task markers after the main suite. The table above keeps the original eight-client comparison on identical prompts.
 
 Peak GPU hotspot was 86 °C, VRAM reached 76 °C and the CPU reached 69.5 °C. The external monitor recorded no increase in swap usage.
+
+### Timing the handoff between streams
+
+We measured the same [404-token continuation](#timing-the-same-404-token-continuation) with eight combinations of HIP event flags. The CPU always waited for coherent route data. We changed how the host waits and whether GPU-only transfers between streams needed a system fence. See AMD's [HIP event API](https://rocm.docs.amd.com/projects/HIP/en/docs-7.1.1/reference/hip_runtime_api/modules/event_management.html) and [memory coherence guide](https://rocm.docs.amd.com/projects/HIP/en/docs-7.1.1/how-to/hip_runtime_api/memory_management/coherence_control.html). All 11 timed rounds matched the original 34,386 compact score fields. Mean active target times ranged from 14.80 to 14.95 ms per pass, with the original at 14.89 ms. We retained the original flags.
+
+### Integer activations on the CPU
+
+We tried scaling each 32-value expert input block into 8- or 16-bit integers and applying AVX2 integer multiply-adds to the unpacked MXFP4 levels. The original FP32 inputs stayed available for the other projections. A single core processing synthetic 64-row groups took 247 µs per 4,096 outputs. The fastest integer implementations took 219 µs at 8 bits and 225 µs at 16 bits. Relative L2 errors were about 0.0043 and 0.000017 respectively.
+
+The same change on the eight-core replay moved the active target time from 14.91 ms to 14.86–14.95 ms per pass. The four 8-bit variants changed two to four of the 521 best text tokens and shifted individual scores by up to 0.94. Both 16-bit variants kept all 521 winners with maximum score changes of 0.0041 and 0.0585. The CPU kernels still use float inputs.
+
+### Drafting tool arguments across coding sessions
+
+Set `MOEON_TOOL_DRAFT=1` for greedy tool turns with automatic draft depth and lookup enabled. The [RX 7900 XTX launch script](../examples/xtx-avx2.sh) enables it. Set the variable to `0` to compare against the original behavior. The API still returns a proposed tool call to the client for validation and execution.
+
+A single unambiguous tool name can lead straight into a guess for the first required field. When the conversation contains an earlier call, moeon considers up to 12 of its argument tokens. It prefers the same function and otherwise looks for a call starting with the same field. Only the last 16,384 tokens of this conversation are searched. A mismatch ends that proposed continuation. Neither the prompt nor the permitted function names change. The original model scores every proposed token.
+
+One agent can verify seven guesses alongside the pending input. With two to four active agents, the scheduler shortens each tool draft to keep a group of similar requests inside the eight-row path. Wider verification batches need the same workspace that holds [additional resident experts](#which-parts-of-a-decode-step-still-cost-time). At five or more active agents, the scheduler keeps the original behavior.
+
+An instrumented build ran the six-turn [editing workflow](../tools/workflow.py) on one RX 7900 XTX and a Ryzen 7 5700X. The table shows median wall time including cooling, with a different task marker for each run. We ran each 32-line configuration at least twice. The longer case used three runs per setting.
+
+| Concurrent agents | File lines | Original | Tool draft | Original passes | Tool draft passes |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 | 32 | 2.41 s | 2.24 s | 61 | 59 |
+| 4 | 32 | 3.54 s | 3.22 s | 92–93 | 95 |
+| 2 | 256 | 3.60 s | 3.42 s | 74 | 66 |
+
+With two agents and 32 lines, wide verification dropped temporary expert slots six times per workflow, releasing a median of 309 occupied entries. Keeping verification within eight rows eliminated those releases. Tool results still need the workspace during prefill. The four-agent run improved even though it made more passes. The shorter passes did less work each.
+
+A single agent took a median of 1.18 s in the two runs with the new policy, compared with 1.25–1.47 s over three baseline runs. Cache warming matters here. With eight agents, a strict eight-row cap would leave no room to propose tokens when all eight are ready. It took more passes and varied from 5.05 to 5.92 seconds. We limited the change to four active sessions. All 870 turns across the 32-line and 256-line experiments returned the expected calls, arguments and final answers.
