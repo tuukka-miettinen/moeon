@@ -1515,10 +1515,14 @@ impl Pass<'_> {
             plan.ready_singles = 0;
             plan.ready_groups = 0;
         }
-        // Quiet mode can wake up after the first weight transfers.
+        // Start the first cold panels as the remaining transfers finish.
         // Large batches usually cover the copies with attention alone.
         let mut marker = 0;
-        if b.quiet_wait && b.overlap && self.use_tiles && (512..=2048).contains(&self.count) {
+        if b.overlap
+            && self.use_tiles
+            && (512..=4096).contains(&self.count)
+            && (!b.quiet_wait || self.count <= 2048)
+        {
             (marker, plan.early_end) = plan.first_wave(&copies);
         }
         for (i, run) in copies.into_iter().enumerate() {
@@ -1558,7 +1562,11 @@ impl Pass<'_> {
         // vector tails still wait for the full transfer as before.
         let mut first = plan.ready_groups;
         if plan.early_end > first {
-            b.first_wave.sync()?;
+            if b.quiet_wait {
+                b.first_wave.sync()?;
+            } else {
+                b.first_wave.wait_on(&self.d.stream)?;
+            }
             self.tick("first_transfer")?;
             self.expert_rows(&plan, 0..0, first..plan.early_end)?;
             first = plan.early_end;

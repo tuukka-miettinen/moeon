@@ -1138,3 +1138,37 @@ For this response the draft already earned a similar number of tokens per pass. 
 To isolate pacing, we [repeated the joint projection run](results/pacing-trial.json) with a temporary change to the software thresholds. We raised the small-batch GPU hotspot trigger from 79 °C to 81 °C and the large-batch trigger from 76 °C to 78 °C. Power, fan controls and the independent 89 °C GPU stop were unchanged. The CPU pacing threshold stayed at 69.5 °C.
 
 All 50 response digests matched and the 12 sanity tests passed. Median generation changed from 87.0 to 87.9 tokens/s after 4K and 82.3 to 85.8 after 16K. Short generation fell from 94.0 to 87.5 and combined throughput with eight requests fell from 142.6 to 136.4. The GPU hotspot peaked at 84 °C and the CPU at 69.5 °C. Swap use stayed flat. We kept the original thresholds because the higher setting did not consistently improve these workloads.
+
+### Why the generation gap is larger than one kernel
+
+Here is a deliberately optimistic test on the RX 7900 XTX and Ryzen 7 5700X. With the same MXFP4 model, a batch capacity of 4,096 and 144 slots per routed layer, we saved a prefix, repeated a fixed continuation until every selected expert was resident, and timed the next passes. Each timing is the median of 20 interleaved target passes. A second implementation used a GPU lookup table for the frozen expert addresses. A third added a CPU wait for each routing result to that table. All three returned identical token IDs and compact scores in these checks.
+
+| Prefix | Rows per pass | Regular dispatch | GPU table | GPU table and CPU wait |
+| --- | ---: | ---: | ---: | ---: |
+| 384 | 3 | 13.27 ms | 12.93 ms | 13.16 ms |
+| 4,096 | 1 | 10.92 ms | 10.48 ms | 10.75 ms |
+| 4,096 | 2 | 12.78 ms | 12.29 ms | 12.62 ms |
+| 4,096 | 3 | 13.96 ms | 13.66 ms | 13.92 ms |
+| 4,096 | 5 | 16.77 ms | 16.94 ms | 17.13 ms |
+| 4,096 | 8 | 21.31 ms | 22.02 ms | 22.22 ms |
+
+These times exclude drafting, snapshot creation and restoring the prefix. They cannot be converted into a serving rate by counting every input row as an accepted token. The earlier engine averaged about 13.2 ms across a **mixture** of pass sizes on the [matched 4K answer](#comparing-one-identical-4k-response), including its own draft work. Both engines use Rust and HIP. Avoiding cold transfers alone leaves substantial work in the projections, recurrent updates and expert kernels.
+
+A separate run tested predicting routes for the next layer using two extra gate evaluations. We counted each unique expert once per layer and pass across short batches of up to 16 rows. Of 147,926 actual misses, the prediction before attention found 68.7% and the prediction just after attention found 75.9%. Of the experts predicted missing, 59.6% and 76.3% respectively were needed. Requiring agreement raised precision to 84.5% but covered 62.5% of the misses. Sending every prediction over PCIe would spend bandwidth on unused weights.
+
+Uneven layer capacities also gave a small change. A placement fitted on 1,160 passes from a separate coding trace shifted the 4,032 slots to 3,992 permanent slots plus 40 more staging slots. On a held-out trace with 23,128 routed layer steps, the equal-size simulation exactly reproduced all recorded placement counts. The uneven layout then predicted 0.8% fewer expert copies for short batches. One live run returned the same 404-token answer at 95.0 tokens/s after 4K, versus 99.7 in the first round with equal banks. Excluding recorded thermal pauses, the whole request took 5.09 versus 5.26 seconds. All 12 sanity tests passed. Sequential digests agreed on all 18 overlapping cases and concurrent digests on 6 of 8. The comparison used one round versus the first repetition of a three-round run, with different cache histories. Equal capacities remain the default.
+
+### Starting prefill work during the last transfers
+
+With a 512 to 4,096 token batch, start processing the first group of newly transferred experts once the transfer stream has sent at least 85% of the scheduled weights. The compute stream waits only for the corresponding GPU event. A second event still protects the remaining work. Quiet mode keeps its earlier host wait and 2,048-token ceiling. The [HybriMoE scheduling study](https://arxiv.org/html/2504.05897v1) also motivated testing an alternative that moves experts with more token assignments first.
+
+We timed a fresh forward pass including the final vocabulary scores, without the HTTP server. The coding prompt used the same prefix at each size. Each column gives the median of three interleaved runs after two warmups per size, including thermal pauses. The RX 7900 XTX used 144 resident slots per layer, a batch capacity of 4,096, and a preloaded expert histogram. The Ryzen 7 5700X used DDR4-3200, four workers, a 35% budget, stable placement, blocking waits and CPU pacing.
+
+| Tokens | Wait for all | 85% in transfer order | 85% sorted | 60% sorted |
+| ---: | ---: | ---: | ---: | ---: |
+| 512 | 727 ms | **704 ms** | 717 ms | 715 ms |
+| 1,058 | 854 ms | **807 ms** | 815 ms | 819 ms |
+| 2,048 | 1,120 ms | **1,056 ms** | 1,071 ms | 1,080 ms |
+| 4,096 | 1,805 ms | 1,790 ms | 1,788 ms | **1,772 ms** |
+
+At each input size all 14 passes returned bitwise-identical final-position scores. The ordinary 85% split saved 5.6% at 1,058 tokens and 5.7% at 2,048. At 4,096 the 0.8% change was smaller than run-to-run variation. We kept the original transfer order. The GPU hotspot peaked at 80 °C and the CPU at 64.9 °C with no swap growth. [All 56 measurements](results/prefill-overlap.json) include both elapsed time and time after subtracting cooling pauses.
