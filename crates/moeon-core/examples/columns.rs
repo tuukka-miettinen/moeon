@@ -7,6 +7,35 @@ use moeon_hip::{Device, Launch};
 use moeon_router::{EXPANDED, LATENT, PLANE, host::pack_columns};
 
 const OFFSET: usize = 7;
+
+// Follow the wave and partition reductions in the sparse GPU kernels,
+// reading the untouched GGUF rows. This catches changes in addition order
+// that a tolerance check against the dense kernel would miss.
+fn sparse_dot(row: &[u8], x: &[f32], parts: usize) -> f32 {
+    use moeon_router::quant::{LEVELS, half_scale};
+    let mut total = 0.0f32;
+    for part in 0..parts {
+        let mut tile = 0.0f32;
+        for wave in 0..8 {
+            let mut partial = 0.0f32;
+            for k in (8 * part + wave..EXPANDED / 32).step_by(8 * parts) {
+                let packet = &row[17 * k..][..17];
+                let mut dot = 0.0f32;
+                for (i, &value) in x[k * 32..][..32].iter().enumerate() {
+                    if value != 0.0 {
+                        let byte = packet[1 + i % 16] >> (i / 16 * 4);
+                        dot = f32::from(LEVELS[usize::from(byte & 15)]).mul_add(value, dot);
+                    }
+                }
+                partial = dot.mul_add(half_scale(packet[0]), partial);
+            }
+            tile += partial;
+        }
+        total += tile;
+    }
+    total
+}
+
 fn main() -> Result<()> {
     let weights = Weights::open(std::env::var("MOEON_MODEL")?.as_ref())?;
     let dev = Device::open()?;
@@ -68,6 +97,15 @@ fn main() -> Result<()> {
                 0.
             };
         }
+
+        // One active high bit, then exactly eight active lanes, then
+        // one beyond a full group. Keep the dense case for WMMA below.
+        if pct == 16 {
+            for (i, v) in input[..EXPANDED].iter_mut().enumerate() {
+                let count = [1, 8, 9][(i / 32) % 3];
+                *v = if i % 32 >= 32 - count { 0.25 } else { 0.0 };
+            }
+        }
         x.write(0, &input)?;
         for (kernel, grid) in [("fast_down", 96), ("column_parts", 48), ("column_down", 6)] {
             monitor.pace(&dev, true)?;
@@ -100,6 +138,25 @@ fn main() -> Result<()> {
                 ensure!(out.iter().all(|v| v.is_finite()));
                 reference.copy_from_slice(&out);
                 continue;
+            }
+
+            let mut first = 0;
+            for (expert, &width) in widths.iter().enumerate() {
+                for r in [0, 7, 8, 15, 127, 128, LATENT - 1] {
+                    let start = expert * PLANE + r * (PLANE / LATENT);
+                    let row = &raw[start..][..PLANE / LATENT];
+                    let expected = sparse_dot(
+                        row,
+                        &input[first * EXPANDED..][..EXPANDED],
+                        if split { 8 } else { 1 },
+                    );
+                    let actual = out[(n - 1 - first) * LATENT + r];
+                    ensure!(
+                        expected.to_bits() == actual.to_bits(),
+                        "{kernel} expert {expert} row {r}: {actual} vs {expected}"
+                    );
+                }
+                first += width;
             }
             let mut max_error = 0f64;
             for (a, b) in reference

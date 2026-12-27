@@ -2,6 +2,8 @@
 
 moeon 0.0.1 is under development. The main question is how long a coding agent waits for the next usable answer. A raw matrix rate, a fixed-history replay and a generated tool call measure different things.
 
+For the eight-core AVX2 host, start with [the tuned launch](#streaming-with-the-prefill-workers). The [CPU placement](#automatic-placement-for-one-or-more-agents) and [seeded comparison](#comparing-seeded-replies-between-builds) sections cover the latest experiments. Older entries preserve the settings used for each measurement.
+
 ## Standard mode on the Radeon RX 7900 XTX
 
 The [three recorded rounds](results/standard-mxfp4.json) on [7325042](https://github.com/tuukka-miettinen/moeon/commit/7325042) used the same executable source, Uncensored MXFP4_MOE weights, Q8_0 MTP head, expert profile and test inputs as the [adaptive quiet run](#quiet-mxfp4-with-adaptive-drafting). This time the server used its normal pacing. The power limit and fan curve were unchanged. Normal mode also changes how the CPU waits for GPU work, so the difference covers both effects.
@@ -1507,3 +1509,108 @@ The greedy suite matched the previous build on all 26 sequential and 24 concurre
 ### Thread placement under eight simultaneous requests
 
 After the seeded tests, ten fresh bursts each produced 1,024 tokens from eight clients. We rotated five CPU placements and repeated them in reverse order. The unpinned runs gave 162 and 151 tok/s. Pinning one AVX2 worker to each physical core gave 194 and 169 tok/s. The difference shrank after subtracting cooling pauses, and the number of transfers varied with the prompt. After subtracting pauses the second unpinned run reached 232 tok/s versus 231 for the second pinned run. Reserving one core for the HIP submission thread and putting two workers together on another core gave 173 and 128 tok/s. We left affinity under OS control. Across all checks the GPU junction reached 87 °C, the CPU reached 70.375 °C and swap usage did not grow.
+
+### Comparing seeded replies between builds
+
+Start the local server with the same model, profile and settings on each build. Use a fresh process for each report if you want to compare an initial request with an empty prefix cache. Leave the server idle between calls.
+
+```sh
+python3 tools/sampling.py --rounds 2 --tokens 96 > before.json
+# Start the second build, then repeat with the same options.
+python3 tools/sampling.py --rounds 2 --tokens 96 --compare before.json > after.json
+```
+
+The [benchmark](../tools/sampling.py) sends two coding prompts at temperatures 0.6, 1.0 and 1.3. It fixes a seed per temperature, disables lookup and asks for no reasoning. Each report includes per-request timings, cache and token counts, cooling time, and a hash of the complete message. The comparison lists any changed replies by trial, prompt, temperature and seed. Report changes alongside speed because a different reply can have a different cost. The tool discards generated text and never executes it.
+
+### CPU share and PCIe traffic with eight sessions
+
+We replayed a different source file in each of eight lanes. Each round restored the same cache, processed the first 192 tokens in every file, and then consumed 98 fixed tokens per lane. The table counts only those 784 decode rows. The last column subtracts measured cooling pauses. This is a fixed-input experiment with no drafting.
+
+| CPU share of missing experts | Full pairs transferred | Host rows | Wall tok/s | Active tok/s |
+| ---: | ---: | ---: | ---: | ---: |
+| 0 rows on CPU | 43,572 | 0 | 48.6 | 121.7 |
+| 22% | 33,932 | 9,662 | 61.3 | 150.0 |
+| 34% | 28,942 | 14,680 | 82.9 | 171.2 |
+| 42% | 25,290 | 18,384 | 129.1 | 191.7 |
+| 50% | 21,212 | 22,594 | 196.7 | 213.4 |
+| 58% | 18,449 | 25,514 | 213.0 | 214.6 |
+| 68% | 14,141 | 30,162 | 206.1 | 206.1 |
+
+The first 50% baseline and the repeat took 3.67 and 3.69 s of active time. Cooling added 0.31 and 0.89 s. The zero-host run used a 1% quota that rounded down in every layer. It spent 9.68 s paused and 6.44 s active. Total process CPU time fell from 25.9 to 13.2 core-seconds but a small number of threads remained busy with transfers. All 784 text winners agreed across the entire sweep. Some control scores changed by up to 0.121. Peak CPU temperature was 69.625 °C and GPU junction reached 81 °C.
+
+### Repeating the eight-session CPU comparison
+
+We extended the replay to 113 decode tokens per source file and ran the six settings in both orders. Each line shows the total per round for transfers and CPU rows. Rates pool 1,808 decoded tokens over the two runs. Cooling time is the average per round. The eight-worker host and GPU used the [prefill worker configuration](#streaming-with-the-prefill-workers).
+
+| CPU share | Pairs copied | CPU rows | Wall tok/s | Active tok/s | Cooling per round |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 50% | 24,063 | 25,659 | 203.1 | 217.1 | 288 ms |
+| 54% | 22,909 | 26,867 | 210.8 | 218.4 | 149 ms |
+| 56% | 21,917 | 27,918 | 218.6 | 218.6 | 0 ms |
+| 58% | 20,928 | 28,939 | 218.1 | 218.3 | 2 ms |
+| 60% | 19,979 | 29,930 | 217.2 | 217.3 | 2 ms |
+| 64% | 17,971 | 32,080 | 213.2 | 213.5 | 5 ms |
+
+The largest difference between 50% and 56% was cooling. The second 50% run paused for 577 ms and the first one did not pause. The difference in active throughput was under 1%. With the higher CPU fraction the workers did more rows, fewer weights crossed PCIe and the wall time varied less. All 904 top text choices matched in each round. Some scores changed by up to 0.121. CPU temperature reached 69.5 °C and GPU hotspot reached 83 °C. These fixed inputs isolate placement and skip the additional variability of eight HTTP clients arriving and finishing at different times.
+
+### CPU scheduling at small batch sizes
+
+In a separate experiment the host computed both projections of each expert before proceeding to the next one. We rotated ten schedules through 73 fixed steps of eight lanes. Every schedule processed each step once. Running all first projections in blocks of 64 rows, then splitting active columns over the workers, remained fastest at 38.53 ms per step. Handling each expert independently with both projections parallel took 38.72 to 38.74 ms. Giving each second projection to one worker took 39.08 to 40.37 ms. Every schedule matched the original 38,544 compact score fields. We kept the original CPU schedule.
+
+### Fewer submissions for host-to-device transfers
+
+A single MXFP4 expert pair occupies 3,342,336 bytes. On this system the dedicated copy engine moved one pair from pinned RAM in 130 µs. A trial HIP kernel assigned 4 to 816 thread blocks per pair and moved up to six pairs per launch. In a separate transfer-only benchmark the kernels reached 28.0 GB/s for 32 pairs compared with 26.5 GB/s for the ordinary copy stream. At one pair they took 147 to 148 µs.
+
+The kernel and model contend for GPU resources. In an eight-session replay with 64 fixed decode steps, the regular transfer stream delivered 205 active tokens/s in two runs. Seven kernel configurations delivered 151 to 164 active tokens/s. Each trial made exactly 14,662 transfers and returned the same 33,792 compact score fields. The GPU hotspot peaked at 80 °C and the CPU at 69.625 °C. We kept the copy stream.
+
+We also tried [HIP 7.1 batch copies](https://rocm.docs.amd.com/projects/HIP/en/docs-7.1.1/reference/hip_runtime_api/modules/memory_management.html) on 1, 2, 4, 8, 16 and 32 disjoint pairs, verifying each destination byte. Sending a batch of 16 took 2.04 ms versus 2.22 ms, while 1 to 8 and 32 pairs were within 1% in elapsed time. The submission cost of two transfers rose from 2.9 to 4.8 µs. The isolated results did not justify adding a new runtime dependency.
+
+### Overlapping CPU and GPU work on larger prompts
+
+The same ordering change was less useful on large inputs. We tested six schedules on 1,058, 2,048 and 4,096 tokens, including queueing cold GPU experts while the CPU was still working. All 39 passes matched the top token for their input. Full scores matched when CPU assignment stayed fixed. On the 4,096-token case, the existing schedule took 1,120 ms of active time. Queueing more GPU work in parallel took 1,128 ms. Starting the CPU after attention increased that to 1,182 ms. The large-prompt path still starts CPU work during attention.
+
+We also tried 14 different matrix kernels based on [AMD's RDNA GEMM discussion](https://rocm.blogs.amd.com/software-tools-optimization/rdna-fp16-gemm/README.html), using 256 or 512 threads, one or two shared buffers and 16 to 64 values per contraction step. Six shapes matched all output bits with FP32 accumulators. The existing dispatch won five shapes. The best new kernel on 4,096 by 3,072 by 4,608 reached 84.1 TFLOP/s including packing, compared with 82.7. We kept the existing dispatch.
+
+### Letting the CPU finish small groups of misses
+
+We replayed the same [404-token continuation](#timing-the-same-404-token-continuation) with the newer prefill workers and shared decode workspace. Each condition used 193 fixed verification groups with 521 input rows. When a layer missed only a few distinct experts we tried handling them all on the CPU. Above that threshold the CPU still took 50% of misses, rounded to the nearest whole expert. This changes which experts get promoted. Means exclude the neural draft and cooling time.
+
+| All-CPU cutoff | Target time | Pairs transferred | CPU rows |
+| ---: | ---: | ---: | ---: |
+| 0 | 15.27 ms | 41.25 | 55.65 |
+| 2 | 15.11 ms | 37.52 | 63.48 |
+| 3 | 14.99 ms | 34.67 | 71.17 |
+| 4 | 15.24 ms | 30.38 | 83.53 |
+| 5 | 15.46 ms | 26.30 | 96.33 |
+
+The baseline ran first and last. With a cutoff of three, the largest score difference from the baseline was 0.0028. All 521 top text choices matched in all 15 timed passes, including nine other placement rules. The draft's suggestions differed from the saved plan on 11 of the baseline groups, so this test isolates target speed. Live generation can follow a different path. Peak CPU temperature was 69 °C and GPU hotspot reached 81 °C.
+
+### Short additions to tool conversations
+
+A cached tool turn can still add a few dozen tokens. We moved expert transfers for these additions ahead of attention and queued the GPU work before computing CPU rows. The prefill budget now covers 9 to 63 inputs too. On 24 to 63 inputs it assigns somewhat fewer rows to the CPU because the GPU uses vector kernels until the 64th token.
+
+| New tokens | Prior ms | Selected ms |
+| ---: | ---: | ---: |
+| 9 | 62.9 | 58.6 |
+| 16 | 84.5 | 80.6 |
+| 24 | 106.5 | 102.6 |
+| 44 | 152.0 | 145.2 |
+| 63 | 196.5 | 187.8 |
+| 80 | 218.6 | 214.3 |
+| 113 | 277.4 | 270.6 |
+
+Each row compares two timings in opposite orders after a warmup. Across 133 passes the top token stayed the same on each input. Changing the CPU assignment changed final scores by at most 0.0011 for the settings shown. The 80 and 113 token cases kept their CPU assignments and matched all final scores. A separate 105-pass sweep checked staging, the order of CPU and GPU submissions, and earlier matrix launches. It also kept every top token. Results use the original model and the [prefill worker configuration](#streaming-with-the-prefill-workers).
+
+### Issuing several sparse reads per wave
+
+A wave knows which of its 32 input features are active from a single bit mask. It used to fetch one 64-byte column, multiply, and then start the next fetch. It now issues up to eight independent reads before consuming the values in the original order. This can hide memory latency without moving inactive columns or changing the sum. The two-row Q8 kernels also reuse activations for output projections from 1,536 and 4,096 to 3,072 features.
+
+At 16% input density the sparse projection and reduction took 13.9 µs for one expert instead of 17.1, 19.3 µs for ten instead of 26.5, and 34.6 µs for twenty instead of 48.7. The test swept 20 variants over twelve combinations of batch size and density, including fully dense and all-zero input. Each variant matched the previous output bits.
+
+The end-to-end effect is smaller because attention, CPUs and transfers run concurrently. In a separate [fixed continuation](#timing-the-same-404-token-continuation) with unchanged placement the two baseline trials averaged 15.24 ms per verification. The sparse change alone averaged 15.14 ms. Reusing the two-row projections alone took 15.09 ms. Both together took 14.97 ms in one run. All 14 trials matched all 34,386 compact score fields. Timings exclude cooling and the separate draft pass. The GPU hotspot peaked at 79 °C and CPU at 69.125 °C.
+
+### Automatic placement for one or more agents
+
+With sparse experts and CPU workers enabled, set `MOEON_DECODE_CPU_SHARE=auto` to try the two measured rules together. Up to five sessions use the CPU for groups of one to three missing experts per layer and half of larger groups, rounding up. At six or more sessions the CPU takes 56%, rounded to the nearest whole expert. This keeps transfer overhead low when agents use different experts at the same time. Pairs used by several rows have lower priority for the CPU.
+
+An integer from 1 to 100 retains the fixed percentage for all session counts. Zero still disables CPU-first placement. These rules apply to batches of up to eight rows. Stable placement and GPU-only requests bypass the CPU-first rules. Changing placement may affect scores and subsequent text.

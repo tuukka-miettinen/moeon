@@ -5,6 +5,7 @@
 // A short batch writes eight partials to the reusable input workspace.
 // The direct path keeps large batches within the original memory budget.
 template<int Parts,int Step> DEVICE void stripe_sum(Args a){
+    constexpr int Ahead=8;
     const int lane=tid()&31,wave=tid()>>5, stripe=gx()/Parts, part=gx()%Parts;
     const auto job=a.at<Task>(0)[gy()];
     const int block0=128*stripe;
@@ -22,14 +23,31 @@ template<int Parts,int Step> DEVICE void stripe_sum(Args a){
         f4 partial={};
         const auto s0=*reinterpret_cast<const u16*>(w+row0);
         const auto s1=*reinterpret_cast<const u16*>(w+row0+8);
+        // Keep several independent cache line reads in flight. Lane
+        // indices are uniform within a wave. A sentinel at bit 31
+        // makes ctz defined for an empty mask, including a partial
+        // last group. Only real columns are loaded and accumulated.
         while(bits){
-            const int j=__builtin_ctz(bits);
-            bits&=bits-1;
-            const auto code=reinterpret_cast<const u16*>(w+128+j*64)[lane];
-            const f4 f=unpack_levels((u32)code|((u32)code<<12));
-            const auto value=__builtin_bit_cast(float,__builtin_amdgcn_readlane(__builtin_bit_cast(int,mine),j));
+            u32 codes[Ahead],indices[Ahead];
+            const unsigned take=__builtin_popcount(bits);
             #pragma unroll
-            for(int r=0;r<4;r++)partial[r]=fma(f[r],value,partial[r]);
+            for(int j=0;j<Ahead;j++){
+                indices[j]=__builtin_ctz(bits | 0x80000000u);
+                const auto p=reinterpret_cast<const u16*>(w+128+indices[j]*64)+lane;
+                codes[j]=bits?*p:0;
+                bits&=bits-1;
+            }
+            // Consume in ascending bit order to preserve each FP32 sum.
+            #pragma unroll
+            for(int k=0;k<Ahead;k++){
+                if(k<take){
+                    const auto code=codes[k];
+                    const f4 f=unpack_levels(code|(code<<12));
+                    const float value=__builtin_bit_cast(float,__builtin_amdgcn_readlane(__builtin_bit_cast(int,mine),indices[k]));
+                    #pragma unroll
+                    for(int r=0;r<4;r++)partial[r]=fma(f[r],value,partial[r]);
+                }
+            }
         }
         const u32 s=s0|((u32)s1<<16);
         #pragma unroll

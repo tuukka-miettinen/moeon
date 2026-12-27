@@ -1,7 +1,7 @@
 //! Adaptive expert placement. Every expert has a host copy. A retained
 //! VRAM slot is separate from the per-batch cold staging area so long
 //! prefills can use all 512 experts without flushing the hot set.
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use moeon_hip::{Buffer, Device, Host};
 use moeon_router::{EXPERTS, PLANE, SELECT};
 use serde::Serialize;
@@ -81,7 +81,7 @@ impl Policy {
     // Assign lightweight misses to the CPU before the replacement
     // policy decides which of the remaining pairs to transfer. Keep
     // repeated routes together so one DMA serves all of their rows.
-    fn short_jobs(&self, counts: &[u16; EXPERTS], share: usize) -> [bool; EXPERTS] {
+    fn short_jobs(&self, counts: &[u16; EXPERTS], share: DecodeShare) -> [bool; EXPERTS] {
         let mut ids = Vec::with_capacity(super::engine::SHORT_ROWS * SELECT);
         for (id, &count) in counts.iter().enumerate() {
             if count != 0 && self.slot[id] == EMPTY {
@@ -89,7 +89,7 @@ impl Policy {
             }
         }
         ids.sort_unstable_by_key(|&id| (counts[id], self.score[id], id));
-        let take = (ids.len() * share + 50) / 100;
+        let take = share.quota(ids.len());
         let mut hosts = [false; EXPERTS];
         for id in ids.into_iter().take(take) {
             hosts[id] = true;
@@ -115,7 +115,9 @@ impl Policy {
         // eight-core AVX2 host. Longer prompts hide more CPU work behind
         // GPU attention. The independent row limit also bounds the output.
         let row_cost = match n {
-            0..=319 => 62,
+            // Vector tails of tool replies use small, scattered groups.
+            24..=63 => 80,
+            0..=23 | 64..=319 => 62,
             320..=767 => 52,
             768..=1535 => 45,
             1536..=2048 => 36,
@@ -261,9 +263,51 @@ impl Session {
     }
 }
 
+/// A fixed percentage preserves the original CPU-first placement rule.
+/// Auto also accounts for the fixed cost of starting a transfer.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum DecodeShare {
+    Fixed(usize),
+    Auto,
+}
+
+impl DecodeShare {
+    pub fn parse(raw: &str) -> Result<Self> {
+        if raw == "auto" {
+            return Ok(Self::Auto);
+        }
+        let pct = raw.parse::<usize>().ok().filter(|&n| n <= 100);
+        Ok(Self::Fixed(pct.context(
+            "MOEON_DECODE_CPU_SHARE expects auto or a percentage from 0 to 100",
+        )?))
+    }
+
+    pub fn for_sessions(self, sessions: usize) -> Self {
+        match self {
+            // With several unrelated streams the PCIe queue runs longer.
+            // Use more host work while keeping multi-row pairs on the GPU
+            // when enough misses are available.
+            Self::Auto if sessions >= 6 => Self::Fixed(56),
+            _ => self,
+        }
+    }
+
+    pub fn enabled(self) -> bool {
+        self != Self::Fixed(0)
+    }
+
+    fn quota(self, missing: usize) -> usize {
+        match self {
+            Self::Fixed(pct) => (missing * pct + 50) / 100,
+            Self::Auto if missing <= 3 => missing,
+            Self::Auto => missing.div_ceil(2),
+        }
+    }
+}
+
 pub(crate) struct HostBudget {
     pub share: usize,
-    pub decode_share: usize,
+    pub decode_share: DecodeShare,
     pub prefill_rows: usize,
 }
 pub(crate) struct Bank {
@@ -441,13 +485,13 @@ impl Bank {
         let mut budget = 0;
         let assigned = if let Some(s) = &mut self.session {
             s.hosts(&counts, n, host_share, tile)
-        } else if decode_share > 0 {
+        } else if decode_share.enabled() {
             debug_assert!(
                 self.columns && host_share > 0 && !tile && n <= super::engine::SHORT_ROWS
             );
             self.policy.short_jobs(&counts, decode_share)
         } else if prefill_rows > 0 {
-            debug_assert!(self.columns && host_share > 0 && tile && n >= 64);
+            debug_assert!(self.columns && host_share > 0 && n > super::engine::SHORT_ROWS);
             self.policy.prefill_jobs(&counts, n, prefill_rows)
         } else {
             budget = self.policy.host_budget(&counts, host_share, tile);
@@ -915,7 +959,7 @@ mod tests {
         assert!(assigned[3] && assigned[4] && assigned[2]);
         assert_eq!(assigned.iter().filter(|&&b| b).count(), 3);
         assert!(!assigned[0] && !assigned[5]);
-        for n in [64, 128, 512, 1024, 2048, 4096] {
+        for n in [9, 16, 23, 24, 44, 63, 64, 128, 512, 1024, 2048, 4096] {
             for limit in [0, 1, 64, 192, 384, 512] {
                 for (i, c) in counts.iter_mut().enumerate() {
                     *c = (i % 19) as u16;
@@ -935,6 +979,28 @@ mod tests {
     }
 
     #[test]
+    fn decode_costs_account_for_small_groups_and_busy_servers() {
+        let auto = DecodeShare::parse("auto").unwrap();
+        assert_eq!(auto.for_sessions(1).quota(3), 3);
+        assert_eq!(auto.for_sessions(2).quota(4), 2);
+        assert_eq!(auto.for_sessions(5).quota(25), 13);
+        assert_eq!(auto.for_sessions(6).quota(25), 14);
+        assert_eq!(auto.for_sessions(8).quota(9), 5);
+        assert_eq!(auto.quota(0), 0);
+        let half = DecodeShare::parse("50").unwrap();
+        assert_eq!(half.for_sessions(8).quota(25), 13);
+        assert_eq!(half.quota(3), 2);
+        assert!(!DecodeShare::parse("0").unwrap().enabled());
+        for v in ["101", "5.5", "", "-2", "foo"] {
+            assert!(DecodeShare::parse(v).is_err());
+        }
+        for n in 0..=80 {
+            assert!(auto.quota(n) <= n);
+            assert!(auto.for_sessions(8).quota(n) <= n);
+        }
+    }
+
+    #[test]
     fn short_jobs_keep_cached_and_reused_routes_on_the_gpu() {
         let mut policy = Policy::new(1);
         policy.owner[0] = 1;
@@ -942,10 +1008,10 @@ mod tests {
         policy.score[3] = 11;
         let mut counts = [0; EXPERTS];
         counts[..5].copy_from_slice(&[2, 1, 1, 1, 1]);
-        let assigned = policy.short_jobs(&counts, 50);
+        let assigned = policy.short_jobs(&counts, DecodeShare::Fixed(50));
         assert_eq!(&assigned[..5], &[false, false, true, false, true]);
         assert_eq!(assigned.iter().filter(|&&b| b).count(), 2);
-        let all = policy.short_jobs(&counts, 100);
+        let all = policy.short_jobs(&counts, DecodeShare::Fixed(100));
         assert_eq!(&all[..5], &[true, false, true, true, true]);
     }
     #[test]

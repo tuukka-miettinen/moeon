@@ -1204,6 +1204,7 @@ impl Pass<'_> {
             && width.is_multiple_of(256)
             && height.is_multiple_of(16)
             && (width == 768
+                || (n == 2 && height == D && matches!(width, 1536 | 4096))
                 || n >= 4
                 || (n == 3 && height >= 2048)
                 || (n == 1 && (2048..16384).contains(&height)))
@@ -1699,7 +1700,8 @@ impl Pass<'_> {
             self.host_mark("cpu_experts", t);
             Ok::<_, anyhow::Error>(())
         };
-        let queue_first = self.decode_share() > 0 && !b.quiet_wait;
+        let queue_first =
+            (self.decode_share().enabled() || self.stage_short_prompt()) && !b.quiet_wait;
         if !queue_first {
             cpu()?;
         }
@@ -1941,6 +1943,13 @@ impl Pass<'_> {
         Ok(())
     }
 
+    // Tool replies often add just a few dozen tokens. Start any cold
+    // transfers before attention, then enqueue both GPU lists before
+    // handing the thread to the CPU pool.
+    fn stage_short_prompt(&self) -> bool {
+        self.count < 128 && self.prefill_rows() > 0
+    }
+
     fn layer(&self, layer: &mut Block, traffic: &mut Traffic) -> Result<()> {
         let b = self.b;
         let mut staged = None;
@@ -1983,7 +1992,7 @@ impl Pass<'_> {
                     b.routed.record(&self.d.stream)?;
                 }
             }
-            if self.count >= 128 {
+            if self.count >= 128 || self.stage_short_prompt() {
                 staged = Some(self.stage(r, traffic)?);
             }
         }

@@ -2,7 +2,7 @@
 //! routes. A fence after the latent projection protects the CPU reader.
 //! Only the engine thread can enqueue work or access these mappings.
 use super::{Device, Host, Pass, Result};
-use crate::residency::Bank;
+use crate::residency::{Bank, DecodeShare};
 use anyhow::{Context, ensure};
 use moeon_router::{
     LATENT, SELECT,
@@ -20,7 +20,7 @@ pub(super) struct Transport {
     input: Host,
     output: Host,
     share: usize,
-    decode_share: usize,
+    decode_share: DecodeShare,
     prefill_rows: usize,
 }
 fn number(option: &str, fallback: usize) -> Result<usize> {
@@ -39,11 +39,9 @@ impl Transport {
             (1..=100).contains(&share),
             "MOEON_CPU_SHARE needs an integer percentage from 1 to 100"
         );
-        let decode_share = number("MOEON_DECODE_CPU_SHARE", 0)?;
-        ensure!(
-            decode_share <= 100,
-            "MOEON_DECODE_CPU_SHARE needs a percentage from 0 to 100"
-        );
+        let decode_share = DecodeShare::parse(
+            &std::env::var("MOEON_DECODE_CPU_SHARE").unwrap_or_else(|_| "0".into()),
+        )?;
         let workers = RefCell::new(Workers::new(threads)?);
         // Stable placement replays a virtual cache. It must not depend
         // on the live cache or the size of this prefill budget.
@@ -85,15 +83,17 @@ impl Pass<'_> {
     pub(super) fn host_share(&self) -> usize {
         self.host().map_or(0, |h| h.share)
     }
-    pub(super) fn decode_share(&self) -> usize {
+    pub(super) fn decode_share(&self) -> DecodeShare {
         if self.b.columns && self.count <= super::SHORT_ROWS {
-            self.host().map_or(0, |h| h.decode_share)
+            self.host().map_or(DecodeShare::Fixed(0), |h| {
+                h.decode_share.for_sessions(self.seq)
+            })
         } else {
-            0
+            DecodeShare::Fixed(0)
         }
     }
     pub(super) fn prefill_rows(&self) -> usize {
-        if self.count < 64 {
+        if self.count <= super::SHORT_ROWS {
             return 0;
         }
         self.host().map_or(0, |h| h.prefill_rows)
