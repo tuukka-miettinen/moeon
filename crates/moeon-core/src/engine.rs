@@ -156,6 +156,8 @@ impl Trial<'_> {
 /// holds value rows then the disjoint projections below. Scores use raw.
 /// During expert dispatch raw holds a stripe of activations and filtered
 /// holds all 10x768 outputs. The compute stream serializes phase changes.
+/// Offsets are calculated per pass. The draft and the target both have
+/// to leave the borrowed tail of the arena untouched.
 struct MqaRows {
     q: u64,
     idx: u64,
@@ -185,7 +187,6 @@ impl MqaRows {
 }
 struct Work {
     draft_vocab: usize,
-    mqa: MqaRows,
     panels: Option<Buffer>,
     undo: Option<Buffer>,
     census: Option<Buffer>,
@@ -222,7 +223,9 @@ struct Work {
     transfer: Stream,
     cold: Staging,
     released_slabs: Vec<Vec<(usize, usize)>>,
-    decode_slots: Vec<u64>,
+    workspace: Workspace,
+    decode_cache: bool,
+    lending: Lending,
 }
 impl Work {
     fn new(d: &Device, c: &Config) -> Result<Self> {
@@ -233,8 +236,8 @@ impl Work {
             "sparse expert layout needs AVX2, FMA and F16C"
         );
         let rows = |width| d.allocate(c.batch * width * 4);
-        let z = rows(16896)?;
-        let mqa = MqaRows::new(&z, c.batch);
+        let z = rows(GDP_WIDTH)?;
+        let streams = rows(3 * D)?;
         let draft_vocab = std::env::var("MOEON_MTP_VOCAB").map_or(Ok(VOCAB), |s| {
             s.parse::<usize>().context("invalid MOEON_MTP_VOCAB")
         })?;
@@ -254,14 +257,14 @@ impl Work {
             } else {
                 None
             },
-            mqa,
             ids: rows(1)?,
             guesses: d.allocate(8 * MAX_SEQUENCES * MAX_PROPOSALS)?,
             seq: d.allocate(32 * MAX_SEQUENCES)?,
             pages: d.allocate(8 * MAX_SEQUENCES * c.context.div_ceil(PAGE))?,
             rows: rows(2)?,
             logit_rows: d.allocate(4 * (MAX_SEQUENCES + MAX_PROPOSALS))?,
-            streams: rows(3 * D)?,
+            workspace: Workspace::new(streams.addr(), c),
+            streams,
             // Short column reductions write eight partials for each of
             // ten routes. The shared FFN is finished with x at that point.
             x: d.allocate(
@@ -272,7 +275,11 @@ impl Work {
                 }),
             )?,
             y: rows(D)?,
-            raw: d.allocate(4 * (16896 * c.batch).max(c.context).max(40960 * c.batch.min(8)))?,
+            raw: d.allocate(
+                4 * (GDP_WIDTH * c.batch)
+                    .max(c.context)
+                    .max(40960 * c.batch.min(SHORT_ROWS)),
+            )?,
             z,
             gate: rows(1536)?,
             alpha: rows(24)?,
@@ -295,48 +302,143 @@ impl Work {
             transfer: d.extra_stream()?,
             cold: Staging::new(d, crate::residency::STAGING_PAIRS)?,
             released_slabs: Vec::new(),
-            decode_slots: Vec::new(),
+            lending: Lending::None,
+            decode_cache: c.hot > 0 && std::env::var("MOEON_DECODE_CACHE").as_deref() == Ok("1"),
         };
-        if std::env::var("MOEON_DECODE_CACHE").as_deref() == Ok("1") && c.hot > 0 {
-            work.decode_slots = work.spare_pairs(c);
-        }
+        work.collect_spare_pairs();
         Ok(work)
     }
 }
 
 // Short target calls have at most 8 inputs. An independent draft call
 // handles at most MAX_SEQUENCES rows, also 8. The caller must revoke
-// temporary slots before dispatching a larger batch, including resumes.
+// overlapping slots before dispatching a larger batch, including resumes.
 pub(crate) const SHORT_ROWS: usize = 8;
+const SHORT_PICKS: usize = SHORT_ROWS * moeon_router::SELECT;
+const GDP_WIDTH: usize = 3072 + 9216 + 4608;
 const _: () = assert!(MAX_SEQUENCES <= SHORT_ROWS);
-impl Work {
-    fn spare_pairs(&self, c: &Config) -> Vec<u64> {
-        use moeon_router::{EXPANDED, LATENT, SELECT};
-        let picks = SHORT_ROWS * SELECT;
-        let mut slots: Vec<_> = self.cold.spare(picks).collect();
-        let mut add = |buf: &Buffer, skip: usize| {
-            let limit = buf.size().saturating_sub(skip) / PAIR;
-            slots.extend((0..limit).map(|i| buf.addr() + (skip + i * PAIR) as u64));
-        };
-        // Projection panels only run at 320 or more rows.
-        if let Some(q) = &self.panels {
-            add(q, 0);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Lending {
+    None,
+    Shared,
+    Decode,
+}
+
+// Only borrow whole pairs from the ends of buffers. The first list
+// survives small prompt additions. A decode pass can also borrow most of
+// the remaining space, including projection panels and the staging tail.
+struct Workspace {
+    streams: u64,
+    rows: usize,
+    short_raw: usize,
+    shared: Vec<u64>,
+    short: Vec<u64>,
+}
+
+impl Workspace {
+    fn new(streams: u64, c: &Config) -> Self {
+        Self {
+            streams,
+            // Leave room for a 4K chunk on larger configurations, or a
+            // short tool response on the standard 4K configuration.
+            rows: if c.batch > 4096 { 4096 } else { 256 },
+            // Reserve every short attention score and one up projection
+            // per route. Wider prompts can process these in stripes.
+            short_raw: 4
+                * (SHORT_PICKS * moeon_router::EXPANDED)
+                    .max(SHORT_ROWS * c.context)
+                    .max(SHORT_ROWS * GDP_WIDTH),
+            shared: Vec::new(),
+            short: Vec::new(),
         }
-        // GDP uses 16,896 floats per input. The expert up projection
-        // needs 4,096 per pick and sparse scoring can need a full
-        // context per query. All use the beginning of raw.
-        let raw = (picks * EXPANDED)
-            .max(SHORT_ROWS * 16896)
-            .max(SHORT_ROWS * c.context);
-        add(&self.raw, (8usize << 20).max(raw * 4));
-        // MQA offsets are based on the configured batch capacity.
-        // Leave the entire area through 'top' intact, even on one row.
-        let end = (self.mqa.top - self.z.addr()) as usize + c.batch * 2048 * 4;
-        add(&self.z, (8usize << 20).max(end).max(4 * SHORT_ROWS * 16896));
-        // The largest short write in x is the split down projection.
-        add(&self.x, (4usize << 20).max(picks * 8 * LATENT * 4));
-        add(&self.y, (4usize << 20).max(4 * SHORT_ROWS * D));
-        slots
+    }
+
+    // A suspended pass owns the residuals in the original allocation.
+    // A nested call sees a different buffer and must not lend either one.
+    fn lending(&self, streams: u64, count: usize) -> Lending {
+        if streams != self.streams {
+            Lending::None
+        } else if count <= SHORT_ROWS {
+            Lending::Decode
+        } else if count <= self.rows {
+            Lending::Shared
+        } else {
+            Lending::None
+        }
+    }
+
+    fn slots(&self, lending: Lending) -> (&[u64], &[u64]) {
+        match lending {
+            Lending::Decode => (&self.shared, &self.short),
+            Lending::Shared => (&self.shared, &[]),
+            Lending::None => (&[], &[]),
+        }
+    }
+
+    fn add(&mut self, base: u64, bytes: usize, short_bytes: usize, shared_bytes: usize) {
+        let count = bytes.saturating_sub(short_bytes) / PAIR;
+        for i in 1..=count {
+            let at = bytes - i * PAIR;
+            let slots = if at >= shared_bytes {
+                &mut self.shared
+            } else {
+                &mut self.short
+            };
+            slots.push(base + at as u64);
+        }
+    }
+
+    // Both the attention score matrix and the expert stripes use raw.
+    // Their grid sizes must respect the same boundary as the cache.
+    fn raw_bytes(&self, lending: Lending, capacity: usize) -> usize {
+        match lending {
+            Lending::None => capacity,
+            Lending::Shared => capacity.min(self.rows * GDP_WIDTH * 4),
+            Lending::Decode => capacity.min(self.short_raw),
+        }
+    }
+}
+
+impl Work {
+    fn collect_spare_pairs(&mut self) {
+        use moeon_router::LATENT;
+        let slots = &mut self.workspace;
+        slots.short.extend(self.cold.spare(SHORT_PICKS));
+        if let Some(q) = &self.panels {
+            // No panels below 320 rows.
+            let shared = if slots.rows < 320 { 0 } else { usize::MAX };
+            slots.add(q.addr(), q.size(), 0, shared);
+        }
+        slots.add(
+            self.raw.addr(),
+            self.raw.size(),
+            slots.short_raw,
+            slots.raw_bytes(Lending::Shared, self.raw.size()),
+        );
+        // Short column reductions can write eight partials per route.
+        // Through 16 rows this can exceed the nominal 4096 floats per row.
+        slots.add(
+            self.x.addr(),
+            self.x.size(),
+            SHORT_PICKS * 8 * LATENT * 4,
+            slots.rows * 4096 * 4,
+        );
+        for (buf, width) in [
+            (&self.z, GDP_WIDTH),
+            (&self.y, D),
+            (&self.gate, 1536),
+            (&self.latent, LATENT),
+            (&self.router, 512),
+            (&self.streams, 3 * D),
+        ] {
+            slots.add(
+                buf.addr(),
+                buf.size(),
+                SHORT_ROWS * width * 4,
+                slots.rows * width * 4,
+            );
+        }
     }
 }
 
@@ -473,8 +575,8 @@ impl Engine {
     pub fn set_reference(&mut self, reference: bool) {
         self.use_tiles = !reference;
     }
-    /// Let decoding use the unused ends of prefill buffers. This does
-    /// not allocate any more VRAM. Returns the number of available slots.
+    /// Let decoding and small prompt batches use the ends of prefill
+    /// buffers. Returns the maximum number of extra decode slots.
     /// Calling this between batches also clears any previous assignment.
     pub fn set_decode_cache(&mut self, enable: bool) -> Result<usize> {
         self.dev.sync()?;
@@ -484,14 +586,16 @@ impl Engine {
             .iter_mut()
             .filter_map(|b| b.ffn.as_mut()?.routed.as_mut())
         {
-            routed.bank.use_temporary(&[]);
+            routed.bank.clear_workspace();
         }
-        self.buf.decode_slots = if enable && self.config.hot > 0 {
-            self.buf.spare_pairs(&self.config)
+        self.buf.lending = Lending::None;
+        self.buf.decode_cache = enable && self.config.hot > 0;
+        let slots = &self.buf.workspace;
+        Ok(if self.buf.decode_cache {
+            slots.short.len() + slots.shared.len()
         } else {
-            Vec::new()
-        };
-        Ok(self.buf.decode_slots.len())
+            0
+        })
     }
     pub fn config(&self) -> &Config {
         &self.config
@@ -523,18 +627,22 @@ impl Engine {
     pub fn restore(&self, s: &crate::state::Archived) -> Result<State> {
         s.load(&self.dev, &self.instance)
     }
-    /// Average number of live permanent VRAM cache slots per routed layer.
-    pub fn resident_limit(&self) -> usize {
-        let total: usize = self
-            .model
+    /// Permanent and currently borrowed expert slots across all routed
+    /// layers. Both numbers include slots that have yet to fill.
+    pub fn expert_slots(&self) -> (usize, usize) {
+        self.model
             .blocks
             .iter()
             .filter_map(|b| b.ffn.as_ref()?.routed.as_ref())
-            .map(|r| r.bank.permanent())
-            .sum();
-        total / 28
+            .fold((0, 0), |(permanent, borrowed), r| {
+                (permanent + r.bank.permanent(), borrowed + r.bank.borrowed())
+            })
     }
-    /// Return small equal-sized pieces of every expert bank to the
+    /// Average permanent slots per routed layer, rounded down.
+    pub fn resident_limit(&self) -> usize {
+        self.expert_slots().0 / 28
+    }
+    /// Return a slab from each nonempty expert bank to the
     /// context allocator. All experts retain a full, immutable host copy.
     /// The caller sets its current free-memory requirement in bytes.
     pub fn reserve(&mut self, bytes: usize) -> Result<bool> {
@@ -863,32 +971,23 @@ impl Engine {
         let mut spare = Spare::default();
         let has_marks = cuts.iter().any(|&v| v > 0);
         loop {
-            let d = &self.dev;
-            let b = &self.buf;
-            if !b.decode_slots.is_empty() {
-                // The old batch finished on this stream before the loop
-                // starts or resumes. Each bank gets a disjoint slice.
-                let lending = count <= SHORT_ROWS;
-                let active = self
-                    .model
-                    .blocks
-                    .iter()
-                    .filter_map(|b| b.ffn.as_ref()?.routed.as_ref())
-                    .any(|r| r.bank.has_temporary());
-                if active != lending {
-                    let slots = if lending {
-                        b.decode_slots.as_slice()
-                    } else {
-                        &[]
-                    };
+            // Recheck on resume, before touching any workspace bytes.
+            if self.buf.decode_cache {
+                let ws = &self.buf.workspace;
+                let next_lending = ws.lending(self.buf.streams.addr(), count);
+                if self.buf.lending != next_lending {
                     let banks = self
                         .model
                         .blocks
                         .iter_mut()
                         .filter_map(|b| Some(&mut b.ffn.as_mut()?.routed.as_mut()?.bank));
-                    crate::residency::share_workspace(banks, slots);
+                    let (shared, short) = ws.slots(next_lending);
+                    crate::residency::share_workspace(banks, shared, short);
+                    self.buf.lending = next_lending;
                 }
             }
+            let d = &self.dev;
+            let b = &self.buf;
             b.ids.write(0, &inputs)?;
             b.rows.write(0, &rows)?;
             b.seq.write(0, &seq)?;
@@ -899,6 +998,7 @@ impl Engine {
             let pass = Pass {
                 d,
                 b,
+                mqa: MqaRows::new(&b.z, count),
                 count,
                 seq: batch.len(),
                 time,
@@ -1042,6 +1142,7 @@ impl Engine {
 struct Pass<'a> {
     d: &'a Device,
     b: &'a Work,
+    mqa: MqaRows,
     count: usize,
     seq: usize,
     time: usize,
@@ -1050,6 +1151,11 @@ struct Pass<'a> {
     profile: Option<std::cell::RefCell<std::collections::BTreeMap<&'static str, u64>>>,
 }
 impl Pass<'_> {
+    fn raw_bytes(&self) -> usize {
+        let b = self.b;
+        b.workspace.raw_bytes(b.lending, b.raw.size())
+    }
+
     fn pace(&self, large: bool) -> Result<()> {
         if let Some(m) = &self.monitor {
             m.borrow_mut().pace(self.d, large)?;
@@ -1349,7 +1455,7 @@ impl Pass<'_> {
                 &[g.index],
             )?;
         } else {
-            let stride = 16896;
+            let stride = GDP_WIDTH;
             // Each projection consumes the same D-wide activation. Until
             // the recurrent output projection, y can hold the FP16 panels.
             let shared = self.count >= 320 && self.use_tiles && self.b.panels.is_some();
@@ -1496,11 +1602,11 @@ impl Pass<'_> {
                     layer.v.addr(),
                     m.key.addr(),
                     m.proj.addr(),
-                    b.mqa.q,
+                    self.mqa.q,
                     b.gate.addr(),
                     b.z.addr(),
-                    b.mqa.idx,
-                    b.mqa.proj,
+                    self.mqa.idx,
+                    self.mqa.proj,
                 ],
                 &[if with_proj { 4 } else { 0 }, 0, 0, 0, self.count],
             )?;
@@ -1508,7 +1614,7 @@ impl Pass<'_> {
                 "center_index",
                 self.count,
                 1,
-                &[b.mqa.idx, m.kn.addr(), m.kb.addr(), b.mqa.idx],
+                &[self.mqa.idx, m.kn.addr(), m.kb.addr(), self.mqa.idx],
                 &[],
             )?;
             self.run(
@@ -1520,13 +1626,13 @@ impl Pass<'_> {
                     b.rows.addr(),
                     b.gate.addr(),
                     b.z.addr(),
-                    b.mqa.idx,
+                    self.mqa.idx,
                 ],
                 &[m.index],
             )?;
             return self.attend(&layer.out, m, with_proj);
         }
-        self.mat(&layer.q, x, b.mqa.q, D, 4096)?;
+        self.mat(&layer.q, x, self.mqa.q, D, 4096)?;
         self.keys(&layer.k, &layer.v, m)?;
         self.attend(&layer.out, m, false)
     }
@@ -1549,20 +1655,20 @@ impl Pass<'_> {
                     m.key.addr(),
                     b.gate.addr(),
                     b.z.addr(),
-                    b.mqa.idx,
+                    self.mqa.idx,
                 ],
                 &[0, 0, 0, 0, self.count],
             )?;
         } else {
             self.mat(k, x, b.gate.addr(), D, 256)?;
             self.mat(v, x, b.z.addr(), D, 256)?;
-            self.mat(&m.key, x, b.mqa.idx, D, 128)?;
+            self.mat(&m.key, x, self.mqa.idx, D, 128)?;
         }
         self.run(
             "center_index",
             self.count,
             1,
-            &[b.mqa.idx, m.kn.addr(), m.kb.addr(), b.mqa.idx],
+            &[self.mqa.idx, m.kn.addr(), m.kb.addr(), self.mqa.idx],
             &[],
         )?;
         self.run(
@@ -1574,7 +1680,7 @@ impl Pass<'_> {
                 b.rows.addr(),
                 b.gate.addr(),
                 b.z.addr(),
-                b.mqa.idx,
+                self.mqa.idx,
             ],
             &[m.index],
         )?;
@@ -1588,26 +1694,26 @@ impl Pass<'_> {
                 "center_query",
                 self.count,
                 1,
-                &[x, m.qn.addr(), m.qb.addr(), b.mqa.inq],
+                &[x, m.qn.addr(), m.qb.addr(), self.mqa.inq],
                 &[],
             )?;
-            self.mat(&m.query, b.mqa.inq, b.mqa.query, D, 512)?;
+            self.mat(&m.query, self.mqa.inq, self.mqa.query, D, 512)?;
             if !proj_done {
                 if m.proj.size() == D * 4 * 4 {
                     self.run(
                         "mat32",
                         1,
                         self.count,
-                        &[m.proj.addr(), x, b.mqa.proj],
+                        &[m.proj.addr(), x, self.mqa.proj],
                         &[D, 4, 4, 0],
                     )?;
                 } else {
-                    self.mat(&m.proj, x, b.mqa.proj, D, 4)?;
+                    self.mat(&m.proj, x, self.mqa.proj, D, 4)?;
                 }
             }
             // Stripe by actual history. This bounds scratch at max(expert
             // workspace, one score row) even for a million-token capacity.
-            let mut stripe = b.raw.size() / (4 * self.time);
+            let mut stripe = self.raw_bytes() / (4 * self.time);
             if b.quiet_wait {
                 // Keep a single sparse-index dispatch near or below the
                 // work of 4,096 inputs over 16,384 history positions.
@@ -1632,8 +1738,8 @@ impl Pass<'_> {
                     &[
                         b.seq.addr(),
                         rows,
-                        b.mqa.query + offset(512),
-                        b.mqa.proj + offset(4),
+                        self.mqa.query + offset(512),
+                        self.mqa.proj + offset(4),
                         b.raw.addr(),
                     ],
                     &[m.index, grid, self.time, n],
@@ -1648,14 +1754,19 @@ impl Pass<'_> {
                     },
                     n,
                     1,
-                    &[b.seq.addr(), rows, b.raw.addr(), b.mqa.top + offset(2048)],
+                    &[
+                        b.seq.addr(),
+                        rows,
+                        b.raw.addr(),
+                        self.mqa.top + offset(2048),
+                    ],
                     &[self.time],
                 )?;
             }
         }
         if self.use_tiles && self.count > 16 && self.time > 48 {
             let z = b.raw.addr();
-            let mut stripe = b.raw.size() / (4 * 16 * 2048);
+            let mut stripe = self.raw_bytes() / (4 * 16 * 2048);
             if b.quiet_wait {
                 stripe = stripe.min(2112);
             }
@@ -1663,8 +1774,8 @@ impl Pass<'_> {
                 let n = stripe.min(self.count - start);
                 let offset = |width: usize| (4 * start * width) as u64;
                 let rows = b.rows.addr() + offset(2);
-                let q = b.mqa.q + offset(4096);
-                let top = b.mqa.top + offset(2048);
+                let q = self.mqa.q + offset(4096);
+                let top = self.mqa.top + offset(2048);
                 self.run(
                     "mqa_logits",
                     self.time.min(2048).div_ceil(128),
@@ -1701,9 +1812,9 @@ impl Pass<'_> {
                 &[
                     b.seq.addr(),
                     b.rows.addr(),
-                    b.mqa.q,
+                    self.mqa.q,
                     b.partials.addr(),
-                    b.mqa.top,
+                    self.mqa.top,
                 ],
                 &[m.index],
             )?;
@@ -1719,7 +1830,13 @@ impl Pass<'_> {
                 "attend",
                 16,
                 self.count,
-                &[b.seq.addr(), b.rows.addr(), b.mqa.q, b.x.addr(), b.mqa.top],
+                &[
+                    b.seq.addr(),
+                    b.rows.addr(),
+                    self.mqa.q,
+                    b.x.addr(),
+                    self.mqa.top,
+                ],
                 &[m.index],
             )?;
         }
@@ -1909,7 +2026,7 @@ impl Pass<'_> {
         let groups = tasks + (plan.jobs.len() * 24) as u64;
         // Keep only one activation stripe. Task.output preserves the
         // original routing order regardless of grouping or stripe cuts.
-        let cap = (b.raw.size() / (4 * 4096)).min(16384);
+        let cap = (self.raw_bytes() / (4 * 4096)).min(16384);
         for start in singles.clone().step_by(cap) {
             let count = cap.min(singles.end - start);
             let records = tasks + (start * 24) as u64;
@@ -2203,6 +2320,75 @@ fn all_finite(row: &[f32]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_slots_never_cross_a_live_buffer_boundary() {
+        let mut ws = Workspace::new(4096, &Config::default());
+        let base = 1u64 << 32;
+        // A partial pair at the beginning stays unused. The second
+        // boundary falls inside one pair, so that pair is decode-only.
+        let bytes = 5 * PAIR + 128;
+        let short = PAIR + 128;
+        let shared = 2 * PAIR + 256;
+        ws.add(base, bytes, short, shared);
+        assert_eq!((ws.shared.len(), ws.short.len()), (2, 2));
+        for (n, keep, limit) in [
+            (1, 4, short),
+            (8, 4, short),
+            (9, 2, shared),
+            (256, 2, shared),
+            (257, 0, bytes),
+        ] {
+            let (a, b) = ws.slots(ws.lending(ws.streams, n));
+            let mut offsets = a
+                .iter()
+                .chain(b)
+                .map(|p| (p - base) as usize)
+                .collect::<Vec<_>>();
+            offsets.sort_unstable();
+            assert_eq!(offsets.len(), keep);
+            assert!(offsets.iter().all(|&p| p >= limit && p + PAIR <= bytes));
+            assert!(offsets.windows(2).all(|p| p[0] + PAIR <= p[1]));
+            assert_eq!(ws.lending(ws.streams + 1, n), Lending::None);
+        }
+        ws.add(0, short - 1, short, shared);
+        assert_eq!((ws.shared.len(), ws.short.len()), (2, 2));
+    }
+
+    #[test]
+    fn borrowed_score_buffer_fits_long_histories_and_all_expert_rows() {
+        for (batch, rows) in [(4096, 256), (4097, 4096), (16384, 4096)] {
+            let ws = Workspace::new(
+                1,
+                &Config {
+                    batch,
+                    context: MAX_CONTEXT,
+                    ..Config::default()
+                },
+            );
+            let capacity = batch * GDP_WIDTH * 4;
+            assert_eq!(ws.lending(1, rows), Lending::Shared);
+            assert_eq!(ws.lending(1, rows + 1), Lending::None);
+            let shared = ws.raw_bytes(Lending::Shared, capacity);
+            assert!(shared >= MAX_CONTEXT * 4);
+            assert_eq!(shared, rows * GDP_WIDTH * 4);
+            let short = ws.raw_bytes(Lending::Decode, capacity);
+            assert!(short >= SHORT_ROWS * moeon_router::SELECT * moeon_router::EXPANDED * 4);
+            assert_eq!(short, SHORT_ROWS * MAX_CONTEXT * 4);
+            for mode in [Lending::None, Lending::Decode, Lending::Shared] {
+                assert_eq!(ws.raw_bytes(mode, 8192), 8192);
+            }
+        }
+        let ws = Workspace::new(
+            1,
+            &Config {
+                context: 128,
+                ..Config::default()
+            },
+        );
+        assert_eq!(ws.short_raw, SHORT_PICKS * moeon_router::EXPANDED * 4);
+    }
+
     #[test]
     fn score_validation_catches_all_nonfinite_encodings() {
         let mut row = vec![0.; 513];

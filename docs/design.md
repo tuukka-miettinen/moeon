@@ -24,7 +24,7 @@ moeon runs one model on one AMD GPU. Pi or Hermes owns the tools, checks the arg
 
 ## What fits where
 
-The initial 49.72 GiB Uncensored MXFP4_MOE checkpoint is larger than the 24 GiB GPU. moeon keeps the original packed experts in host memory. The default hot cache can hold 144 expert pairs per routed layer. A local histogram can seed the cache, which continues to adapt to the live workload. The router caps the contribution of a long prompt to keep it from dominating decode placement. Under memory pressure, the runtime can release expert slots for conversation state.
+The initial 49.72 GiB Uncensored MXFP4_MOE checkpoint is larger than the 24 GiB GPU. moeon keeps the original packed experts in host memory. The default hot cache budgets an average of 144 expert pairs per routed layer. A local histogram can distribute slots unevenly and seed the cache, which continues to adapt to the live workload. The router caps the contribution of a long prompt to keep it from dominating decode placement. Under memory pressure, the runtime can release expert slots for conversation state. With [workspace reuse](performance.md#using-idle-prefill-memory-for-decoding) enabled, the engine also keeps experts in idle prefill buffers between small batches.
 
 The main arithmetic paths are WMMA matrix tiles for groups of similar inputs and wave32 vector kernels for small batches. Both run on gfx1100. CPU assistance uses AVX2, FMA and F16C for selected cold routes. It is optional. Different accumulation orders can change a generation, so test seeded samples and exact tool arguments as well as throughput. For explicitly seeded non-greedy requests the worker keeps expert computation on the GPU and restricts prefix reuse accordingly.
 

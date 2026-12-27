@@ -63,6 +63,30 @@ impl Policy {
         }
     }
 
+    // A KV reservation changes the permanent portion of the table.
+    // Keep borrowed owners at their physical addresses and repair the
+    // reverse map after their logical indices shift.
+    fn resize_base(&mut self, old: usize, new: usize) {
+        let extra = self.owner.len() - old;
+        assert!(new + extra <= EXPERTS);
+        if new < old {
+            for id in self.owner.drain(new..old) {
+                if id != EMPTY {
+                    self.slot[id] = EMPTY;
+                }
+            }
+        } else {
+            self.owner.resize(new + extra, EMPTY);
+            self.owner.copy_within(old..old + extra, new);
+            self.owner[old..new].fill(EMPTY);
+        }
+        for (i, &id) in self.owner.iter().enumerate().skip(new) {
+            if id != EMPTY {
+                self.slot[id] = i;
+            }
+        }
+    }
+
     fn observe(&mut self, counts: &[u16; EXPERTS], n: usize) {
         self.steps += 1;
         if self.steps.is_multiple_of(32) {
@@ -315,8 +339,10 @@ pub(crate) struct Bank {
     // Host and device use the same second projection layout.
     pub(crate) columns: bool,
     hot: Vec<Buffer>,
-    // Addresses in engine-owned scratch, valid only during short batches.
+    // Addresses in engine-owned scratch. Only the leading shared
+    // entries survive a transition from decode to a small prompt.
     temporary: Vec<u64>,
+    shared: usize,
     policy: Policy,
     session: Option<Box<Session>>,
     pub(crate) observed: Option<Histogram>,
@@ -363,6 +389,7 @@ impl Bank {
             columns,
             hot,
             temporary: Vec::new(),
+            shared: 0,
             policy: Policy::new(capacity),
             session: None,
             observed: None,
@@ -409,44 +436,48 @@ impl Bank {
         }
     }
 
-    pub(super) fn has_temporary(&self) -> bool {
-        !self.temporary.is_empty()
-    }
     pub(super) fn permanent(&self) -> usize {
         self.policy.owner.len() - self.temporary.len()
     }
+
+    pub(super) fn borrowed(&self) -> usize {
+        self.temporary.len()
+    }
+
     fn locate(&self, slot: usize) -> u64 {
-        let start = self.policy.owner.len() - self.temporary.len();
+        let start = self.permanent();
         if slot < start {
             address(&self.hot, slot)
         } else {
             self.temporary[slot - start]
         }
     }
-    // A resumed prompt must forget every borrowed location before any
-    // kernel reuses it. The permanent slabs keep their original indices.
-    pub(super) fn use_temporary(&mut self, slots: &[u64]) {
-        if self.temporary == slots {
-            return;
-        }
-        let start = self.policy.owner.len() - self.temporary.len();
-        self.policy.truncate(start);
-        self.temporary.clear();
+    pub(super) fn clear_workspace(&mut self) {
+        self.keep_workspace(0);
+    }
+    fn keep_workspace(&mut self, keep: usize) {
+        self.policy.truncate(self.permanent() + keep);
+        self.temporary.truncate(keep);
+        self.shared = self.shared.min(keep);
+    }
+    fn append_workspace(&mut self, slots: &[u64]) {
+        let n = self.policy.owner.len() + slots.len();
+        assert!(n <= EXPERTS);
         self.temporary.extend_from_slice(slots);
-        assert!(start + slots.len() <= EXPERTS);
-        self.policy.owner.resize(start + slots.len(), EMPTY);
+        self.policy.owner.resize(n, EMPTY);
     }
     pub(super) fn release(&mut self) -> Option<Buffer> {
-        self.use_temporary(&[]);
         let slab = self.hot.pop()?;
-        let keep = self.policy.owner.len() - slab.size() / PAIR;
-        self.policy.truncate(keep);
+        let old = self.permanent();
+        self.policy.resize_base(old, old - slab.size() / PAIR);
         Some(slab)
     }
     pub(super) fn restore(&mut self, slab: Buffer) {
-        self.use_temporary(&[]);
-        let size = self.policy.owner.len() + slab.size() / PAIR;
-        self.policy.owner.resize(size, EMPTY);
+        let old = self.permanent();
+        let size = old + slab.size() / PAIR;
+        // New loans may have filled the bank while its base was small.
+        self.keep_workspace(self.temporary.len().min(EXPERTS - size));
+        self.policy.resize_base(old, size);
         self.hot.push(slab);
     }
 
@@ -633,24 +664,40 @@ fn distribute(banks: &mut [Demand], capacity: usize) {
     }
 }
 
-pub(super) fn share_workspace<'a>(banks: impl Iterator<Item = &'a mut Bank>, slots: &[u64]) {
-    if slots.is_empty() {
+pub(super) fn share_workspace<'a>(
+    banks: impl Iterator<Item = &'a mut Bank>,
+    shared: &[u64],
+    short: &[u64],
+) {
+    if shared.is_empty() && short.is_empty() {
         for bank in banks {
-            bank.use_temporary(&[]);
+            bank.clear_workspace();
         }
         return;
     }
-    let banks: Vec<_> = banks.collect();
-    let mut needs = banks
-        .iter()
-        .map(|b| Demand::new(&b.policy))
-        .collect::<Vec<_>>();
-    distribute(&mut needs, slots.len());
-    let mut offset = 0;
-    for (bank, need) in banks.into_iter().zip(needs) {
-        let end = offset + need.extra;
-        bank.use_temporary(&slots[offset..end]);
-        offset = end;
+    let mut banks: Vec<_> = banks.collect();
+    let have_shared = banks.iter().any(|b| b.shared != 0);
+    for bank in &mut banks {
+        bank.keep_workspace(if shared.is_empty() { 0 } else { bank.shared });
+    }
+    for (slots, first) in [(shared, true), (short, false)] {
+        if slots.is_empty() || (first && have_shared) {
+            continue;
+        }
+        let mut needs = banks
+            .iter()
+            .map(|b| Demand::new(&b.policy))
+            .collect::<Vec<_>>();
+        distribute(&mut needs, slots.len());
+        let mut offset = 0;
+        for (bank, need) in banks.iter_mut().zip(needs) {
+            let end = offset + need.extra;
+            bank.append_workspace(&slots[offset..end]);
+            if first {
+                bank.shared = bank.temporary.len();
+            }
+            offset = end;
+        }
     }
 }
 
@@ -1251,6 +1298,36 @@ mod tests {
         p.truncate(0);
         assert!(p.slot.iter().all(|&s| s == EMPTY));
     }
+    #[test]
+    fn resizing_permanent_slabs_keeps_the_borrowed_tail() {
+        let mut p = Policy::new(9);
+        let counts = [0; EXPERTS];
+        for id in 10..19 {
+            assert_eq!(p.admit(id, &counts), Some(id - 10));
+        }
+        // Six permanent slots and three borrowed slots. Remove a slab,
+        // then put it back while the borrowed experts are still in use.
+        p.resize_base(6, 2);
+        assert_eq!(p.owner, [10, 11, 16, 17, 18]);
+        assert_eq!(
+            &p.slot[10..19],
+            &[0, 1, EMPTY, EMPTY, EMPTY, EMPTY, 2, 3, 4]
+        );
+        p.resize_base(2, 6);
+        assert_eq!(&p.owner[6..], &[16, 17, 18]);
+        assert_eq!(&p.slot[16..19], &[6, 7, 8]);
+        assert!(p.owner[2..6].iter().all(|&id| id == EMPTY));
+        assert_eq!(p.admit(12, &counts), Some(2));
+        // Revoking decode-only rows must also invalidate the reverse map.
+        p.truncate(8);
+        assert_eq!(p.slot[18], EMPTY);
+        p.resize_base(6, 0);
+        assert_eq!(p.owner, [16, 17]);
+        p.resize_base(0, 5);
+        assert_eq!(&p.slot[16..18], &[5, 6]);
+        assert!(p.slot[..16].iter().all(|&s| s == EMPTY));
+    }
+
     #[test]
     fn grouping_preserves_all_positions() {
         let ids = (0..8192)

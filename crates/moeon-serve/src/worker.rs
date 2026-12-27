@@ -332,8 +332,10 @@ impl Queue {
     fn publish(&self, model: &Engine) {
         let n = self.active.len() + self.held.len();
         let (host_entries, host_bytes) = self.cache.ram_usage();
+        let (permanent, borrowed) = model.expert_slots();
         let s = json!({"active":n,"queued":self.pending.len(),"running":n,
-            "resident_limit":model.resident_limit(),"vram_experts":28*model.resident_limit(), "interleaved_steps":self.turns,"suspended":self.held.len(),
+            "resident_limit":permanent / 28,"vram_experts":permanent,"workspace_experts":borrowed,
+            "interleaved_steps":self.turns,"suspended":self.held.len(),
             "decoding":self.active.iter().filter(|l|l.first.is_some()).count(),
             "max_packed":self.max_packed,"slots":self.slots,"passes":self.steps,
             "prefix_cache_bytes":self.cache.gpu.bytes(),"prefix_entries":self.cache.gpu.len(),

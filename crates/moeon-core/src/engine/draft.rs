@@ -116,6 +116,7 @@ impl Engine {
             let pass = Pass {
                 d,
                 b,
+                mqa: super::MqaRows::new(&b.z, n),
                 count: n,
                 seq: n,
                 time: time + step + 1,
@@ -224,7 +225,7 @@ impl Pass<'_> {
         let n = self.count;
         let x = b.x.addr();
         let y = b.y.addr();
-        self.mat(&head.q, x, b.mqa.q, D, 4096)?;
+        self.mat(&head.q, x, self.mqa.q, D, 4096)?;
         self.attend(&head.out, &head.indexer, false)?;
         self.norm(&head.shortcut, 0, 0)?;
         if self.use_tiles && n <= 8 {

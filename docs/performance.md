@@ -34,7 +34,7 @@ Pi read the isolated file and returned its phrase. Hermes called the single regi
 
 ## Windowed staging, sleeping CPU pool, fused MQA and prefill pacing
 
-Building on `4ed57ca`, the following changes were verified bit-for-bit (`0` score flips, `0.00e0` max error on `examples/verify` and fixed replays) on the RX 7900 XTX + Ryzen 7 5700X (96 GiB DDR4-3200, ROCm 7.1, 283 W cap, `<85 °C` peak junction, zero swap growth):
+These changes built on `4ed57ca` and passed `examples/verify` with exact scores on the RX 7900 XTX and Ryzen 7 5700X (96 GiB DDR4-3200, ROCm 7.1, 283 W cap, peak junction below 85 °C, zero swap growth). Treat the historical single-stream decode replays below as timings. The earlier replay harness could report zero error without loading reference scores. The [paired workspace measurements](#keeping-experts-across-tool-replies) required a complete reference.
 
 1. **Sleeping AVX2 worker pool & sorted short-batch host jobs** (`crates/moeon-router/src/host.rs`, `residency.rs`):
    - Replaced Rayon busy-wait spinning with a custom condvar-sleeping pool (caller as worker 0, ~1.5 µs spin then park) and enabled `1..=4` duplicate-expert `up` grouping across all batch sizes, with short-batch `host` jobs sorted by expert ID.
@@ -47,7 +47,7 @@ Building on `4ed57ca`, the following changes were verified bit-for-bit (`0` scor
    - Fixed 4K single-stream decode replay (`--hot 178`, with MTP): improved to **`135.2 tok/s`** (`14.01 ms` target + `1.48 ms` draft, peak GPU `78 °C`, CPU `65.3 °C`).
 3. **Fused short-batch MQA projections** (`packed.h`, `engine.rs`):
    - Fused `q`, `k`, `v`, `idx_k`, and Q8 `idx_p` into `mqa_proj1..8` (and `k`, `v`, `idx_k` into `mqa_kv1..8`) using `double_row`, eliminating 32 launches/pass on target MQA and 2 launches/token on MTP draft.
-   - Fixed 4K single-stream decode replay improved to **`136.1 tok/s`** (`13.93 ms` target + `1.46 ms` draft, `0` flips, `0.00e0` max error).
+   - Fixed 4K single-stream decode replay improved to **`136.1 tok/s`** (`13.93 ms` target + `1.46 ms` draft).
 4. **Prefill `mqa_sum4`, shared GDP `panel_x`, and non-draining periodic thermal polling** (`mqa_tiles.h`, `engine.rs`, `thermal.rs`):
    - Added 4-column `mqa_sum4` (39–43% faster attention value sum), shared FP16 `panel_x` across the four GDP input projections, and switched normal-mode `Monitor::pace` to periodic non-draining temperature polling (still enforcing the `<90 °C` stop and `MOEON_JUNCTION_C` cooling pauses without draining the GPU pipeline on every large kernel).
    - Fixed prefill replay (`batch=16384`, `hot=145`, `MOEON_JUNCTION_C=82`, peak GPU `84 °C`, CPU `70.8 °C`, `0.00e0` max error):
@@ -56,6 +56,8 @@ Building on `4ed57ca`, the following changes were verified bit-for-bit (`0` scor
 
 ### Measured regressions and rejected experiments (not merged)
 
+- **Smaller Q8 and recurrent workgroups.** With three inputs, four waves per workgroup moved the 3,072 to 4,096 projection from 22.73 to 22.05 µs and the reverse projection from 20.42 to 20.79 µs. The fastest short recurrence took 5.72 µs against 5.80 µs. These isolated results provided little reason to change dispatch.
+- **Prefill panel and expert variants.** A traced 4,096-token replay took 971 and 979 ms of active time in the two control runs. Alternative panel shapes took 973–987 ms, two- and four-step expert column loops took 987 and 1,001 ms, and two staging variants took 974 and 1,022 ms. All matched the full 262,144-score reference. None beat both controls.
 - **Aligned Q8 packets (`Word4`/`Scale4` 544-byte super-blocks & 2-row aligned packets)**: Bit-exact on `examples/verify`, but neutral on decode (`11.280 ms` vs `11.287 ms` on 100%-resident ablation) because RDNA 3 already coalesces existing `duo`/`gdp` loads at `690–750 GB/s`. Not merged to keep the kernel set lean.
 - **2-wave-per-row `split2` Q8 decode**: Regressed `+0.84 ms/step` on `shared_ffn` / `gdp.out` due to 4× higher activation reads and LDS sync overhead vs `double_row`.
 - **Tiny decode kernel fusions & direct mapped PCIe descriptors**: Fusing `read`/`write_streams`, `combine`, and `gdp_out`+`norm_values` was neutral (`+0.002` to `+0.112 ms`); direct PCIe descriptor reads regressed `+0.90 ms/step`.
@@ -522,9 +524,9 @@ Use `MOEON_INTERLEAVE=0` at server startup for the ordinary packed scheduler. La
 
 ## Making room for conversation history
 
-Each of the 28 routed layers keeps its frequently used experts in allocations of up to five expert pairs. The server can reduce that capacity when another attention page, recurrent state or interior checkpoint needs memory. One allocation becomes shared staging space, and the remaining 27 return to the GPU allocator. The immutable weights stay in system RAM. When space becomes available, empty slots are added back and fill from later requests. A margin between shrinking and growing keeps the cache from changing size on every token.
+Each of the 28 routed layers keeps its frequently used experts in allocations of up to five expert pairs. When an attention page, recurrent state or interior checkpoint needs memory, the server releases one allocation from each nonempty layer at a time. The 128-pair transfer buffer stays in place. The immutable weights stay in system RAM. When space becomes available, the server restores the original allocation sizes in reverse order. New slots fill from later requests. A margin between shrinking and growing keeps the cache from changing size on every token.
 
-`--hot` is the maximum number of slots per layer. Start with a value that fits at load time. See `/health` for `configured_experts` and `vram_experts` across all layers. See `/stats` for the current per-layer `resident_limit`. These numbers describe capacity. To measure reuse, look at the change in `traffic.resident` divided by the change in `traffic.routed` across a request.
+`--hot` sets the initial average number of permanent slots per routed layer. A histogram can distribute that budget unevenly. Start with a value that fits at load time. In `/health`, `configured_experts` is the initial total and `vram_experts` is the current permanent total. In `/stats`, `resident_limit` is the current average rounded down and `workspace_experts` counts [temporary slots](#using-idle-prefill-memory-for-decoding) separately. All four numbers describe capacity, including empty slots. To measure reuse, divide the change in `traffic.resident` by the change in `traffic.routed` across a request.
 
 ```sh
 cargo run --release --example capacity
@@ -1437,7 +1439,11 @@ After the fix, the GPU-only comparison with temporary storage off and then on ma
 
 ## Using idle prefill memory for decoding
 
-With `MOEON_DECODE_CACHE=1`, short batches reuse the unused portion of the transfer buffer and the unused space in the projection and attention workspaces. No model weight changes and no additional GPU allocation is needed. The engine reserves enough room for every active route, the maximum draft batch and sparse scores at the configured context length. It discards the temporary slot assignments before a batch larger than eight, including when resuming a larger suspended prompt and whenever the permanent cache changes size. The temporary slots do not count toward the permanent expert limit in `/health`.
+With `MOEON_DECODE_CACHE=1`, the engine stores complete expert pairs in the unused ends of prefill buffers. Target and draft attention lay out projections for the actual row count. The engine reserves space for every active route and bounds each stripe of attention scores and expert activations. No extra VRAM allocation is needed.
+
+The tuned 4,096-row configuration with a 65,536-token context can lend 341 slots during decoding. Of these, 278 stay available for prompt additions of up to 256 rows, such as a tool result. The remaining 63 include spare transfer space and are available only for batches of up to eight rows. With a batch limit above 4,096, the shared portion instead accommodates up to 4,096 rows. Larger calls reclaim all slots before writing to the buffers.
+
+Shrinking or restoring the permanent cache preserves valid temporary assignments. A nested forward pass borrows nothing while a suspended prompt owns the residual streams. The engine checks the workspace again on resume.
 
 Allocation follows the routing histogram. For each layer the engine estimates how much of its traffic would remain uncached with the available spaces. It repeatedly assigns the next place to the layer with the highest remaining fraction. Between transitions it uses the usual online replacement policy. The split adapts to a new prompt without hard-coding layer IDs or requiring a saved profile.
 
@@ -1450,7 +1456,30 @@ In a paired experiment we redistributed 448 temporary slots on top of 159 perman
 | 16 places for every layer | 44.40 | 59.02 | 17.47 ms | 17.49 ms |
 | Assigned by uncached fraction | 41.31 | 55.82 | 16.87 ms | 16.95 ms |
 
-This reduced transfers by 7.0% and active time by 3.5%. The draft IDs and best text IDs held for all 193 groups and 521 verification positions. Scores can differ when a route changes processors. On a GPU-only run, use `cargo run --release --locked --example workspace` to check the full vocabulary across both modes with real weights. Unset `MOEON_CPU_WORKERS` before running it. The check uses a 4,096-token workspace and deliberately triggers memory reclamation.
+This reduced transfers by 7.0% and active time by 3.5%. The draft IDs and best text IDs held for all 193 groups and 521 verification positions. Scores can differ when a route changes processors.
+
+### Keeping experts across tool replies
+
+We compared the previous 230 temporary slots with 341 in the same process, restoring the initial cache between runs. Both layouts used eight CPU workers, automatic placement, a local profile, a 4,096-row workspace and a Q8_0 MTP head. Rates below exclude prefill and cooling pauses.
+
+| Fixed continuation | Previous layout | Two tiers | Weight pairs transferred |
+| --- | ---: | ---: | ---: |
+| 4K prompt, 404 tokens, `--hot 176` | 134.91 tok/s | 136.46 tok/s | 31.0 → 29.3 per step |
+| Eight files, 113 steps per file, `--hot 171` | 231.04 tok/s | 236.71 tok/s | 21,101 → 20,441 total |
+
+The [single-stream replay](#timing-the-same-404-token-continuation) used three runs per layout. Median time per step including drafting fell from 15.516 to 15.340 ms. We checked all 521 verification positions against a fresh reference from the previous layout. Both layouts used the recorded verification inputs, even when the current draft differed from the recording in 13 of 193 groups. The eight-file figures average two runs per layout in opposite order. We checked all 904 positions against the first run.
+
+The winning text token stayed the same at every position. With mixed CPU and GPU execution, the largest absolute differences among retained scores were 0.151 for one stream and 0.00264 for eight. Moving a route between processors changes the accumulation order. Free generation can diverge.
+
+To isolate memory reuse, run the following checks with the real model and optional MTP head. They compare full GPU scores with borrowing off and on, including nested passes, intermediate checkpoints, cache shrinkage and restoration.
+
+```sh
+unset MOEON_CPU_WORKERS
+MOEON_SPARSE_EXPERTS=1 MOEON_BATCH=4096 cargo run --release --locked --example workspace
+MOEON_SPARSE_EXPERTS=1 MOEON_BATCH=16384 cargo run --release --locked --example workspace
+```
+
+The 4K check used 159 permanent slots per layer on average and could lend 341 temporary slots. The 16K check used 135 and could lend 1,121. Each check matched all 28,049,408 logits bit for bit and all 296 proposed token IDs with the Q8_0 draft loaded.
 
 ### First API and tool checks with shared workspace
 
