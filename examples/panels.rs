@@ -17,6 +17,7 @@ fn main() -> Result<()> {
         ("blk.3.ffn_down_shexp.weight", 4096, 3072, 2048),
         ("blk.3.ffn_down_shexp.weight", 4096, 3072, 514),
         ("blk.0.attn_k.weight", 3072, 9216, 4096),
+        ("blk.3.ffn_up_shexp.weight", 3072, 4096, 4096),
     ] {
         let weight = d.upload(w.checked(name, Kind::Q8, &[k, n])?)?;
         let x = (0..m * k)
@@ -54,53 +55,60 @@ fn main() -> Result<()> {
             Ok::<_, anyhow::Error>(())
         };
         println!("m={m} k={k} n={n}");
-        for (name, tm, tn) in [
+        let variants = [
             ("tile22", 64usize, 128usize),
             ("tile42", 128, 128),
             ("panel22", 64, 128),
             ("panel33", 96, 192),
-        ] {
-            let use_panels = name.starts_with("panel");
-            let run = || unsafe {
-                let (u, v) = if use_panels {
-                    (wp.addr(), xp.addr())
-                } else {
-                    (weight.addr(), input.addr())
+            ("panel34", 384, 64),
+        ];
+        let mut results = vec![vec![]; variants.len()];
+        for round in 0..=9 {
+            for step in 0..variants.len() {
+                let idx = (step + round) % variants.len();
+                let (name, tm, tn) = variants[idx];
+                let use_panels = name.starts_with("panel");
+                let run = || unsafe {
+                    let (u, v) = if use_panels {
+                        (wp.addr(), xp.addr())
+                    } else {
+                        (weight.addr(), input.addr())
+                    };
+                    d.run(
+                        name,
+                        [n.div_ceil(tn) as u32, m.div_ceil(tm) as u32, 1],
+                        256,
+                        Launch::args(
+                            &[u, v, dest.addr()],
+                            &[k as u32, n as u32, n as u32, 1, m as u32],
+                        ),
+                    )
                 };
-                d.run(
-                    name,
-                    [n.div_ceil(tn) as u32, m.div_ceil(tm) as u32, 1],
-                    256,
-                    Launch::args(
-                        &[u, v, dest.addr()],
-                        &[k as u32, n as u32, n as u32, 1, m as u32],
-                    ),
-                )
-            };
-            mon.pace(&d, true)?;
-            if use_panels {
-                pack()?;
-            }
-            unsafe {
-                d.stream.zero(dest.addr(), dest.size())?;
-            }
-            run()?;
-            d.sync()?;
-            dest.read(0, &mut res)?;
-            if name == "tile22" {
-                reference.copy_from_slice(&res);
-            }
-            let wrong = res
-                .iter()
-                .zip(&reference)
-                .filter(|(a, b)| a.to_bits() != b.to_bits())
-                .count();
-            ensure!(
-                wrong == 0,
-                "{name} mismatched {wrong} values on {m}x{k}x{n}"
-            );
-            let mut times = vec![];
-            for _ in 0..5 {
+                if round == 0 {
+                    mon.pace(&d, true)?;
+                    if use_panels {
+                        pack()?;
+                    }
+                    unsafe {
+                        d.stream.zero(dest.addr(), dest.size())?;
+                    }
+                    run()?;
+                    d.sync()?;
+                    dest.read(0, &mut res)?;
+                    if name == "tile22" {
+                        reference.copy_from_slice(&res);
+                    }
+                    let wrong = res
+                        .iter()
+                        .zip(&reference)
+                        .filter(|(a, b)| a.to_bits() != b.to_bits())
+                        .count();
+                    ensure!(
+                        wrong == 0,
+                        "{name} mismatched {wrong} values on {m}x{k}x{n}"
+                    );
+                    continue;
+                }
                 mon.pace(&d, true)?;
                 markers[0].record(&d.stream)?;
                 if use_panels {
@@ -112,10 +120,12 @@ fn main() -> Result<()> {
                 d.sync()?;
                 let prep = markers[1].micros_since(&markers[0])?;
                 let gemm = markers[2].micros_since(&markers[1])?;
-                times.push((prep + gemm, prep, gemm));
+                results[idx].push((prep + gemm, prep, gemm));
             }
+        }
+        for ((name, _, _), mut times) in variants.into_iter().zip(results) {
             times.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let (total, prep, gemm) = times[2];
+            let (total, prep, gemm) = times[times.len() / 2];
             let work = (2 * m * k * n) as f32 / 1e6;
             println!(
                 "{name:11} {prep:6.1} +{gemm:7.1}us   {:5.2}TF/s   all {:5.2}TF/s",

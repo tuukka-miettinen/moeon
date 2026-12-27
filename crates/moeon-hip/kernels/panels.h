@@ -23,8 +23,8 @@ template<bool Quantized> DEVICE void panels(Args a){
 KERNEL void panel_w(Args a){panels<true>(a);}
 KERNEL void panel_x(Args a){panels<false>(a);}
 
-template<int TM,int TN> DEVICE void product_panels(Args a){
-    constexpr int WX=4, WY=2;
+template<int TM,int TN,int WX=4> DEVICE void product_panels(Args a){
+    constexpr int WY=8/WX;
     int lane=tid()&31, u=lane%16, wave=tid()/32;
     int mt=(gy()*WY+wave/WX)*TM, nt=(gx()*WX+wave%WX)*TN;
     int width=a.n[0],height=a.n[1],stride=a.n[2],rows=a.n[4];
@@ -63,3 +63,7 @@ template<int TM,int TN> DEVICE void product_panels(Args a){
 
 KERNEL void panel22(Args a){product_panels<2,2>(a);}
 KERNEL void panel33(Args a){product_panels<3,3>(a);}
+
+// Stack all eight waves along the input-token axis. They read the same
+// 64 weight rows and write disjoint 48 by 64 output tiles.
+KERNEL void panel34(Args a){product_panels<3,4,1>(a);}

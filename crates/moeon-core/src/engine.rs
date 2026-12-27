@@ -942,7 +942,7 @@ impl Pass<'_> {
                     | "spread_down"
                     | "index_scores"
                     | "index_four"
-            ) || ((key.starts_with("tile") || matches!(key, "panel22" | "panel33"))
+            ) || ((key.starts_with("tile") || key.starts_with("panel"))
                 && n.len() == 5
                 && n[0] * n[1] * n[4] >= 48_000_000_000))
         {
@@ -965,15 +965,20 @@ impl Pass<'_> {
     ) -> Result<()> {
         let [width, height, stride] = shape;
         let temp = self.b.panels.as_ref().unwrap();
-        let big = height >= 2048 && height.is_multiple_of(48);
-        let (key, cols, rows, align) = if big {
-            ("panel33", 192, 96, 48)
+        let vertical = (2048..=4096).contains(&width)
+            && height >= 2048
+            && height.is_multiple_of(64)
+            && n * height >= 8 * 1024 * 1024;
+        let (key, cols, rows, align) = if vertical {
+            ("panel34", 64, 384, 48)
         } else {
             ("panel22", 128, 64, 32)
         };
         // One operand spans whole columns of a projection. Striping
         // across prompt rows keeps scratch bounded on a large prefill.
-        assert!(width.is_multiple_of(32) && height.is_multiple_of(align));
+        // A 3 by 4 wave tile requires 48-row activation padding and
+        // complete groups of 64 weight rows. The two axes differ.
+        assert!(width.is_multiple_of(32) && height.is_multiple_of(if vertical { 64 } else { 32 }));
         let weights = 2 * width * height;
         assert!(temp.size() > weights);
         let cap = ((temp.size() - weights) / (2 * width)) / align * align;
