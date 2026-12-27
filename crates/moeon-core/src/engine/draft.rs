@@ -16,6 +16,21 @@ pub(super) fn validate_vocab(n: usize) -> Result<()> {
     Ok(())
 }
 
+// Use joint probability only to decide how much work to verify.
+// Always keep the first candidate. Once the product falls below the
+// next cutoff it cannot recover by multiplying another probability.
+const MIN_JOINT: [f32; 3] = [0.56, 0.86, 0.93];
+fn stop_after(done: usize, limit: usize, joint: f32) -> Option<usize> {
+    debug_assert!((1..=4).contains(&limit) && (1..=limit).contains(&done));
+    if done > 1 && joint < MIN_JOINT[done - 2] {
+        Some(done - 1)
+    } else if done == limit || joint < MIN_JOINT[done - 1] {
+        Some(done)
+    } else {
+        None
+    }
+}
+
 impl Engine {
     /// Limit only the draft head's candidate search. Verification and
     /// sampling always see the output of the full target vocabulary.
@@ -35,6 +50,29 @@ impl Engine {
     /// proposal steps feed their own hidden vectors and argmax back on GPU.
     /// No target KV or recurrent state advances until verification.
     pub fn propose(&mut self, lanes: &mut [Input<'_>], depth: usize) -> Result<Vec<Vec<u32>>> {
+        self.predict_prefix(lanes, depth, false)
+    }
+
+    /// Stop a solo proposal early when the joint probability of the draft
+    /// prefix becomes too small. Every retained ID still needs verification.
+    pub fn propose_adaptive(
+        &mut self,
+        lanes: &mut [Input<'_>],
+        depth: usize,
+    ) -> Result<Vec<Vec<u32>>> {
+        ensure!(
+            lanes.len() == 1 && (1..=4).contains(&depth),
+            "adaptive draft requires one lane and at most four steps"
+        );
+        self.predict_prefix(lanes, depth, true)
+    }
+
+    fn predict_prefix(
+        &mut self,
+        lanes: &mut [Input<'_>],
+        depth: usize,
+        adaptive: bool,
+    ) -> Result<Vec<Vec<u32>>> {
         let head = self.model.draft.as_ref().context("missing draft")?;
         let n = lanes.len();
         ensure!(
@@ -71,6 +109,8 @@ impl Engine {
         b.rows.write(0, &rows)?;
         b.seq.write(0, &seq)?;
         b.pages.write(0, &pages)?;
+        let mut guesses = vec![[0u32; 2]; n * depth];
+        let mut joint = 1.0;
         for step in 0..depth {
             self.monitor.poll(d)?;
             let pass = Pass {
@@ -86,20 +126,33 @@ impl Engine {
             pass.tick("draft_pace")?;
             pass.draft_keys(&self.model, head, false, step > 0)?;
             pass.predict(&self.model, head, step)?;
-            if step + 1 == depth && b.trace.is_some() {
+            if adaptive {
                 d.sync()?;
+                b.guesses.read(step * 8, &mut guesses[step..=step])?;
+                let chance = f32::from_bits(guesses[step][1]);
+                ensure!((0.0..=1.0).contains(&chance), "invalid draft confidence");
+                joint *= chance;
+                let Some(keep) = stop_after(step + 1, depth, joint) else {
+                    continue;
+                };
+                guesses.truncate(keep);
+            } else if step + 1 < depth {
+                continue;
+            } else {
+                d.sync()?;
+                b.guesses.read(0, &mut guesses)?;
+            }
+            if b.trace.is_some() {
                 pass.report("draft")?;
             }
+            break;
         }
-        d.sync()?;
-        let mut guesses = vec![0u32; n * depth];
-        b.guesses.read(0, &mut guesses)?;
         ensure!(
-            guesses.iter().all(|&id| (id as usize) < VOCAB),
+            guesses.iter().all(|&[id, _]| (id as usize) < b.draft_vocab),
             "invalid draft token"
         );
         Ok((0..n)
-            .map(|i| guesses[i..].iter().step_by(n).copied().collect())
+            .map(|i| guesses[i..].iter().step_by(n).map(|p| p[0]).collect())
             .collect())
     }
 }
@@ -235,25 +288,40 @@ impl Pass<'_> {
         self.mat(&model.output, x, b.logits.addr(), D, vocabulary)?;
         self.tick("vocab")?;
         let tiles = vocabulary / 1024;
+        // Up to 256 tiles per lane. Each stores the winning score,
+        // token ID and normalized mass in three words of scratch.
+        debug_assert!(b.raw.size() >= 256 * n * 12);
         self.run(
             "draft_max",
             tiles,
             n,
-            &[b.logits.addr(), b.router.addr()],
+            &[b.logits.addr(), b.raw.addr()],
             &[vocabulary],
         )?;
         self.run(
             "draft_next",
             n,
             1,
-            &[
-                b.router.addr(),
-                b.ids.addr(),
-                b.guesses.addr(),
-                b.seq.addr(),
-            ],
+            &[b.raw.addr(), b.ids.addr(), b.guesses.addr(), b.seq.addr()],
             &[step * n, tiles],
         )?;
         self.tick("argmax")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn confidence_limits_only_the_unverified_suffix() {
+        assert_eq!(stop_after(1, 1, 1.0), Some(1));
+        assert_eq!(stop_after(1, 4, 0.0), Some(1));
+        assert_eq!(stop_after(1, 4, MIN_JOINT[0]), None);
+        assert_eq!(stop_after(2, 4, MIN_JOINT[0] * 0.5), Some(1));
+        assert_eq!(stop_after(2, 4, MIN_JOINT[0]), Some(2));
+        assert_eq!(stop_after(2, 2, 1.0), Some(2));
+        assert_eq!(stop_after(3, 4, MIN_JOINT[1]), Some(3));
+        assert_eq!(stop_after(4, 4, MIN_JOINT[1]), Some(3));
+        assert_eq!(stop_after(4, 4, 1.0), Some(4));
     }
 }

@@ -28,6 +28,10 @@ pub enum Packet {
     },
     Error(String),
 }
+fn adaptive_enabled() -> bool {
+    std::env::var("MOEON_MTP_ADAPTIVE").as_deref() == Ok("1")
+}
+
 // Extra verification rows amortize the weight reads of a single decoder.
 // Several independent streams already share those reads. MTP proposals
 // then increase expert transfers for too few additional accepted tokens.
@@ -62,6 +66,7 @@ pub struct Job {
     lookup: bool,
     gpu_only: bool,
     mtp_depth: Option<usize>,
+    adaptive: bool,
     permit: OwnedSemaphorePermit,
 }
 impl Job {
@@ -118,7 +123,11 @@ impl Job {
                     .context("moeon_mtp_depth must be 0..4")? as usize,
             )
         };
+        // Only a solo greedy request with automatic depth can shorten
+        // or extend its exploratory draft. Explicit depths remain fixed.
+        let adaptive = mtp_depth.is_none() && decoder.greedy() && adaptive_enabled();
         Ok(Self {
+            adaptive,
             prompt: p,
             // A fixed random draw can cross a nucleus threshold after a
             // very small CPU/GPU rounding difference. Use one stable
@@ -318,7 +327,7 @@ impl Queue {
             "max_packed":self.max_packed,"slots":self.slots,"passes":self.steps,
             "prefix_cache_bytes":self.cache.gpu.bytes(),"prefix_entries":self.cache.gpu.len(),
             "host_prefix_bytes":host_bytes,"host_prefix_entries":host_entries,"host_prefix_hits":self.cache.restored,"host_prefix_stores":self.cache.stored,
-            "prefix_hits":self.hits,"prefix_captures":self.captures,"requests":self.admissions,"speculation":self.spec,"mtp":model.has_draft(),"mtp_vocab":model.draft_vocabulary(),"traffic":model.traffic,
+            "prefix_hits":self.hits,"prefix_captures":self.captures,"requests":self.admissions,"speculation":self.spec,"mtp":model.has_draft(),"mtp_vocab":model.draft_vocabulary(),"mtp_adaptive":adaptive_enabled(),"traffic":model.traffic,
             "fan_rpm":model.monitor.rpm,"peak_fan_rpm":model.monitor.peak_rpm,"sensors":model.monitor.sensors(),"cpu_sensor":model.monitor.cpu,"thermal_pause_s":model.monitor.paused.as_secs_f64(),
             "sessions":self.active.iter().map(Lane::status).chain(self.held.iter().cloned()).collect::<Vec<_>>()});
         *self.status.lock().unwrap() = s;
@@ -411,6 +420,7 @@ impl Queue {
                 (i + n - first) % n,
             )
         });
+        let adaptive = n == 1 && self.active[0].job.adaptive;
         let mut budget = spare;
         let mut inputs = vec![vec![]; n];
         let mut use_draft = vec![0usize; n];
@@ -435,7 +445,11 @@ impl Queue {
                     candidates = index.suggest(ids, cap, min);
                 }
             }
-            let limit = draft_limit(j.mtp_depth, n);
+            let limit = if adaptive {
+                4
+            } else {
+                draft_limit(j.mtp_depth, n)
+            };
             if candidates.is_empty() && limit > 0 && model.has_draft() {
                 use_draft[i] = cap.min(limit);
                 budget -= use_draft[i];
@@ -464,14 +478,18 @@ impl Queue {
             let common = active
                 .iter()
                 .fold(depth, |d, l| d.min(model.config().context - l.state.len()));
-            let proposed = model.propose(&mut active, common)?;
+            let proposed = if adaptive {
+                model.propose_adaptive(&mut active, common)?
+            } else {
+                model.propose(&mut active, common)?
+            };
             for ((i, &count), row) in use_draft
                 .iter()
                 .enumerate()
                 .filter(|(_, count)| **count > 0)
                 .zip(proposed)
             {
-                let keep = count.min(common);
+                let keep = count.min(row.len());
                 self.spec.mtp_proposed += keep as u64;
                 budget += count - keep;
                 inputs[i].extend_from_slice(&row[..keep]);

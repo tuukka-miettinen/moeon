@@ -247,7 +247,7 @@ impl Work {
             },
             mqa,
             ids: rows(1)?,
-            guesses: d.allocate(4 * MAX_SEQUENCES * MAX_PROPOSALS)?,
+            guesses: d.allocate(8 * MAX_SEQUENCES * MAX_PROPOSALS)?,
             seq: d.allocate(32 * MAX_SEQUENCES)?,
             pages: d.allocate(8 * MAX_SEQUENCES * c.context.div_ceil(PAGE))?,
             rows: rows(2)?,

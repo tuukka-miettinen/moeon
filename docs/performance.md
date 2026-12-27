@@ -689,3 +689,35 @@ Run `cargo run --release --example page_alloc` on an idle GPU to measure the dif
 `cargo run --release --example archive` checks that saving, restoring, branching and extending a shared prefix return exactly the same logits as the original continuations. Test with and without `MOEON_MTP`. The `checkpoints`, `capacity` and `verify` examples cover interior snapshots, changing expert capacity and speculative rollback.
 
 With the same 130,048-token prompt and event wait as above, the [grouped run](results/long-prompt.json) ended with capacity for 115 resident experts in each routed layer, up from 110. That is room for 140 more expert pairs across 28 layers. The first response took 113.22 seconds and the edit took 0.91 seconds, reusing 129,792 tokens. Both answers were correct. The gain is in capacity. Timing was close to the faster of the two previous event runs. Process-wide peaks including shutdown were 75 °C GPU junction, 62.4 °C CPU and 867 RPM. Peak VRAM stayed near the limit because the runtime used the available space for more experts.
+
+### Letting confidence set the draft length
+
+Single-agent completions often alternate between predictable text, such as a tool argument or repeated field, and a less predictable choice. With the optional MTP head, moeon can vary the number of proposed tokens from one to four. It uses the probability of each chosen token within the draft vocabulary. A longer proposal must clear a higher joint probability threshold. The draft's estimate can save a verification row, but has no vote in what the target model emits.
+
+Each HIP workgroup finds the winner of 1,024 logits and computes the sum of their exponentials relative to that winner. A second reduction combines the maxima and rescales their sums. This gives the selected token's probability without downloading the vocabulary or normalizing the entire output on the CPU. The thresholds for a second, third and fourth token are 0.56, 0.86 and 0.93. These values came from a small sweep of coding and structured-output prompts on the development machine. They are heuristics, particularly with a truncated draft vocabulary.
+
+Run `cargo run --release --example confidence` to check the device reduction against a double-precision CPU reference. It covers tied logits, large offsets, partial vocabularies, multiple streams of tokens and the full 262,144-entry vocabulary.
+
+For an end-to-end comparison, use the [quiet MXFP4 setup](#quiet-mxfp4-baseline) with `MOEON_MTP_ADAPTIVE=1`. The client primes one exact prompt per task and disables source lookup. For each task it rotates the order of the draft settings and then reverses it for the next round.
+
+```sh
+python3 tools/draft.py --depths 0 2 auto --rounds 2 --tokens 128 --pause 2
+```
+
+Depth zero verifies no guesses. Two uses the previous fixed depth. Automatic uses confidence for a single greedy stream. The benchmark checks the whole response and finish reason. Rates exclude the first token, include cooling and sum generated token counts over total decode time.
+
+These [24 measurements](results/adaptive-draft.json) used four synthetic prompts, two rounds and a 128-token cap. The three settings returned the same text and finish reason every time for each task. Rates are generated tokens/s pooled across both rounds.
+
+| Cached prompt | No draft | Two guesses | Adaptive |
+| --- | ---: | ---: | ---: |
+| Rust slice merge | 41.0 | 63.3 | 72.3 |
+| Python file tail | 41.5 | 58.5 | 65.0 |
+| Queue review | 42.9 | 48.3 | 49.9 |
+| Repeated JSON fields | 44.1 | 103.1 | 126.4 |
+| All four | 42.3 | 63.2 | 70.0 |
+
+The fixed path verified 924 guesses and accepted 550. The adaptive path verified 810 and accepted 584. That reduced target passes from 466 to 432. The pooled rate improved by 10.7% relative to two guesses. The review prompt gained much less than repetitive JSON. These prompts also helped select the thresholds, so the result measures this particular workload. Checking answer agreement does not establish that a generated patch passes tests.
+
+On a separate fresh-prompt replay with source lookup enabled, all fourteen single-client response hashes matched the fixed setup, including the tool checks. Seven of the eight simultaneous client responses matched. The adaptive rule only applies to a single greedy stream. Earlier choices can affect later placement of CPU and GPU jobs, and a generated answer may change. The setting is opt-in. See [CPU placement](#keeping-cpu-choices-consistent-on-fresh-prompts) for the numerical limitations.
+
+Two rounds of `python3 tools/compare.py --rounds 2 --tokens 128` on this server matched the target-only choices in all 24 calls, including a seeded sample, a tool call and a stop string. A two-client `python3 tools/workflow.py --marker 719063` replay passed all twelve turns in 5.66 seconds with 82.3% prefix reuse. The server sampled a 71 °C junction peak. An independent monitor covering loading through shutdown recorded a peak fan speed of 965 RPM and a CPU peak of 65.8 °C.

@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""Compare automatic and fixed neural draft lengths on cached coding prompts.
+
+Runs against an idle chat server. Source lookup is disabled so that only MTP
+can propose tokens. No generated text is saved or executed.
+"""
+import argparse
+import hashlib
+import json
+import math
+import sys
+import time
+import urllib.request
+
+from replay import idle
+
+PROMPTS = {
+    "rust": "Write a Rust function for merging two sorted slices. "
+            "Include example calls and edge case tests.",
+    "python": "Implement the equivalent of tail -n 50 for a Python binary file handle. "
+              "It must handle CRLF and multi-byte characters. Include tests with no external packages.",
+    "review": "This Python reimplementation of a bounded job queue can deadlock. "
+              "Review it for concurrency bugs, explain the two worst failures and propose an exact patch. "
+              "Include a regression test.\n\ndef worker(queue, fn):\n    while True:\n"
+              "        item = queue.get()\n        if item is None:\n            return\n"
+              "        fn(item)\n        queue.task_done()",
+    "json": "Emit exactly one JSON object with an items array of twenty objects. "
+            "Each object has id starting at 500, kind set to order, and a label that includes its id. "
+            "No explanation, no markdown.",
+}
+
+
+def complete(base, case, depth, tokens):
+    request = dict(model="nemochonk", temperature=0, seed=1, reasoning_effort="none",
+                   messages=[dict(role="user", content=PROMPTS[case])],
+                   max_tokens=tokens, moeon_lookup=False)
+    if depth != "auto":
+        request["moeon_mtp_depth"] = int(depth)
+    req = urllib.request.Request(
+        base.rstrip("/") + "/v1/chat/completions", json.dumps(request).encode(),
+        {"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=600) as response:
+        result = json.load(response)
+    choice = result["choices"][0]
+    payload = json.dumps(choice, ensure_ascii=False, sort_keys=True).encode()
+    return result["timings"], hashlib.sha256(payload).hexdigest()
+
+
+def measure(args, case, depth, cycle):
+    time.sleep(args.pause)
+    a = idle(args.base)
+    timing, digest = complete(args.base, case, depth, args.tokens)
+    b = idle(args.base)
+    if not timing["cache_n"] or timing["prompt_n"]:
+        raise RuntimeError("expected an exact prompt hit, check --cache-mib and available VRAM")
+    size = timing["predicted_n"] - 1
+    seconds = timing["predicted_ms"] / 1000
+    if size < 1 or seconds <= 0:
+        raise RuntimeError("need at least two generated tokens")
+    spec = {k: v - a["speculation"][k] for k, v in b["speculation"].items()}
+    return dict(case=case, depth=depth, round=cycle + 1,
+                cached=timing["cache_n"], decode_tokens=size, decode_s=seconds,
+                decode_tps=size / seconds, cooling_s=b["thermal_pause_s"] - a["thermal_pause_s"],
+                passes=b["passes"] - a["passes"], proposed=spec["mtp_proposed"],
+                accepted=spec["mtp_accepted"], choice_sha256=digest)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--base", default="http://127.0.0.1:8080")
+    parser.add_argument("--tokens", type=int, default=128)
+    parser.add_argument("--rounds", type=int, default=2)
+    parser.add_argument("--pause", type=float, default=2)
+    parser.add_argument("--depths", nargs="+", choices=("0", "1", "2", "3", "4", "auto"),
+                        default=["0", "2", "auto"])
+    parser.add_argument("--cases", nargs="+", choices=tuple(PROMPTS), default=list(PROMPTS))
+    args = parser.parse_args()
+    if args.tokens < 2 or args.rounds < 1 or args.pause < 0 or not math.isfinite(args.pause):
+        parser.error("use at least two tokens, one round and a finite nonnegative pause")
+    if len(set(args.depths)) != len(args.depths) or len(set(args.cases)) != len(args.cases):
+        parser.error("use each depth and case only once")
+    info = idle(args.base)
+    if not info.get("mtp"):
+        parser.error("this test requires a server with MOEON_MTP enabled")
+    rows = []
+    for i, case in enumerate(args.cases):
+        complete(args.base, case, "0", 1)
+        # Rotate across tasks and reverse each second round. The same
+        # prompt stays hot throughout each block of comparisons.
+        pivot = i % len(args.depths)
+        order = args.depths[pivot:] + args.depths[:pivot]
+        for cycle in range(args.rounds):
+            for depth in (order if cycle % 2 == 0 else order[::-1]):
+                row = measure(args, case, depth, cycle)
+                print(case, depth, f"{row['decode_tps']:.1f} tok/s", file=sys.stderr)
+                rows.append(row)
+    summary = {}
+    for depth in args.depths:
+        group = [r for r in rows if r["depth"] == depth]
+        totals = {k: sum(row[k] for row in group) for k in (
+            "decode_tokens", "decode_s", "passes", "proposed", "accepted", "cooling_s")}
+        summary[depth] = dict(totals, decode_tps=totals["decode_tokens"] / totals["decode_s"])
+    end = idle(args.base)
+    distinct = {case: len({r["choice_sha256"] for r in rows if r["case"] == case})
+                for case in args.cases}
+    print(json.dumps(dict(draft_vocab=info["mtp_vocab"], automatic=end.get("mtp_adaptive"),
+                          summary=summary, distinct_choices=distinct, trials=rows,
+                          peak_fan_rpm=end["peak_fan_rpm"], sensors=end["sensors"],
+                          cpu=end.get("cpu_sensor")), indent=2))
+    if any(n != 1 for n in distinct.values()):
+        sys.exit("response or finish reason differed, inspect distinct_choices")
+
+
+if __name__ == "__main__":
+    main()

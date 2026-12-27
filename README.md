@@ -66,7 +66,7 @@ export MOEON_MTP=/path/to/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf
 moeon serve nemochonk --hot 144 --batch 2048 --cache-mib 512
 ```
 
-The draft consumes about 1.68 GiB of extra VRAM plus one extra KV layer. Reduce `--hot` for concurrent long prompts. For coding prompts try a [shorter draft search](docs/performance.md#shorter-draft-searches) with `MOEON_MTP_VOCAB=65536`. Unset `MOEON_MTP` to run with source lookup alone. Every emitted token is sampled from the original model.
+The draft consumes about 1.68 GiB of extra VRAM plus one extra KV layer. Reduce `--hot` for concurrent long prompts. For coding prompts try a [shorter draft search](docs/performance.md#shorter-draft-searches) with `MOEON_MTP_VOCAB=65536`. Try `MOEON_MTP_ADAPTIVE=1` to [vary draft length with confidence](docs/performance.md#letting-confidence-set-the-draft-length) during a single greedy chat. Unset `MOEON_MTP` to run with source lookup alone. Every emitted token is sampled from the original model.
 
 ## Benchmarks
 

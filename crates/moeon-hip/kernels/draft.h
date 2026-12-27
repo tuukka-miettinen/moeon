@@ -91,26 +91,37 @@ DEVICE Candidate block_best(Candidate local){
     sync();
     return winner(waves[tid()&7]);
 }
+// Compute the draft's softmax confidence at its selected token.
+// Keep the original argmax (including tie order) independent of mass.
+struct DraftTile{Candidate best; float mass;};
 KERNEL void draft_max(Args a){
-    u32 i=gx()*1024+tid();
+    u32 start=gx()*1024+tid();
     auto scores=a.at(0)+gy()*a.n[0];
-    Candidate c{scores[i],(float)i};
+    float logits[4];
+    Candidate c{-__builtin_inff(),0};
     #pragma unroll
-    for(int k=1;k<4;k++){
-        i+=256;
-        c=better(c,{scores[i],(float)i});
+    for(int k=0;k<4;k++){
+        u32 i=start+k*256;
+        logits[k]=scores[i];
+        c=better(c,{logits[k],(float)i});
     }
     c=block_best(c);
-    if(!tid())a.at<Candidate>(1)[gy()*256+gx()]=c;
+    float weight=0;
+    #pragma unroll
+    for(int k=0;k<4;k++)weight+=fast_exp(logits[k]-c.rank);
+    float mass=sum_group(weight);
+    if(!tid())a.at<DraftTile>(1)[gy()*256+gx()]={c,mass};
 }
 KERNEL void draft_next(Args a){
     u32 t=gx();
-    // Each lane still has a private 256-entry partials row.
-    Candidate c=tid()<a.n[1]?a.at<Candidate>(0)[t*256+tid()]:Candidate{-__builtin_inff(),0};
-    auto best=block_best(c);
+    DraftTile tile=tid()<a.n[1]?a.at<DraftTile>(0)[t*256+tid()]:DraftTile{{-__builtin_inff(),0},0};
+    auto best=block_best(tile.best);
+    float mass=sum_group(tile.mass*fast_exp(tile.best.rank-best.rank));
     if(!tid()){
+        u32 p=(t+a.n[0])*2;
         a.at<u32>(1)[t]=(u32)best.id;
-        a.at<u32>(2)[t+a.n[0]]=(u32)best.id;
+        a.at<u32>(2)[p]=(u32)best.id;
+        a.at(2)[p+1]=1.f/mass;
         a.at<Sequence>(3)[t].history++;
     }
 }
