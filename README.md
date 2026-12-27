@@ -1,10 +1,10 @@
-# moeon
+[![moeon · MoE unleashed. Ten of 512 experts activated in NemoChonk block 3.](docs/figures/routing.svg)](docs/results/first-layer.json)
 
-**MoE unleashed.**
+[Getting started](#getting-started-for-ai-agents) · [Engineering plan](docs/design.md) · [Benchmarks](#what-the-first-test-measures) · [MIT](LICENSE)
 
 A Rust inference engine for coding agents on one AMD GPU. The first target is [NemoChonk Nano 95B A7B](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) running on a Radeon RX 7900 XTX. The goal is to keep Pi and Hermes responsive when one agent is reading a long file and another is waiting for a tool.
 
-**0.0.1 · in development.** You can inspect the checkpoint, run native HIP kernels and benchmark a routed layer against a CPU reference. Full generation and the agent API are being built. [Engineering plan](docs/design.md) · [Measured layer results](docs/results/first-layer.json)
+**0.0.1 · in development.** You can inspect the checkpoint, run native HIP kernels and benchmark a routed layer against a CPU reference. Full generation and the agent API are being built.
 
 ## Getting started for AI agents
 
@@ -29,6 +29,8 @@ The development host has a Ryzen 7 5700X and 96 GiB of DDR4-3200. The fast CPU p
 For offline development after fetching the locked dependencies, run `MOEON_CPU_ONLY=1 cargo test --workspace --locked --offline`. Unset `MOEON_CPU_ONLY` before building GPU binaries.
 
 ## What the first test measures
+
+The banner replays the [three recorded routes](docs/results/first-layer.json) from left to right in rows of 32. Each bright dot is one selected expert. Run `python3 tools/routing_art.py` to regenerate the SVG.
 
 The loader reads 1,048 tensors, including 44.62 GiB of routed experts in a 49.72 GiB checkpoint. It preserves the stored MXFP4 experts, Q8_0 dense matrices and floating-point routing weights.
 
