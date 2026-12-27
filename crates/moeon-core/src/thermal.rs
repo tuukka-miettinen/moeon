@@ -214,9 +214,9 @@ impl Monitor {
     /// Long prefill dispatches can last longer than the sampling interval.
     /// Drain pending work between such blocks to bound thermal overshoot.
     pub fn pace(&mut self, d: &Device, large: bool) -> Result<()> {
-        // A long wait can heat the CPU just from polling. In either
-        // CPU-paced mode let the calling thread sleep between event
-        // queries, then retire the event before sampling temperatures.
+        // Retire one stream event before sampling temperatures. Blocking
+        // waits can use the driver's wakeup. Quiet mode and nonblocking
+        // waits sleep between event queries to limit CPU activity.
         if large && (self.quiet || self.cpu.is_some()) {
             d.stream.park()?;
         } else if large {

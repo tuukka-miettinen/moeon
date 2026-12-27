@@ -25,7 +25,8 @@ pub(super) fn apply(weights: &[u8], jobs: &[Job], mid: &[f32], output: &mut [f32
         .as_chunks::<EXPANDED>()
         .0
         .iter()
-        .map(|x| indices(x))
+        // SAFETY: workers require AVX2. Each input has exactly 4096 values.
+        .map(|x| unsafe { indices(x) })
         .collect::<Vec<_>>();
     output
         .par_chunks_exact_mut(STRIPE)
@@ -45,11 +46,18 @@ pub(super) fn apply(weights: &[u8], jobs: &[Job], mid: &[f32], output: &mut [f32
 }
 
 const BLOCKS: usize = EXPANDED / 32;
-fn indices(x: &[f32]) -> [u32; BLOCKS] {
+#[target_feature(enable = "avx2")]
+unsafe fn indices(x: &[f32; EXPANDED]) -> [u32; BLOCKS] {
+    // All four comparisons include unordered values, just like != 0.0.
+    // Either sign of zero can be skipped.
+    let zero = _mm256_setzero_ps();
     std::array::from_fn(|b| {
-        let mut mask = 0;
-        for i in 0..32 {
-            mask |= u32::from(x[b * 32 + i] != 0.) << i;
+        let mut mask = 0u32;
+        for i in 0..4 {
+            // SAFETY: the last vector covers positions 4088..4096.
+            let v = unsafe { _mm256_loadu_ps(x.as_ptr().add(b * 32 + i * 8)) };
+            let bits = _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_NEQ_UQ>(v, zero));
+            mask |= (bits as u32) << (i * 8);
         }
         mask
     })
@@ -70,60 +78,75 @@ unsafe fn cols<const R: usize, const N: usize>(
     // exactly one bit per activation. N=4 covers 32 rows in 16-row pairs.
     unsafe {
         let table = _mm_loadu_si128(MX.as_ptr().cast());
-        for sub in (0..R).step_by(N * 8) {
-            let mut all = [_mm256_setzero_ps(); N];
-            for (b, &bits) in masks.iter().enumerate() {
-                if bits == 0 {
-                    continue;
-                }
-                let src = w.as_ptr().add(b * R * 17);
-                // Prefetch only the scale and the occupied columns, two blocks ahead.
-                if R >= 64 && b + 2 < BLOCKS {
-                    let data = src.add(2 * R * 17);
-                    let mut active = masks[b + 2];
-                    _mm_prefetch::<_MM_HINT_T0>(data.add(sub).cast());
-                    while active != 0 {
-                        let j = active.trailing_zeros() as usize;
-                        active &= active - 1;
-                        _mm_prefetch::<_MM_HINT_T0>(data.add(R + j * R / 2 + sub / 2).cast());
-                    }
-                }
-                let mut lanes = [_mm256_setzero_ps(); N];
-                let mut set = bits;
-                while set != 0 {
-                    let k = set.trailing_zeros() as usize;
-                    set &= set - 1;
-                    let a = _mm256_set1_ps(*x.get_unchecked(b * 32 + k));
-                    let line = src.add(R + k * (R / 2) + sub / 2);
-                    for pair in 0..N / 2 {
-                        let j = pair * 2;
-                        let q = _mm_loadl_epi64(line.add(pair * 8).cast());
-                        let nibble =
-                            _mm_and_si128(_mm_unpacklo_epi64(q, _mm_srli_epi16::<4>(q)), mask);
-                        let f = _mm_shuffle_epi8(table, nibble);
-                        let left = _mm256_cvtph_ps(_mm_unpacklo_epi8(zero, f));
-                        let right = _mm256_cvtph_ps(_mm_unpackhi_epi8(zero, f));
-                        lanes[j] = _mm256_fmadd_ps(left, a, lanes[j]);
-                        lanes[j + 1] = _mm256_fmadd_ps(right, a, lanes[j + 1]);
-                    }
-                }
-                for j in 0..N {
-                    let e = _mm256_cvtepu8_epi32(_mm_loadl_epi64(src.add(sub + j * 8).cast()));
-                    let f = _mm256_slli_epi32::<23>(_mm256_sub_epi32(e, _mm256_set1_epi32(1)));
-                    let s = if _mm256_movemask_epi8(_mm256_or_si256(
-                        _mm256_cmpgt_epi32(_mm256_set1_epi32(2), e),
-                        _mm256_cmpeq_epi32(e, _mm256_set1_epi32(255)),
-                    )) == 0
-                    {
-                        _mm256_castsi256_ps(f)
+        // Finish a short run of blocks for all rows while their sparse
+        // cache lines are still hot. Keep the per-row sum in the same order.
+        const TILE: usize = 16;
+        const LEAD: usize = 6;
+        const { assert!(BLOCKS.is_multiple_of(TILE)) };
+        for start in (0..BLOCKS).step_by(TILE) {
+            for sub in (0..R).step_by(N * 8) {
+                let mut all: [__m256; N] = std::array::from_fn(|j| {
+                    if start == 0 {
+                        _mm256_setzero_ps()
                     } else {
-                        _mm256_i32gather_ps::<4>(SCALE.as_ptr(), e)
-                    };
-                    all[j] = _mm256_fmadd_ps(lanes[j], s, all[j]);
+                        _mm256_loadu_ps(dst.as_ptr().add(sub + j * 8))
+                    }
+                });
+                for b in start..start + TILE {
+                    let bits = *masks.get_unchecked(b);
+                    if bits == 0 {
+                        continue;
+                    }
+                    let src = w.as_ptr().add(b * R * 17);
+                    // One 64-byte line contains a column for the entire stripe.
+                    // Issue hints once, on the first group of output rows.
+                    if sub == 0 && b + LEAD < BLOCKS {
+                        let data = src.add(LEAD * R * 17);
+                        let mut active = masks[b + LEAD];
+                        _mm_prefetch::<_MM_HINT_T0>(data.add(sub).cast());
+                        while active != 0 {
+                            let j = active.trailing_zeros() as usize;
+                            active &= active - 1;
+                            _mm_prefetch::<_MM_HINT_T0>(data.add(R + j * R / 2 + sub / 2).cast());
+                        }
+                    }
+                    let mut lanes = [_mm256_setzero_ps(); N];
+                    let mut set = bits;
+                    while set != 0 {
+                        let k = set.trailing_zeros() as usize;
+                        set &= set - 1;
+                        let a = _mm256_set1_ps(*x.get_unchecked(b * 32 + k));
+                        let line = src.add(R + k * (R / 2) + sub / 2);
+                        for pair in 0..N / 2 {
+                            let j = pair * 2;
+                            let q = _mm_loadl_epi64(line.add(pair * 8).cast());
+                            let nibble =
+                                _mm_and_si128(_mm_unpacklo_epi64(q, _mm_srli_epi16::<4>(q)), mask);
+                            let f = _mm_shuffle_epi8(table, nibble);
+                            let left = _mm256_cvtph_ps(_mm_unpacklo_epi8(zero, f));
+                            let right = _mm256_cvtph_ps(_mm_unpackhi_epi8(zero, f));
+                            lanes[j] = _mm256_fmadd_ps(left, a, lanes[j]);
+                            lanes[j + 1] = _mm256_fmadd_ps(right, a, lanes[j + 1]);
+                        }
+                    }
+                    for j in 0..N {
+                        let e = _mm256_cvtepu8_epi32(_mm_loadl_epi64(src.add(sub + j * 8).cast()));
+                        let f = _mm256_slli_epi32::<23>(_mm256_sub_epi32(e, _mm256_set1_epi32(1)));
+                        let s = if _mm256_movemask_epi8(_mm256_or_si256(
+                            _mm256_cmpgt_epi32(_mm256_set1_epi32(2), e),
+                            _mm256_cmpeq_epi32(e, _mm256_set1_epi32(255)),
+                        )) == 0
+                        {
+                            _mm256_castsi256_ps(f)
+                        } else {
+                            _mm256_i32gather_ps::<4>(SCALE.as_ptr(), e)
+                        };
+                        all[j] = _mm256_fmadd_ps(lanes[j], s, all[j]);
+                    }
                 }
-            }
-            for (j, &item) in all.iter().enumerate() {
-                _mm256_storeu_ps(dst.as_mut_ptr().add(sub + j * 8), item);
+                for (j, &item) in all.iter().enumerate() {
+                    _mm256_storeu_ps(dst.as_mut_ptr().add(sub + j * 8), item);
+                }
             }
         }
     }
@@ -233,6 +256,29 @@ mod tests {
                     assert_eq!(actual, want);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn masks_keep_every_nonzero_lane_in_order() {
+        if !quant::fast_cpu() {
+            return;
+        }
+        let mut x = [0f32; EXPANDED];
+        for (i, dst) in x.iter_mut().enumerate() {
+            *dst = match (13 * i + i / 32) % 17 {
+                1 => f32::NAN,
+                2 => -1.,
+                4 => f32::from_bits(1),
+                6 => 1.,
+                7 => -0.,
+                _ => 0.,
+            };
+        }
+        // SAFETY: checked AVX2 support above.
+        let masks = unsafe { indices(&x) };
+        for (i, v) in x.into_iter().enumerate() {
+            assert_eq!(masks[i / 32] >> (i % 32) & 1, u32::from(v != 0.));
         }
     }
 

@@ -1403,3 +1403,29 @@ The first live trial enabled the workspace and 50% short CPU share together. It 
 Eight simultaneous clients completed 1,024 tokens at 193.7 tokens/s combined, including 0.27 s of cooling. In a separate set of six bursts we compared the default settings, disabling both proposal types and forcing one neural draft per lane. With neural drafts, the engine needed 87–88 passes instead of 128, but the wider passes took more time each. Excluding cooling, the two runs with forced drafts yielded 174–179 tokens/s versus 200–225 tokens/s with the default. We left eight-lane neural drafts off by default.
 
 The [two-client tool loop](agents.md#two-clients-using-normal-gpu-pacing) passed 36/36 turns with 82.3% prefix reuse. The three times were 4.21, 2.87 and 2.66 seconds. A real Pi session retrieved the expected phrase from a local file, and a real Hermes session called the local verification tool with the required argument and reported its answer on the second request. Across the benchmark and subsequent checks on the same server, GPU junction reached 86 °C, the CPU reached 69.75 °C and swap did not grow.
+
+### Let the driver wake the prefill thread
+
+With CPU pacing and blocking HIP events enabled, the engine can wait directly on the event protecting a temperature check. Previously it polled the event, sleeping 100 to 600 microseconds between queries. Those sleeps can outlast the remaining GPU work. Quiet mode and nonblocking events still use the polling path. No temperature check was removed.
+
+We compared fixed inputs and reset expert placement before each pass. Two timed repetitions ran in opposite orders after warmup. Every full vocabulary score matched at all three lengths. Times are means in milliseconds.
+
+| Prompt tokens | Polling | Blocking | Polling excluding pauses | Blocking excluding pauses |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,058 | 835.4 | 814.1 | 835.4 | 814.1 |
+| 2,048 | 1,049.3 | 1,029.8 | 1,049.3 | 1,029.8 |
+| 4,096 | 1,521.2 | 1,490.8 | 1,262.1 | 1,173.2 |
+
+The 4K row included 259 and 318 ms of cooling respectively. Across the sweep of wait intervals and matrix tiles, GPU hotspot peaked at 84 °C and CPU temperature at 68.125 °C. These are isolated prefill measurements, so use HTTP latency for user-visible comparisons. An alternative square matrix tile lost at both longer lengths.
+
+### Experiments with background copies
+
+We replayed the same 193 verification groups from a 404-token response with 448 temporary expert slots. Assigning all misses to CPU when there were at most two and copying newly admitted weights concurrently changed active time per group from 16.89 to 16.77 ms including drafting. At thresholds of four or six, this rose to 17.21 and 17.77 ms. Skipping transfers for experts denied a cache slot also saved less than 1% in this test. All text winners agreed. We kept the original policy.
+
+### Reuse sparse columns on the 5700X
+
+A nonzero feature of an expert's second matrix occupies one 64-byte cache line across 128 output rows. The AVX2 kernel handles 32 rows at a time. Previously it walked all 128 blocks before revisiting the same lines for the next group of 32 rows. Now it walks 16 blocks at a time, prefetches six blocks ahead on the first group and builds the exact-zero masks with AVX2. Each output row retains its original summation order.
+
+We rotated 18 settings through the same 193 verification groups from the 4K continuation. Each setting saw each group once, after a warmup replay. All 34,386 recorded fields per replay matched. The chosen variant lowered the mean active time of a target pass from 15.346 to 15.211 ms, a 0.9% saving. The median paired saving was 82 microseconds. The mean CPU work per routed layer with host jobs fell from 283 to 276 microseconds. Changing the first projection's work granularity alone had little effect. The hotspot peaked at 81 °C and the CPU at 69.375 °C.
+
+We also tried capturing two repeated sequences of kernels with [HIP graphs](https://rocm.docs.amd.com/projects/HIP/en/docs-7.1.1/doxygen/html/hip__runtime__api_8h_source.html). We kept model inputs, expert transfers and CPU assignments fixed, and ran each setting twice in opposite orders after a warmup. Capturing the recurrent attention and shared FFN, the router or both took 17.39, 17.50 and 17.46 ms per group respectively, versus 16.84 ms for ordinary launches. This comparison includes draft time and excludes cooling pauses. All recorded fields matched. We dropped these small graphs. The result says little about capturing an entire pass.

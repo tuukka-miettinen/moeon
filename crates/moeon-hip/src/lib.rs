@@ -182,6 +182,7 @@ pub struct Device {
 }
 pub struct Stream {
     checkpoint: Fence,
+    block_on_checkpoint: bool,
     rt: Rc<Runtime>,
     handle: Handle,
 }
@@ -386,7 +387,8 @@ impl Device {
 
 impl Stream {
     fn new(rt: &Rc<Runtime>) -> Result<Self> {
-        let checkpoint = Fence::new(rt, 2 | u32::from(blocking_wait()))?;
+        let blocking = blocking_wait();
+        let checkpoint = Fence::new(rt, 2 | u32::from(blocking))?;
         let mut handle = ptr::null_mut();
         rt.check(
             unsafe { (rt.hipStreamCreateWithFlags)(&mut handle, 1) },
@@ -394,6 +396,7 @@ impl Stream {
         )?;
         Ok(Self {
             checkpoint,
+            block_on_checkpoint: blocking && env::var("MOEON_QUIET").as_deref() != Ok("1"),
             rt: rt.clone(),
             handle,
         })
@@ -413,12 +416,16 @@ impl Stream {
         self.sync()
     }
 
-    /// A long prefill may otherwise make the ROCm helper thread busy
-    /// on every stream query. Record one fence and poll only its state.
+    /// Use a single event so prefill can wait without querying the whole
+    /// stream. In normal blocking mode let the driver wake us immediately.
+    /// Keep the sleep intervals for quiet mode and nonblocking events.
     /// The stream is confined to this thread, and the previous event
     /// has completed before the next record.
     pub fn park(&self) -> Result<()> {
         self.checkpoint.record(self)?;
+        if self.block_on_checkpoint {
+            return self.checkpoint.sync();
+        }
         self.poll(
             || unsafe { (self.rt.hipEventQuery)(self.checkpoint.handle) },
             "query fence",
