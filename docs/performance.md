@@ -2,6 +2,34 @@
 
 moeon 0.0.1 is under development. The main question is how long a coding agent waits for the next usable answer. A raw matrix rate, a fixed-history replay and a generated tool call measure different things.
 
+## Standard mode on the Radeon RX 7900 XTX
+
+The [three recorded rounds](results/standard-mxfp4.json) on [7325042](https://github.com/tuukka-miettinen/moeon/commit/7325042) used the same executable source, Uncensored MXFP4_MOE weights, Q8_0 MTP head, expert profile and test inputs as the [adaptive quiet run](#quiet-mxfp4-with-adaptive-drafting). This time the server used its normal pacing. The power limit and fan curve were unchanged. Normal mode also changes how the CPU waits for GPU work, so the difference covers both effects.
+
+To repeat the configuration on a free GPU, follow the [setup guide](../README.md#getting-started-for-ai-agents) and set `MOEON_MODEL`, `MOEON_MTP` and `MOEON_EXPERT_PROFILE` to your own files. The Ryzen 7 5700X host had 96 GiB DDR4-3200 and ROCm 7.1. Use a target CPU compatible with your own host when building.
+
+```sh
+RUSTFLAGS="-C target-cpu=znver3" cargo build --release --locked
+unset MOEON_QUIET
+MOEON_CPU_WORKERS=4 MOEON_CPU_SHARE=35 MOEON_MTP_VOCAB=65536 MOEON_MTP_ADAPTIVE=1 \
+  target/release/moeon serve nemochonk --port 8080 --batch 4096 --hot 144 --cache-mib 512
+```
+
+| Fresh tokens | First token | Prefill tok/s | Generation tok/s | First visible answer | Whole request | Cooling within request |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 44 | 284 ms | 174 | 87.79 | 4.63 s | 5.61 s | 0.31 s |
+| 1,058 of code | 879 ms | 1,206 | — | 879 ms | 880 ms | 0.00 s |
+| 4,096 | 1.83 s | 2,297 | 82.28 | 5.19 s | 7.40 s | 1.09 s |
+| 16,360 | 7.96 s | 2,064 | 78.20 | 12.48 s | 14.55 s | 3.54 s |
+
+Each column is a median. The four-second gaps between cases are outside the timings. Every timed input had zero cached tokens. Prefill counts fresh tokens divided by the server's prompt time. The first token can be reasoning. Generation includes the reasoning and answer tokens after the first token. The code check requests one token. All cooling pauses during the request count toward the result.
+
+The nine individual chat responses matched their quiet-mode counterparts exactly, including reasoning. Median generation increased by 62% on short prompts, 65% after 4,096 tokens and 79% after 16,360 tokens. On the 4,096-token case, the first visible answer arrived 2.83 seconds sooner. [Earlier Pyroclast runs](#comparing-the-previous-engine) on this computer generated 157.4 tokens/s on that case, with a higher temperature target. The gap is still substantial.
+
+The eight-stream bursts produced **143.17 tokens/s combined** at the median, counting prompt processing and 128 generated tokens for each client. The last stream started in 526 ms. All 12 instruction, retrieval and tool checks passed. All 24 concurrent text hashes matched the quiet run.
+
+The hottest GPU reading was 84 °C at the junction, and the GPU fan peaked at 1,213 RPM. Swap usage stayed flat. The full suite completed and the server recorded all 50 requests before we started a separate workflow. During that extra test a development supervisor stopped the server at its 72 °C CPU limit. The interrupted workflow is excluded from all figures above. An immediate reload also reached the same CPU limit while loading the final blocks, before serving a request. The supervisor runs outside moeon. Its CPU limit and the GPU limits are independent.
+
 ## Quiet MXFP4 with adaptive drafting
 
 [Three further rounds](results/quiet-adaptive-mxfp4.json) on [a635669](https://github.com/tuukka-miettinen/moeon/commit/a635669) used the [same settings and prompts](#quiet-mxfp4-baseline) plus `MOEON_MTP_ADAPTIVE=1`. Changes since the baseline include the adaptive draft length, earlier scheduling of expert groups, a CPU scale table, changes to memory use during loading and an interleaved vocabulary projection. This measures the combination.
