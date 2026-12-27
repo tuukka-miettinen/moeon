@@ -2,7 +2,35 @@
 
 moeon 0.0.1 is under development. The main question is how long a coding agent waits for the next usable answer. A raw matrix rate, a fixed-history replay and a generated tool call measure different things.
 
-For the eight-core AVX2 host, start with [the tuned launch](#one-launch-for-the-rx-7900-xtx-and-a-ryzen-with-avx2). The [CPU placement](#automatic-placement-for-one-or-more-agents) and [seeded comparison](#comparing-seeded-replies-between-builds) sections cover the latest experiments. Older entries preserve the settings used for each measurement.
+For the eight-core AVX2 host, start with [the tuned launch](#one-launch-for-the-rx-7900-xtx-and-a-ryzen-with-avx2). Older entries preserve the settings used for each measurement.
+
+## HTTP and agent results on 3f54b1e
+
+The [three recorded rounds](results/windowed-mxfp4.json) used a release build of [`3f54b1e`](https://github.com/tuukka-miettinen/moeon/commit/3f54b1e) with the default Rust CPU target, the two Uncensored MXFP4_MOE shards, a matching Q8_0 MTP head and a local expert histogram. The RX 7900 XTX started with 4,928 permanent expert slots distributed across 28 layers and 0.69 GiB free. The host had a Ryzen 7 5700X, 96 GiB DDR4-3200 and ROCm 7.1.
+
+To reproduce the configuration, set the three model and profile paths and build in release mode. The 84 °C junction setting was specific to this monitored test. The launcher leaves the operator's temperature settings alone.
+
+```sh
+MOEON_JUNCTION_C=84 MOEON_HOT=176 MOEON_BATCH=4096 MOEON_CACHE_MIB=512 \
+  sh examples/xtx-avx2.sh --port 8080
+```
+
+We used the [same external clients and prompt markers](#comparing-the-previous-engine) as the [previous automatic placement runs](results/auto-placement.json). The server stayed loaded. Cases and bursts were separated by four seconds. Each column gives the median of three measurements after warmup. No timed prompt reused cached tokens. First token includes reasoning, queue time and HTTP overhead. Generation excludes the first token. All times include cooling inside the request.
+
+| Fresh tokens | First token | First visible answer | Whole request | Generation |
+| ---: | ---: | ---: | ---: | ---: |
+| 44 | 201 ms | 3.093 s | 3.841 s | 138.1 tok/s |
+| 1,058 of code | 570 ms | 570 ms | 570 ms | One token |
+| 4,096 | 1.034 s | 2.810 s | 3.877 s | 133.2 tok/s |
+| 16,360 | 4.113 s | 6.880 s | 7.933 s | 133.0 tok/s |
+
+The 16K prompt used four chunks, with 502, 512 and 512 tokens generated in the three rounds. The last two hit the cap. Eight simultaneous clients each generated 128 tokens. The three bursts reached 223.1, 251.4 and 241.7 tok/s combined, counting prefill. The median time until all eight streams had started was 335 ms.
+
+The [historical Pyroclast runs](#comparing-the-previous-engine) reached 157.4 tok/s at 4K, 155.5 tok/s at 16K and 282.7 tok/s across eight clients. Their first tokens took 0.963 s and 3.327 s on the long prompts. The server configurations and generated continuations differ. Even against the previous moeon run, six of 26 sequential text hashes and eight of 24 concurrent hashes changed. Use fixed inputs and continuations to isolate kernel performance.
+
+All 12 instruction, retrieval and tool checks passed. We then replayed [six-turn workflows](agents.md#client-and-workflow-checks) with 32 fixture rows and markers 619010 through 619018, rotating two, one and four agents three times. All 126 turns passed. Median elapsed times were 1.29 s for one agent, 2.09 s for two and 2.92 s for four. The [rewrite test](#rewriting-a-file-through-a-tool) returned the exact file in all 18 requests across raw, numbered and nested inputs. Pooled decode rates were 224.6 tok/s with lookup off and 338.2 tok/s with lookup on. Both modes retained MTP.
+
+Pi read the isolated file and returned its phrase. Hermes called the single registered ticket tool with the expected argument and returned the tool's phrase. The external monitor covered the whole run through shutdown. GPU junction peaked at 84 °C, the CPU reached 66 °C and swap usage did not grow.
 
 ## Windowed staging, sleeping CPU pool, fused MQA and prefill pacing
 
@@ -35,8 +63,6 @@ Building on `4ed57ca`, the following changes were verified bit-for-bit (`0` scor
 - **2-row AVX2 unroll (`rows_pair`)**: Spilled 17 > 16 YMM registers and regressed dense host GEMV (`113 → 139 µs/expert`).
 - **LDS-tiled WMMA `panel_lds` (96×128)**: Regressed prefill +38% (`1,040 → 1,419 ms` at 4K, `3,992 → 5,893 ms` at 16K) due to `28 KiB` LDS pressure and two workgroup barriers per `k=32` tile vs register-streaming `panel34`.
 - **FP16 WMMA `index_wmma` & `gate4x4_f4`**: `index_wmma` saved `117 ms` active at 16K (`3,992 → 3,875 ms`) but introduced `0.73` max logit drift from FP16 query rounding near the top-2048 cutoff; `gate4x4_f4` was neutral (`3,992 ms`) with `1.0` drift from summation reordering. Both deferred to preserve exact agreement.
-
-Note: Full 3-round HTTP server benchmarks, `tools/workflow.py`, `tools/edits.py`, and live Pi/Hermes checks on this commit are the next validation step before updating the top-level published server table.
 
 ## Standard mode on the Radeon RX 7900 XTX
 
@@ -1659,7 +1685,7 @@ sh examples/xtx-avx2.sh --port 8080
 
 The script selects eight CPU workers, sparse experts, automatic decode placement, CPU prefill, extra decode cache, blocking waits, CPU pacing and adaptive drafts. It leaves GPU temperature settings alone. All its defaults accept environment overrides. For example, `MOEON_HOT=144 MOEON_CPU_WORKERS=6 sh examples/xtx-avx2.sh` reserves less space for experts and uses fewer workers. Use `MOEON_BATCH`, `MOEON_HOT` and `MOEON_CACHE_MIB` to change the three CLI settings supplied by the script. Other server flags pass through directly.
 
-[Three rounds](results/auto-placement.json) on [cea92d2](https://github.com/tuukka-miettinen/moeon/commit/cea92d2) used these settings plus a local expert profile, the matching Q8_0 MTP head and an explicit `MOEON_JUNCTION_C=84` on the test host. The baseline was [101b40d](https://github.com/tuukka-miettinen/moeon/commit/101b40d) with fixed 50% decode placement. The new build also groups sparse weight reads, adjusts two-row projections and starts CPU assistance on shorter tool results. The table shows medians including cooling.
+The [more recent HTTP results](#http-and-agent-results-on-3f54b1e) use the current 176-slot average. The earlier [three rounds](results/auto-placement.json) on [cea92d2](https://github.com/tuukka-miettinen/moeon/commit/cea92d2) used `--hot 159`, a local expert profile, the matching Q8_0 MTP head and an explicit `MOEON_JUNCTION_C=84` on the test host. The baseline was [101b40d](https://github.com/tuukka-miettinen/moeon/commit/101b40d) with fixed 50% decode placement. The new build also groups sparse weight reads, adjusts two-row projections and starts CPU assistance on shorter tool results. The table shows medians including cooling.
 
 | Measurement | Previous | Updated |
 | --- | ---: | ---: |
