@@ -198,7 +198,7 @@ The 44-token and two log prompts only emitted reasoning within this cap. The eig
 
 For an opt-in hybrid run use `MOEON_CPU_WORKERS=4 MOEON_CPU_SHARE=35` when starting the server. An x86-64 CPU with AVX2, FMA and F16C is required for these workers. With the variable unset all experts run on the GPU. Use `cargo run -p moeon-router --release --example host -- 4` to check the CPU path separately.
 
-For batches up to 16 tokens, the planner can leave some single-use experts in host memory. The percentage is a target fraction of distinct misses. A job that joins the persistent GPU cache still goes to VRAM. A CPU job sends a 768-element activation vector each way instead of transferring both weight matrices. The GPU runs the resident experts and receives the other cold weights at the same time. Both paths fill the original token and rank positions before the weighted sum. The server counts completed assignments under `traffic.cpu_jobs` in `/stats`.
+For batches up to 63 tokens, the planner can leave some single-use experts in host memory. The percentage is a target fraction of distinct misses. A job that joins the persistent GPU cache still goes to VRAM. A CPU job sends a 768-element activation vector each way instead of transferring both weight matrices. The GPU runs the resident experts and receives the other cold weights at the same time. Both paths fill the original token and rank positions before the weighted sum. The server counts completed assignments under `traffic.cpu_jobs` in `/stats`.
 
 The AVX2 implementation reads the original MXFP4 packets. Its float reduction order and activation math can change a close token decision. Treat this as a separate numerical configuration. In a synthetic product test the relative L2 error against the CPU reference was below 0.000002.
 
@@ -212,6 +212,8 @@ In two quiet runs with four workers and a 35% target, doing CPU work while the r
 | Eight clients, combined tok/s including input | 62.3 | 74.1 |
 
 These are single observations. Fourteen single-client responses matched between runs, including tool arguments and reasoning. The eight-client result measures throughput.
+
+A later experiment raised the token threshold from 16 to 63, changed the worker count from four to six and raised the share from 35% to 45%. In quiet mode with 4,096 rows per pass and 144 resident experts per layer, the 44-token request started in 353 ms versus 479 ms. The 4,096-token request went from 2.45 to 2.60 s and the 16,360-token request from 11.11 to 11.64 s. The eight-client result rose from 75.3 to 78.0 tok/s. All 14 individual responses matched. This comparison combines the changes and includes pacing, so it cannot isolate any one setting.
 
 ## Sharing MXFP4 tiles
 
@@ -264,3 +266,24 @@ Two full-model runs used the local histogram, MTP, four CPU workers, 35% CPU sha
 | 4,096-token decode | 42.1 tok/s | 47.5 tok/s |
 | 16,360-token decode | 32.9 tok/s | 38.0 tok/s |
 | Eight clients combined, including input | 71.5 tok/s | 75.3 tok/s |
+
+## Agent workflows and long inputs
+
+A quiet run used 2,048 input rows per pass, 144 experts per layer in VRAM, a local route histogram, 768 MiB of prefix storage, four CPU workers at 35% and the Q8_0 draft. The context limit was 65,536 tokens.
+
+```sh
+python3 tools/workflow.py --clients 2 --rows 32 --marker 719063
+python3 tools/context.py --marker 719079
+```
+
+The two simulated edit and retry sessions finished all 12 turns correctly in 7.16 seconds. Exact prefix hits served 82.3% of the input tokens over those turns. The [client guide](agents.md#client-and-workflow-checks) describes the fixtures and separate checks with real clients.
+
+The context check asks for a six-digit approval code inserted 5% of the way through a synthetic log. It changes the prompt and the code each time, checks the actual token count, and requires the exact answer. Use `--percent` to move the code. Each request below had zero cached tokens and generated three tokens.
+
+| Fresh tokens | First visible text | Input tok/s | Thermal pauses | Exact answer |
+| ---: | ---: | ---: | ---: | :---: |
+| 8,192 | 6.133 s | 1,336 | 1.58 s | yes |
+| 32,768 | 27.349 s | 1,198 | 8.40 s | yes |
+| 64,512 | 60.957 s | 1,058 | 21.71 s | yes |
+
+These are single observations of retrieval with one active sequence. They do not measure reasoning quality or the number of long conversations that can run together. Pauses cover the entire request and are already included in the observed timings. The server sampled a 75 °C peak junction temperature, 70 °C memory and 833 RPM peak fan speed across this session.

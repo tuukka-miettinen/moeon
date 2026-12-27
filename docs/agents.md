@@ -27,7 +27,9 @@ Check for a `read` call followed by `NEON-SPRUCE-729`. The model emits a tool re
 
 ## Hermes Agent
 
-Use an isolated [custom endpoint](https://github.com/NousResearch/hermes-agent/blob/main/website/docs/integrations/providers.md) in Hermes. Select Chat Completions, set the model to `nemochonk` and match the context window. Keep existing fallback plans in your regular profile.
+Use an isolated [custom endpoint](https://github.com/NousResearch/hermes-agent/blob/main/apps/docs/content/en/integrations/providers.md) in Hermes. Select Chat Completions, set the model to `nemochonk` and match the context window. Keep existing fallback plans in your regular profile.
+
+[Hermes requires at least 64,000 positions](https://github.com/NousResearch/hermes-agent/blob/main/apps/docs/content/en/getting-started/quickstart.mdx). The default server context is 65,536. Requests allocate pages as they grow. The context limit is per conversation and all live conversations share the available VRAM. Check `max_ctx` in `/health` when connecting to an existing server.
 
 ```yaml
 model:
@@ -35,10 +37,23 @@ model:
   provider: custom
   base_url: http://127.0.0.1:8080/v1
   api_key: local
-  context_length: 32768
+  api_mode: chat_completions
+  context_length: 65536
 ```
 
 For a repeatable API check without any client-side tool execution, run `python3 tools/agents.py --clients 2 --rows 32`. It submits an ordinary file result and an escaped JSON result, checks the tool name, arguments and final answer, and prints JSON timings. Each request uses a synthetic marker. Specify `--marker` to replay the same pair on a fresh process.
+
+### Client and workflow checks
+
+We tested Pi 1.12.0 with a fresh agent directory, the read tool and one fixture file. It returned the requested phrase. We also tested Hermes Agent 1.1.1 with the 65,536-token configuration above. Its Python agent had one registered test function, tool search disabled and no memory or existing workspace context. It called the function with the expected ticket number and used its result in the next reply. These checks cover one tool each. Other client versions, plugins and full tool catalogs need separate validation.
+
+Run the six-turn check against an idle local server.
+
+```sh
+python3 tools/workflow.py --clients 2 --rows 32 --marker 719063
+```
+
+The two simulated agents read a Python fixture, make an edit, receive a failing test, apply the suggested fix, run the test again and report a code. One uses plain tool output, the other uses JSON strings. The client checks every function name, argument and final answer. It never writes a project file or executes a command. By default the model chooses the tool. Use `--named` to constrain each call, or `--target-only` for direct decoding. Use separate fresh processes with the same marker for comparisons.
 
 ## Protocol
 

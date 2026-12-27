@@ -30,7 +30,7 @@ enum Cmd {
         profile_out: Option<PathBuf>,
         #[arg(long, default_value_t = 2048)]
         batch: usize,
-        #[arg(long, default_value_t = 32768)]
+        #[arg(long, default_value_t = 65536)]
         context: usize,
         #[arg(long, default_value_t = 144)]
         hot: usize,
@@ -50,7 +50,7 @@ enum Cmd {
         clients: Vec<usize>,
         #[arg(long, default_value_t = 2048)]
         batch: usize,
-        #[arg(long, default_value_t = 32768)]
+        #[arg(long, default_value_t = 65536)]
         context: usize,
         #[arg(long, default_value_t = 144)]
         hot: usize,

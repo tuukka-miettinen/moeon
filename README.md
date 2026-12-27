@@ -44,7 +44,10 @@ curl -fsS http://127.0.0.1:8080/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"nemochonk","messages":[{"role":"user","content":"What is 2+2?"}]}'
 python3 tools/agents.py --clients 2
+python3 tools/workflow.py --clients 2
 ```
+
+The default context limit is 65,536 tokens per session. Set the same value in your client. [Client checks](docs/agents.md#client-and-workflow-checks) cover a real Pi file read, a real Hermes tool call and two simulated edit and retry loops.
 
 The API binds to loopback by default. Keep it private. There is no authentication. Run standalone benchmarks and the server one at a time.
 

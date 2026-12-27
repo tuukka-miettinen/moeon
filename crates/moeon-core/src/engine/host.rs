@@ -10,7 +10,7 @@ use moeon_router::{
 };
 use std::cell::RefCell;
 
-const MAX_ROWS: usize = 16;
+const MAX_ROWS: usize = 63;
 const MAX_JOBS: usize = MAX_ROWS * SELECT;
 
 pub(super) struct Transport {

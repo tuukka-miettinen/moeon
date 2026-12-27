@@ -23,7 +23,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             batch: 2048,
-            context: 32768,
+            context: 65536,
             hot: 144,
         }
     }
