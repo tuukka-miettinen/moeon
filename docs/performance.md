@@ -433,9 +433,9 @@ With the shorter draft search, the 14 single-client replies matched the previous
 
 ## Reading the next recurrent inputs early
 
-One wave maintains a row of the gated delta state. It now fetches projections, decay factors and gates for two consecutive positions together and applies both updates in their original order. An odd tail uses only the first position. Each update still supports an independent recurrent checkpoint.
+In the initial optimization one wave maintained each row of the gated delta state. It fetched projections, decay factors and gates for two consecutive positions together and applied both updates in their original order. An odd tail uses only the first position. Each update still supports an independent recurrent checkpoint.
 
-Run `cargo run --release --example recurrence` to check the output, final state and optional interior snapshot against the single-position loop. All ten synthetic cases matched bit for bit. The medians for this kernel alone at 128, 512, 2,048 and 4,096 positions changed from 246, 1,059, 3,770 and 7,357 µs to 210, 820, 2,445 and 3,635 µs respectively. For fewer than eight inputs the engine keeps the simpler loop.
+Run `cargo run --release --example recurrence` to check the output, final state and optional interior snapshot against the single-position loop. All ten synthetic cases matched bit for bit. The medians for this kernel alone at 128, 512, 2,048 and 4,096 positions changed from 246, 1,059, 3,770 and 7,357 µs to 210, 820, 2,445 and 3,635 µs respectively. In this version fewer than eight inputs used the simpler loop. The [current kernels](#two-recurrent-state-rows-per-wave) advance two rows per wave.
 
 ## Streaming while reading another prompt
 
@@ -1236,3 +1236,61 @@ The diagnostic saved the prompt state, expert scores and slot assignments, resto
 | Sparse, 159 slots per layer, eight workers at 62% | 17.541 ms | 1.537 ms | 19.078 ms | 60.4 | 48.7 |
 
 This reduced compute time by 7.5% and transferred 29% fewer expert pairs on the fixed workload. Each configuration reproduced all 34,386 compact score fields exactly on each repeat. Between configurations the highest-scoring text token differed at 6 of 521 evaluated positions. The draft proposed different sequences on 11 of the 193 passes. This replay measures the cost of the same inputs and rollback decisions. Use the streaming table above for actual generation speed.
+
+### When to put a missing expert on the CPU
+
+A [fixed continuation](#timing-the-same-404-token-continuation) lets us compare placement rules on the same input IDs. In the sparse configuration the GPU normally retains newly popular experts before the CPU picks up the remaining work. An experiment let the CPU claim its share first. It chose experts used by the fewest input rows, then the lowest score. Each method started with the same profile and the same post-prompt cache contents. These are means over 193 verification groups per method, excluding pauses and draft time.
+
+| Rule | Target time | CPU rows | Expert pairs copied |
+| --- | ---: | ---: | ---: |
+| Usual priority, 62% budget | 17.53 ms | 48.7 | 60.4 |
+| CPU first, 38% | 17.55 ms | 42.2 | 68.4 |
+| CPU first, 50% | 16.73 ms | 65.2 | 50.5 |
+| CPU first, 62% | 16.98 ms | 72.8 | 44.2 |
+| CPU first, 70% | 17.28 ms | 86.8 | 35.0 |
+
+The 50% rule kept the same top text token at all 521 positions, with small differences in control scores. Using the CPU for a miss while also copying the same weights into the cache took 17.67 ms at 48% and 17.92 ms at 63%. The two paths compete for RAM bandwidth. With actual generation the 50% rule gave mixed results, including different completions. A single trial gave 117.9 tokens/s on the short prompt, 103.8 at 4K, 91.0 at 16K and 177.4 combined across eight streams. It remains an experiment.
+
+**Reading sparse weights across PCIe.** On four different expert down projections at 16% input density, reading columns directly from pinned RAM took 97 µs compared with 286 µs to copy the matrices into VRAM and compute on them. Keeping them resident took 23 µs. The same three cases returned identical values, including at 32% and 100% density.
+
+Across all 193 groups, the CPU-first 50% rule averaged 16.79 ms in a second test with two timed baseline runs. Direct GPU reads for uncached, unpromoted misses gave 16.68 ms. Copying the first projection and waiting until the next use to transfer the second took 17.22 ms. Keeping those second projections in RAM even after reuse took 20.22 ms. The GPU has to compute the first projection before it knows which down columns to read. A full transfer can start earlier and overlap more work.
+
+**Prompt size and VRAM.** Increasing `--batch` from 4,096 to 16,384 while reducing `--hot` from 159 to 129 kept similar startup headroom. The 16K prompt reached its first token in 6.29 s in a single trial. The 4K prompt took 1.69 s and eight-client throughput fell to 156.9 tokens/s. Prefer the smaller allocation when short replies and concurrent clients matter. The largest observed hotspot across these placement and prompt tests was 84 °C.
+
+### Which parts of a decode step still cost time?
+
+In a second series of [fixed 4K replays](#timing-the-same-404-token-continuation) we separated the effect of draft length, kernel dispatch and expert placement. These experiments used the sparse setup with 159 expert slots per layer. Only the changes explicitly listed in the [optimization guide](optimizations.md) are available at startup.
+
+**Drafting.** We measured six guesses at each of 1,295 prefixes from the 4K continuation and four short coding, review and structured-output tasks. Median time per proposed token increased from 0.41 to 0.45, 0.57, 0.82 and 1.29 ms as the vocabulary grew from 16,384 through 32,768, 65,536, 131,072 and 262,144. A larger vocabulary can produce a better guess, but every rejected guess also costs a target row. A simulation using the measured verification costs by width and extrapolating widths outside two through five rows favored 65,536 candidates. Searching alternative confidence thresholds on these same examples suggested only about 1% upside. Use actual API timings to compare configurations.
+
+**Kernel order.** A GPU-side expert table let the device start resident work independently of CPU placement. The ordinary schedule took 17.42 ms of target time. Four alternatives took 17.50–17.59 ms. A separate test combined successive writes and reads of the residual streams, taking 16.71–16.76 ms versus 16.68 ms with independent kernels under the CPU-first policy. Both experiments matched all 34,386 compact fields for every alternative. We dropped both changes.
+
+**Spare VRAM.** Once prompt processing finishes, most of its temporary space sits idle. A prototype held extra experts there for up to eight decode rows, evicting them before larger batches. Each row below covers two complete replays in opposite orders, excluding pauses. Only the final row changes the CPU assignment rule.
+
+| Extra slots per layer | Target | Draft | Pairs copied per pass | CPU rows per pass |
+| --- | ---: | ---: | ---: | ---: |
+| 0 | 17.56 ms | 1.53 ms | 60.4 | 48.7 |
+| 9 from staging | 17.25 ms | 1.54 ms | 58.8 | 42.3 |
+| 16 including prompt workspace | 17.06 ms | 1.53 ms | 57.4 | 37.9 |
+| 16 and CPU first at 50% | 16.21 ms | 1.54 ms | 44.4 | 59.0 |
+
+The combined change cut active target and draft time by 7%. All 521 top text IDs matched. Some scores changed as the CPU took different work. Transferring fewer pairs by itself did less than combining that with a better split. The GPU hotspot peaked at 81 °C and the CPU at 69.125 °C.
+
+**Host memory.** With [Linux transparent huge pages](https://docs.kernel.org/admin-guide/mm/transhuge.html) requested only for the process's expert buffers and [HIP host registration](https://rocm.docs.amd.com/projects/HIP/en/docs-7.1.1/reference/hip_runtime_api/modules/memory_management.html), Linux reported 44.5 GiB of anonymous huge pages. Mean target time was 17.47 ms with normal placement and 16.72 ms with the 50% CPU-first rule. Those times were within 1% of the usual allocation. The extra memory management code was dropped. No system settings changed.
+
+## Two recurrent state rows per wave
+
+NemoChonk's gated delta update keeps 128 numbers per state row. Each of the 16 lanes now holds two groups of four numbers, one from each half of a row. Adding their two partial dot products reproduces the first step of the old 32-lane reduction in registers. Two rows can advance independently on the same wave. The kernel reads two consecutive input positions at a time for short sequences and four when the average sequence in the batch has at least 512 inputs. Updates and intermediate checkpoints still follow token order.
+
+Run `cargo run --release --locked --example recurrence` to compare the scalar-time loop, the earlier full-wave two-step method and both half-wave variants. All 17 shapes matched bit for bit in the output, final state and optional intermediate snapshot. At 4,096 positions the full-wave two-step kernel took 3.81 ms and the half-wave four-step kernel took 2.18 ms. The optimized kernels used 100 and 182 vector registers per thread, with no private scratch in the gfx1100 build. Larger windows spilled registers in a separate test.
+
+For the model comparison we used the same two-step algorithm with one full wave per row as the control, compiled from the shared kernel template. Both used the sparse setup with 159 expert slots per layer, eight workers at 62%, a 4,096-token batch limit, MTP loaded and the same expert histogram. The input was code from the repository's workflow, drafting and HTTP benchmark scripts. We restored the same expert assignments and scores before each pass. The table shows median prompt processing time over four runs per method, alternating order in pairs after one warmup per length.
+
+| Prompt tokens | Full wave | Half wave | Full wave excluding pauses | Half wave excluding pauses |
+| ---: | ---: | ---: | ---: | ---: |
+| 512 | 733.6 ms | 733.3 ms | 733.6 ms | 733.3 ms |
+| 1,058 | 837.1 ms | 835.7 ms | 837.1 ms | 835.7 ms |
+| 2,048 | 1,064.2 ms | 1,051.3 ms | 1,057.1 ms | 1,049.4 ms |
+| 4,096 | 1,736.2 ms | 1,666.7 ms | 1,277.4 ms | 1,237.1 ms |
+
+All 36 final vocabulary vectors matched the corresponding warmup bit for bit. Prompt time at 4K fell by 4.0% including pauses and 3.2% excluding them. At shorter lengths the time spent fetching experts leaves less room for improvement here. GPU hotspot peaked at 79 °C and CPU temperature at 67.625 °C. Swap usage stayed flat.

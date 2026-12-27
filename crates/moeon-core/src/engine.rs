@@ -973,7 +973,8 @@ impl Pass<'_> {
             && (matches!(
                 key,
                 "delta_state"
-                    | "delta_pair"
+                    | "delta_short"
+                    | "delta_long"
                     | "mqa_sum"
                     | "thin_down"
                     | "staged_down"
@@ -1277,13 +1278,20 @@ impl Pass<'_> {
             )?;
         }
         self.tick("gdp_prepare")?;
-        self.run(
-            if self.use_tiles && self.count >= 8 {
-                "delta_pair"
+        // Two state rows per wave. On short sequences use the
+        // smaller register footprint of a two-step window.
+        let (key, groups) = if self.use_tiles {
+            if self.count >= 512 * self.seq {
+                ("delta_long", 96)
             } else {
-                "delta_state"
-            },
-            192,
+                ("delta_short", 96)
+            }
+        } else {
+            ("delta_state", 192)
+        };
+        self.run(
+            key,
+            groups,
             self.seq,
             &[
                 b.seq.addr(),

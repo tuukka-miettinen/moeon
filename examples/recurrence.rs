@@ -29,11 +29,17 @@ fn main() -> Result<()> {
     let out = d.allocate(4 * ROWS * V)?;
     let state = d.allocate(4 * STATE)?;
     let saved = d.allocate(4 * STATE)?;
-    const NAMES: &[&str] = &["delta_state", "delta_pair"];
+    const NAMES: &[&str] = &["delta_state", "delta_pair", "delta_short", "delta_long"];
     for (n, off, cut) in [
         (1usize, 0, 0),
+        (2, 1, 0),
         (3, 2, 1),
+        (4, 3, 3),
+        (5, 1, 2),
+        (7, 0, 4),
         (8, 0, 6),
+        (32, 4, 3),
+        (127, 3, 0),
         (128, 7, 26),
         (512, 0, 0),
         (1024, 23, 495),
@@ -58,7 +64,7 @@ fn main() -> Result<()> {
         let launch = |i: usize| unsafe {
             d.run(
                 NAMES[i],
-                [192, 1, 1],
+                [if i < 2 { 192 } else { 96 }, 1, 1],
                 256,
                 Launch::args(
                     &[
@@ -101,7 +107,7 @@ fn main() -> Result<()> {
             }
         }
         let mut times = vec![vec![]; NAMES.len()];
-        for round in 0..7 {
+        for round in 0..15 {
             for j in 0..NAMES.len() {
                 let i = (round + j) % NAMES.len();
                 monitor.pace(&d, true)?;

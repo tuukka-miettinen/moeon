@@ -107,16 +107,38 @@ KERNEL void norm_values(Args a){
     p[32]=v*inv*a.at(1)[i+32];
 }
 
-// Advance several projections in order. Collect future inputs before
-// touching the dependent state to overlap their latency with earlier dots.
-KERNEL void delta_pair(Args a){
-    constexpr int Window=2;
+// Split each 128-wide row across 16 lanes. A lane owns the two float4s
+// that used to meet in the first XOR step. Adding them locally keeps
+// the same FP32 reduction tree and fits two independent rows per wave.
+// Parts=1 retains the prior full-wave path for the recurrence benchmark.
+template<int Parts> DEVICE float dot_lanes(f4* state,const f4* input){
+    float terms[Parts];
+    #pragma unroll
+    for(int i=0;i<Parts;i++)terms[i]=inner4(state[i],input[i]);
+    float v;
+    static_assert(Parts==1 || Parts==2);
+    if constexpr(Parts==2){
+        v=terms[0]+terms[1];
+    }else{v=terms[0];}
+    if constexpr(Parts==1)v+=partner<16>(v);
+    v+=partner<8>(v);
+    v+=partner<4>(v);v+=partner<2>(v);v+=partner<1>(v);
+    return v;
+}
+
+// Read the next inputs together, then visit the rows in temporal
+// order. Only the valid tail can write state, checkpoints or outputs.
+template<int Parts,int Window> DEVICE void recurrence_rows(Args a){
+    constexpr int Lanes=32/Parts;
     Sequence seq=a.at<Sequence>(0)[gy()];
-    int i=gx()*8+tid()/32, h=i/64, lane=tid()&31;
+    int i=(gx()*256+tid())/Lanes, h=i/64, lane=tid()%Lanes;
     auto memory=reinterpret_cast<f4*>(gdp_memory(seq,a.n[0]))+i*32+lane;
-    f4 row=*memory;
+    f4 state[Parts];
+    #pragma unroll
+    for(int z=0;z<Parts;z++)state[z]=memory[z*Lanes];
+    #pragma unroll 1
     for(u32 at=0;at<seq.count;at+=Window){
-        f4 query[Window],keys[Window][3];
+        f4 vectors[Window][4][Parts];
         float values[Window][3],beta[Window][3],decay[Window],gate[Window];
         #pragma unroll
         for(int p=0;p<Window;p++){
@@ -125,10 +147,13 @@ KERNEL void delta_pair(Args a){
             auto proj=reinterpret_cast<const f4*>(qkv+128*h)+lane;
             decay[p]=a.at(2)[24*t+h];
             gate[p]=a.at(4)[VALUES*t+i];
-            query[p]=*proj;
+            #pragma unroll
+            for(int j=0;j<4;j++){
+                #pragma unroll
+                for(int z=0;z<Parts;z++)vectors[p][j][z]=proj[j*24*32+z*Lanes];
+            }
             #pragma unroll
             for(int j=0;j<3;j++){
-                keys[p][j]=proj[(1+j)*24*32];
                 values[p][j]=qkv[12288+j*VALUES+i];
                 beta[p][j]=a.at(3)[72*t+24*j+h];
             }
@@ -136,19 +161,22 @@ KERNEL void delta_pair(Args a){
         #pragma unroll
         for(int p=0;p<Window;p++){
             if(at+p<seq.count){
-                row*=decay[p];
+                #pragma unroll
+                for(int z=0;z<Parts;z++)state[z]*=decay[p];
                 #pragma unroll
                 for(int j=0;j<3;j++){
-                    f4 key=keys[p][j];
-                    float delta=beta[p][j]*(values[p][j]-reduce32(inner4(row,key)));
-                    row+=key*delta;
+                    const auto key=vectors[p][j+1];
+                    float adjust=beta[p][j]*(values[p][j]-dot_lanes<Parts>(state,key));
+                    #pragma unroll
+                    for(int z=0;z<Parts;z++)state[z]+=key[z]*adjust;
                 }
                 int slot=record_at(seq,at+p);
                 if(slot>=0){
-                    auto checkpoint=a.at(6)+slot*RECORD+a.n[0]*MEMORY;
-                    reinterpret_cast<f4*>(checkpoint)[i*32+lane]=row;
+                    auto checkpoint=reinterpret_cast<f4*>(a.at(6)+slot*RECORD+a.n[0]*MEMORY)+i*32+lane;
+                    #pragma unroll
+                    for(int z=0;z<Parts;z++)checkpoint[z*Lanes]=state[z];
                 }
-                float y=reduce32(inner4(row,query[p]))*0.08838834765f;
+                float y=dot_lanes<Parts>(state,vectors[p][0])*0.08838834765f;
                 if(!lane){
                     float g=gate[p];
                     a.at(5)[VALUES*(seq.start+at+p)+i]=y*g*sigmoid(g);
@@ -156,5 +184,10 @@ KERNEL void delta_pair(Args a){
             }
         }
     }
-    *memory=row;
+    #pragma unroll
+    for(int z=0;z<Parts;z++)memory[z*Lanes]=state[z];
 }
+
+KERNEL void delta_pair(Args a){recurrence_rows<1,2>(a);}
+KERNEL void delta_short(Args a){recurrence_rows<2,2>(a);}
+KERNEL void delta_long(Args a){recurrence_rows<2,4>(a);}
