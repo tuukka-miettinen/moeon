@@ -12,7 +12,7 @@ DEVICE Candidate winner(Candidate c){
     c=round_best<2>(c); return round_best<1>(c);
 }
 struct Selected{u32 id;float weight;};
-KERNEL void routes(Args a){
+DEVICE void select_routes(Args a){
     SHARED Candidate waves[8];
     SHARED Selected chosen[10];
     int i=tid(), t=gx();
@@ -38,6 +38,19 @@ KERNEL void routes(Args a){
         #pragma unroll
         for(int k=0;k<10;k++)total+=chosen[k].weight;
         a.at<Selected>(2)[10*t+i]={chosen[i].id,chosen[i].weight*(3.16f/total)};
+    }
+}
+
+KERNEL void routes(Args a){select_routes(a);}
+
+// Use independent groups to publish CPU inputs while the first
+// groups choose their ten experts. The route fence covers both.
+KERNEL void route_input(Args a){
+    if(gx()<a.n[0]){
+        select_routes(a);
+    }else if(tid()<192){
+        int i=(gx()-a.n[0])*192+tid();
+        a.at<f4>(4)[i]=a.at<f4>(3)[i];
     }
 }
 
@@ -92,3 +105,42 @@ template<int R,int T> DEVICE void gate_block(Args a){
     }
 }
 KERNEL void gate4x4(Args a){gate_block<4,4>(a);}
+
+// Small batches use both projections of the same pre-attention streams.
+// Share a launch while preserving every FMA and reduction.
+template<int Batch,int GateBatch> DEVICE void twin(Args a){
+    u32 wave=gx()*8+tid()/32, lane=tid()&31;
+    constexpr u32 gates=(Batch+GateBatch-1)/GateBatch*512;
+    if(wave>=gates){
+        a.p[0]=a.p[3];a.p[2]=a.p[4];
+        a.n[0]=3072;a.n[1]=768;a.n[2]=768;a.n[3]=0;a.n[4]=Batch;
+        packed_row<Batch,4>(a,wave-gates);
+        return;
+    }
+    const u32 row=wave%512, first=(wave/512)*GateBatch;
+    const auto weight=a.at(0)+row*HIDDEN;
+    float sum[GateBatch]={};
+    #pragma unroll 8
+    for(u32 i=0;i<96;i++){
+        const u32 col=i*32+lane;
+        float g=weight[col];
+        #pragma unroll
+        for(int p=0;p<GateBatch;p++){
+           const u32 t=(first+p)<Batch?first+p:first;
+           sum[p]=fma(g,a.at(1)[t*HIDDEN+col],sum[p]);
+        }
+    }
+    #pragma unroll
+    for(int p=0;p<GateBatch;p++){
+       float s=reduce32(sum[p]);
+       if(!lane && first+p<Batch)a.at(2)[(first+p)*512+row]=s;
+    }
+}
+KERNEL void twin1(Args a){twin<1,1>(a);}
+KERNEL void twin2(Args a){twin<2,1>(a);}
+KERNEL void twin3(Args a){twin<3,3>(a);}
+KERNEL void twin4(Args a){twin<4,4>(a);}
+KERNEL void twin5(Args a){twin<5,5>(a);}
+KERNEL void twin6(Args a){twin<6,6>(a);}
+KERNEL void twin7(Args a){twin<7,4>(a);}
+KERNEL void twin8(Args a){twin<8,4>(a);}

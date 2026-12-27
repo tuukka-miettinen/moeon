@@ -227,21 +227,25 @@ impl Pass<'_> {
         self.mat(&head.q, x, b.mqa.q, D, 4096)?;
         self.attend(&head.out, &head.indexer)?;
         self.norm(&head.shortcut, 0, 0)?;
-        self.run(
-            "mat32",
-            64,
-            n,
-            &[head.gate.addr(), x, b.router.addr()],
-            &[D, 512, 512, 0],
-        )?;
-        self.run(
-            "routes",
-            n,
-            1,
-            &[b.router.addr(), head.bias.addr(), b.raw.addr()],
-            &[],
-        )?;
-        self.mat(&head.shrink, x, b.latent.addr(), D, 768)?;
+        if self.use_tiles && n <= 8 {
+            self.short_route(&head.gate, &head.bias, &head.shrink, b.raw.addr(), None)?;
+        } else {
+            self.run(
+                "mat32",
+                64,
+                n,
+                &[head.gate.addr(), x, b.router.addr()],
+                &[D, 512, 512, 0],
+            )?;
+            self.run(
+                "routes",
+                n,
+                1,
+                &[b.router.addr(), head.bias.addr(), b.raw.addr()],
+                &[],
+            )?;
+            self.mat(&head.shrink, x, b.latent.addr(), D, 768)?;
+        }
         let tasks = b.tasks.addr();
         let weights = tasks + (n * 10 * 24) as u64;
         self.run(

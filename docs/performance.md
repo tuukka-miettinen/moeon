@@ -1058,3 +1058,58 @@ All 30 requests proposed exactly the expected file. The instrumented server let 
 The improvement depends on copying long spans. In [the same data](results/agent-edits.json), a separate test used five held-out text prompts, two rounds and three lookup rules. All three produced matching choices on every prompt. Their pooled rates were 149.0, 148.9 and 149.4 tokens/s. This is why the new length rule applies to arguments only. Use the [fresh 4K and 16K results](#standard-mode-on-the-radeon-rx-7900-xtx) for general chat performance.
 
 The same server passed all six checks in `tools/compare.py --rounds 1` with identical choices after ignoring generated call IDs. Two rounds of `tools/workflow.py --clients 2 --rows 36 --rounds 2` completed all four simulated workflows correctly. The GPU hotspot reached 82 °C, the CPU reached 69 °C and swap use stayed flat.
+
+### How much work to leave on the CPU
+
+A six-worker experiment varied which expert misses go to the CPU. The normal layout keeps both MXFP4 matrices in row order. The experimental layout transposes the down projection within the existing host allocation. It skips exact zeros on the CPU and converts back to the original layout during transfers to the GPU. This uses one host copy. Both tests completed with zero growth in swap use.
+
+Each column reports mean milliseconds for one model pass, so lower is better. Each layout ran a warmup and four cycles of 56 positions, rotating the policy at each position. The one-stream case verifies three rows together. The eight-stream case advances eight independent streams by one token. The live cache carries over between policies. A policy that avoids promotions for a single pass can still benefit from promotions made on previous passes.
+
+| CPU budget | One stream, normal | One stream, transposed | Eight streams, normal | Eight streams, transposed |
+| --- | ---: | ---: | ---: | ---: |
+| 35% | 20.28 | 22.46 | 51.66 | 55.27 |
+| 60% | 20.45 | 20.62 | 54.65 | 45.98 |
+| All eligible singletons | 20.89 | 20.73 | 59.86 | 46.26 |
+| All misses, skip promotions | 22.23 | 19.18 | 61.90 | 48.12 |
+
+Reducing transfers alone made the original layout slower. The transposed layout benefited when the CPU received a larger share. Changing the CPU assignments also changed rounding. Relative to each layout's own warmup with a 35% budget, the selected token changed at 5 of 2,464 positions with normal storage and 10 of 2,464 with the transposed layout. These are fixed-input tests. They do not measure free-running completion quality. The experiment leaves the default host layout and CPU budget unchanged.
+
+### Preparing the router and experts together
+
+Before a routed layer starts attention, it projects the same 3,072 input features into 512 gate scores and 768 latent features for the experts. At one to eight rows, moeon launches these two operations together. The first 64 or 128 workgroups read the original F32 gates. The remaining 96 compute the Q8 projection. With CPU workers enabled, a second launch selects the ten routes and publishes the latent rows for the workers. The neural draft also uses the joint projection.
+
+Run `cargo run --release --example short_routing` with `MOEON_MODEL` set. It checks all gate scores, latent features, expert IDs and normalized weights against the earlier kernels on 12 routed blocks at each batch size. All 96 input shapes and weight sets matched bit for bit. These are isolated medians in microseconds per block. Each of the 21 timings covers 12 different weight sets. The first method rotates between iterations.
+
+| Rows | Four separate operations | Combined selection and output | Both pairs combined |
+| ---: | ---: | ---: | ---: |
+| 1 | 82.95 | 78.08 | 32.37 |
+| 2 | 84.26 | 79.43 | 32.37 |
+| 3 | 87.52 | 85.36 | 33.80 |
+| 4 | 82.24 | 79.61 | 30.70 |
+| 5 | 82.76 | 81.40 | 31.55 |
+| 6 | 87.44 | 84.89 | 33.93 |
+| 7 | 90.12 | 87.89 | 33.27 |
+| 8 | 76.68 | 74.82 | 34.30 |
+
+A separate experiment used four AVX2 workers at 35% with stable CPU placement. It replayed a fixed continuation for one stream verifying three tokens at a time and eight streams generating one token each. At each position it rotated between the earlier router, the new router and a change to when CPU jobs start, alone and together. The table shows mean target time over 72 positions per method after warmup. The input positions were fixed so all four variants saw the same tokens.
+
+| Pass | Earlier router | Combined router | Later CPU dispatch | Both |
+| --- | ---: | ---: | ---: | ---: |
+| One stream, three rows | 22.26 ms | 21.24 ms | 22.09 ms | 21.12 ms |
+| Eight streams, one row each | 54.61 ms | 53.38 ms | 54.45 ms | 53.70 ms |
+
+All 66 compact output fields matched the warmup at all 3,168 checked positions. Launching the remaining GPU expert jobs before starting CPU computation had inconsistent effects. The normal scheduling order stays in place. The combined projection cut the time per pass by 4.6% for one stream and 2.3% for eight. The GPU hotspot peaked at 77 °C during this test.
+
+With adaptive drafting, four AVX2 workers at 35%, blocking HIP waits and [CPU pacing](results/cpu-pacing.json), we repeated the three-round streaming test. The 4K prompt produced 404, 473 and 452 tokens. After the first token the measured rates were 99.7, 87.0 and 85.2 tokens/s. All 12 sanity checks passed.
+
+| Median over three rounds | Previous build with CPU pacing | Joint projection with CPU pacing |
+| --- | ---: | ---: |
+| 1,058 fresh code tokens, first token | 879 ms | 879 ms |
+| Short generation | 82.0 tok/s | 94.0 tok/s |
+| 4,096 fresh tokens, first token | 1.83 s | 1.78 s |
+| 4,096 fresh tokens, generation | 81.0 tok/s | 87.0 tok/s |
+| 16,360 fresh tokens, first token | 8.21 s | 7.75 s |
+| 16,360 fresh tokens, generation | 75.9 tok/s | 82.3 tok/s |
+| Eight concurrent streams, combined | 126.7 tok/s | 142.6 tok/s |
+
+Cooling pauses differed between launches. Subtracting each request's recorded pauses from its elapsed time before taking the median gives 6.15 to 5.90 seconds for 4K and 11.21 to 10.86 seconds for 16K. This is a diagnostic. The table includes all pauses. In the new run the GPU hotspot peaked at 82 °C, the fan at 1,209 RPM and swap use stayed flat. Peak CPU temperature was 69.25 °C. All 26 sequential response digests and 24 digests from the eight-stream runs matched the earlier CPU-paced run.

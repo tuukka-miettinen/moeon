@@ -65,6 +65,9 @@ impl Pass<'_> {
     pub(super) fn host_share(&self) -> usize {
         self.host().map_or(0, |h| h.share)
     }
+    pub(super) fn host_latent(&self) -> Option<u64> {
+        self.host().map(|h| h.input.addr())
+    }
     pub(super) fn save_inputs(&self) -> Result<()> {
         if let Some(h) = self.host() {
             self.run(

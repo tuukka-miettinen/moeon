@@ -1687,35 +1687,89 @@ impl Pass<'_> {
         }
         Ok(())
     }
+    // The F32 router and Q8 latent projection share their 3072-wide input.
+    // The first 64 or 128 groups compute the gates. The remaining 96 workgroups
+    // cover the 768 rows used by the selected experts.
+    fn short_route(
+        &self,
+        gate: &Buffer,
+        bias: &Buffer,
+        shrink: &Buffer,
+        routes: u64,
+        host: Option<u64>,
+    ) -> Result<()> {
+        let n = self.count;
+        debug_assert!((1..=8).contains(&n));
+        let b = self.b;
+        const KEYS: [&str; 8] = [
+            "twin1", "twin2", "twin3", "twin4", "twin5", "twin6", "twin7", "twin8",
+        ];
+        self.run(
+            KEYS[n - 1],
+            if n == 2 || n >= 7 { 224 } else { 160 },
+            1,
+            &[
+                gate.addr(),
+                b.x.addr(),
+                b.router.addr(),
+                shrink.addr(),
+                b.latent.addr(),
+            ],
+            &[],
+        )?;
+        if let Some(dest) = host {
+            self.run(
+                "route_input",
+                2 * n,
+                1,
+                &[b.router.addr(), bias.addr(), routes, b.latent.addr(), dest],
+                &[n],
+            )
+        } else {
+            self.run("routes", n, 1, &[b.router.addr(), bias.addr(), routes], &[])
+        }
+    }
     fn layer(&self, layer: &mut Block, traffic: &mut Traffic) -> Result<()> {
         let b = self.b;
         let mut staged = None;
         if let Some(r) = layer.ffn.as_mut().and_then(|f| f.routed.as_mut()) {
             // The routed shortcut reads pre-attention streams.
             self.read(&r.read)?;
-            let gate = [r.gate.addr(), b.x.addr(), b.router.addr()];
-            if self.count >= 8 && self.use_tiles {
-                self.run("gate4x4", 16, self.count.div_ceil(4), &gate, &[self.count])?;
-            } else if self.count >= 8 {
-                self.run("gate8", 64, self.count.div_ceil(8), &gate, &[self.count])?;
+            if self.count <= 8 && self.use_tiles {
+                self.short_route(
+                    &r.gate,
+                    &r.bias,
+                    &r.shrink,
+                    b.routes.addr(),
+                    self.host_latent(),
+                )?;
+                b.routed.record(&self.d.stream)?;
+                self.tick("routing")?;
             } else {
-                self.run("mat32", 64, self.count, &gate, &[D, 512, 512, 0])?;
-            }
-            self.run(
-                "routes",
-                self.count,
-                1,
-                &[b.router.addr(), r.bias.addr(), b.routes.addr()],
-                &[],
-            )?;
-            if self.host_share() == 0 {
-                b.routed.record(&self.d.stream)?;
-            }
-            self.tick("routing")?;
-            self.mat(&r.shrink, b.x.addr(), b.latent.addr(), D, 768)?;
-            if self.host_share() > 0 {
-                self.save_inputs()?;
-                b.routed.record(&self.d.stream)?;
+                let gate = [r.gate.addr(), b.x.addr(), b.router.addr()];
+                if self.count >= 8 && self.use_tiles {
+                    self.run("gate4x4", 16, self.count.div_ceil(4), &gate, &[self.count])?;
+                } else if self.count >= 8 {
+                    self.run("gate8", 64, self.count.div_ceil(8), &gate, &[self.count])?;
+                } else {
+                    self.run("mat32", 64, self.count, &gate, &[D, 512, 512, 0])?;
+                }
+                self.run(
+                    "routes",
+                    self.count,
+                    1,
+                    &[b.router.addr(), r.bias.addr(), b.routes.addr()],
+                    &[],
+                )?;
+                if self.host_share() == 0 {
+                    b.routed.record(&self.d.stream)?;
+                }
+                self.tick("routing")?;
+                self.mat(&r.shrink, b.x.addr(), b.latent.addr(), D, 768)?;
+                if self.host_share() > 0 {
+                    self.save_inputs()?;
+                    b.routed.record(&self.d.stream)?;
+                }
             }
             if self.count >= 128 {
                 staged = Some(self.stage(r, traffic)?);
