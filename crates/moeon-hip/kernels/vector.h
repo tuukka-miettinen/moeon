@@ -70,3 +70,38 @@ KERNEL void merge_host(Args a){
     const auto src=reinterpret_cast<const f4*>(a.at(0)+a.n[0]);
     a.at<f4>(1)[slot*192+tid()]=src[gx()*192+tid()];
 }
+
+// Four output features share each read of the 768-float latent.
+// One wave covers three consecutive windows of eight weight packets.
+KERNEL void quad_up(Args a){
+    auto job=a.at<Task>(0)[gy()];
+    const int first=(gx()*8+tid()/32)*4;
+    const int lane=tid()&31,q=(lane&3)*4;
+    auto w=reinterpret_cast<const u8*>(job.up);
+    auto x=a.at(1)+job.input*768;
+    float total[4]={};
+    #pragma unroll
+    for(int p=0;p<3;p++){
+        const int b=(lane>>2)+8*p;
+        const f4 xx=*reinterpret_cast<const f4*>(x+b*32+q);
+        const f4 yy=*reinterpret_cast<const f4*>(x+b*32+q+16);
+        #pragma unroll
+        for(int r=0;r<4;r++){
+            auto packet=w+((first+r)*24+b)*17;
+            u32 code=load4(packet+1+q);
+            f4 lo=unpack_levels(code), hi=unpack_levels(code>>4);
+            float left=0,right=0;
+            #pragma unroll
+            for(int k=0;k<4;k++){
+                left=fma(lo[k],xx[k],left);
+                right=fma(hi[k],yy[k],right);
+            }
+            total[r]=fma(left+right,mxscale(*packet),total[r]);
+        }
+    }
+    #pragma unroll
+    for(int r=0;r<4;r++){
+        float v=reduce32(total[r]);
+        if(!lane)a.at(2)[gy()*4096+first+r]=square_relu(v);
+    }
+}

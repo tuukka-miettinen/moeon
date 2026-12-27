@@ -23,7 +23,7 @@ fn main() -> Result<()> {
     )?;
     let tmp = dev.allocate(4 * 4096 * N)?;
     let y = dev.allocate(4 * 768 * N)?;
-    for n in [1, 4, 10, 20, 40, N] {
+    for n in [1, 3, 4, 5, 6, 8, 12, 16, 24, 40, N] {
         let jobs = dev.upload(
             &(0..n)
                 .map(|i| {
@@ -37,13 +37,21 @@ fn main() -> Result<()> {
                 .collect::<Vec<_>>(),
         )?;
         for (keys, dim, input, output) in [
-            (&["mx_up", "fast_up"][..], 4096, &x, &tmp),
+            (&["mx_up", "fast_up", "quad_up"][..], 4096, &x, &tmp),
             (&["mx_down", "fast_down"][..], 768, &tmp, &y),
         ] {
             let call = |i: usize| unsafe {
                 dev.run(
                     keys[i],
-                    [(dim / 8) as u32, n as u32, 1],
+                    [
+                        if keys[i] == "quad_up" {
+                            128
+                        } else {
+                            (dim / 8) as u32
+                        },
+                        n as u32,
+                        1,
+                    ],
                     256,
                     Launch::args(&[jobs.addr(), input.addr(), output.addr()], &[]),
                 )
@@ -51,7 +59,7 @@ fn main() -> Result<()> {
             let mut reference = vec![0f32; n * dim];
             let mut observed = vec![0f32; n * dim];
             for (i, label) in keys.iter().enumerate() {
-                monitor.poll(&dev)?;
+                monitor.pace(&dev, true)?;
                 unsafe {
                     dev.stream.zero(output.addr(), output.size())?;
                 }
@@ -74,7 +82,7 @@ fn main() -> Result<()> {
             for round in 0..9 {
                 for j in 0..keys.len() {
                     let i = (round + j) % keys.len();
-                    monitor.poll(&dev)?;
+                    monitor.pace(&dev, true)?;
                     let now = Instant::now();
                     for _ in 0..repeats {
                         call(i)?;

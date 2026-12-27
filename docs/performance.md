@@ -476,7 +476,7 @@ A test build requested [Linux transparent huge pages](https://www.kernel.org/doc
 
 The optional CPU path can process single-use, non-promoted cold experts in batches up to 2,048 rows. The number of CPU workers and the 64-job cap per layer in matrix batches are unchanged. Only the participating inputs are read by the workers. The server stages up to 6 MiB of projected inputs in host memory.
 
-A test alternated between the two paths on a single server, with four workers at 35%, 144 slots per layer, a 4,096-token workspace and the Q8_0 draft. Requests used a fresh marker, a one-token output limit and no prefix hits. A seeded low-temperature request selected GPU-only expert math and a greedy request permitted CPU offload. The table reports median times prompt processing through the first score, excluding subsequent decoding.
+A test alternated between the two paths on a single server, with four workers at 35%, 144 slots per layer, a 4,096-token workspace and the Q8_0 draft. Requests used a fresh marker, a one-token output limit and no prefix hits. A seeded low-temperature request selected GPU-only expert math and a greedy request permitted CPU offload. The table reports median time to process the prompt through the first score. It excludes subsequent decoding.
 
 | Input | Samples per path | GPU only | With CPU workers |
 | --- | ---: | ---: | ---: |
@@ -484,3 +484,9 @@ A test alternated between the two paths on a single server, with four workers at
 | 2,048-token job log | 4 | 1,745 ms | 1,562 ms |
 
 Moving 867–917 singleton routes to the CPU in the first test avoided about 2.7–2.9 GiB of weight traffic per prompt. For the job log 974–987 routes moved. The compare client reports the change in `traffic.cpu_jobs` for each trial. The 14 single-client outputs and reasoning hashes in the broader 128-token benchmark also matched the earlier 512-row cutoff.
+
+### Four features per expert wave
+
+For at least four routes the MXFP4 up projection reads each latent activation once per four output features. The smaller grid still has enough work to keep the GPU busy. Smaller batches and the down projection keep the original wave layout. A version staging the activations in local data share was slower.
+
+`cargo run --release --example vectors` checks both projections against the scalar unpacker on actual weights. All 11 sizes matched bit for bit. Median times for the up projection at 8, 24 and 80 routes changed from 35.7, 100.7 and 302.2 microseconds to 31.4, 80.0 and 247.3. The 14 single-client response and reasoning hashes also matched the preceding build. A quiet run reached 54.4 tokens/s on the short prompt, 49.5 at 4k, 44.7 at 16k and 79.7 aggregate across eight clients. These are one run with a 128-token cap. Temperature pacing and placement also affect the end-to-end times.

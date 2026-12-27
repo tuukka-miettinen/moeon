@@ -1522,9 +1522,16 @@ impl Pass<'_> {
         for start in singles.clone().step_by(cap) {
             let count = cap.min(singles.end - start);
             let records = tasks + (start * 24) as u64;
+            // Four features can share the input loads once there are
+            // enough routes to occupy the smaller grid.
+            let (up, grid) = match (self.use_tiles, count) {
+                (true, 4..) => ("quad_up", 128),
+                (true, _) => ("fast_up", 512),
+                (false, _) => ("mx_up", 512),
+            };
             self.run(
-                if self.use_tiles { "fast_up" } else { "mx_up" },
-                512,
+                up,
+                grid,
                 count,
                 &[records, b.latent.addr(), b.raw.addr()],
                 &[],
