@@ -1076,6 +1076,8 @@ Reducing transfers alone made the original layout slower. The transposed layout 
 
 ### Preparing the router and experts together
 
+To repeat the streaming test, use the [standard setup](#standard-mode-on-the-radeon-rx-7900-xtx) with `MOEON_CPU_PACING=1` and `MOEON_BLOCKING_SYNC=1` in the server environment. See the [complete measurements](results/short-routing.json) for the options and all three rounds.
+
 Before a routed layer starts attention, it projects the same 3,072 input features into 512 gate scores and 768 latent features for the experts. At one to eight rows, moeon launches these two operations together. The first 64 or 128 workgroups read the original F32 gates. The remaining 96 compute the Q8 projection. With CPU workers enabled, a second launch selects the ten routes and publishes the latent rows for the workers. The neural draft also uses the joint projection.
 
 Run `cargo run --release --example short_routing` with `MOEON_MODEL` set. It checks all gate scores, latent features, expert IDs and normalized weights against the earlier kernels on 12 routed blocks at each batch size. All 96 input shapes and weight sets matched bit for bit. These are isolated medians in microseconds per block. Each of the 21 timings covers 12 different weight sets. The first method rotates between iterations.
@@ -1100,7 +1102,7 @@ A separate experiment used four AVX2 workers at 35% with stable CPU placement. I
 
 All 66 compact output fields matched the warmup at all 3,168 checked positions. Launching the remaining GPU expert jobs before starting CPU computation had inconsistent effects. The normal scheduling order stays in place. The combined projection cut the time per pass by 4.6% for one stream and 2.3% for eight. The GPU hotspot peaked at 77 °C during this test.
 
-With adaptive drafting, four AVX2 workers at 35%, blocking HIP waits and [CPU pacing](results/cpu-pacing.json), we repeated the three-round streaming test. The 4K prompt produced 404, 473 and 452 tokens. After the first token the measured rates were 99.7, 87.0 and 85.2 tokens/s. All 12 sanity checks passed.
+With adaptive drafting, four AVX2 workers at 35%, blocking HIP waits and [CPU pacing](results/cpu-pacing.json), we repeated the [three-round streaming test](results/short-routing.json). The 4K prompt produced 404, 473 and 452 tokens. After the first token the measured rates were 99.7, 87.0 and 85.2 tokens/s. All 12 sanity checks passed.
 
 | Median over three rounds | Previous build with CPU pacing | Joint projection with CPU pacing |
 | --- | ---: | ---: |
@@ -1113,3 +1115,26 @@ With adaptive drafting, four AVX2 workers at 35%, blocking HIP waits and [CPU pa
 | Eight concurrent streams, combined | 126.7 tok/s | 142.6 tok/s |
 
 Cooling pauses differed between launches. Subtracting each request's recorded pauses from its elapsed time before taking the median gives 6.15 to 5.90 seconds for 4K and 11.21 to 10.86 seconds for 16K. This is a diagnostic. The table includes all pauses. In the new run the GPU hotspot peaked at 82 °C, the fan at 1,209 RPM and swap use stayed flat. Peak CPU temperature was 69.25 °C. All 26 sequential response digests and 24 digests from the eight-stream runs matched the earlier CPU-paced run.
+
+### Comparing one identical 4K response
+
+The [earlier 0.6.21 benchmark](https://github.com/tuukka-miettinen/Pyroclast/tree/linux-avx2/docs/bench-results/mainframe-ddr4-3200-20261226/upstream-0621) and the [joint projection run](results/short-routing.json) used the same computer, model checkpoint and 4,096-token request. In round one, the concatenated answer and reasoning had the same digest in both engines. Three of the nine single-stream performance responses matched this way. The other six can differ in content even when the lengths agree.
+
+| First 4K request | Pyroclast 0.6.21 | moeon 2d05fcf |
+| --- | ---: | ---: |
+| Generated tokens | 404 | 404 |
+| Time after first token | 2.562 s | 4.041 s |
+| Generation | 157.3 tok/s | 99.7 tok/s |
+| Tokens per model pass | 2.07 | 2.14 |
+| Approximate time per pass | 13.2 ms | 21.5 ms |
+| Expert slots at startup | 4,830 | 4,032 |
+
+The older server reported its tokens per pass rounded to two decimals. Dividing by its decode rate gives the approximate pass time. For moeon we counted 403 tokens after the first across 188 verification passes. The second launch of the earlier engine reported 157.5 tokens/s and 2.07 tokens per pass for this case. Slots at startup can differ from actual residency under context pressure.
+
+For this response the draft already earned a similar number of tokens per pass. The main difference is the cost of each pass. The [earlier moeon profile](#following-expert-weights-through-a-4k-prompt) identified visible waits for CPU computation and expert transfers. Other costs include GPU projections, attention, the recurrent state update and the draft itself. The profile does not establish how much each cost accounts for in the gap between engines.
+
+### Testing a higher pacing temperature
+
+To isolate pacing, we [repeated the joint projection run](results/pacing-trial.json) with a temporary change to the software thresholds. We raised the small-batch GPU hotspot trigger from 79 °C to 81 °C and the large-batch trigger from 76 °C to 78 °C. Power, fan controls and the independent 89 °C GPU stop were unchanged. The CPU pacing threshold stayed at 69.5 °C.
+
+All 50 response digests matched and the 12 sanity tests passed. Median generation changed from 87.0 to 87.9 tokens/s after 4K and 82.3 to 85.8 after 16K. Short generation fell from 94.0 to 87.5 and combined throughput with eight requests fell from 142.6 to 136.4. The GPU hotspot peaked at 84 °C and the CPU at 69.5 °C. Swap use stayed flat. We kept the original thresholds because the higher setting did not consistently improve these workloads.
