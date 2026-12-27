@@ -5,7 +5,7 @@ mod trace;
 use crate::{
     gguf::Weights,
     model::*,
-    residency::{PAIR, Plan, Traffic},
+    residency::{PAIR, Plan, Staging, Traffic},
     state::{MAX_CONTEXT, MAX_SEQUENCES, PAGE, STATE_BYTES, State},
     token::Tokenizer,
 };
@@ -218,7 +218,7 @@ struct Work {
     host: Option<host::Transport>,
     transferred: Fence,
     transfer: Stream,
-    cold: Buffer,
+    cold: Staging,
 }
 impl Work {
     fn new(d: &Device, c: &Config) -> Result<Self> {
@@ -273,7 +273,7 @@ impl Work {
             overlap: std::env::var_os("MOEON_SERIAL_EXPERTS").is_none(),
             transferred: d.fence()?,
             transfer: d.extra_stream()?,
-            cold: d.allocate(PAIR * (512 - c.hot))?,
+            cold: Staging::new(d, 512 - c.hot)?,
         })
     }
 }
@@ -396,6 +396,70 @@ impl Engine {
     pub fn snapshot(&self, s: &State) -> Result<State> {
         s.snapshot(&self.dev)
     }
+    /// Number of live VRAM cache slots per routed layer.
+    pub fn resident_limit(&self) -> usize {
+        self.config.hot - self.buf.cold.additional()
+    }
+    /// Return small equal-sized pieces of every expert bank to the
+    /// context allocator. All experts retain a full, immutable host copy.
+    /// The caller sets its current free-memory requirement in bytes.
+    pub fn reserve(&mut self, bytes: usize) -> Result<bool> {
+        if self.free()? >= bytes {
+            return Ok(true);
+        }
+        self.dev.sync()?;
+        while self.resident_limit() > 0 {
+            let mut slabs = self
+                .model
+                .blocks
+                .iter_mut()
+                .filter_map(|b| b.ffn.as_mut()?.routed.as_mut())
+                .map(|r| r.bank.release());
+            let first = slabs.next().flatten().context("missing expert slab")?;
+            self.buf.cold.extend(first);
+            for slab in slabs {
+                drop(slab.context("uneven expert cache")?);
+            }
+            if self.free()? >= bytes {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Restore one slab per layer when the extra context memory has
+    /// become available again. New slots fill from future route requests.
+    pub fn replenish(&mut self, reserve: usize) -> Result<()> {
+        let Some(bytes) = self.buf.cold.last_size() else {
+            return Ok(());
+        };
+        let banks = self
+            .model
+            .blocks
+            .iter_mut()
+            .filter_map(|b| b.ffn.as_mut()?.routed.as_mut())
+            .collect::<Vec<_>>();
+        let count = banks.len().saturating_sub(1);
+        ensure!(count > 0, "missing routed layers");
+        if self.dev.free()? < reserve.saturating_add(count * bytes) {
+            return Ok(());
+        }
+        let mut slabs = Vec::with_capacity(count + 1);
+        for _ in 0..count {
+            // Another application might have claimed the free VRAM.
+            // Retain the current layout if we cannot allocate the set.
+            let Ok(slab) = self.dev.allocate(bytes) else {
+                return Ok(());
+            };
+            slabs.push(slab);
+        }
+        slabs.push(self.buf.cold.shrink().context("missing cold slab")?);
+        for (r, slab) in banks.into_iter().zip(slabs) {
+            r.bank.restore(slab);
+        }
+        Ok(())
+    }
+
     pub fn free(&self) -> Result<usize> {
         self.dev.free()
     }
@@ -481,7 +545,8 @@ impl Engine {
         Ok(self.buf.trace.is_none()
             && self.buf.census.is_none()
             && std::env::var_os("MOEON_PROFILE_MIN").is_none()
-            && self.free()? > self.buf.streams.size() + MAX_PROPOSALS * STATE_BYTES + (640 << 20))
+            && self.free()? + self.resident_limit() * PAIR * 27
+                > self.buf.streams.size() + MAX_PROPOSALS * STATE_BYTES + (640 << 20))
     }
 
     fn between_layers(
@@ -503,7 +568,7 @@ impl Engine {
         } else {
             0
         };
-        if self.free()? < (512 << 20) + needed {
+        if !self.reserve((512 << 20) + needed)? {
             return Ok(false);
         }
         if spare.streams.is_none() {
@@ -847,7 +912,12 @@ impl Pass<'_> {
         if self.count > 2048
             && (matches!(
                 key,
-                "delta_state" | "mqa_sum" | "thin_down" | "index_scores" | "index_four"
+                "delta_state"
+                    | "delta_pair"
+                    | "mqa_sum"
+                    | "thin_down"
+                    | "index_scores"
+                    | "index_four"
             ) || ((key.starts_with("tile") || matches!(key, "panel22" | "panel33"))
                 && n.len() == 5
                 && n[0] * n[1] * n[4] >= 48_000_000_000))

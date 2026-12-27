@@ -33,6 +33,14 @@ impl Policy {
             steps: 0,
         }
     }
+    fn truncate(&mut self, keep: usize) {
+        for id in self.owner.drain(keep..) {
+            if id != EMPTY {
+                self.slot[id] = EMPTY;
+            }
+        }
+    }
+
     fn observe(&mut self, counts: &[u16; EXPERTS], n: usize) {
         self.steps += 1;
         if self.steps.is_multiple_of(32) {
@@ -78,9 +86,60 @@ impl Policy {
         Some(index)
     }
 }
+
+// Small allocations let a long conversation borrow space from every
+// layer's expert cache without moving or copying any resident weight.
+// Five 3.1875 MiB pairs fill 15.9375 MiB. On the development driver
+// a four-pair allocation consumed 14 MiB and wasted over 1 GiB in total.
+const CHUNK: usize = 5;
+fn address(slabs: &[Buffer], slot: usize) -> u64 {
+    slabs[slot / CHUNK].addr() + ((slot % CHUNK) * PAIR) as u64
+}
+
+pub(crate) struct Staging {
+    base: Buffer,
+    extra: Vec<Buffer>,
+    slots: Vec<u64>,
+}
+impl Staging {
+    pub fn new(dev: &Device, capacity: usize) -> Result<Self> {
+        Ok(Self {
+            base: dev.allocate(PAIR * capacity)?,
+            extra: Vec::new(),
+            slots: Vec::new(),
+        })
+    }
+    // A cold slot serves all layers, so for each step down in capacity
+    // we retain just one slab and release the other 27.
+    pub fn extend(&mut self, slab: Buffer) {
+        self.slots
+            .extend((0..slab.size() / PAIR).map(|i| slab.addr() + (PAIR * i) as u64));
+        self.extra.push(slab);
+    }
+    pub fn shrink(&mut self) -> Option<Buffer> {
+        let slab = self.extra.pop()?;
+        self.slots.truncate(self.slots.len() - slab.size() / PAIR);
+        Some(slab)
+    }
+    pub fn additional(&self) -> usize {
+        self.slots.len()
+    }
+    pub fn last_size(&self) -> Option<usize> {
+        self.extra.last().map(Buffer::size)
+    }
+    fn next(&self, slot: usize) -> Option<u64> {
+        let capacity = self.base.size() / PAIR;
+        if slot < capacity {
+            Some(self.base.addr() + (PAIR * slot) as u64)
+        } else {
+            self.slots.get(slot - capacity).copied()
+        }
+    }
+}
+
 pub(crate) struct Bank {
     raw: Host,
-    hot: Option<Buffer>,
+    hot: Vec<Buffer>,
     policy: Policy,
     pub(crate) observed: Option<Histogram>,
 }
@@ -107,11 +166,10 @@ impl Bank {
                 pair[PLANE..].copy_from_slice(b);
             }
         }
-        let hot = if capacity > 0 {
-            Some(dev.allocate(PAIR * capacity)?)
-        } else {
-            None
-        };
+        let hot = (0..capacity)
+            .step_by(CHUNK)
+            .map(|i| dev.allocate(PAIR * CHUNK.min(capacity - i)))
+            .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             raw,
             hot,
@@ -124,7 +182,9 @@ impl Bank {
     /// contain no token IDs or text. Online observations decay this prior.
     pub fn prime(&mut self, dev: &Device, histogram: &[u64]) -> Result<()> {
         ensure!(histogram.len() == EXPERTS, "invalid expert histogram");
-        let Some(hot) = &self.hot else { return Ok(()) };
+        if self.hot.is_empty() {
+            return Ok(());
+        }
         let total = histogram
             .iter()
             .try_fold(0u64, |sum, &k| sum.checked_add(k))
@@ -139,7 +199,7 @@ impl Bank {
             self.policy.slot[id] = slot;
             self.policy.owner[slot] = id;
             let src = self.raw.addr() + (PAIR * id) as u64;
-            let dst = hot.addr() + (PAIR * slot) as u64;
+            let dst = address(&self.hot, slot);
             // SAFETY: this bank is unused until initialization completes,
             // each source is a checked expert plane, every slot is distinct.
             unsafe {
@@ -147,6 +207,18 @@ impl Bank {
             }
         }
         dev.sync()
+    }
+
+    pub(super) fn release(&mut self) -> Option<Buffer> {
+        let slab = self.hot.pop()?;
+        let keep = self.policy.owner.len() - slab.size() / PAIR;
+        self.policy.truncate(keep);
+        Some(slab)
+    }
+    pub(super) fn restore(&mut self, slab: Buffer) {
+        let size = self.policy.owner.len() + slab.size() / PAIR;
+        self.policy.owner.resize(size, EMPTY);
+        self.hot.push(slab);
     }
 
     pub(super) fn pairs(&self) -> &[u8] {
@@ -158,7 +230,7 @@ impl Bank {
     pub fn plan(
         &mut self,
         picks: &[[u32; 2]],
-        cold: &Buffer,
+        cold: &Staging,
         traffic: &mut Traffic,
         tile: bool,
         host_share: usize,
@@ -203,13 +275,13 @@ impl Bank {
             }
             let slot = self.policy.slot[id];
             if slot != EMPTY {
-                addresses[id] = self.hot.as_ref().unwrap().addr() + (PAIR * slot) as u64;
+                addresses[id] = address(&self.hot, slot);
                 traffic.resident += u64::from(count);
                 continue;
             }
             let dest = if let Some(index) = self.policy.admit(id, &counts) {
                 traffic.promotions += 1;
-                self.hot.as_ref().unwrap().addr() + (PAIR * index) as u64
+                address(&self.hot, index)
             } else if count == 1 && budget > 0 {
                 // Only cold, non-promoted singletons use CPU. Keep a
                 // null address as a planning marker, never a GPU job.
@@ -217,17 +289,17 @@ impl Bank {
                 traffic.cpu_jobs += 1;
                 continue;
             } else {
-                ensure!(
-                    (staging + 1) * PAIR <= cold.size(),
-                    "expert staging budget exceeded"
-                );
-                let p = cold.addr() + (PAIR * staging) as u64;
+                let p = cold
+                    .next(staging)
+                    .ok_or_else(|| anyhow::anyhow!("expert staging budget exceeded"))?;
                 staging += 1;
                 p
             };
             let base = self.raw.addr() + (PAIR * id) as u64;
             cold_ids[id] = true;
             if let Some(last) = copies.last_mut()
+                && (dest >= cold.base.addr() && dest < cold.base.addr() + cold.base.size() as u64)
+                && last.dst >= cold.base.addr()
                 && dest == last.dst + last.bytes as u64
                 && base == last.src + last.bytes as u64
             {
@@ -577,6 +649,22 @@ mod tests {
             assert!(!std::mem::replace(&mut seen[out], true));
         }
         assert!(seen.into_iter().all(|v| v));
+    }
+    #[test]
+    fn resize_drops_only_released_experts() {
+        let mut p = Policy::new(9);
+        let counts = [0u16; EXPERTS];
+        for i in 0..8 {
+            assert_eq!(p.admit(i + 91, &counts), Some(i));
+        }
+        p.truncate(4);
+        for i in 0..8 {
+            assert_eq!(p.slot[i + 91], if i < 4 { i } else { EMPTY });
+        }
+        p.owner.resize(9, EMPTY);
+        assert_eq!(p.admit(98, &counts), Some(4));
+        p.truncate(0);
+        assert!(p.slot.iter().all(|&s| s == EMPTY));
     }
     #[test]
     fn grouping_preserves_all_positions() {

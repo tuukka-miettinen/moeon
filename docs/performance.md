@@ -381,3 +381,20 @@ The first command starts the long read on the first text event of a coding reply
 These observations used one 7900 XTX, quiet mode, a 4,096-token batch, 144 experts per layer, a local profile, 512 MiB of cache, four CPU workers at 35% and MTP with a 65,536-row draft search. The first two runs used the same prompts and returned identical text hashes. The newer build also included the recurrent input change. The long read spent more time waiting for the coding stream, while both requests finished a little sooner overall. In a separate check two agents completed all 12 edit and retry turns correctly in 9.52 seconds alongside a 16,384-token read. The read returned the correct digits in 18.16 seconds to first visible text.
 
 Use `MOEON_INTERLEAVE=0` at server startup for the ordinary packed scheduler. Layer scheduling needs at least two slots, a batch of at least 512 and enough free VRAM for the second working set. Timing traces and activation diagnostics keep passes uninterrupted. The real-weight checkpoint example also runs four intervening verifications and confirms that the resumed output matches an uninterrupted pass.
+
+## Making room for conversation history
+
+Each of the 28 routed layers keeps its frequently used experts in allocations of up to five expert pairs. The server can reduce that capacity when another attention page, recurrent state or interior checkpoint needs memory. One allocation becomes shared staging space, and the remaining 27 return to the GPU allocator. The immutable weights stay in system RAM. When space becomes available, empty slots are added back and fill from later requests. A margin between shrinking and growing keeps the cache from changing size on every token.
+
+`--hot` is the maximum number of slots per layer. Start with a value that fits at load time. See `/health` for `configured_experts` and `vram_experts` across all layers. See `/stats` for the current per-layer `resident_limit`. These numbers describe capacity. To measure reuse, look at the change in `traffic.resident` divided by the change in `traffic.routed` across a request.
+
+```sh
+cargo run --release --example capacity
+python3 tools/context.py --lengths 32768 --marker 809315 --edit
+```
+
+With a draft model and 146 slots, the capacity check dropped to 140 and then restored all 146. A second cycle went down to 130. The driver reported 540 and 1,404 MiB reclaimed. Every next-token score matched the original for the same 245-token prefix and 1,024-token continuation, both with fewer experts and after restoring the full capacity.
+
+For the edit check the server started with 165 slots per layer, a 4,096-token batch, a 512 MiB prefix cache and the same CPU and draft settings as the streaming test. The request followed a mix of short, concurrent and long coding requests. The earlier attempt skipped the interior snapshot under memory pressure. It needed 28.67 seconds to reread the edited prompt. With space reserved at the checkpoint the per-layer limit went from 155 to 150 and back to 155. The first read took 33.15 seconds in quiet mode. The edit reused 32,512 tokens, processed 258 new tokens and returned the correct revised answer in 0.83 seconds to first visible text.
+
+Adding more slots alone gave mixed throughput results. The default stays at 144. The benefit here is that a burst of new context can keep its checkpoints without restarting the server or permanently reducing the expert cache.

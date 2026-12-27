@@ -252,7 +252,7 @@ impl Queue {
     fn publish(&self, model: &Engine) {
         let n = self.active.len() + self.held.len();
         let s = json!({"active":n,"queued":self.pending.len(),"running":n,
-            "interleaved_steps":self.turns,"suspended":self.held.len(),
+            "resident_limit":model.resident_limit(),"vram_experts":28*model.resident_limit(), "interleaved_steps":self.turns,"suspended":self.held.len(),
             "decoding":self.active.iter().filter(|l|l.first.is_some()).count(),
             "max_packed":self.max_packed,"slots":self.slots,"passes":self.steps,
             "prefix_cache_bytes":self.cache.bytes(),"prefix_entries":self.cache.len(),
@@ -262,6 +262,16 @@ impl Queue {
         *self.status.lock().unwrap() = s;
     }
     fn admit(&mut self, model: &mut Engine, job: Job) -> Result<()> {
+        // Make room for a private recurrent state and at least one
+        // attention page, even when every other slot is already full.
+        let admission = STATE_BYTES + (160 << 20);
+        if !model.reserve(admission)? {
+            self.cache.clear();
+            ensure!(
+                model.free()? >= admission,
+                "no memory for another conversation"
+            );
+        }
         let started = Instant::now();
         let p = &job.prompt;
         let input_len = p.ids.len();
@@ -530,8 +540,18 @@ impl Queue {
         self.reap();
     }
     fn step(&mut self, model: &mut Engine, rx: Option<&mut mpsc::Receiver<Job>>) -> Result<()> {
-        if model.free()? < 256 << 20 {
+        // Even a full batch can add at most batch/256 whole pages,
+        // two partial pages per session and one verification bank.
+        let growth = (model.config().batch.div_ceil(256) + 2 * self.active.len()) * 3 * 1024 * 1024;
+        let floor = growth + (384 << 20);
+        if !model.reserve(floor)? {
             self.cache.clear();
+            ensure!(
+                model.free()? > growth + (64 << 20),
+                "insufficient free VRAM for attention pages"
+            );
+        } else if self.held.is_empty() && model.resident_limit() < model.config().hot {
+            model.replenish(floor + (192 << 20))?;
         }
         if self.active.iter().all(|l| l.first.is_some()) && self.speculate(model)? {
             return Ok(());
@@ -581,9 +601,20 @@ impl Queue {
         } else {
             (budget - decodes) / (n - decodes)
         };
-        let capture = decodes < n
-            && self.cache.enabled()
-            && model.free()? > (384 << 20) + (MAX_PROPOSALS + n) * STATE_BYTES;
+        // A tight expert cache must not silently disable the prefix
+        // before an edit. Reserve the checkpoint bank only when the
+        // next batch actually crosses an interior boundary.
+        let interior = lanes
+            .iter()
+            .filter(|l| {
+                l.first.is_none()
+                    && l.marks
+                        .first()
+                        .is_some_and(|&(cut, _)| cut < l.input_len.min(l.state.len() + per))
+            })
+            .count();
+        let capture = interior > 0
+            && model.reserve((384 << 20) + (MAX_PROPOSALS + interior) * STATE_BYTES)?;
         let mut cuts = Vec::with_capacity(n);
         for l in lanes.iter_mut() {
             let ids = &l.job.prompt.ids;
@@ -655,7 +686,7 @@ impl Queue {
             if let Some(&(cut, kind)) = lane.marks.first()
                 && cut == pos
             {
-                if model.free()? > 384 << 20 {
+                if model.reserve((256 << 20) + STATE_BYTES)? {
                     let snapshot = Saved {
                         state: model.snapshot(&lane.state)?,
                         logits: prediction.clone(),
