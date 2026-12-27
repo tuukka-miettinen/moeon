@@ -121,6 +121,16 @@ impl<T> PrefixCache<T> {
         self.longest_where(ids, |_, _| true)
     }
 
+    /// Estimate fresh input for scheduling without incrementing hit
+    /// counts or extending the lifetime of a waiting conversation.
+    pub fn matched(&self, ids: &[u32], accept: impl Fn(usize, &T) -> bool) -> Option<usize> {
+        self.entries
+            .iter()
+            .filter(|e| ids.starts_with(&e.ids) && accept(e.ids.len(), &e.state))
+            .map(|e| e.ids.len())
+            .max()
+    }
+
     /// Reject unusable hits before ranking by length. An exact endpoint
     /// without next-token scores may still have a shorter usable ancestor.
     pub fn longest_where(

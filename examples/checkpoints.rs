@@ -49,6 +49,30 @@ fn guess(engine: &mut Engine, state: &mut State) -> Result<Vec<u32>> {
         .remove(0))
 }
 
+struct Interrupt {
+    layer: usize,
+    state: State,
+}
+impl moeon_core::engine::BetweenLayers for Interrupt {
+    fn ready(&mut self) -> bool {
+        self.layer += 1;
+        matches!(self.layer, 1 | 13 | 27 | 39)
+    }
+    fn run(&mut self, model: &mut Engine) -> Result<()> {
+        // Exercise both the private draft pages and the verification
+        // buffer while the other lanes have incomplete checkpoints.
+        let _ = guess(model, &mut self.state)?;
+        let trial = model
+            .verify(&mut [Input {
+                state: &mut self.state,
+                ids: &[1552, 1250, 1824],
+                predict: true,
+            }])?
+            .remove(0);
+        trial.commit(&mut self.state, 1)
+    }
+}
+
 fn packed(
     engine: &mut Engine,
     base: [&State; 2],
@@ -58,7 +82,12 @@ fn packed(
 ) -> Result<()> {
     let mut left = engine.snapshot(base[0])?;
     let mut right = engine.snapshot(base[1])?;
-    let (outputs, mut snapshots) = engine.forward_marked(
+    let pause = rows[0].len() > 8 && engine.can_interleave()?;
+    let mut other = Interrupt {
+        layer: 0,
+        state: engine.snapshot(base[0])?,
+    };
+    let (outputs, mut snapshots) = engine.forward_interleaved(
         &mut [
             Input {
                 state: &mut left,
@@ -72,7 +101,12 @@ fn packed(
             },
         ],
         &cuts,
+        if pause { Some(&mut other) } else { None },
     )?;
+    if pause {
+        ensure!(other.state.len() == base[0].len() + 4);
+        println!("four suspended-layer verifications completed");
+    }
     let mut a = engine.snapshot(base[0])?;
     let mut b = engine.snapshot(base[1])?;
     let expected = engine.forward(&mut [

@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""Measure a streaming reply interrupted by a second, long coding prompt.
+
+The long prompt starts when the interactive stream has returned its first
+text. Record gaps between visible streaming events. No tool execution.
+"""
+import argparse
+import concurrent.futures
+import hashlib
+import json
+import secrets
+import threading
+import time
+import urllib.request
+
+from context import fixture
+from replay import get, idle, prompt
+
+
+def stream(args, started, interactive):
+    if interactive:
+        messages = [dict(role="user", content=prompt("clients", args.marker, 1))]
+        expected = None
+    else:
+        n = (args.length - 35) // 13
+        messages, expected = fixture(args.marker, n, args.length - 34 - n * 13, 5)
+    body = dict(model="nemochonk", messages=messages, temperature=0, seed=1,
+                reasoning_effort="none", priority=1 if interactive else 0,
+                max_tokens=args.tokens if interactive else 32, stream=True,
+                stream_options={"include_usage": True})
+    req = urllib.request.Request(args.base.rstrip("/") + "/v1/chat/completions",
+                                 json.dumps(body).encode(), {"Content-Type": "application/json"})
+    if args.long_first and interactive:
+        # Wait until the worker has admitted the long prompt. Its first
+        # streaming text would already be too late to test preemption.
+        deadline = time.monotonic() + 120
+        while not started.is_set() and time.monotonic() < deadline:
+            if any(s["prompt"] == args.length and not s["generated"]
+                   for s in get(args.base, "/stats").get("sessions", [])):
+                started.set()
+                break
+            time.sleep(0.01)
+        else:
+            raise RuntimeError("background prefill was not observed")
+    if not args.long_first and not interactive and not started.wait(120):
+        raise RuntimeError("no text from interactive request")
+    start = time.monotonic()
+    stamps, pieces = [], []
+    finish = timing = None
+    done = False
+    with urllib.request.urlopen(req, timeout=600) as response:
+        for line in response:
+            if not line.startswith(b"data:"):
+                continue
+            data = line[5:].strip()
+            if data == b"[DONE]":
+                done = True
+                break
+            event = json.loads(data)
+            if "error" in event:
+                raise RuntimeError(event["error"])
+            timing = event.get("timings") or timing
+            for choice in event["choices"]:
+                finish = choice.get("finish_reason") or finish
+                text = choice["delta"].get("content")
+                if text:
+                    stamps.append(time.monotonic())
+                    if interactive and not args.long_first:
+                        started.set()
+                    pieces.append(text)
+    end = time.monotonic()
+    if not (stamps and finish and done and timing):
+        raise RuntimeError("incomplete response")
+    ordered = sorted((b-a)*1000 for a, b in zip(stamps, stamps[1:]))
+    text = "".join(pieces)
+    return dict(first_ms=(stamps[0]-start)*1000, total_s=end-start, events=len(stamps),
+                max_gap_ms=max(ordered, default=None), p95_gap_ms=ordered[(len(ordered)*95-1)//100]
+                if ordered else None, sha256=hashlib.sha256(text.encode()).hexdigest(),
+                correct=text.strip() == expected if expected else bool(text.strip()),
+                finish=finish, timing=timing)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--base", default="http://127.0.0.1:8080")
+    parser.add_argument("--marker", type=int, default=secrets.randbelow(900000))
+    parser.add_argument("--length", type=int, default=8192)
+    parser.add_argument("--long-first", action="store_true", help="admit the long prompt first")
+    parser.add_argument("--tokens", type=int, default=128)
+    args = parser.parse_args()
+    health = get(args.base, "/health")
+    if health.get("engine") != "moeon" or health["slots"] < 2:
+        parser.error("use a moeon endpoint with at least two slots")
+    if not (0 <= args.marker <= 999999 and 128 <= args.length <= health["max_ctx"]-32
+            and 16 <= args.tokens <= 4096):
+        parser.error("check marker, length and tokens")
+    ready = threading.Event()
+    before = idle(args.base)
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        first = pool.submit(stream, args, ready, not args.long_first)
+        second = pool.submit(stream, args, ready, args.long_first)
+        try:
+            a = first.result()
+        finally:
+            ready.set()
+        b = second.result()
+        if args.long_first:
+            a, b = b, a
+    after = idle(args.base)
+    print(json.dumps(dict(marker=args.marker, long_first=args.long_first,
+                          interleaved_steps=after.get("interleaved_steps", 0)
+                          - before.get("interleaved_steps", 0), interactive=a, background=b,
+                          pauses_s=after["thermal_pause_s"]-before["thermal_pause_s"],
+                          passes=after["passes"]-before["passes"],
+                          sensors=after["sensors"], peak_rpm=after["peak_fan_rpm"]), indent=2))
+    t = b["timing"]
+    if not (a["correct"] and b["correct"] and t["cache_n"]+t["prompt_n"] == args.length):
+        raise SystemExit("response check failed")
+
+
+if __name__ == "__main__":
+    main()

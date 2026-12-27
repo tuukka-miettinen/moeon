@@ -6,7 +6,7 @@ use anyhow::{Context, Result, ensure};
 use moeon_cache::{Boundary, Lookup, PrefixCache, ToolCache, boundaries};
 use moeon_core::{
     engine::Scores,
-    engine::{Engine, Input, MAX_PROPOSALS},
+    engine::{BetweenLayers, Engine, Input, MAX_PROPOSALS},
     state::{STATE_BYTES, State},
     token::CALL,
     token::{END_RESULT, END_TOOLS, INST, Tokenizer},
@@ -135,6 +135,11 @@ struct Lane {
     done: bool,
 }
 impl Lane {
+    fn status(&self) -> Value {
+        json!({"priority":self.job.priority,"generated":self.job.decoder.count,
+            "processed":self.state.len(),"prompt":self.input_len,"cached":self.cache_hit})
+    }
+
     fn emit(&mut self, delta: Option<Value>) {
         if let Some(v) = delta
             && self.job.stream
@@ -198,8 +203,14 @@ struct Speculation {
     mtp_accepted: u64,
 }
 pub struct Worker {
-    spec: Speculation,
     model: Engine,
+    queue: Queue,
+}
+struct Queue {
+    spec: Speculation,
+    held: Vec<Value>,
+    turns: usize,
+    cooperative: bool,
     active: Vec<Lane>,
     pending: Vec<Job>,
     cache: PrefixCache<Saved>,
@@ -215,31 +226,42 @@ impl Worker {
     pub fn new(model: Engine, slots: usize, cache_bytes: usize, status: Status) -> Self {
         Self {
             model,
-            spec: Speculation::default(),
-            active: vec![],
-            pending: vec![],
-            cache: PrefixCache::new(24, cache_bytes).with_shared(Saved::shared_bytes),
-            status,
-            slots,
-            steps: 0,
-            max_packed: 0,
-            hits: 0,
-            captures: 0,
-            admissions: 0,
+            queue: Queue {
+                spec: Speculation::default(),
+                held: vec![],
+                turns: 0,
+                cooperative: std::env::var("MOEON_INTERLEAVE").as_deref() != Ok("0"),
+                active: vec![],
+                pending: vec![],
+                cache: PrefixCache::new(24, cache_bytes).with_shared(Saved::shared_bytes),
+                status,
+                slots,
+                steps: 0,
+                max_packed: 0,
+                hits: 0,
+                captures: 0,
+                admissions: 0,
+            },
         }
     }
-    fn publish(&self) {
-        let s = json!({"active":self.active.len(),"queued":self.pending.len(),"running":self.active.len(),
+    pub fn run(mut self, rx: mpsc::Receiver<Job>, profile: Option<&std::path::Path>) -> Result<()> {
+        self.queue.run(&mut self.model, rx, profile)
+    }
+}
+impl Queue {
+    fn publish(&self, model: &Engine) {
+        let n = self.active.len() + self.held.len();
+        let s = json!({"active":n,"queued":self.pending.len(),"running":n,
+            "interleaved_steps":self.turns,"suspended":self.held.len(),
             "decoding":self.active.iter().filter(|l|l.first.is_some()).count(),
             "max_packed":self.max_packed,"slots":self.slots,"passes":self.steps,
             "prefix_cache_bytes":self.cache.bytes(),"prefix_entries":self.cache.len(),
-            "prefix_hits":self.hits,"prefix_captures":self.captures,"requests":self.admissions,"speculation":self.spec,"mtp":self.model.has_draft(),"mtp_vocab":self.model.draft_vocabulary(),"traffic":self.model.traffic,
-            "fan_rpm":self.model.monitor.rpm,"peak_fan_rpm":self.model.monitor.peak_rpm,"sensors":self.model.monitor.sensors(),"cpu_sensor":self.model.monitor.cpu,"thermal_pause_s":self.model.monitor.paused.as_secs_f64(),
-            "sessions":self.active.iter().map(|l|json!({"priority":l.job.priority,"generated":l.job.decoder.count,
-                "processed":l.state.len(),"prompt":l.input_len,"cached":l.cache_hit})).collect::<Vec<_>>()});
+            "prefix_hits":self.hits,"prefix_captures":self.captures,"requests":self.admissions,"speculation":self.spec,"mtp":model.has_draft(),"mtp_vocab":model.draft_vocabulary(),"traffic":model.traffic,
+            "fan_rpm":model.monitor.rpm,"peak_fan_rpm":model.monitor.peak_rpm,"sensors":model.monitor.sensors(),"cpu_sensor":model.monitor.cpu,"thermal_pause_s":model.monitor.paused.as_secs_f64(),
+            "sessions":self.active.iter().map(Lane::status).chain(self.held.iter().cloned()).collect::<Vec<_>>()});
         *self.status.lock().unwrap() = s;
     }
-    fn admit(&mut self, job: Job) -> Result<()> {
+    fn admit(&mut self, model: &mut Engine, job: Job) -> Result<()> {
         let started = Instant::now();
         let p = &job.prompt;
         let input_len = p.ids.len();
@@ -255,7 +277,7 @@ impl Worker {
             Some((len, s)) => {
                 self.hits += 1;
                 (
-                    self.model.snapshot(&s.state)?,
+                    model.snapshot(&s.state)?,
                     len,
                     if len == input_len {
                         s.logits.clone()
@@ -264,7 +286,7 @@ impl Worker {
                     },
                 )
             }
-            _ => (self.model.state()?, 0, None),
+            _ => (model.state()?, 0, None),
         };
         marks.retain(|(n, _)| *n > cache_hit);
         self.admissions += 1;
@@ -288,7 +310,7 @@ impl Worker {
             done: false,
         };
         if let Some(logits) = logits {
-            lane.advance(&self.model.tokenizer, &logits)?;
+            lane.advance(&model.tokenizer, &logits)?;
         }
         self.active.push(lane);
         Ok(())
@@ -321,10 +343,10 @@ impl Worker {
 
     /// Speculation is restricted to decode passes. A fresh prompt gets
     /// the prefill budget so its first token never waits for a draft.
-    fn speculate(&mut self) -> Result<bool> {
+    fn speculate(&mut self, model: &mut Engine) -> Result<bool> {
         let n = self.active.len();
-        let spare = (self.model.config().batch - n).min(MAX_PROPOSALS);
-        if spare == 0 || self.model.free()? < (384 << 20) {
+        let spare = (model.config().batch - n).min(MAX_PROPOSALS);
+        if spare == 0 || model.free()? < (384 << 20) {
             return Ok(false);
         }
         let mut order = (0..n).collect::<Vec<_>>();
@@ -360,7 +382,7 @@ impl Worker {
                 }
             }
             let limit = draft_limit(j.mtp_depth, n);
-            if candidates.is_empty() && limit > 0 && self.model.has_draft() {
+            if candidates.is_empty() && limit > 0 && model.has_draft() {
                 use_draft[i] = cap.min(limit);
                 budget -= use_draft[i];
             } else {
@@ -385,10 +407,10 @@ impl Worker {
                 .collect::<Vec<_>>();
             // Avoid writing speculative keys beyond a shorter lane's
             // remaining window even when a peer allows a deeper guess.
-            let common = active.iter().fold(depth, |d, l| {
-                d.min(self.model.config().context - l.state.len())
-            });
-            let proposed = self.model.propose(&mut active, common)?;
+            let common = active
+                .iter()
+                .fold(depth, |d, l| d.min(model.config().context - l.state.len()));
+            let proposed = model.propose(&mut active, common)?;
             for ((i, &count), row) in use_draft
                 .iter()
                 .enumerate()
@@ -413,7 +435,7 @@ impl Worker {
             .iter()
             .zip(&inputs)
             .all(|(lane, ids)| lane.job.decoder.compact() && !ids[1..].contains(&CALL));
-        let tok = self.model.tokenizer.clone();
+        let tok = model.tokenizer.clone();
         let mut batch = self
             .active
             .iter_mut()
@@ -424,7 +446,7 @@ impl Worker {
                 predict: true,
             })
             .collect::<Vec<_>>();
-        let trials = self.model.verify_scores(&mut batch, greedy)?;
+        let trials = model.verify_scores(&mut batch, greedy)?;
         self.steps += 1;
         self.max_packed = self.max_packed.max(n);
         for (((lane, trial), ids), neural) in self
@@ -468,22 +490,92 @@ impl Worker {
         Ok(true)
     }
 
-    fn step(&mut self) -> Result<()> {
-        if self.model.free()? < 256 << 20 {
+    fn poll(&mut self, rx: &mut mpsc::Receiver<Job>) {
+        while let Ok(j) = rx.try_recv() {
+            self.pending.push(j);
+        }
+        self.reap();
+        self.pending
+            .sort_by_key(|j| (std::cmp::Reverse(j.priority), j.submitted));
+    }
+    fn room(&self) -> bool {
+        self.active.len() + self.held.len() < self.slots
+    }
+    fn next_short(&self) -> Option<usize> {
+        self.pending.iter().position(|j| {
+            let ids = &j.prompt.ids;
+            ids.len() < LONG_INPUT
+                || self
+                    .cache
+                    .matched(ids, |n, v| n < ids.len() || v.logits.is_some())
+                    .is_some_and(|n| ids.len() - n < LONG_INPUT)
+        })
+    }
+    fn admit_jobs(&mut self, model: &mut Engine, short: bool) {
+        while self.room() && !self.pending.is_empty() {
+            let i = if short {
+                let Some(i) = self.next_short() else {
+                    break;
+                };
+                i
+            } else {
+                0
+            };
+            let job = self.pending.remove(i);
+            let tx = job.sink.clone();
+            if let Err(e) = self.admit(model, job) {
+                let _ = tx.try_send(Packet::Error(e.to_string()));
+            }
+        }
+        self.reap();
+    }
+    fn step(&mut self, model: &mut Engine, rx: Option<&mut mpsc::Receiver<Job>>) -> Result<()> {
+        if model.free()? < 256 << 20 {
             self.cache.clear();
         }
-        let n = self.active.len();
+        if self.active.iter().all(|l| l.first.is_some()) && self.speculate(model)? {
+            return Ok(());
+        }
+        let long = |l: &Lane| l.first.is_none() && l.input_len - l.state.len() >= LONG_INPUT;
+        let mut lanes = if self.cooperative
+            && self.slots > 1
+            && rx.is_some()
+            && model.config().batch >= LONG_INPUT
+            && self.active.iter().any(long)
+            && model.can_interleave()?
+        {
+            self.active.extract_if(.., |l| long(l)).collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        if !lanes.is_empty() {
+            self.held = lanes.iter().map(Lane::status).collect();
+            let result = self.batch(model, &mut lanes, rx);
+            self.held.clear();
+            self.active.append(&mut lanes);
+            result
+        } else {
+            let mut active = std::mem::take(&mut self.active);
+            let result = self.batch(model, &mut active, None);
+            self.active = active;
+            result
+        }
+    }
+    fn batch(
+        &mut self,
+        model: &mut Engine,
+        lanes: &mut [Lane],
+        rx: Option<&mut mpsc::Receiver<Job>>,
+    ) -> Result<()> {
+        let n = lanes.len();
         let mut batch = vec![];
-        let budget = self.model.config().batch;
+        let budget = model.config().batch;
         // First give every live decoder its next token. Divide the rest
         // among prefill jobs. One intermediate checkpoint per sequence
         // fits into the verification scratch space even for a full batch.
-        let decodes = self.active.iter().filter(|l| l.first.is_some()).count();
-        if n == decodes && self.speculate()? {
-            return Ok(());
-        }
+        let decodes = lanes.iter().filter(|l| l.first.is_some()).count();
         // Keep full prompt logits for future requests with other masks.
-        let greedy = n == decodes && self.active.iter().all(|l| l.job.decoder.compact());
+        let greedy = n == decodes && lanes.iter().all(|l| l.job.decoder.compact());
         let per = if n == decodes {
             1
         } else {
@@ -491,9 +583,9 @@ impl Worker {
         };
         let capture = decodes < n
             && self.cache.enabled()
-            && self.model.free()? > (384 << 20) + (MAX_PROPOSALS + n) * STATE_BYTES;
+            && model.free()? > (384 << 20) + (MAX_PROPOSALS + n) * STATE_BYTES;
         let mut cuts = Vec::with_capacity(n);
-        for l in &mut self.active {
+        for l in lanes.iter_mut() {
             let ids = &l.job.prompt.ids;
             let pos = l.state.len();
             let limit = if l.first.is_some() { 1 } else { per };
@@ -519,16 +611,23 @@ impl Worker {
                 predict: end == ids.len(),
             });
         }
-        let (scores, saved) = if cuts.iter().any(|&v| v > 0) {
-            self.model.forward_marked(&mut batch, &cuts)?
+        let (scores, saved) = if let Some(rx) = rx {
+            let mut window = Window {
+                queue: self,
+                rx,
+                since: Instant::now(),
+            };
+            model.forward_interleaved(&mut batch, &cuts, Some(&mut window))?
+        } else if cuts.iter().any(|&v| v > 0) {
+            model.forward_marked(&mut batch, &cuts)?
         } else {
-            (self.model.forward_scores(&mut batch, greedy)?, Vec::new())
+            (model.forward_scores(&mut batch, greedy)?, Vec::new())
         };
         let mut saved = saved.into_iter();
         let mut out = scores.into_iter();
         self.steps += 1;
         self.max_packed = self.max_packed.max(n);
-        for lane in &mut self.active {
+        for lane in lanes.iter_mut() {
             let pos = lane.state.len();
             let ids = &lane.job.prompt.ids;
             if let Some(Some(state)) = saved.next() {
@@ -556,9 +655,9 @@ impl Worker {
             if let Some(&(cut, kind)) = lane.marks.first()
                 && cut == pos
             {
-                if self.model.free()? > 384 << 20 {
+                if model.free()? > 384 << 20 {
                     let snapshot = Saved {
-                        state: self.model.snapshot(&lane.state)?,
+                        state: model.snapshot(&lane.state)?,
                         logits: prediction.clone(),
                     };
                     self.cache.insert_if(
@@ -572,7 +671,7 @@ impl Worker {
                 lane.marks.remove(0);
             }
             if let Some(logits) = prediction
-                && let Err(e) = lane.advance(&self.model.tokenizer, &logits)
+                && let Err(e) = lane.advance(&model.tokenizer, &logits)
             {
                 lane.job.error(&e.to_string());
                 lane.done = true;
@@ -580,47 +679,36 @@ impl Worker {
         }
         Ok(())
     }
-    pub fn run(
+    fn run(
         mut self,
+        model: &mut Engine,
         mut rx: mpsc::Receiver<Job>,
         profile: Option<&std::path::Path>,
     ) -> Result<()> {
         if profile.is_some() {
-            self.model.record_routes();
+            model.record_routes();
         }
-        self.publish();
+        self.publish(model);
         loop {
             if self.pending.is_empty() && self.active.is_empty() {
                 match rx.blocking_recv() {
                     Some(j) => self.pending.push(j),
                     None => {
                         if let Some(path) = profile
-                            && self.model.traffic.routed > 0
+                            && model.traffic.routed > 0
                         {
-                            let samples = self.model.save_routes(path)?;
+                            let samples = model.save_routes(path)?;
                             eprintln!("saved expert frequencies for {samples} target rows");
                         }
                         return Ok(());
                     }
                 }
             }
-            while let Ok(j) = rx.try_recv() {
-                self.pending.push(j)
-            }
-            self.reap();
-            self.pending
-                .sort_by_key(|j| (std::cmp::Reverse(j.priority), j.submitted));
-            while self.active.len() < self.slots && !self.pending.is_empty() {
-                let job = self.pending.remove(0);
-                let tx = job.sink.clone();
-                if let Err(e) = self.admit(job) {
-                    let _ = tx.try_send(Packet::Error(e.to_string()));
-                }
-            }
-            self.reap();
-            self.publish();
+            self.poll(&mut rx);
+            self.admit_jobs(model, false);
+            self.publish(model);
             if !self.active.is_empty() {
-                if let Err(e) = self.step() {
+                if let Err(e) = self.step(model, Some(&mut rx)) {
                     for l in &self.active {
                         l.job.error(&e.to_string());
                     }
@@ -631,12 +719,53 @@ impl Worker {
                 }
                 self.reap();
                 if self.active.is_empty() {
-                    self.publish();
+                    self.publish(model);
                 }
             }
         }
     }
 }
+
+// Long prefills can yield at completed layer boundaries. Other sessions
+// continue to own their original states and speculative decoders.
+struct Window<'a> {
+    queue: &'a mut Queue,
+    rx: &'a mut mpsc::Receiver<Job>,
+    since: Instant,
+}
+const LONG_INPUT: usize = 512;
+impl BetweenLayers for Window<'_> {
+    fn ready(&mut self) -> bool {
+        if self.since.elapsed() < std::time::Duration::from_millis(45) {
+            return false;
+        }
+        self.queue.poll(self.rx);
+        !self.queue.active.is_empty() || (self.queue.room() && self.queue.next_short().is_some())
+    }
+    fn run(&mut self, model: &mut Engine) -> Result<()> {
+        let start = Instant::now();
+        // Keep the main prefill advancing. A short job can spend this
+        // whole window processing input. A decoder gets up to two steps.
+        for _ in 0..2 {
+            self.queue.poll(self.rx);
+            self.queue.admit_jobs(model, true);
+            if self.queue.active.is_empty() {
+                break;
+            }
+            self.queue.publish(model);
+            self.queue.step(model, None)?;
+            self.queue.turns += 1;
+            self.queue.reap();
+            if start.elapsed() >= std::time::Duration::from_millis(90) {
+                break;
+            }
+        }
+        self.queue.publish(model);
+        self.since = Instant::now();
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

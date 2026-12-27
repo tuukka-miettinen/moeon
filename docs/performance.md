@@ -360,3 +360,24 @@ With the shorter draft search, the 14 single-client replies matched the previous
 One wave maintains a row of the gated delta state. It now fetches projections, decay factors and gates for two consecutive positions together and applies both updates in their original order. An odd tail uses only the first position. Each update still supports an independent recurrent checkpoint.
 
 Run `cargo run --release --example recurrence` to check the output, final state and optional interior snapshot against the single-position loop. All ten synthetic cases matched bit for bit. The medians for this kernel alone at 128, 512, 2,048 and 4,096 positions changed from 246, 1,059, 3,770 and 7,357 µs to 210, 820, 2,445 and 3,635 µs respectively. For fewer than eight inputs the engine keeps the simpler loop.
+
+## Streaming while reading another prompt
+
+The scheduler can pause a long prefill after a complete model layer to run other conversations. The suspended request keeps its residual streams and any pending recurrent checkpoints. Each time it resumes, moeon restores the token, sequence and page tables. The same expert weights and cache policy serve both requests. Only one batch executes on the GPU at a time.
+
+```sh
+python3 tools/interleave.py --marker 441309 --length 8192 --tokens 128
+python3 tools/interleave.py --marker 441317 --length 8192 --tokens 128 --long-first
+```
+
+The first command starts the long read on the first text event of a coding reply. The second waits for admission of the long read and then sends the coding request. Both use a synthetic approval code for the long request. This client reports gaps between text events, so the numbers include transport jitter and the effects of speculative bursts.
+
+| Test | First coding text | Largest coding gap | Coding reply total | Long read total |
+| --- | ---: | ---: | ---: | ---: |
+| Coding first, earlier scheduler | 257 ms | 2,988 ms | 8.89 s | 5.82 s |
+| Coding first, layer scheduling | 260 ms | 171 ms | 5.52 s | 8.43 s |
+| Long read first, layer scheduling | 267 ms | 171 ms | 5.32 s | 8.52 s |
+
+These observations used one 7900 XTX, quiet mode, a 4,096-token batch, 144 experts per layer, a local profile, 512 MiB of cache, four CPU workers at 35% and MTP with a 65,536-row draft search. The first two runs used the same prompts and returned identical text hashes. The newer build also included the recurrent input change. The long read spent more time waiting for the coding stream, while both requests finished a little sooner overall. In a separate check two agents completed all 12 edit and retry turns correctly in 9.52 seconds alongside a 16,384-token read. The read returned the correct digits in 18.16 seconds to first visible text.
+
+Use `MOEON_INTERLEAVE=0` at server startup for the ordinary packed scheduler. Layer scheduling needs at least two slots, a batch of at least 512 and enough free VRAM for the second working set. Timing traces and activation diagnostics keep passes uninterrupted. The real-weight checkpoint example also runs four intervening verifications and confirms that the resumed output matches an uninterrupted pass.

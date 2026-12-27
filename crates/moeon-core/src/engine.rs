@@ -40,7 +40,21 @@ impl Config {
     }
 }
 
+/// A scheduler can run a short, independent batch between two completed
+/// prefill layers. Called on the inference thread, never concurrently.
+pub trait BetweenLayers {
+    fn ready(&mut self) -> bool;
+    fn run(&mut self, engine: &mut Engine) -> Result<()>;
+}
+
+#[derive(Default)]
+struct Spare {
+    streams: Option<Buffer>,
+    undo: Option<Buffer>,
+}
+
 pub struct Engine {
+    instance: std::rc::Rc<()>,
     pub(crate) dev: Device,
     model: Model,
     buf: Work,
@@ -323,6 +337,7 @@ impl Engine {
             dev.free()? as f64 / 1073741824.
         );
         Ok(Self {
+            instance: std::rc::Rc::new(()),
             dev,
             model,
             buf,
@@ -396,7 +411,7 @@ impl Engine {
     /// Run one packed forward pass. Returns logits only for the inputs
     /// requesting a prediction, in the same order as the batch.
     pub fn forward(&mut self, batch: &mut [Input<'_>]) -> Result<Vec<Vec<f32>>> {
-        self.execute(batch, false, false, &[])?
+        self.execute(batch, false, false, &[], None)?
             .into_iter()
             .map(|row| match row {
                 Scores::All(v) => Ok(v),
@@ -405,7 +420,7 @@ impl Engine {
             .collect()
     }
     pub fn forward_scores(&mut self, batch: &mut [Input<'_>], greedy: bool) -> Result<Vec<Scores>> {
-        self.execute(batch, false, greedy, &[])
+        self.execute(batch, false, greedy, &[], None)
     }
 
     /// Keep a prefix snapshot inside each prefill without a second
@@ -415,6 +430,17 @@ impl Engine {
         &mut self,
         batch: &mut [Input<'_>],
         cuts: &[usize],
+    ) -> Result<(Vec<Scores>, Vec<Option<State>>)> {
+        self.forward_interleaved(batch, cuts, None)
+    }
+
+    /// Like forward_marked, with optional cooperative scheduling. The
+    /// caller still supplies one checkpoint position per input.
+    pub fn forward_interleaved(
+        &mut self,
+        batch: &mut [Input<'_>],
+        cuts: &[usize],
+        hook: Option<&mut dyn BetweenLayers>,
     ) -> Result<(Vec<Scores>, Vec<Option<State>>)> {
         ensure!(
             cuts.len() == batch.len() && batch.len() <= MAX_PROPOSALS,
@@ -430,7 +456,7 @@ impl Engine {
         if save {
             self.ensure_undo()?;
         }
-        let output = self.execute(batch, false, false, cuts)?;
+        let output = self.execute(batch, false, false, cuts, hook)?;
         let mut saved = Vec::with_capacity(batch.len());
         for (i, (input, &cut)) in batch.iter().zip(cuts).enumerate() {
             let snapshot = if cut == 0 {
@@ -448,6 +474,60 @@ impl Engine {
         }
         Ok((output, saved))
     }
+
+    /// The timing and diagnostics buffers describe an uninterrupted pass.
+    /// Keep a full workspace and speculative record bank in reserve.
+    pub fn can_interleave(&self) -> Result<bool> {
+        Ok(self.buf.trace.is_none()
+            && self.buf.census.is_none()
+            && std::env::var_os("MOEON_PROFILE_MIN").is_none()
+            && self.free()? > self.buf.streams.size() + MAX_PROPOSALS * STATE_BYTES + (640 << 20))
+    }
+
+    fn between_layers(
+        &mut self,
+        spare: &mut Spare,
+        has_marks: bool,
+        hook: &mut dyn BetweenLayers,
+    ) -> Result<bool> {
+        // Only the residual streams and optional in-flight checkpoints
+        // are live across layers. Everything else is immutable, owned by
+        // the conversations, or scratch. The caller rewrites all tables.
+        self.dev.stream.rest()?;
+        let needed = if spare.streams.is_none() {
+            self.buf.streams.size()
+        } else {
+            0
+        } + if has_marks && spare.undo.is_none() {
+            MAX_PROPOSALS * STATE_BYTES
+        } else {
+            0
+        };
+        if self.free()? < (512 << 20) + needed {
+            return Ok(false);
+        }
+        if spare.streams.is_none() {
+            spare.streams = Some(self.dev.allocate(self.buf.streams.size())?);
+        }
+        let other = spare.streams.as_mut().unwrap();
+        std::mem::swap(&mut self.buf.streams, other);
+        if has_marks {
+            std::mem::swap(&mut self.buf.undo, &mut spare.undo);
+        }
+        let instance = self.instance.clone();
+        let result = hook.run(self);
+        ensure!(
+            std::rc::Rc::ptr_eq(&instance, &self.instance),
+            "cannot replace a suspended engine"
+        );
+        std::mem::swap(&mut self.buf.streams, other);
+        if has_marks {
+            std::mem::swap(&mut self.buf.undo, &mut spare.undo);
+        }
+        result?;
+        Ok(true)
+    }
+
     fn ensure_undo(&mut self) -> Result<()> {
         if self.buf.undo.is_none() {
             let records = self.dev.allocate(STATE_BYTES * MAX_PROPOSALS)?;
@@ -486,7 +566,7 @@ impl Engine {
         }
         ensure!(extra <= MAX_PROPOSALS, "too many verification rows");
         self.ensure_undo()?;
-        let mut logits = self.execute(batch, true, greedy, &[])?.into_iter();
+        let mut logits = self.execute(batch, true, greedy, &[], None)?.into_iter();
         let mut start = 0;
         let mut trials = Vec::with_capacity(batch.len());
         for item in batch {
@@ -512,6 +592,7 @@ impl Engine {
         verify: bool,
         greedy: bool,
         cuts: &[usize],
+        mut hook: Option<&mut dyn BetweenLayers>,
     ) -> Result<Vec<Scores>> {
         ensure!(
             !batch.is_empty() && batch.len() <= MAX_SEQUENCES,
@@ -562,141 +643,165 @@ impl Engine {
             }
         }
         let count = inputs.len();
-        b.ids.write(0, &inputs)?;
-        b.rows.write(0, &rows)?;
-        b.seq.write(0, &seq)?;
-        b.pages.write(0, &pages)?;
-        if !last.is_empty() {
-            b.logit_rows.write(0, &last)?;
+        if hook.is_some() && !self.can_interleave()? {
+            hook = None;
         }
-        let pass = Pass {
-            d,
-            b,
-            count,
-            seq: batch.len(),
-            time,
-            use_tiles: self.use_tiles,
-            monitor: Some(std::cell::RefCell::new(&mut self.monitor)),
-            profile: std::env::var("MOEON_PROFILE_MIN")
-                .ok()
-                .and_then(|s| s.parse::<usize>().ok())
-                .filter(|&v| count >= v)
-                .map(|_| std::cell::RefCell::new(std::collections::BTreeMap::new())),
-        };
-        pass.tick("begin")?;
-        pass.run(
-            "embed",
-            12,
-            count,
-            &[self.model.embed.addr(), b.ids.addr(), b.streams.addr()],
-            &[],
-        )?;
-        pass.tick("embed")?;
-        for (i, block) in self.model.blocks.iter_mut().enumerate() {
-            pass.pace(count >= 512)?;
-            pass.tick("pace")?;
-            pass.layer(block, &mut self.traffic)
-                .with_context(|| format!("running block {i}"))?;
-        }
-        if !last.is_empty() || self.model.draft.is_some() {
-            pass.read(&self.model.head)?;
-        }
-        if !last.is_empty() {
-            pass.run(
-                "gather_hidden",
-                12,
-                last.len(),
-                &[b.x.addr(), b.logit_rows.addr(), b.y.addr()],
-                &[],
-            )?;
-            pass.q8(
-                &self.model.output,
-                b.y.addr(),
-                b.logits.addr(),
-                [D, VOCAB, VOCAB],
-                false,
-                last.len(),
-            )?;
-        }
-        let compact = greedy && !last.is_empty();
-        if compact {
-            pass.run(
-                "text_max",
-                256,
-                last.len(),
-                &[b.logits.addr(), b.router.addr()],
-                &[crate::token::TEXT as usize],
-            )?;
-            pass.run(
-                "compact_scores",
-                last.len(),
-                1,
-                &[b.logits.addr(), b.router.addr(), b.tasks.addr()],
-                &[],
-            )?;
-        }
-        pass.tick("output")?;
-        if let Some(head) = &self.model.draft {
-            pass.draft_keys(&self.model, head, true, false)?;
-        }
-        pass.tick("draftKV")?;
-        d.sync()?;
-        let mut predictions = vec![];
-        if compact {
-            let mut rows = vec![0f32; 66 * last.len()];
-            b.tasks.read(0, &mut rows)?;
-            for row in rows.as_chunks::<66>().0 {
-                ensure!(
-                    row.iter().all(|v| v.is_finite())
-                        && row[64] >= crate::token::TEXT as f32
-                        && row[64] < VOCAB as f32,
-                    "invalid reduced scores"
-                );
-                predictions.push(Scores::Greedy(Box::new(*row)));
+        let mut next = 0;
+        let mut spare = Spare::default();
+        let has_marks = cuts.iter().any(|&v| v > 0);
+        loop {
+            let d = &self.dev;
+            let b = &self.buf;
+            b.ids.write(0, &inputs)?;
+            b.rows.write(0, &rows)?;
+            b.seq.write(0, &seq)?;
+            b.pages.write(0, &pages)?;
+            if !last.is_empty() {
+                b.logit_rows.write(0, &last)?;
             }
-        } else {
-            for i in 0..last.len() {
-                let mut logits = vec![0f32; VOCAB];
-                b.logits.read(4 * VOCAB * i, &mut logits)?;
-                ensure!(
-                    logits.iter().all(|x| x.is_finite()),
-                    "non-finite output logits"
-                );
-                predictions.push(Scores::All(logits));
-            }
-        }
-        if b.trace.is_some() {
-            pass.tick("download")?;
-            d.sync()?;
-            pass.report("target")?;
-        }
-        for item in batch {
-            item.state.seen += item.ids.len();
-        }
-        if let Some(h) = &b.census {
-            let mut hist = [0u32; 33];
-            h.read(0, &mut hist)?;
-            h.write(0, &[0u32; 33])?;
-            let n: u64 = hist.iter().map(|&x| x as u64).sum();
-            let nnz: u64 = hist
-                .iter()
-                .enumerate()
-                .map(|(i, &x)| i as u64 * x as u64)
-                .sum();
-            if n > 0 {
-                eprintln!(
-                    "activation rows={} fraction={:.5} groups={:.5} {:?}",
+            let pass = Pass {
+                d,
+                b,
+                count,
+                seq: batch.len(),
+                time,
+                use_tiles: self.use_tiles,
+                monitor: Some(std::cell::RefCell::new(&mut self.monitor)),
+                profile: std::env::var("MOEON_PROFILE_MIN")
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .filter(|&v| count >= v)
+                    .map(|_| std::cell::RefCell::new(std::collections::BTreeMap::new())),
+            };
+            if next == 0 {
+                pass.tick("begin")?;
+                pass.run(
+                    "embed",
+                    12,
                     count,
-                    nnz as f64 / (n * 32) as f64,
-                    1. - hist[0] as f64 / n as f64,
-                    hist
-                );
+                    &[self.model.embed.addr(), b.ids.addr(), b.streams.addr()],
+                    &[],
+                )?;
+                pass.tick("embed")?;
             }
+            let last_layer = self.model.blocks.len();
+            for (i, block) in self.model.blocks.iter_mut().enumerate().skip(next) {
+                pass.pace(count >= 512)?;
+                pass.tick("pace")?;
+                pass.layer(block, &mut self.traffic)
+                    .with_context(|| format!("running block {i}"))?;
+                next = i + 1;
+                if next < last_layer && hook.as_mut().is_some_and(|h| h.ready()) {
+                    break;
+                }
+            }
+            if next < last_layer {
+                drop(pass);
+                if !self.between_layers(&mut spare, has_marks, *hook.as_mut().unwrap())? {
+                    hook = None;
+                }
+                continue;
+            }
+            if !last.is_empty() || self.model.draft.is_some() {
+                pass.read(&self.model.head)?;
+            }
+            if !last.is_empty() {
+                pass.run(
+                    "gather_hidden",
+                    12,
+                    last.len(),
+                    &[b.x.addr(), b.logit_rows.addr(), b.y.addr()],
+                    &[],
+                )?;
+                pass.q8(
+                    &self.model.output,
+                    b.y.addr(),
+                    b.logits.addr(),
+                    [D, VOCAB, VOCAB],
+                    false,
+                    last.len(),
+                )?;
+            }
+            let compact = greedy && !last.is_empty();
+            if compact {
+                pass.run(
+                    "text_max",
+                    256,
+                    last.len(),
+                    &[b.logits.addr(), b.router.addr()],
+                    &[crate::token::TEXT as usize],
+                )?;
+                pass.run(
+                    "compact_scores",
+                    last.len(),
+                    1,
+                    &[b.logits.addr(), b.router.addr(), b.tasks.addr()],
+                    &[],
+                )?;
+            }
+            pass.tick("output")?;
+            if let Some(head) = &self.model.draft {
+                pass.draft_keys(&self.model, head, true, false)?;
+            }
+            pass.tick("draftKV")?;
+            d.sync()?;
+            let mut predictions = vec![];
+            if compact {
+                let mut rows = vec![0f32; 66 * last.len()];
+                b.tasks.read(0, &mut rows)?;
+                for row in rows.as_chunks::<66>().0 {
+                    ensure!(
+                        row.iter().all(|v| v.is_finite())
+                            && row[64] >= crate::token::TEXT as f32
+                            && row[64] < VOCAB as f32,
+                        "invalid reduced scores"
+                    );
+                    predictions.push(Scores::Greedy(Box::new(*row)));
+                }
+            } else {
+                for i in 0..last.len() {
+                    let mut logits = vec![0f32; VOCAB];
+                    b.logits.read(4 * VOCAB * i, &mut logits)?;
+                    ensure!(
+                        logits.iter().all(|x| x.is_finite()),
+                        "non-finite output logits"
+                    );
+                    predictions.push(Scores::All(logits));
+                }
+            }
+            if b.trace.is_some() {
+                pass.tick("download")?;
+                d.sync()?;
+                pass.report("target")?;
+            }
+            for item in batch {
+                item.state.seen += item.ids.len();
+            }
+            if let Some(h) = &b.census {
+                let mut hist = [0u32; 33];
+                h.read(0, &mut hist)?;
+                h.write(0, &[0u32; 33])?;
+                let n: u64 = hist.iter().map(|&x| x as u64).sum();
+                let nnz: u64 = hist
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &x)| i as u64 * x as u64)
+                    .sum();
+                if n > 0 {
+                    eprintln!(
+                        "activation rows={} fraction={:.5} groups={:.5} {:?}",
+                        count,
+                        nnz as f64 / (n * 32) as f64,
+                        1. - hist[0] as f64 / n as f64,
+                        hist
+                    );
+                }
+            }
+            if let Some(times) = pass.profile {
+                eprintln!("profile {count} rows us {:?}", times.into_inner());
+            }
+            return Ok(predictions);
         }
-        if let Some(times) = pass.profile {
-            eprintln!("profile {count} rows us {:?}", times.into_inner());
-        }
-        Ok(predictions)
     }
 }
 
