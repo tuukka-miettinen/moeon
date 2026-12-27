@@ -45,6 +45,7 @@ fn main() -> Result<()> {
     let mut follow = [vec![], vec![]];
     let inputs = [&ids[51..56], &ids[716..721]];
     let correct = [1552, 1250, 1824, 2535];
+    engine.set_reference(true);
     for (i, prefix) in [&left, &right].into_iter().enumerate() {
         let mut state = engine.snapshot(prefix)?;
         for (row, id) in inputs[i].iter().enumerate() {
@@ -64,6 +65,55 @@ fn main() -> Result<()> {
             follow[i].push(run(&mut engine, &mut branch, &correct[..=row.min(3)])?);
         }
     }
+    engine.set_reference(false);
+    {
+        let mut a = engine.snapshot(&left)?;
+        let mut b = engine.snapshot(&right)?;
+        let compact = engine.verify_scores(
+            &mut [
+                Input {
+                    state: &mut a,
+                    ids: inputs[0],
+                    predict: true,
+                },
+                Input {
+                    state: &mut b,
+                    ids: inputs[1],
+                    predict: true,
+                },
+            ],
+            true,
+        )?;
+        for (i, (trial, state)) in compact.into_iter().zip([&mut a, &mut b]).enumerate() {
+            for (row, logits) in trial.logits.iter().enumerate() {
+                let full = &refs[i][row];
+                for (text, allowed) in [
+                    (true, &[2u32, 9, 34][..]),
+                    (true, &[35][..]),
+                    (true, &[][..]),
+                    (false, &[2, 9][..]),
+                ] {
+                    let start = if text { 1000 } else { full.len() };
+                    let mut best = (0, f32::NEG_INFINITY);
+                    for id in allowed
+                        .iter()
+                        .copied()
+                        .chain(start as u32..full.len() as u32)
+                    {
+                        if full[id as usize] > best.1 {
+                            best = (id, full[id as usize]);
+                        }
+                    }
+                    ensure!(
+                        logits.greedy(text, allowed)? == best.0,
+                        "greedy score or mask drift"
+                    );
+                }
+            }
+            trial.commit(state, i + 1)?;
+        }
+        println!("ten reduced vocabulary rows match four dense selection masks");
+    }
     for keep in 1..=5 {
         let mut a = engine.snapshot(&left)?;
         let mut b = engine.snapshot(&right)?;
@@ -82,7 +132,7 @@ fn main() -> Result<()> {
         for (i, (trial, state)) in trials.into_iter().zip([&mut a, &mut b]).enumerate() {
             ensure!(trial.logits.len() == 5);
             for (row, logits) in trial.logits.iter().enumerate() {
-                compare(logits, &refs[i][row], row)?;
+                compare(logits.all().unwrap(), &refs[i][row], row)?;
             }
             let n = if i == 0 { keep } else { 6 - keep };
             trial.commit(state, n)?;

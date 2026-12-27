@@ -88,3 +88,11 @@ The following environment variables enable diagnostics on standard error. Use ea
 - `MOEON_TRACE=1` records coarse [HIP event timings](https://rocm.docs.amd.com/projects/HIP/en/latest/reference/hip_runtime_api/modules/event_management.html) in microseconds on the compute stream. The wait for experts counts only time still exposed after overlap. The pace interval can include deliberate thermal pauses.
 - `MOEON_PROFILE_MIN=512` synchronizes each dispatch for batches with at least 512 rows. This changes CPU and transfer overlap.
 - `MOEON_ACTIVATIONS=1` counts nonzero values in groups of 32 entering the routed down projection on the vector path. Grouped matrix tiles are excluded. In one decode sweep 16% of values were active, yet about 97% of groups contained an active value. Skipping entire quantization blocks would save very little on this workload.
+
+## Small batches
+
+For short packed passes a single kernel dispatch now covers all six recurrent projections. Another dispatch keeps the filter history in registers and normalizes queries and keys. MXFP4 vector kernels unpack four magnitudes at a time with the RDNA permutation instruction. All E2M1 levels are represented exactly and products still accumulate in float. On a synthetic 30-job replay, the two expert projections took 96 and 70 µs before this unpacking change and 67 and 44 µs after. Those are repeated VRAM accesses to the same matrices.
+
+In a short instrumented comparison on the Rust and Python prompts, three-row target passes spent a median of 8.55 → 6.20 ms in recurrent layers and 9.23 → 6.73 ms in the routed feed-forward step. Use these timings to identify expensive kernels. Event overhead, transfers hidden behind compute and thermal pacing all affect end-to-end speed.
+
+Greedy decoding can return just the best ordinary text token and the supported control logits to the host. This reduces a 262,144-float download to 66 floats per row. Prompt checkpoints retain complete logits for other sampling settings. Tool name constraints and non-greedy sampling use dense scores. The verification example compares four selection masks on each of ten real rows and checks full-logit agreement between optimized and reference vector execution.

@@ -5,8 +5,10 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use moeon_cache::{Boundary, Lookup, PrefixCache, ToolCache, boundaries};
 use moeon_core::{
+    engine::Scores,
     engine::{Engine, Input, MAX_PROPOSALS},
     state::State,
+    token::CALL,
     token::{END_RESULT, END_TOOLS, INST, Tokenizer},
 };
 use serde_json::{Value, json};
@@ -128,7 +130,7 @@ impl Lane {
             self.done = true;
         }
     }
-    fn advance(&mut self, tokenizer: &Tokenizer, logits: &[f32]) -> Result<()> {
+    fn advance(&mut self, tokenizer: &Tokenizer, logits: &Scores) -> Result<()> {
         let token = self.job.decoder.sample(logits)?;
         self.job.prompt.ids.push(token);
         let chunk = self.job.decoder.accept(token, tokenizer)?;
@@ -162,11 +164,11 @@ impl Lane {
 }
 struct Saved {
     state: State,
-    logits: Option<Vec<f32>>,
+    logits: Option<Scores>,
 }
 impl Saved {
     fn size(&self) -> usize {
-        self.state.bytes() + self.logits.as_ref().map_or(0, |l| 4 * l.len())
+        self.state.bytes() + self.logits.as_ref().map_or(0, Scores::bytes)
     }
 }
 pub type Status = Arc<Mutex<Value>>;
@@ -378,6 +380,13 @@ impl Worker {
         }
         self.spec.passes += 1;
         self.spec.proposed += (spare - budget) as u64;
+        // A matched CALL can move a lane into a tool-name mask halfway
+        // through a trial. A mismatched CALL already ends that trial.
+        let greedy = self
+            .active
+            .iter()
+            .zip(&inputs)
+            .all(|(lane, ids)| lane.job.decoder.compact() && !ids[1..].contains(&CALL));
         let tok = self.model.tokenizer.clone();
         let mut batch = self
             .active
@@ -389,7 +398,7 @@ impl Worker {
                 predict: true,
             })
             .collect::<Vec<_>>();
-        let trials = self.model.verify(&mut batch)?;
+        let trials = self.model.verify_scores(&mut batch, greedy)?;
         self.steps += 1;
         self.max_packed = self.max_packed.max(n);
         for (((lane, trial), ids), neural) in self
@@ -446,6 +455,8 @@ impl Worker {
         if n == decodes && self.speculate()? {
             return Ok(());
         }
+        // Keep full prompt logits for future requests with other masks.
+        let greedy = n == decodes && self.active.iter().all(|l| l.job.decoder.compact());
         let per = if n == decodes {
             1
         } else {
@@ -465,7 +476,7 @@ impl Worker {
                 predict: end == ids.len(),
             });
         }
-        let mut out = self.model.forward(&mut batch)?.into_iter();
+        let mut out = self.model.forward_scores(&mut batch, greedy)?.into_iter();
         self.steps += 1;
         self.max_packed = self.max_packed.max(n);
         for lane in &mut self.active {

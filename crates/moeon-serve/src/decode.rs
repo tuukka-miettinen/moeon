@@ -5,7 +5,7 @@ use crate::{
     sample::Sampler,
 };
 use anyhow::{Context, Result, bail, ensure};
-use moeon_core::token::*;
+use moeon_core::{engine::Scores, token::*};
 use serde_json::{Value, json};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -158,7 +158,10 @@ impl Decoder {
         }
         out
     }
-    pub fn sample(&mut self, logits: &[f32]) -> Result<u32> {
+    pub fn compact(&self) -> bool {
+        self.sampler.greedy() && self.mode != Mode::Name
+    }
+    pub fn sample(&mut self, logits: &Scores) -> Result<u32> {
         let mut controls = vec![];
         let text = match self.mode {
             Mode::Thinking => {
@@ -193,7 +196,13 @@ impl Decoder {
                 false
             }
         };
-        Ok(self.sampler.pick(logits, text, &controls))
+        match logits {
+            Scores::All(row) => Ok(self.sampler.pick(row, text, &controls)),
+            Scores::Greedy(_) => {
+                ensure!(self.compact(), "dense scores needed for this sampler");
+                logits.greedy(text, &controls)
+            }
+        }
     }
     fn text(&mut self, finalize: bool) -> Option<Value> {
         let thinking = self.mode == Mode::Thinking;

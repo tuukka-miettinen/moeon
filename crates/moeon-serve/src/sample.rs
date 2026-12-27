@@ -46,6 +46,9 @@ impl Sampler {
         x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
         ((x ^ (x >> 31)) >> 40) as f32 / 16777216.
     }
+    pub fn greedy(&self) -> bool {
+        self.temperature == 0. || self.top_k == 1
+    }
     pub fn pick(&mut self, logits: &[f32], text: bool, allowed: &[u32]) -> u32 {
         let start = if text { TEXT as usize } else { logits.len() };
         let choices = || {
@@ -62,7 +65,7 @@ impl Sampler {
                 best = (i, s);
             }
         }
-        if self.temperature == 0. || self.top_k == 1 {
+        if self.greedy() {
             return best.0;
         }
         let filter = best.1 + self.temperature * self.min_p.max(1e-12).ln();

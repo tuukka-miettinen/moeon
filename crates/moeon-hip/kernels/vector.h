@@ -1,0 +1,46 @@
+// Decode four E2M1 nibbles together. All levels are exactly representable
+// in f16. Convert them to float before any multiply or accumulation.
+DEVICE f4 unpack_levels(u32 code){
+    u32 hi=mx_high(code);
+    f4 v;
+    #pragma unroll
+    for(int k=0;k<4;k++){
+        u16 level=(u16)((hi>>(8*k))<<8);
+        v[k]=(float)__builtin_bit_cast(f16,level);
+    }
+    return v;
+}
+
+DEVICE float mx_packed_row(const u8* w,const float* x,int width){
+    const int lane=tid()&31,q=(lane&3)*4;
+    float total=0;
+    for(int b=lane>>2;b<width/32;b+=8){
+        const auto packet=w+17*b;
+        u32 code=load4(packet+1+q);
+        f4 lo=unpack_levels(code),hi=unpack_levels(code>>4);
+        f4 xx=*reinterpret_cast<const f4*>(x+b*32+q);
+        f4 yy=*reinterpret_cast<const f4*>(x+b*32+q+16);
+        float a=0,bv=0;
+        #pragma unroll
+        for(int i=0;i<4;i++){
+            a=fma(lo[i],xx[i],a);
+            bv=fma(hi[i],yy[i],bv);
+        }
+        total=fma(a+bv,mxscale(*packet),total);
+    }
+    return reduce32(total);
+}
+template<bool Up> DEVICE void fast_experts(Args a){
+    auto job=a.at<Task>(0)[gy()];
+    int r=gx()*8+tid()/32;
+    constexpr int width=Up?768:4096;
+    auto w=reinterpret_cast<const u8*>(Up?job.up:job.down);
+    auto x=a.at(1)+(Up?job.input:gy())*width;
+    float v=mx_packed_row(w+r*(width/32*17),x,width);
+    if(!(tid()&31))a.at(2)[(Up?gy():job.output)*(Up?4096:768)+r]=Up?square_relu(v):v;
+}
+KERNEL void fast_up(Args a){fast_experts<true>(a);}
+KERNEL void fast_down(Args a){fast_experts<false>(a);}
+KERNEL void pack3(Args a){packed_q8<3>(a);}
+KERNEL void pack5(Args a){packed_q8<5>(a);}
+KERNEL void pack6(Args a){packed_q8<6>(a);}

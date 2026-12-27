@@ -1,7 +1,7 @@
 // Reuse a Q8 weight tile across short multi-agent batches. Keeping the
 // per-row dot order identical to mat8 also makes packed replay testable.
-template<int Batch> DEVICE void packed_q8(Args a){
-    int row=gx()*8+tid()/32, first=gy()*Batch;
+template<int Batch> DEVICE void packed_row(Args a,int row){
+    int first=gy()*Batch;
     int width=a.n[0], height=a.n[1], stride=a.n[2];
     if(row>=height)return;
     const auto weight=a.at<u8>(0)+row*(width/32)*34;
@@ -31,6 +31,9 @@ template<int Batch> DEVICE void packed_q8(Args a){
         if(!lane && first+k<a.n[4])
             a.at(2)[(first+k)*stride+row]=a.n[3]?square_relu(y):y;
     }
+}
+template<int Batch> DEVICE void packed_q8(Args a){
+    packed_row<Batch>(a,gx()*8+tid()/32);
 }
 KERNEL void pack2(Args a){packed_q8<2>(a);}
 KERNEL void pack4(Args a){packed_q8<4>(a);}

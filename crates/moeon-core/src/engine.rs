@@ -52,12 +52,53 @@ pub struct Engine {
 /// Maximum extra target rows in one verification pass over all lanes.
 pub const MAX_PROPOSALS: usize = 8;
 
+/// Full logits for sampling, or the exact best text token together with
+/// the first 64 control scores for unconstrained greedy text generation.
+#[derive(Clone)]
+pub enum Scores {
+    All(Vec<f32>),
+    Greedy(Box<[f32; 66]>),
+}
+impl Scores {
+    pub fn all(&self) -> Option<&[f32]> {
+        match self {
+            Self::All(v) => Some(v),
+            _ => None,
+        }
+    }
+    pub fn bytes(&self) -> usize {
+        match self {
+            Self::All(v) => v.len() * 4,
+            Self::Greedy(_) => 66 * 4,
+        }
+    }
+    /// Ties prefer the first allowed control token and then the smallest
+    /// text token, matching the ordinary sampler's scan order.
+    pub fn greedy(&self, text: bool, allowed: &[u32]) -> Result<u32> {
+        let Self::Greedy(table) = self else {
+            anyhow::bail!("expected reduced logits")
+        };
+        let mut best = (0, f32::NEG_INFINITY);
+        for &id in allowed {
+            ensure!(id < 64, "unexpected control mask");
+            if table[id as usize] > best.1 {
+                best = (id, table[id as usize]);
+            }
+        }
+        if text && table[65] > best.1 {
+            return Ok(table[64] as u32);
+        }
+        ensure!(!allowed.is_empty(), "empty greedy mask");
+        Ok(best.0)
+    }
+}
+
 /// Scores for a pending token and zero or more proposed continuations.
 /// Holding this value borrows the engine, protecting its undo buffers from
 /// the next forward pass. Leaving a trial alone keeps all its inputs.
 #[must_use]
 pub struct Trial<'e> {
-    pub logits: Vec<Vec<f32>>,
+    pub logits: Vec<Scores>,
     dev: &'e Device,
     undo: &'e Buffer,
     start: usize,
@@ -254,6 +295,11 @@ impl Engine {
             use_tiles: std::env::var_os("MOEON_REFERENCE").is_none(),
         })
     }
+    /// Switch subsequent passes between optimized and reference kernels.
+    /// This changes dispatch, never the underlying weight representation.
+    pub fn set_reference(&mut self, reference: bool) {
+        self.use_tiles = !reference;
+    }
     pub fn config(&self) -> &Config {
         &self.config
     }
@@ -278,13 +324,29 @@ impl Engine {
     /// Run one packed forward pass. Returns logits only for the inputs
     /// requesting a prediction, in the same order as the batch.
     pub fn forward(&mut self, batch: &mut [Input<'_>]) -> Result<Vec<Vec<f32>>> {
-        self.execute(batch, false)
+        self.execute(batch, false, false)?
+            .into_iter()
+            .map(|row| match row {
+                Scores::All(v) => Ok(v),
+                _ => anyhow::bail!("missing dense logits"),
+            })
+            .collect()
+    }
+    pub fn forward_scores(&mut self, batch: &mut [Input<'_>], greedy: bool) -> Result<Vec<Scores>> {
+        self.execute(batch, false, greedy)
     }
 
     /// Score each untrusted proposal with the full target. The caller
     /// applies its ordinary token sampler and commits through the first
     /// disagreement independently for every sequence.
     pub fn verify(&mut self, batch: &mut [Input<'_>]) -> Result<Vec<Trial<'_>>> {
+        self.verify_scores(batch, false)
+    }
+    pub fn verify_scores(
+        &mut self,
+        batch: &mut [Input<'_>],
+        greedy: bool,
+    ) -> Result<Vec<Trial<'_>>> {
         ensure!(
             !batch.is_empty() && batch.len() <= MAX_SEQUENCES,
             "invalid lanes"
@@ -301,7 +363,7 @@ impl Engine {
         if self.buf.undo.is_none() {
             self.buf.undo = Some(self.dev.allocate(STATE_BYTES * MAX_PROPOSALS)?);
         }
-        let mut logits = self.execute(batch, true)?.into_iter();
+        let mut logits = self.execute(batch, true, greedy)?.into_iter();
         let mut start = 0;
         let mut trials = Vec::with_capacity(batch.len());
         for item in batch {
@@ -321,7 +383,12 @@ impl Engine {
         Ok(trials)
     }
 
-    fn execute(&mut self, batch: &mut [Input<'_>], verify: bool) -> Result<Vec<Vec<f32>>> {
+    fn execute(
+        &mut self,
+        batch: &mut [Input<'_>],
+        verify: bool,
+        greedy: bool,
+    ) -> Result<Vec<Scores>> {
         ensure!(
             !batch.is_empty() && batch.len() <= MAX_SEQUENCES,
             "invalid number of sequences"
@@ -422,6 +489,23 @@ impl Engine {
                 last.len(),
             )?;
         }
+        let compact = greedy && !last.is_empty();
+        if compact {
+            pass.run(
+                "text_max",
+                256,
+                last.len(),
+                &[b.logits.addr(), b.router.addr()],
+                &[crate::token::TEXT as usize],
+            )?;
+            pass.run(
+                "compact_scores",
+                last.len(),
+                1,
+                &[b.logits.addr(), b.router.addr(), b.mixture.addr()],
+                &[],
+            )?;
+        }
         pass.tick("output")?;
         if let Some(head) = &self.model.draft {
             pass.draft_keys(&self.model, head, true, false)?;
@@ -429,14 +513,28 @@ impl Engine {
         pass.tick("draftKV")?;
         d.sync()?;
         let mut predictions = vec![];
-        for i in 0..last.len() {
-            let mut logits = vec![0f32; VOCAB];
-            b.logits.read(4 * VOCAB * i, &mut logits)?;
-            ensure!(
-                logits.iter().all(|x| x.is_finite()),
-                "non-finite output logits"
-            );
-            predictions.push(logits);
+        if compact {
+            let mut rows = vec![0f32; 66 * last.len()];
+            b.mixture.read(0, &mut rows)?;
+            for row in rows.as_chunks::<66>().0 {
+                ensure!(
+                    row.iter().all(|v| v.is_finite())
+                        && row[64] >= crate::token::TEXT as f32
+                        && row[64] < VOCAB as f32,
+                    "invalid reduced scores"
+                );
+                predictions.push(Scores::Greedy(Box::new(*row)));
+            }
+        } else {
+            for i in 0..last.len() {
+                let mut logits = vec![0f32; VOCAB];
+                b.logits.read(4 * VOCAB * i, &mut logits)?;
+                ensure!(
+                    logits.iter().all(|x| x.is_finite()),
+                    "non-finite output logits"
+                );
+                predictions.push(Scores::All(logits));
+            }
         }
         if b.trace.is_some() {
             pass.tick("download")?;
@@ -531,7 +629,10 @@ impl Pass<'_> {
         let (key, tile) = match n {
             1 => ("mat8", 1),
             2 => ("pack2", 2),
+            3 if self.use_tiles => ("pack3", 3),
             3 | 4 => ("pack4", 4),
+            5 if self.use_tiles => ("pack5", 5),
+            6 if self.use_tiles => ("pack6", 6),
             _ => ("pack8", 8),
         };
         debug_assert_eq!(w.size(), width * height / 32 * 34);
@@ -575,49 +676,95 @@ impl Pass<'_> {
     fn delta(&self, layer: &Block, g: &Gdp) -> Result<()> {
         let b = self.b;
         let x = b.x.addr();
-        let stride = 16896;
-        for (w, offset, height) in [
-            (&layer.q, 0, 3072),
-            (&layer.k, 3072, 9216),
-            (&layer.v, 12288, 4608),
-        ] {
-            self.proj(w, x, b.raw.addr() + 4 * offset, [D, height, stride], false)?;
+        if self.use_tiles && self.count <= 16 {
+            let (key, rows) = match self.count {
+                1 => ("gdp1", 1),
+                2 => ("gdp2", 2),
+                3 => ("gdp3", 3),
+                4 => ("gdp4", 4),
+                _ => ("gdp8", 8),
+            };
+            self.run(
+                key,
+                2316,
+                self.count.div_ceil(rows),
+                &[
+                    layer.q.addr(),
+                    layer.k.addr(),
+                    layer.v.addr(),
+                    g.alpha.addr(),
+                    g.beta.addr(),
+                    g.gate.addr(),
+                    x,
+                    b.raw.addr(),
+                    b.alpha.addr(),
+                    b.beta.addr(),
+                    b.gate.addr(),
+                ],
+                &[0, 0, 0, 0, self.count],
+            )?;
+            self.run(
+                "advance_filter",
+                17,
+                self.seq,
+                &[
+                    b.seq.addr(),
+                    b.raw.addr(),
+                    g.conv.addr(),
+                    b.z.addr(),
+                    b.alpha.addr(),
+                    b.beta.addr(),
+                    g.dt.addr(),
+                    g.rate.addr(),
+                    b.undo.as_ref().map_or(0, Buffer::addr),
+                ],
+                &[g.index],
+            )?;
+        } else {
+            let stride = 16896;
+            for (w, offset, height) in [
+                (&layer.q, 0, 3072),
+                (&layer.k, 3072, 9216),
+                (&layer.v, 12288, 4608),
+            ] {
+                self.proj(w, x, b.raw.addr() + 4 * offset, [D, height, stride], false)?;
+            }
+            self.run(
+                "causal_filter",
+                66,
+                self.count,
+                &[
+                    b.seq.addr(),
+                    b.rows.addr(),
+                    b.raw.addr(),
+                    g.conv.addr(),
+                    b.z.addr(),
+                ],
+                &[g.index],
+            )?;
+            self.run(
+                "filter_tail",
+                66,
+                self.seq,
+                &[
+                    b.seq.addr(),
+                    b.raw.addr(),
+                    b.undo.as_ref().map_or(0, Buffer::addr),
+                ],
+                &[g.index],
+            )?;
+            self.run("norm_keys", 12, self.count, &[b.z.addr()], &[])?;
+            self.mat(&g.alpha, x, b.alpha.addr(), D, 24)?;
+            self.mat(&g.beta, x, b.beta.addr(), D, 72)?;
+            self.mat(&g.gate, x, b.gate.addr(), D, 1536)?;
+            self.run(
+                "delta_params",
+                self.count,
+                1,
+                &[b.alpha.addr(), b.beta.addr(), g.dt.addr(), g.rate.addr()],
+                &[],
+            )?;
         }
-        self.run(
-            "causal_filter",
-            66,
-            self.count,
-            &[
-                b.seq.addr(),
-                b.rows.addr(),
-                b.raw.addr(),
-                g.conv.addr(),
-                b.z.addr(),
-            ],
-            &[g.index],
-        )?;
-        self.run(
-            "filter_tail",
-            66,
-            self.seq,
-            &[
-                b.seq.addr(),
-                b.raw.addr(),
-                b.undo.as_ref().map_or(0, Buffer::addr),
-            ],
-            &[g.index],
-        )?;
-        self.run("norm_keys", 12, self.count, &[b.z.addr()], &[])?;
-        self.mat(&g.alpha, x, b.alpha.addr(), D, 24)?;
-        self.mat(&g.beta, x, b.beta.addr(), D, 72)?;
-        self.mat(&g.gate, x, b.gate.addr(), D, 1536)?;
-        self.run(
-            "delta_params",
-            self.count,
-            1,
-            &[b.alpha.addr(), b.beta.addr(), g.dt.addr(), g.rate.addr()],
-            &[],
-        )?;
         self.run(
             "delta_state",
             192,
@@ -848,7 +995,13 @@ impl Pass<'_> {
         let up = [tasks, b.latent.addr(), b.inter.addr(), groups];
         let down = [tasks, b.inter.addr(), b.mixture.addr(), groups];
         if plan.singles > 0 {
-            self.run("mx_up", 512, plan.singles, &up, &[])?;
+            self.run(
+                if self.use_tiles { "fast_up" } else { "mx_up" },
+                512,
+                plan.singles,
+                &up,
+                &[],
+            )?;
             if let Some(h) = &b.census {
                 self.run(
                     "nonzero_groups",
@@ -858,7 +1011,17 @@ impl Pass<'_> {
                     &[],
                 )?;
             }
-            self.run("mx_down", 96, plan.singles, &down, &[])?;
+            self.run(
+                if self.use_tiles {
+                    "fast_down"
+                } else {
+                    "mx_down"
+                },
+                96,
+                plan.singles,
+                &down,
+                &[],
+            )?;
         }
         if !plan.groups.is_empty() {
             self.run("tile_up", 16, plan.groups.len(), &up, &[])?;
@@ -927,5 +1090,25 @@ impl Drop for Engine {
     fn drop(&mut self) {
         let _ = self.buf.transfer.sync();
         let _ = self.dev.sync();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn greedy_ties_follow_per_request_mask() {
+        let mut row = Box::new([0f32; 66]);
+        row[64] = 1021.;
+        row[65] = 4.;
+        row[2] = 4.;
+        row[9] = 4.;
+        let scores = Scores::Greedy(row);
+        assert_eq!(scores.greedy(true, &[]).unwrap(), 1021);
+        assert_eq!(scores.greedy(true, &[2, 9]).unwrap(), 2);
+        assert_eq!(scores.greedy(false, &[9, 2]).unwrap(), 9);
+        assert_eq!(scores.greedy(true, &[35]).unwrap(), 1021);
+        assert!(scores.greedy(false, &[]).is_err());
+        assert!(scores.greedy(true, &[64]).is_err());
     }
 }

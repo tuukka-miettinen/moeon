@@ -189,14 +189,14 @@ impl Pass<'_> {
         self.proj(&head.shared_up, x, b.z.addr(), [D, 4096, 4096], true)?;
         self.mat(&head.shared_down, b.z.addr(), y, 4096, D)?;
         self.run(
-            "mx_up",
+            "fast_up",
             512,
             n * 10,
             &[tasks, b.latent.addr(), b.inter.addr()],
             &[],
         )?;
         self.run(
-            "mx_down",
+            "fast_down",
             96,
             n * 10,
             &[tasks, b.inter.addr(), b.mixture.addr()],

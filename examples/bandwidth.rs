@@ -14,7 +14,14 @@ fn main() -> Result<()> {
     let mut pinned = dev.mapped(size)?;
     // SAFETY: private allocation, fully initialized before first dispatch.
     unsafe {
-        pinned.as_bytes_mut().fill(0x75);
+        let mut seed = 981u32;
+        for packet in pinned.as_bytes_mut().as_chunks_mut::<17>().0 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            packet[0] = 114 + (seed % 7) as u8;
+            for (j, v) in packet[1..].iter_mut().enumerate() {
+                *v = seed.rotate_left(2 * j as u32) as u8;
+            }
+        }
     }
     let gpu = dev.allocate(size)?;
     let v = dev.upload(&vec![0.004f32; 4096 * 8])?;
@@ -60,11 +67,14 @@ fn main() -> Result<()> {
     let kernel = |name, x, y, p: &[u64], n: &[u32]| unsafe {
         dev.run(name, [x, y, 1], 256, Launch::args(p, n))
     };
-    for k in [1, 2, 4, 8] {
+    for k in [1, 2, 3, 4, 5, 6, 8] {
         let name = match k {
             1 => "mat8",
             2 => "pack2",
+            3 => "pack3",
             4 => "pack4",
+            5 => "pack5",
+            6 => "pack6",
             _ => "pack8",
         };
         for (height, count) in [(12288, 12), (262144, 1)] {
@@ -120,6 +130,46 @@ fn main() -> Result<()> {
                 runs,
                 &down,
             )?;
+            if where_ == "VRAM" {
+                let read = || -> Result<_> {
+                    dev.sync()?;
+                    let mut a = vec![0f32; n as usize * 4096];
+                    let mut b = vec![0f32; n as usize * 768];
+                    hidden.read(0, &mut a)?;
+                    y.read(0, &mut b)?;
+                    Ok((a, b))
+                };
+                let expected = read()?;
+                measure(
+                    &format!("{where_} {n} fast up"),
+                    n as usize * PLANE,
+                    runs,
+                    &|| {
+                        kernel(
+                            "fast_up",
+                            512,
+                            n,
+                            &[tasks.addr(), v.addr(), hidden.addr()],
+                            &[],
+                        )
+                    },
+                )?;
+                measure(
+                    &format!("{where_} {n} fast down"),
+                    n as usize * PLANE,
+                    runs,
+                    &|| {
+                        kernel(
+                            "fast_down",
+                            96,
+                            n,
+                            &[tasks.addr(), hidden.addr(), y.addr()],
+                            &[],
+                        )
+                    },
+                )?;
+                anyhow::ensure!(read()? == expected, "MXFP4 vector mismatch");
+            }
         }
     }
     Ok(())
