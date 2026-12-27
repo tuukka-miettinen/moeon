@@ -84,3 +84,107 @@ KERNEL void index_choose(Args a){
         else if(keys[j]==threshold && tie<2048)dst[tie++]=j;
     }
 }
+
+// Prefix of all lanes strictly preceding this one. Eight 32-lane
+// subgroups exchange a single word each. The caller synchronizes the
+// block before reusing the array of subgroup totals.
+DEVICE u32 earlier(u32 input,u32* sums){
+    u32 lane=tid()%32, wave=tid()/32, value=input;
+    #pragma unroll
+    for(int gap=1;gap<32;gap*=2){
+        u32 prev=__builtin_amdgcn_ds_bpermute(((lane-gap)&31)*4,value);
+        if(lane>=gap)value+=prev;
+    }
+    if(lane==31)sums[wave]=value;
+    sync();
+    u32 out=value-input;
+    #pragma unroll
+    for(int i=0;i<8;i++)if(i<wave)out+=sums[i];
+    return out;
+}
+
+template<int Banks> DEVICE void choose_parallel(Args a){
+    SHARED u32 count[Banks][256], prefix, remaining, sums[8], ties[8];
+    int t=gx();
+    Row r=a.at<Row>(1)[t];
+    Sequence s=a.at<Sequence>(0)[r.sequence];
+    u32 n=s.history+r.offset+1;
+    if(n<=2048)return;
+    const auto keys=a.at<u32>(2)+t*a.n[0];
+    auto dst=a.at<u32>(3)+2048*t;
+    if(!tid()){prefix=0;remaining=2048;}
+    u32 mask=0;
+    for(int shift=24;shift>=0;shift-=8){
+        #pragma unroll
+        for(int bank=0;bank<Banks;bank++)count[bank][tid()]=0;
+        sync();
+        u32 seek=prefix, need=remaining;
+        for(u32 j=tid();j<n;j+=256){
+            u32 v=keys[j];
+            if((v&mask)==seek)
+                __atomic_fetch_add(count[(tid()/32)%Banks]+((v>>shift)&255),1u,__ATOMIC_RELAXED);
+        }
+        sync();
+        u32 bin=255-tid(), total=0;
+        #pragma unroll
+        for(int bank=0;bank<Banks;bank++)total+=count[bank][bin];
+        u32 higher=earlier(total,sums);
+        if(higher<need && higher+total>=need){
+            prefix=seek|(bin<<shift);
+            remaining=need-higher;
+        }
+        mask|=255u<<shift;
+        sync();
+    }
+    // Preserve the exact lane-major order in the reference selection.
+    u32 better=0, equal=0, threshold=prefix;
+    for(u32 j=tid();j<n;j+=256){
+        better+=keys[j]>threshold;
+        equal+=keys[j]==threshold;
+    }
+    u32 base=earlier(better,sums);
+    u32 tie=2048-remaining+earlier(equal,ties);
+    for(u32 j=tid();j<n;j+=256){
+        if(keys[j]>threshold)dst[base++]=j;
+        else if(keys[j]==threshold && tie<2048)dst[tie++]=j;
+    }
+}
+KERNEL void index_scan(Args a){choose_parallel<1>(a);}
+KERNEL void index_banks(Args a){choose_parallel<8>(a);}
+
+// Adjacent queries in one sequence read the same historical index
+// keys. Keep the four heads and the original FP32 accumulation order.
+template<int Rows> DEVICE void many_scores(Args a){
+    int first=gy()*Rows, lane=tid()%32;
+    auto row=a.at<Row>(1)[first];
+    Sequence seq=a.at<Sequence>(0)[row.sequence];
+    u32 start=seq.history+row.offset+1;
+    u32 count=a.n[3]-first<Rows?a.n[3]-first:Rows;
+    u32 limit=start+count-1;
+    if(limit<=2048)return;
+    for(u32 j=gx()*8+tid()/32;j<limit;j+=a.n[1]*8){
+        const auto src=position(seq,a.n[0],j)+512;
+        float keys[4];
+        #pragma unroll
+        for(int k=0;k<4;k++)keys[k]=(float)src[32*k+lane];
+        #pragma unroll
+        for(int r=0;r<Rows;r++){
+            if(r<count && start+r>2048 && j<start+r){
+                int t=first+r;
+                auto q=a.at(2)+t*512;
+                auto gate=a.at(3)+t*4;
+                float value=0;
+                #pragma unroll
+                for(int h=0;h<4;h++){
+                    float dot=0;
+                    #pragma unroll
+                    for(int k=0;k<4;k++)dot=fma(q[128*h+32*k+lane],keys[k],dot);
+                    value=fma(__builtin_fmaxf(reduce32(dot),0.f),gate[h],value);
+                }
+                if(!lane)a.at<u32>(4)[t*a.n[2]+j]=ordered(value);
+            }
+        }
+    }
+}
+KERNEL void index_two(Args a){many_scores<2>(a);}
+KERNEL void index_four(Args a){many_scores<4>(a);}

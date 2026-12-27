@@ -218,3 +218,17 @@ These are single observations. Fourteen single-client responses matched between 
 Up to 32 rows assigned to one expert share a decoded weight tile. The first projection writes panels of 16 features at a time for the second projection. Each activation rounds to FP32 before being converted to a half operand, matching the original two kernels. Without the explicit FP32 step the compiler sometimes emitted a fused multiply with an FP16 output and changed the result.
 
 `cargo run --release --example experts` checks the final outputs bit for bit against the previous 16-row WMMA implementation. It uses 48 real experts, nonzero offsets and permuted output positions. In one run, the combined projections on groups of 32 went from 1,105 to 500 µs. A mixture of group sizes took 409 µs compared with 547 µs. These timings exclude weight transfers.
+
+## Finding sparse attention keys
+
+Each long-context attention layer chooses 2,048 positions for every query. For a contiguous run of four queries in one conversation, a wave reuses each historical index key. The score for each head keeps its FP32 multiply-add order. Selection uses eight histograms per workgroup and a parallel prefix sum to locate the cutoff and assign the final positions.
+
+Run `cargo run --release --example index` on an idle GPU. This example compares scores and the **ordered** positions to the original kernels. It independently checks bounds, uniqueness and that no excluded score beats a selected one. All ten synthetic cases matched, including a partial tile crossing 2,048 positions, a row of ties and a single query with 131,072 positions. These are isolated index tests.
+
+| Queries × positions | Score time before → after | Selection time before → after |
+| --- | ---: | ---: |
+| 1 × 16,384 | 16 → 16 µs | 134 → 59 µs |
+| 509 × 4,096 | 680 → 499 µs | 233 → 102 µs |
+| 128 × 32,768 | 2,021 → 1,176 µs | 293 → 278 µs |
+
+The dispatch retains the original score kernel for fewer than four queries and for packed conversations.

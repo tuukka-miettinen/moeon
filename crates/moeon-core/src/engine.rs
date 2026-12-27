@@ -646,7 +646,7 @@ impl Pass<'_> {
         if self.count > 2048
             && (matches!(
                 key,
-                "delta_state" | "mqa_sum" | "thin_down" | "index_scores"
+                "delta_state" | "mqa_sum" | "thin_down" | "index_scores" | "index_four"
             ) || ((key.starts_with("tile") || matches!(key, "panel22" | "panel33"))
                 && n.len() == 5
                 && n[0] * n[1] * n[4] >= 48_000_000_000))
@@ -973,10 +973,13 @@ impl Pass<'_> {
                 let n = stripe.min(self.count - start);
                 let offset = |width: usize| (4 * width * start) as u64;
                 let rows = b.rows.addr() + offset(2);
+                // Only a consecutive run from one conversation can share
+                // previous keys across queries. A stripe can start mid-page.
+                let many = self.use_tiles && self.seq == 1 && n >= 4;
                 self.run(
-                    "index_scores",
+                    if many { "index_four" } else { "index_scores" },
                     grid,
-                    n,
+                    if many { n.div_ceil(4) } else { n },
                     &[
                         b.seq.addr(),
                         rows,
@@ -984,10 +987,14 @@ impl Pass<'_> {
                         b.mqa.proj + offset(4),
                         b.raw.addr(),
                     ],
-                    &[m.index, grid, self.time],
+                    &[m.index, grid, self.time, n],
                 )?;
                 self.run(
-                    "index_choose",
+                    if self.use_tiles {
+                        "index_banks"
+                    } else {
+                        "index_choose"
+                    },
                     n,
                     1,
                     &[b.seq.addr(), rows, b.raw.addr(), b.mqa.top + offset(2048)],
