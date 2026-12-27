@@ -1118,11 +1118,13 @@ impl Pass<'_> {
                 2 => ("gdp2", 2),
                 3 => ("gdp3", 3),
                 4 => ("gdp4", 4),
+                5 => ("gdp5", 5),
+                6 => ("gdp6", 6),
                 _ => ("gdp8", 8),
             };
             self.run(
                 key,
-                2316,
+                18528 / 16,
                 self.count.div_ceil(rows),
                 &[
                     layer.q.addr(),

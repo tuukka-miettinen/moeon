@@ -1,34 +1,36 @@
-// The six GDP projections share a 3072-wide input. A complete wave
-// runs one matrix row, so selecting its source and stride is uniform.
+// The six GDP projections share a 3072-wide input. Each matrix
+// has an even number of rows. A wave can handle two adjacent outputs
+// and reuse each activation without ever crossing a matrix boundary.
 template<int Batch> DEVICE void project_gdp(Args a){
-    int row=gx()*8+tid()/32;
+    int row=(gx()*8+tid()/32)*2;
     u64 w,dst;
     int rows,stride;
-    if(row<CHANNELS){
-        int which=row<3072?0:(row<12288?1:2);
-        w=a.p[which];
-        dst=a.p[7];
-        int start=which==0?0:(which==1?3072:12288);
-        row-=start;
-        dst+=4*start;
-        rows=which==0?3072:(which==1?9216:4608);
-        stride=CHANNELS;
+    // Keep source indices constant so they can be scalarized by Clang.
+    if(row<3072){
+        w=a.p[0];dst=a.p[7];rows=3072;stride=CHANNELS;
+    }else if(row<12288){
+        row-=3072;w=a.p[1];dst=a.p[7]+4*3072;rows=9216;stride=CHANNELS;
+    }else if(row<CHANNELS){
+        row-=12288;w=a.p[2];dst=a.p[7]+4*12288;rows=4608;stride=CHANNELS;
+    }else if(row<CHANNELS+24){
+        row-=CHANNELS;w=a.p[3];dst=a.p[8];rows=stride=24;
+    }else if(row<CHANNELS+96){
+        row-=CHANNELS+24;w=a.p[4];dst=a.p[9];rows=stride=72;
     }else{
-        row-=CHANNELS;
-        int which=row<24?0:(row<96?1:2);
-        w=a.p[3+which];
-        dst=a.p[8+which];
-        row-=which==0?0:(which==1?24:96);
-        rows=stride=which==0?24:(which==1?72:1536);
+        row-=CHANNELS+96;w=a.p[5];dst=a.p[10];rows=stride=1536;
     }
     a.p[0]=w;a.p[1]=a.p[6];a.p[2]=dst;
     a.n[0]=HIDDEN;a.n[1]=rows;a.n[2]=stride;a.n[3]=0;
-    packed_row<Batch,4>(a,row);
+    // At three tokens, unrolling three packets beat four on gfx1100.
+    constexpr int Steps=Batch==3?3:(Batch<5?4:2);
+    double_row<Batch,Steps,1>(a,row);
 }
 KERNEL void gdp1(Args a){project_gdp<1>(a);}
 KERNEL void gdp2(Args a){project_gdp<2>(a);}
 KERNEL void gdp3(Args a){project_gdp<3>(a);}
 KERNEL void gdp4(Args a){project_gdp<4>(a);}
+KERNEL void gdp5(Args a){project_gdp<5>(a);}
+KERNEL void gdp6(Args a){project_gdp<6>(a);}
 KERNEL void gdp8(Args a){project_gdp<8>(a);}
 
 // With few rows each thread can keep the three prior filter inputs in

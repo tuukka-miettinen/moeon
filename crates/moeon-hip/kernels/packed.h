@@ -50,11 +50,10 @@ KERNEL void pack8(Args a){packed_q8<8>(a);}
 
 // Read an activation stripe once for several output rows. Each
 // accumulator keeps the same lane mapping and operation order as pack8.
-template<int Batch,int Steps> DEVICE void double_row(Args a){
+template<int Batch,int Steps,int Spacing=8> DEVICE void double_row(Args a, u32 row=gx()*16+tid()/32){
     constexpr int Rows=2;
     const u32 width=a.n[0],height=a.n[1],stride=a.n[2];
     const u32 first=gy()*Batch, lane=tid()&31, q=(lane&7)*4;
-    const u32 row=gx()*(8*Rows)+tid()/32;
     const u32 blocks=width/32;
     float acc[Rows][Batch]={};
     for(u32 base=lane>>3;base<blocks;base+=4*Steps){
@@ -64,7 +63,7 @@ template<int Batch,int Steps> DEVICE void double_row(Args a){
             f4 levels[Rows];float scales[Rows];
             #pragma unroll
             for(int r=0;r<Rows;r++){
-                u32 i=row+8*r;
+                u32 i=row+Spacing*r;
                 const auto block=a.at<u8>(0)+(i*blocks+b)*34;
                 const u32 code=load4(block+2+q);
                 scales[r]=(float)*reinterpret_cast<const f16*>(block);
@@ -91,7 +90,7 @@ template<int Batch,int Steps> DEVICE void double_row(Args a){
         for(int k=0;k<Batch;k++){
             float y=reduce32(acc[r][k]);
             if(!lane && (Batch<8 || first+k<a.n[4]))
-                a.at(2)[(first+k)*stride+row+8*r]=a.n[3]?square_relu(y):y;
+                a.at(2)[(first+k)*stride+row+Spacing*r]=a.n[3]?square_relu(y):y;
         }
     }
 }

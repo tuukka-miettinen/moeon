@@ -490,3 +490,11 @@ Moving 867–917 singleton routes to the CPU in the first test avoided about 2.7
 For at least four routes the MXFP4 up projection reads each latent activation once per four output features. The smaller grid still has enough work to keep the GPU busy. Smaller batches and the down projection keep the original wave layout. A version staging the activations in local data share was slower.
 
 `cargo run --release --example vectors` checks both projections against the scalar unpacker on actual weights. All 11 sizes matched bit for bit. Median times for the up projection at 8, 24 and 80 routes changed from 35.7, 100.7 and 302.2 microseconds to 31.4, 80.0 and 247.3. The 14 single-client response and reasoning hashes also matched the preceding build. A quiet run reached 54.4 tokens/s on the short prompt, 49.5 at 4k, 44.7 at 16k and 79.7 aggregate across eight clients. These are one run with a 128-token cap. Temperature pacing and placement also affect the end-to-end times.
+
+### Adjacent GDP projections
+
+The six short-batch projections for recurrent layers now compute two adjacent output features per wave. Input loads are shared. Every matrix has an even number of rows, including the 24 and 72 output gates. A fixed source for each range lets the compiler keep the pointers in registers. Five and six input rows each use a dedicated kernel. Seven uses the guarded eight-row kernel.
+
+All six projections matched independent Q8 matrix-vector calls bit for bit at every batch size from 1 through 16. Run `cargo run --release --example projections` to repeat the check. In a sweep of one through four packets per iteration, the fused projection at three input rows went from 86 to 80 microseconds, at five from 469 to 117 and at eight from 564 to 167. The final binary measured 81, 122 and 218 microseconds respectively in a separate run. One and two rows showed little change.
+
+On the same 128-token quiet suite, all 14 response and reasoning hashes matched. The first token at 4k took 2.23 seconds and the first token at 16k took 10.08 seconds. Eight clients completed 1,024 tokens in 12.40 seconds, or 82.6 tokens/s combined. At this scale weight transfers and the time allowed for cooling have a larger effect than a few microseconds of arithmetic.
