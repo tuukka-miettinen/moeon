@@ -47,3 +47,65 @@ KERNEL void pack1(Args a){packed_q8<1>(a);}
 KERNEL void pack2(Args a){packed_q8<2>(a);}
 KERNEL void pack4(Args a){packed_q8<4>(a);}
 KERNEL void pack8(Args a){packed_q8<8>(a);}
+
+// Read an activation stripe once for several output rows. Each
+// accumulator keeps the same lane mapping and operation order as pack8.
+template<int Batch,int Steps> DEVICE void double_row(Args a){
+    constexpr int Rows=2;
+    const u32 width=a.n[0],height=a.n[1],stride=a.n[2];
+    const u32 first=gy()*Batch, lane=tid()&31, q=(lane&7)*4;
+    const u32 row=gx()*(8*Rows)+tid()/32;
+    const u32 blocks=width/32;
+    float acc[Rows][Batch]={};
+    for(u32 base=lane>>3;base<blocks;base+=4*Steps){
+        #pragma unroll
+        for(int p=0;p<Steps;p++){
+            const u32 b=base+4*p;
+            f4 levels[Rows];float scales[Rows];
+            #pragma unroll
+            for(int r=0;r<Rows;r++){
+                u32 i=row+8*r;
+                const auto block=a.at<u8>(0)+(i*blocks+b)*34;
+                const u32 code=load4(block+2+q);
+                scales[r]=(float)*reinterpret_cast<const f16*>(block);
+                #pragma unroll
+                for(int l=0;l<4;l++)levels[r][l]=(float)(signed char)(code>>(8*l));
+            }
+            #pragma unroll
+            for(int k=0;k<Batch;k++){
+                const u32 t=Batch<8 || first+k<a.n[4]?first+k:first;
+                f4 x=*reinterpret_cast<const f4*>(a.at(1)+t*width+b*32+q);
+                #pragma unroll
+                for(int r=0;r<Rows;r++){
+                    float v=0;
+                    #pragma unroll
+                    for(int l=0;l<4;l++)v=fma(levels[r][l],x[l],v);
+                    acc[r][k]=fma(v,scales[r],acc[r][k]);
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for(int r=0;r<Rows;r++){
+        #pragma unroll
+        for(int k=0;k<Batch;k++){
+            float y=reduce32(acc[r][k]);
+            if(!lane && (Batch<8 || first+k<a.n[4]))
+                a.at(2)[(first+k)*stride+row+8*r]=a.n[3]?square_relu(y):y;
+        }
+    }
+}
+// The dispatcher supplies whole pairs of eight rows. Only the last
+// group of the eight-token path can have fewer inputs than its width.
+template<int Batch> DEVICE void paired_q8(Args a){
+    if(Batch<=4 && !(a.n[0]%512))double_row<Batch,4>(a);
+    else double_row<Batch,2>(a);
+}
+KERNEL void duo1(Args a){paired_q8<1>(a);}
+KERNEL void duo2(Args a){paired_q8<2>(a);}
+KERNEL void duo3(Args a){paired_q8<3>(a);}
+KERNEL void duo4(Args a){paired_q8<4>(a);}
+KERNEL void duo5(Args a){paired_q8<5>(a);}
+KERNEL void duo6(Args a){paired_q8<6>(a);}
+KERNEL void duo7(Args a){paired_q8<7>(a);}
+KERNEL void duo8(Args a){paired_q8<8>(a);}

@@ -338,3 +338,19 @@ Two runs used quiet mode, a 4,096-token batch, 144 experts per layer in VRAM, a 
 All fourteen single-client responses matched, including reasoning and tool arguments. Shortening a draft search does not reduce prefill work. The wait for the first token at 16K moved from 13.79 to 14.53 seconds in these individual runs. The eight-client case disables MTP automatically.
 
 With a draft head loaded, run `cargo run --release --example draft_vocab` to check two lanes at 24 fixed steps in a repeated Rust fixture. The example tests the width bounds, the range of each prediction and the identity of winners still in the search window. The 131,072, 65,536 and 32,768 searches reproduced all 48 two-token proposals in this small example, while 16,384 reproduced 43. The median for a two-lane proposal fell from 3.16 ms to 1.71 ms at 65,536. This example checks draft behavior. Use `python3 tools/compare.py --tokens 128 --rounds 1` against the server to check actual answers. All six cases matched direct decoding at 65,536 on this machine.
+
+## Sharing the input to two Q8 rows
+
+A wave can reuse the same four input floats for two output rows. Each result keeps the original lane assignment and floating-point reduction order. A shorter unroll for wider batches limits register pressure. The dispatcher uses the previous kernel on shapes where it measured faster, including a one-token vocabulary projection.
+
+Run `cargo run --release --example stripe`. It compares all output bits on four real weight slices at ten batch sizes, including incomplete groups of eight. In one run all 40 checks passed. The times below cover 65,536 rows of the vocabulary matrix on the RX 7900 XTX.
+
+| Input rows | Previous packed | Paired |
+| ---: | ---: | ---: |
+| 1 | 274 µs | 286 µs |
+| 3 | 304 µs | 291 µs |
+| 6 | 660 µs | 436 µs |
+| 8 | 812 µs | 541 µs |
+| 11 | 1,432 µs | 1,130 µs |
+
+With the shorter draft search, the 14 single-client replies matched the previous development run. Eight clients together generated 1,024 tokens in 13.39 seconds including prompt processing. Stream tracing was disabled for this run, so the end-to-end change also includes lower measurement overhead.

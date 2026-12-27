@@ -838,6 +838,27 @@ impl Pass<'_> {
                 &[width, height, stride, act as usize, n],
             );
         }
+        // Two output rows share each activation read. Four packets in
+        // flight help small batches. Larger batches use two to save VGPRs.
+        if self.use_tiles
+            && width.is_multiple_of(256)
+            && height.is_multiple_of(16)
+            && (width == 768
+                || n >= 4
+                || (n == 3 && height >= 2048)
+                || (n == 1 && (2048..16384).contains(&height)))
+        {
+            const KEYS: [&str; 8] = [
+                "duo1", "duo2", "duo3", "duo4", "duo5", "duo6", "duo7", "duo8",
+            ];
+            return self.run(
+                KEYS[n.min(8) - 1],
+                height / 16,
+                n.div_ceil(8),
+                &[w.addr(), x, y],
+                &[width, height, stride, act as usize, n],
+            );
+        }
         let (key, tile) = match n {
             1 if self.use_tiles => ("pack1", 1),
             1 => ("mat8", 1),
