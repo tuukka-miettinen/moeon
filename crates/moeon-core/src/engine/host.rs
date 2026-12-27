@@ -11,7 +11,8 @@ use moeon_router::{
 use std::cell::RefCell;
 
 const MAX_ROWS: usize = 2048;
-// Only distinct cold experts can become host jobs.
+// Decode uses at most one job per expert. Tiled batches can assign
+// up to 64 experts with two tokens each.
 const MAX_JOBS: usize = moeon_router::EXPERTS;
 
 pub(super) struct Transport {

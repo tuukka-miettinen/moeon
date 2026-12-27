@@ -59,6 +59,12 @@ impl Policy {
         }
     }
 
+    // Matrix batches can amortize the host read over a second token.
+    // These small groups are still computed as independent vectors.
+    fn host_ok(n: usize, count: u16, tile: bool) -> bool {
+        count == 1 || (tile && n >= 640 && count == 2)
+    }
+
     fn host_budget(&self, counts: &[u16; EXPERTS], share: usize, tile: bool) -> usize {
         if share == 0 {
             return 0;
@@ -180,7 +186,11 @@ impl Session {
         let mut result = [false; EXPERTS];
         p.observe(counts, n);
         for (id, &count) in counts.iter().enumerate() {
-            if count != 0 && p.admit(id, counts).is_none() && count == 1 && budget > 0 {
+            if count != 0
+                && p.admit(id, counts).is_none()
+                && Policy::host_ok(n, count, tile)
+                && budget > 0
+            {
                 result[id] = true;
                 budget -= 1;
             }
@@ -333,7 +343,7 @@ impl Bank {
                 continue;
             }
             if assigned[id] {
-                traffic.cpu_jobs += 1;
+                traffic.cpu_jobs += u64::from(count);
                 continue;
             }
             let slot = self.policy.slot[id];
@@ -345,11 +355,11 @@ impl Bank {
             let dest = if let Some(index) = self.policy.admit(id, &counts) {
                 traffic.promotions += 1;
                 address(&self.hot, index)
-            } else if count == 1 && budget > 0 {
-                // Without a session table, the live policy chooses the
-                // non-promoted singletons. A null address marks each one.
+            } else if budget > 0 && Policy::host_ok(n, count, tile) {
+                // A zero address marks a CPU expert. The budget counts
+                // experts while traffic records each activated row.
                 budget -= 1;
-                traffic.cpu_jobs += 1;
+                traffic.cpu_jobs += u64::from(count);
                 continue;
             } else {
                 let p = cold
@@ -536,7 +546,7 @@ impl Plan {
         let mut jobs = vec![[0u64; 3]; cursor];
         for (i, &id) in ids.iter().enumerate() {
             if addresses[id] == 0 {
-                debug_assert_eq!(counts[id], 1);
+                debug_assert!((1..=2).contains(&counts[id]));
                 host.push(moeon_router::host::Job {
                     expert: id,
                     output: i,
@@ -551,6 +561,10 @@ impl Plan {
             };
             jobs[*at] = record(i, id);
             *at += 1;
+        }
+        // Adjacent jobs can reuse the same immutable host weights in L3.
+        if ids.len() >= 640 * SELECT {
+            host.sort_unstable_by_key(|j| j.expert);
         }
         debug_assert_eq!(jobs.len() + host.len(), ids.len());
         Self {
@@ -740,8 +754,14 @@ mod tests {
     }
     #[test]
     fn host_jobs_and_tiles_cover_each_output_exactly_once() {
-        let ids = (0..880)
-            .map(|i| if i % 17 == 0 { 60 + i / 17 } else { i % 39 })
+        let ids = (0..6400)
+            .map(|i| {
+                if i % 17 == 0 {
+                    60 + (i / 17) % 211
+                } else {
+                    i % 39
+                }
+            })
             .collect::<Vec<_>>();
         let mut counts = [0u16; EXPERTS];
         for &id in &ids {
@@ -749,7 +769,7 @@ mod tests {
         }
         let cold = std::array::from_fn(|i| i % 3 == 0);
         let addresses = std::array::from_fn(|i| {
-            if counts[i] == 1 && i % 2 == 0 {
+            if Policy::host_ok(ids.len() / SELECT, counts[i], true) && i % 2 == 0 {
                 0
             } else {
                 (4096 + PAIR * i) as u64
@@ -762,6 +782,9 @@ mod tests {
                 && p.ready_groups < p.groups.len()
                 && !p.host.is_empty()
         );
+        assert!(p.host.windows(2).any(|p| p[0].expert == p[1].expert));
+        assert!(p.host.iter().any(|j| counts[j.expert] == 1));
+        assert!(p.host.len() <= EXPERTS);
         let mut seen = vec![false; ids.len()];
         for job in p.host {
             assert_eq!(job.expert, ids[job.output]);

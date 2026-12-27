@@ -544,3 +544,16 @@ The public three-round coding burst above matched 16 of 16 repeated completions.
 Quiet mode now lengthens the rest period in smaller steps as any GPU sensor approaches its existing limit. It also starts backing off when the fan reaches 850 RPM or the CPU reaches 64 °C. These are software pauses. The temperature checks, emergency stops and hardware settings are unchanged.
 
 Two 128-token runs using the same profile matched all 14 individual and eight concurrent output hashes. On the first suite before and after this change, the highest fan samples were 919 and 746 RPM. Short first-token time went from 341 to 301 ms. Eight-client throughput went from 84.0 to 86.3 tokens/s. The 16k first-token measurement went from 10.40 to 10.58 seconds. This is a tradeoff and fan speed varies with the starting temperature. In a further 16 medium-prompt trials the fan reached 1,056 RPM. The combined run peaked at 72 °C on the GPU and 64.4 °C on the CPU.
+
+### Medium prompts on the Ryzen
+
+With four CPU workers and a 35% share, the tiled prefill path now sends cold experts with one or two tokens to AVX2 for batches of 640–2,048 tokens. The existing limit of 64 experts per layer still applies. Adjacent pairs read the same weights. The live cache can promote experts before this step.
+
+Four fresh samples of each size and backend alternated CPU assistance with a GPU control on each build. These are medians for prefill with a one-token output cap, including quiet mode pauses. The control used seeded sampling at temperature 0.001 to keep the CPU path disabled. The hybrid requests used greedy decoding.
+
+| Prompt | GPU control before / after | Singletons only | Including pairs | Median expert transfers before / after |
+|---|---:|---:|---:|---:|
+| 1,059 tokens of code | 1,357 / 1,359 ms | 1,248 ms | 1,169 ms | 6,552 / 5,973 |
+| 2,048 tokens of logs | 1,574 / 1,580 ms | 1,433 ms | 1,382 ms | 5,973 / 5,425 |
+
+The paired policy reduced median prefill by 6.3% on code and 3.6% on logs relative to CPU singletons. A separate 128-token replay matched all 14 individual and eight concurrent output hashes from the previous build. This is a small sample. A change to CPU placement can still alter a generation.
