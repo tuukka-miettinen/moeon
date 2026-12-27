@@ -102,3 +102,11 @@ Greedy decoding can return just the best ordinary text token and the supported c
 The largest two working buffers serve different purposes at different points in each layer. Recurrent filtering, sparse attention and expert processing run in sequence. Attention and expert jobs run in stripes small enough to reuse the recurrent buffers. Only a single 3,264-byte embedding row per token must cross PCIe, so the 816 MiB input embedding table stays in mapped host RAM. The output table is still on the GPU. The staging buffer reserves space for at most 512 minus the resident expert count.
 
 With 144 hot experts per layer, a 2,048-row workspace and MTP enabled, free VRAM just after loading rose from **1.61 to 3.31 GiB**. This figure precedes conversation state, prefix snapshots and speculation undo records. Saving memory helps only when the freed space is put to work.
+
+## Selecting an MTP depth
+
+In a diagnostic replay, one 48-token stream reached 48–49 tok/s with the neural predictor and 38–39 without it. With four concurrent streams, depth zero reached 77–79 tok/s combined and depth one reached 72. At eight streams the same choices gave 79–86 and 66. All of these short tests used quiet mode and stream timestamps, with the first 32,768 vocabulary rows in an experimental draft search. A second check on longer answers showed no consistent advantage to limiting draft vocabulary, so the server keeps the full vocabulary.
+
+Extra draft tokens also need expert weights. The eight-stream run copied about 1.0–1.1 GB of missing weights per target pass without MTP. With depth one it copied 1.6 GB. Switching off MTP for busy batches saves some verification work and keeps the separate source lookup path available. The [request options](agents.md) let you override the default.
+
+For prompt processing, `--batch` accepts up to 8192 rows. The engine now places expert jobs directly into their output slots with a counting pass and samples temperature between expensive operations on large batches. Try 2048 first. Larger workspaces take VRAM away from hot experts and did little for our 16K prompt.

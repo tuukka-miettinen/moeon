@@ -26,6 +26,17 @@ pub enum Packet {
     },
     Error(String),
 }
+// Extra verification rows amortize the weight reads of a single decoder.
+// Several independent streams already share those reads. MTP proposals
+// then increase expert transfers for too few additional accepted tokens.
+fn draft_limit(override_depth: Option<usize>, lanes: usize) -> usize {
+    override_depth.unwrap_or(match lanes {
+        1 => 2,
+        2 => 1,
+        _ => 0,
+    })
+}
+
 pub struct Job {
     prompt: Prompt,
     decoder: Decoder,
@@ -35,7 +46,7 @@ pub struct Job {
     submitted: Instant,
     stream: bool,
     lookup: bool,
-    mtp_depth: usize,
+    mtp_depth: Option<usize>,
     _permit: OwnedSemaphorePermit,
 }
 impl Job {
@@ -81,14 +92,16 @@ impl Job {
         let decoder = Decoder::new(b, &p, codec, id)?;
         let speculate = b["moeon_speculation"] != false;
         let mtp_depth = if !speculate {
-            0
+            Some(0)
         } else if b["moeon_mtp_depth"].is_null() {
-            2
+            None
         } else {
-            b["moeon_mtp_depth"]
-                .as_u64()
-                .filter(|n| *n <= 4)
-                .context("moeon_mtp_depth must be 0..4")? as usize
+            Some(
+                b["moeon_mtp_depth"]
+                    .as_u64()
+                    .filter(|n| *n <= 4)
+                    .context("moeon_mtp_depth must be 0..4")? as usize,
+            )
         };
         Ok(Self {
             prompt: p,
@@ -334,8 +347,9 @@ impl Worker {
                     candidates = index.suggest(ids, cap, min);
                 }
             }
-            if candidates.is_empty() && j.mtp_depth > 0 && self.model.has_draft() {
-                use_draft[i] = cap.min(j.mtp_depth);
+            let limit = draft_limit(j.mtp_depth, n);
+            if candidates.is_empty() && limit > 0 && self.model.has_draft() {
+                use_draft[i] = cap.min(limit);
                 budget -= use_draft[i];
             } else {
                 budget -= candidates.len();
@@ -548,6 +562,18 @@ impl Worker {
                     self.publish();
                 }
             }
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn drafts_follow_active_decode_lanes() {
+        let lanes = [1, 2, 4, 8, 2, 1];
+        assert_eq!(lanes.map(|n| draft_limit(None, n)), [2, 1, 0, 0, 1, 2]);
+        for depth in 0..=4 {
+            assert_eq!(lanes.map(|n| draft_limit(Some(depth), n)), [depth; 6]);
         }
     }
 }

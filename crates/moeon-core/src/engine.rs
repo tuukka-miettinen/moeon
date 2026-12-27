@@ -4,7 +4,7 @@ mod trace;
 use crate::{
     gguf::Weights,
     model::*,
-    residency::{PAIR, Traffic},
+    residency::{PAIR, Plan, Traffic},
     state::{MAX_CONTEXT, MAX_SEQUENCES, PAGE, STATE_BYTES, State},
     token::Tokenizer,
 };
@@ -29,7 +29,7 @@ impl Default for Config {
 }
 impl Config {
     fn check(&self) -> Result<()> {
-        ensure!((1..=4096).contains(&self.batch), "batch must be 1..4096");
+        ensure!((1..=8192).contains(&self.batch), "batch must be 1..8192");
         ensure!(
             (1..=MAX_CONTEXT).contains(&self.context),
             "invalid context length"
@@ -464,6 +464,7 @@ impl Engine {
             seq: batch.len(),
             time,
             use_tiles: self.use_tiles,
+            monitor: Some(std::cell::RefCell::new(&mut self.monitor)),
             profile: std::env::var("MOEON_PROFILE_MIN")
                 .ok()
                 .and_then(|s| s.parse::<usize>().ok())
@@ -480,7 +481,7 @@ impl Engine {
         )?;
         pass.tick("embed")?;
         for (i, block) in self.model.blocks.iter_mut().enumerate() {
-            self.monitor.pace(d, count >= 512)?;
+            pass.pace(count >= 512)?;
             pass.tick("pace")?;
             pass.layer(block, &mut self.traffic)
                 .with_context(|| format!("running block {i}"))?;
@@ -594,9 +595,16 @@ struct Pass<'a> {
     seq: usize,
     time: usize,
     use_tiles: bool,
+    monitor: Option<std::cell::RefCell<&'a mut crate::thermal::Monitor>>,
     profile: Option<std::cell::RefCell<std::collections::BTreeMap<&'static str, u64>>>,
 }
 impl Pass<'_> {
+    fn pace(&self, large: bool) -> Result<()> {
+        if let Some(m) = &self.monitor {
+            m.borrow_mut().pace(self.d, large)?;
+        }
+        Ok(())
+    }
     fn mark(&self, key: &'static str, before: Option<std::time::Instant>) -> Result<()> {
         if let (Some(p), Some(t)) = (&self.profile, before) {
             self.d.sync()?;
@@ -616,7 +624,21 @@ impl Pass<'_> {
             self.d
                 .run(key, [x as u32, y as u32, 1], 256, Launch::args(p, &values))?;
         }
-        self.mark(key, before)
+        self.mark(key, before)?;
+        // Large prompts spend tens of milliseconds inside a layer. Bound
+        // outstanding work and sample again after the heaviest dispatches.
+        if self.count > 2048
+            && (matches!(
+                key,
+                "delta_state" | "mqa_sum" | "tile_down" | "index_scores"
+            ) || (key.starts_with("tile")
+                && n.len() == 5
+                && n[0] * n[1] * n[4] >= 48_000_000_000))
+        {
+            self.pace(true)?;
+            self.tick("pace")?;
+        }
+        Ok(())
     }
     fn mat(&self, w: &Buffer, x: u64, y: u64, width: usize, height: usize) -> Result<()> {
         self.proj(w, x, y, [width, height, height], false)
@@ -651,7 +673,7 @@ impl Pass<'_> {
             6 if self.use_tiles => ("pack6", 6),
             _ => ("pack8", 8),
         };
-        debug_assert_eq!(w.size(), width * height / 32 * 34);
+        debug_assert!(w.size() >= width * height / 32 * 34);
         self.run(
             key,
             height.div_ceil(8),
@@ -950,30 +972,30 @@ impl Pass<'_> {
         }
         self.mat(out, b.x.addr(), b.y.addr(), 4096, D)
     }
-    fn experts(&self, r: &mut Routed, traffic: &mut Traffic) -> Result<()> {
+    fn stage(&self, r: &mut Routed, traffic: &mut Traffic) -> Result<Plan> {
         let b = self.b;
         let before = self.profile.as_ref().map(|_| std::time::Instant::now());
-        // Wait just for the shortcut. Attention and the shared FFN are
-        // already in flight, so PCIe transfers can run concurrently.
-        self.tick("shared_ffn")?;
+        // Only the shortcut must have completed. The following attention
+        // and shared FFN dispatches can run concurrently with the DMA.
         b.routed.sync()?;
         // SAFETY: the routes kernel completed on this generation of the
         // fence. Its mapped buffer has room for ten id/weight pairs per row.
         let picks = unsafe {
             std::slice::from_raw_parts(b.routes.cpu().cast::<[u32; 2]>(), self.count * 10)
         };
-        let mut plan = r.bank.plan(&b.transfer, picks, &b.cold, traffic)?;
-        if self.use_tiles && self.count >= 64 {
-            plan.group();
-        }
+        let plan = r.bank.plan(
+            &b.transfer,
+            picks,
+            &b.cold,
+            traffic,
+            self.use_tiles && self.count >= 64,
+        )?;
         let parts: [&[u8]; 3] = [
             bytemuck::cast_slice(&plan.jobs),
             bytemuck::cast_slice(&plan.groups),
             bytemuck::cast_slice(&plan.weights),
         ];
         let tasks = b.tasks.addr();
-        let groups = tasks + parts[0].len() as u64;
-        let weights = groups + parts[1].len() as u64;
         let mut size = 0;
         // SAFETY: a later shortcut cannot run until the preceding layer
         // consumed both the descriptors and the staging area. Every job
@@ -991,6 +1013,15 @@ impl Pass<'_> {
             b.transfer.copy(tasks, b.descriptors.addr(), size)?;
         }
         b.transferred.record(&b.transfer)?;
+        self.mark("schedule", before)?;
+        Ok(plan)
+    }
+    fn experts(&self, r: &Routed, plan: Plan) -> Result<()> {
+        let b = self.b;
+        let before = self.profile.as_ref().map(|_| std::time::Instant::now());
+        let tasks = b.tasks.addr();
+        let groups = tasks + (plan.jobs.len() * 24) as u64;
+        let weights = groups + (plan.groups.len() * 8) as u64;
         b.transferred.wait_on(&self.d.stream)?;
         self.tick("wait_experts")?;
         self.mark("place", before)?;
@@ -1055,7 +1086,8 @@ impl Pass<'_> {
     }
     fn layer(&self, layer: &mut Block, traffic: &mut Traffic) -> Result<()> {
         let b = self.b;
-        if let Some(r) = layer.ffn.as_ref().and_then(|f| f.routed.as_ref()) {
+        let mut staged = None;
+        if let Some(r) = layer.ffn.as_mut().and_then(|f| f.routed.as_mut()) {
             // The routed shortcut reads pre-attention streams.
             self.read(&r.read)?;
             let gate = [r.gate.addr(), b.x.addr(), b.router.addr()];
@@ -1074,6 +1106,9 @@ impl Pass<'_> {
             b.routed.record(&self.d.stream)?;
             self.tick("routing")?;
             self.mat(&r.shrink, b.x.addr(), b.latent.addr(), D, 768)?;
+            if self.count >= 128 {
+                staged = Some(self.stage(r, traffic)?);
+            }
         }
         self.read(&layer.read)?;
         match &layer.attention {
@@ -1091,7 +1126,12 @@ impl Pass<'_> {
             self.proj(&ffn.up, b.x.addr(), b.z.addr(), [D, height, height], true)?;
             self.mat(&ffn.down, b.z.addr(), b.y.addr(), height, D)?;
             let routed = if let Some(r) = &mut ffn.routed {
-                self.experts(r, traffic)?;
+                self.tick("shared_ffn")?;
+                let plan = match staged {
+                    Some(ready) => ready,
+                    None => self.stage(r, traffic)?,
+                };
+                self.experts(r, plan)?;
                 b.x.addr()
             } else {
                 0

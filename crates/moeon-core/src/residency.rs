@@ -152,6 +152,7 @@ impl Bank {
         picks: &[[u32; 2]],
         cold: &Buffer,
         traffic: &mut Traffic,
+        tile: bool,
     ) -> Result<Plan> {
         let n = picks.len() / SELECT;
         let mut counts = [0u16; EXPERTS];
@@ -215,25 +216,7 @@ impl Bank {
             send(last)?;
         }
         traffic.routed += ids.len() as u64;
-        let jobs: Vec<_> = ids
-            .into_iter()
-            .enumerate()
-            .map(|(i, id)| {
-                let up = addresses[id];
-                [
-                    up,
-                    up + PLANE as u64,
-                    ((i as u64) << 32) | (i / SELECT) as u64,
-                ]
-            })
-            .collect();
-        let singles = jobs.len();
-        Ok(Plan {
-            jobs,
-            weights,
-            singles,
-            groups: vec![],
-        })
+        Ok(Plan::arrange(&ids, &counts, &addresses, weights, tile))
     }
 }
 pub(crate) struct Plan {
@@ -244,28 +227,78 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
-    /// A sparse remainder with fewer than six rows runs on vector units.
-    /// Full and nearly full groups use the 16-row wave matrix path.
-    pub fn group(&mut self) {
-        self.jobs.sort_unstable_by_key(|t| t[0]);
-        let mut singles = Vec::new();
-        let mut bulk = Vec::with_capacity(self.jobs.len());
-        for bucket in self.jobs.chunk_by(|a, b| a[0] == b[0]) {
-            for chunk in bucket.chunks(16) {
-                if chunk.len() < 6 {
-                    singles.extend_from_slice(chunk);
-                } else {
-                    self.groups.push([bulk.len() as u32, chunk.len() as u32]);
-                    bulk.extend_from_slice(chunk);
-                }
+    /// Counting sort directly into the descriptor array. Up to five
+    /// leftover rows per expert occupy the vector prefix. The remaining
+    /// rows are grouped in tiles of up to 16. The inverse output index
+    /// keeps the weighted sum in the target's original rank order.
+    fn arrange(
+        ids: &[usize],
+        counts: &[u16; EXPERTS],
+        addresses: &[u64; EXPERTS],
+        weights: Vec<f32>,
+        tile: bool,
+    ) -> Self {
+        let record = |i: usize, id: usize| {
+            let up = addresses[id];
+            [
+                up,
+                up + PLANE as u64,
+                ((i as u64) << 32) | (i / SELECT) as u64,
+            ]
+        };
+        if !tile {
+            return Self {
+                singles: ids.len(),
+                jobs: ids
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &id)| record(i, id))
+                    .collect(),
+                weights,
+                groups: vec![],
+            };
+        }
+        let mut tails = [0usize; EXPERTS];
+        let mut first = [0usize; EXPERTS];
+        let mut singles = 0;
+        for (id, &count) in counts.iter().enumerate() {
+            first[id] = singles;
+            let spare = usize::from(count) % 16;
+            if spare < 6 {
+                tails[id] = spare;
+                singles += spare;
             }
         }
-        self.singles = singles.len();
-        for g in &mut self.groups {
-            g[0] += self.singles as u32;
+        let mut cursor = singles;
+        let mut groups = Vec::with_capacity(ids.len() / 16 + EXPERTS);
+        let mut bulk = [0usize; EXPERTS];
+        for (id, &count) in counts.iter().enumerate() {
+            bulk[id] = cursor;
+            let end = cursor + usize::from(count) - tails[id];
+            while cursor < end {
+                let size = 16.min(end - cursor);
+                groups.push([cursor as u32, size as u32]);
+                cursor += size;
+            }
         }
-        singles.append(&mut bulk);
-        self.jobs = singles;
+        debug_assert_eq!(cursor, ids.len());
+        let mut jobs = vec![[0u64; 3]; ids.len()];
+        for (i, &id) in ids.iter().enumerate() {
+            let at = if tails[id] > 0 {
+                tails[id] -= 1;
+                &mut first[id]
+            } else {
+                &mut bulk[id]
+            };
+            jobs[*at] = record(i, id);
+            *at += 1;
+        }
+        Self {
+            jobs,
+            weights,
+            singles,
+            groups,
+        }
     }
 }
 
@@ -301,6 +334,41 @@ pub(crate) fn profile(path: &std::path::Path) -> Result<Vec<u64>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn grouping_preserves_all_positions() {
+        let ids = (0..8192)
+            .map(|i| (i * i + 17 * i + 31) % 512)
+            .collect::<Vec<_>>();
+        let mut counts = [0u16; 512];
+        for &id in &ids {
+            counts[id] += 1;
+        }
+        let addresses = std::array::from_fn(|i| (4096 + i * PAIR) as u64);
+        let p = Plan::arrange(&ids, &counts, &addresses, vec![], true);
+        let mut seen = vec![false; ids.len()];
+        let mut cursor = p.singles;
+        for [start, len] in p.groups {
+            assert_eq!(cursor, start as usize);
+            assert!((6..=16).contains(&len));
+            let end = cursor + len as usize;
+            assert!(
+                p.jobs[cursor..end]
+                    .iter()
+                    .all(|r| r[0] == p.jobs[cursor][0])
+            );
+            cursor = end;
+        }
+        assert_eq!(cursor, ids.len());
+        for [up, down, id] in p.jobs {
+            let k = (id >> 32) as usize;
+            assert_eq!(up, addresses[ids[k]]);
+            assert_eq!(up + PLANE as u64, down);
+            assert_eq!(id as u32 as usize, k / SELECT);
+            assert!(!seen[k]);
+            seen[k] = true;
+        }
+        assert!(seen.into_iter().all(|v| v));
+    }
     #[test]
     fn no_eviction_during_one_batch() {
         let mut p = Policy::new(1);

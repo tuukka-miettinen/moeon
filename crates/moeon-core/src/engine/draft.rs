@@ -62,6 +62,7 @@ impl Engine {
                 seq: n,
                 time: time + step + 1,
                 use_tiles: false,
+                monitor: None,
                 profile: None,
             };
             pass.tick("draft_pace")?;
