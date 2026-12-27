@@ -198,7 +198,7 @@ The 44-token and two log prompts only emitted reasoning within this cap. The eig
 
 For an opt-in hybrid run use `MOEON_CPU_WORKERS=4 MOEON_CPU_SHARE=35` when starting the server. An x86-64 CPU with AVX2, FMA and F16C is required for these workers. With the variable unset all experts run on the GPU. Use `cargo run -p moeon-router --release --example host -- 4` to check the CPU path separately.
 
-For batches up to 512 tokens, the planner can leave some single-use experts in host memory. At 64 or more tokens, the scheduler limits this work to 64 CPU jobs per layer and keeps repeated experts in GPU matrix tiles. The percentage is a target fraction of distinct misses. A job that joins the persistent GPU cache still goes to VRAM. A CPU job sends a 768-element activation vector each way instead of transferring both weight matrices. The GPU runs the resident experts and receives the other cold weights at the same time. Both paths fill the original token and rank positions before the weighted sum. The server counts completed assignments under `traffic.cpu_jobs` in `/stats`.
+The first implementation covered batches up to 512 tokens. [Medium prompts](#cold-experts-in-medium-prompts) now use this path through 2,048 tokens. At 64 or more tokens, the scheduler limits this work to 64 CPU jobs per layer and keeps repeated experts in GPU matrix tiles. The percentage is a target fraction of distinct misses. A job that joins the persistent GPU cache still goes to VRAM. A CPU job sends a 768-element activation vector each way instead of transferring both weight matrices. The GPU runs the resident experts and receives the other cold weights at the same time. Both paths fill the original token and rank positions before the weighted sum. The server counts completed assignments under `traffic.cpu_jobs` in `/stats`.
 
 The AVX2 implementation reads the original MXFP4 packets. Its float reduction order and activation math can change a close token decision. Treat this as a separate numerical configuration. In a synthetic product test the relative L2 error against the CPU reference was below 0.000002.
 
@@ -467,3 +467,20 @@ When a request has an explicit integer seed and uses non-greedy sampling, the se
 The reason is reproducibility. Under changing expert placement one speculative run of a Python CSV example took a different continuation from the target-only run with seed 17, temperature 0.6, top-p 0.93 and top-k 40. Repeating the test with GPU expert math matched on six trials with the prompt in VRAM and four after restoring it from system RAM. This narrows one source of rounding differences. Different batch sizes, kernels and checkpoints can still affect a close decision.
 
 With four workers enabled, a mixed-device request ran 3,630 CPU jobs. The next seeded request for the same text bypassed that snapshot and ran zero CPU jobs. A speculative replay restored all 23 prompt tokens from the RAM tier, used zero CPU jobs and returned the identical choice. CPU work resumed for the following unseeded request. The six cases in `python3 tools/compare.py --rounds 2 --tokens 128` then matched across all 24 completions. The client prints a digest of each normalized choice for comparisons between builds.
+
+### Transparent huge page experiment
+
+A test build requested [Linux transparent huge pages](https://www.kernel.org/doc/html/latest/admin-guide/mm/transhuge.html) on aligned anonymous mappings and then [registered the banks with HIP](https://rocm.docs.amd.com/projects/HIP/en/docs-7.1.0/reference/hip_runtime_api/modules/memory_management.html). Linux reported 44.37 GiB in anonymous huge pages for this process. All 14 output hashes matched the ordinary allocation run. On a 4,096-row server the 1,058-token first-token measurement changed from 1.324 to 1.334 seconds, 4k from 2.37 to 2.46 seconds and 16k from 11.02 to 11.23 seconds. Eight-client throughput went from 78.0 to 74.8 tokens/s. This single comparison showed no reason to adopt the extra allocation path. No system policy or reserved huge page pool was changed.
+
+### Cold experts in medium prompts
+
+The optional CPU path can process single-use, non-promoted cold experts in batches up to 2,048 rows. The number of CPU workers and the 64-job cap per layer in matrix batches are unchanged. Only the participating inputs are read by the workers. The server stages up to 6 MiB of projected inputs in host memory.
+
+A test alternated between the two paths on a single server, with four workers at 35%, 144 slots per layer, a 4,096-token workspace and the Q8_0 draft. Requests used a fresh marker, a one-token output limit and no prefix hits. A seeded low-temperature request selected GPU-only expert math and a greedy request permitted CPU offload. The table reports median times prompt processing through the first score, excluding subsequent decoding.
+
+| Input | Samples per path | GPU only | With CPU workers |
+| --- | ---: | ---: | ---: |
+| 1,059-token code prompt | 5 | 1,473 ms | 1,357 ms |
+| 2,048-token job log | 4 | 1,745 ms | 1,562 ms |
+
+Moving 867–917 singleton routes to the CPU in the first test avoided about 2.7–2.9 GiB of weight traffic per prompt. For the job log 974–987 routes moved. The compare client reports the change in `traffic.cpu_jobs` for each trial. The 14 single-client outputs and reasoning hashes in the broader 128-token benchmark also matched the earlier 512-row cutoff.

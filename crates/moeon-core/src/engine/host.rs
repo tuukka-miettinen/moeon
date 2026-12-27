@@ -10,7 +10,7 @@ use moeon_router::{
 };
 use std::cell::RefCell;
 
-const MAX_ROWS: usize = 512;
+const MAX_ROWS: usize = 2048;
 // Only distinct cold experts can become host jobs.
 const MAX_JOBS: usize = moeon_router::EXPERTS;
 
