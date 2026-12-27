@@ -1,0 +1,84 @@
+// Eight MQA layers share a page table per conversation. Pages contain
+// 256 positions per layer, each with a key, a value and an index key.
+DEVICE f16* position(Sequence s,int layer,u32 time){
+    auto pages=reinterpret_cast<const u64*>(s.pages);
+    auto base=reinterpret_cast<f16*>(pages[time/PAGE]);
+    return base+KV*(layer*PAGE+time%PAGE);
+}
+
+template<int Width> DEVICE void center(Args a){
+    auto in=a.at(0)+gx()*Width;
+    auto out=a.at(3)+gx()*Width;
+    float sum=0;
+    for(int i=tid();i<Width;i+=256)sum+=in[i];
+    float mean=sum_group(sum)/Width;
+    sync();
+    float ss=0;
+    for(int i=tid();i<Width;i+=256){
+        float x=in[i]-mean;
+        ss=fma(x,x,ss);
+    }
+    float inv=invsqrt(sum_group(ss)/Width+1e-6f);
+    for(int i=tid();i<Width;i+=256)
+        out[i]=fma((in[i]-mean)*inv,a.at(1)[i],a.at(2)[i]);
+}
+KERNEL void center_index(Args a){center<128>(a);}
+KERNEL void center_query(Args a){center<3072>(a);}
+
+KERNEL void append_kv(Args a){
+    int i=tid(), t=gx();
+    Row r=a.at<Row>(1)[t];
+    Sequence s=a.at<Sequence>(0)[r.sequence];
+    auto dst=position(s,a.n[0],s.history+r.offset);
+    dst[i]=(f16)a.at(2)[t*256+i];
+    dst[256+i]=(f16)a.at(3)[t*256+i];
+    if(i<128)dst[512+i]=(f16)a.at(4)[t*128+i];
+}
+
+DEVICE float max_wave(float x){
+    #pragma unroll
+    for(int j=16;j;j/=2)x=__builtin_fmaxf(x,shuffle(x,(tid()&31)^j));
+    return x;
+}
+DEVICE float max_group(float x){
+    SHARED float parts[8];
+    float top=max_wave(x);
+    if(!(tid()&31))parts[tid()/32]=top;
+    sync();
+    return max_wave((tid()&31)<8? parts[tid()&31] : -__builtin_inff());
+}
+
+KERNEL void attend(Args a){
+    SHARED float score[2048];
+    int h=gx(), t=gy(), lane=tid()&31;
+    Row row=a.at<Row>(1)[t];
+    Sequence s=a.at<Sequence>(0)[row.sequence];
+    auto q=a.at(2)+(16*t+h)*256;
+    int length=s.history+row.offset+1;
+    int n=length>2048?2048:length;
+    auto top=length>2048 ? a.at<u32>(4)+t*2048 : nullptr;
+    float largest=-__builtin_inff();
+    for(int j=tid()/32;j<n;j+=8){
+        auto src=position(s,a.n[0],top?top[j]:j);
+        float dot=0;
+        #pragma unroll
+        for(int i=lane;i<256;i+=32)dot=fma(q[i],(float)src[i],dot);
+        float l=reduce32(dot)*0.0625f;
+        largest=__builtin_fmaxf(largest,l);
+        if(!lane)score[j]=l;
+    }
+    float hi=max_group(largest);
+    float mass=0;
+    for(int j=tid();j<n;j+=256){
+        float e=fast_exp(score[j]-hi);
+        score[j]=e;
+        mass+=e;
+    }
+    mass=sum_group(mass);
+    float out=0;
+    for(int j=0;j<n;j++){
+        auto src=position(s,a.n[0],top?top[j]:j);
+        out=fma(score[j],(float)src[256+tid()],out);
+    }
+    a.at(3)[(16*t+h)*256+tid()]=out/mass;
+}

@@ -44,3 +44,8 @@ KERNEL void smoke(Args a){
     if(i<a.n[0]) a.at(1)[i]=fma(a.at(0)[i],2.f,1.f);
 }
 #include "mat.h"
+
+#include "streams.h"
+#include "recurrent.h"
+#include "attention.h"
+#include "index.h"

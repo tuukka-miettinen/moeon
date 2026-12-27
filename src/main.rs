@@ -12,13 +12,25 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Measure one routed layer and verify it against CPU computations.
+    /// Replay fixed model inputs or verify an isolated layer with --layer.
     Bench {
         model: String,
         #[arg(long)]
         model_dir: Option<PathBuf>,
-        #[arg(long, default_value_t = 3)]
-        layer: usize,
+        #[arg(long)]
+        layer: Option<usize>,
+        #[arg(long, default_value_t = 512)]
+        prompt: usize,
+        #[arg(long, default_value_t = 64)]
+        steps: usize,
+        #[arg(long, value_delimiter = ',', default_value = "1,2,8")]
+        clients: Vec<usize>,
+        #[arg(long, default_value_t = 128)]
+        batch: usize,
+        #[arg(long, default_value_t = 32768)]
+        context: usize,
+        #[arg(long, default_value_t = 144)]
+        hot: usize,
         #[arg(long, default_value_t = 20)]
         iterations: u32,
     },
@@ -30,6 +42,9 @@ enum Cmd {
     /// Check the model directory and quantization without allocating VRAM.
     Inspect {
         model: String,
+        /// Also allocate the model and an empty sequence on the GPU.
+        #[arg(long)]
+        load: bool,
         #[arg(long)]
         model_dir: Option<PathBuf>,
     },
@@ -49,7 +64,30 @@ fn main() -> Result<()> {
             model_dir,
             layer,
             iterations,
-        } => moeon_bench::routed(&model_path(&model, model_dir)?, layer, iterations)?,
+            batch,
+            context,
+            hot,
+            prompt,
+            steps,
+            clients,
+        } => {
+            let dir = model_path(&model, model_dir)?;
+            if let Some(layer) = layer {
+                moeon_bench::routed(&dir, layer, iterations)?;
+            } else {
+                moeon_bench::turn::bench(
+                    &dir,
+                    moeon_core::engine::Config {
+                        batch,
+                        context,
+                        hot,
+                    },
+                    prompt,
+                    steps,
+                    &clients,
+                )?;
+            }
+        }
         Cmd::Devices { check } => {
             println!(
                 "CPU: AVX2={} FMA={} F16C={}",
@@ -66,8 +104,13 @@ fn main() -> Result<()> {
                 println!("gfx1100 kernel and memory round trip passed");
             }
         }
-        Cmd::Inspect { model, model_dir } => {
-            let w = Weights::open(&model_path(&model, model_dir)?)?;
+        Cmd::Inspect {
+            model,
+            model_dir,
+            load,
+        } => {
+            let dir = model_path(&model, model_dir)?;
+            let w = Weights::open(&dir)?;
             let tokenizer = moeon_core::token::Tokenizer::from_gguf(&w.meta.tokens)?;
             let phrase = "fn main() { /* ää 🚀 */ }\n[TOOL_CALLS] 12345";
             let ids = tokenizer.encode(phrase);
@@ -97,6 +140,12 @@ fn main() -> Result<()> {
                 mx as f64 / 1073741824.,
                 w.meta.tokens.len()
             );
+            if load {
+                drop(w);
+                let e = moeon_core::engine::Engine::open(&dir, Default::default())?;
+                let state = e.state()?;
+                println!("ready, empty state {} bytes", state.bytes());
+            }
         }
     }
     Ok(())

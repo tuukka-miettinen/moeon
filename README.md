@@ -6,7 +6,7 @@
 
 A Rust inference engine for coding agents on one AMD GPU. The first target is [NemoChonk Nano 95B A7B](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) running on a Radeon RX 7900 XTX. The goal is to keep Pi and Hermes responsive when one agent is reading a long file and another is waiting for a tool.
 
-**0.0.1 · in development.** You can inspect the checkpoint, run native HIP kernels and benchmark a routed layer against a CPU reference. Full generation and the agent API are being built.
+**0.0.1 · in development.** The full 40-block model runs locally. The real-weight smoke test checks greedy generation, packed sessions, prefix restoration and retrieval beyond 2,048 tokens. The agent API is being built.
 
 ## Getting started for AI agents
 
@@ -24,13 +24,19 @@ export MOEON_MODEL=/path/to/nemochonk
 moeon inspect nemochonk
 moeon devices --check
 RAYON_NUM_THREADS=8 moeon bench nemochonk --layer 3 --iterations 20
+cargo run --release --locked --example smoke -- --long
+moeon bench nemochonk --prompt 512 --steps 64 --clients 1,2,8
 ```
+
+Full-model runs require at least 50 GiB of available host RAM and a free 24 GiB GPU with AMD Linux temperature sensors exposed. The default cache holds 144 experts per routed layer in VRAM. Reduce `--hot` to leave more room for long conversations. The runtime pauses at 81 °C and treats a 90 °C sample as an error. Monitor the machine independently during testing.
 
 The development host has a Ryzen 7 5700X and 96 GiB of DDR4-3200. The fast CPU path detects AVX2, FMA and F16C at runtime. The CPU model is unrestricted. The native GPU code targets gfx1100 with wave32.
 
 For offline development after fetching the locked dependencies, run `MOEON_CPU_ONLY=1 cargo test --workspace --locked --offline`. Unset `MOEON_CPU_ONLY` before building GPU binaries.
 
 ## What the first test measures
+
+`moeon bench nemochonk` measures prompt processing followed by fixed code continuations. Each step computes full logits and an argmax. Feeding known continuation tokens makes comparisons repeatable. Use the smoke test for actual generated answers. [Initial measurements](docs/results/initial-replay.json) include one cold prompt followed by one, two and eight clients sharing the prompt state.
 
 [![Three measured sets of ten activated experts in block 3](docs/figures/routing.svg)](docs/results/first-layer.json)
 
