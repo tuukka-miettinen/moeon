@@ -417,3 +417,16 @@ A prompt can route hundreds of tokens to one expert and very few to another. For
 This measures the two projection kernels together with GPU-resident weights. The timing excludes transfers, routing, attention and the rest of the model. The server selects the old kernel for stripes averaging at most 16 rows per group when every group fits into 32 rows.
 
 The same 128-token cap and 4,096-token server batch gave 2.37 seconds to first token on 4,096 fresh tokens and 11.02 seconds on 16,360. Before the wider panels these were 2.39 and 10.76 seconds. All 14 single-client outputs and reasoning hashes matched. Those differences in first-token time are small enough that the microbenchmark alone is better evidence for the kernel change. Wall-clock time includes cooling pauses.
+
+## Prompt batch size
+
+`--batch` controls how many fresh tokens can share a target pass. It can go up to 16,384. A larger batch can reduce repeated weight transfers during a long read. It also permanently reserves more GPU scratch space. For 16,384 rows try `--hot 130` on a free 24 GiB GPU with the Q8_0 draft. The quiet path splits long attention calculations into smaller dispatches so the monitor can check temperatures between them.
+
+| Batch | Slots per layer | 16,360 fresh tokens | 32,768 fresh tokens | Edit of the 32k prompt |
+| ---: | ---: | ---: | ---: | ---: |
+| 8,192 | 144 | 11.00 s | 30.75 s | 0.69 s |
+| 16,384 | 130 | 10.08 s | 23.18 s | 0.99 s |
+
+The 16k column measures first token with the external chat client. The last two columns measure first visible text with `tools/context.py --lengths 32768 --marker 809315 --edit`. Both edits reused 32,512 tokens and produced the correct revised answer. The 16,384-row run included timing events and used less expert memory. These are individual runs in quiet mode. Cooling pauses for the two 32k reads and edits totaled 15.04 and 8.59 seconds respectively, so the apparent gain does not all come from batch size. Large batches can change the rounding of a continuation. Here all 14 single-client output hashes, including reasoning, matched between the 8k and 16k runs. The 16k prompt's reasoning hash differed from the 4,096-row run.
+
+When a short request must interrupt a large read, keep tracing off and leave room for the suspended streams. For mixed coding work start at 4,096, then measure your own largest inputs and concurrent stream gaps.

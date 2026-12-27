@@ -30,7 +30,7 @@ impl Default for Config {
 }
 impl Config {
     fn check(&self) -> Result<()> {
-        ensure!((1..=8192).contains(&self.batch), "batch must be 1..8192");
+        ensure!((1..=16384).contains(&self.batch), "batch must be 1..16384");
         ensure!(
             (1..=MAX_CONTEXT).contains(&self.context),
             "invalid context length"
@@ -1269,7 +1269,12 @@ impl Pass<'_> {
             let grid = self.time.div_ceil(8).min(1024);
             // Stripe by actual history. This bounds scratch at max(expert
             // workspace, one score row) even for a million-token capacity.
-            let stripe = b.raw.size() / (4 * self.time);
+            let mut stripe = b.raw.size() / (4 * self.time);
+            if b.quiet_wait {
+                // Keep a single sparse-index dispatch near or below the
+                // work of 4,096 inputs over 16,384 history positions.
+                stripe = stripe.min((64 << 20) / self.time);
+            }
             for start in (0..self.count).step_by(stripe) {
                 let n = stripe.min(self.count - start);
                 let offset = |width: usize| (4 * width * start) as u64;
@@ -1305,7 +1310,10 @@ impl Pass<'_> {
         }
         if self.use_tiles && self.count > 16 && self.time > 48 {
             let z = b.raw.addr();
-            let stripe = b.raw.size() / (4 * 16 * 2048);
+            let mut stripe = b.raw.size() / (4 * 16 * 2048);
+            if b.quiet_wait {
+                stripe = stripe.min(2112);
+            }
             for start in (0..self.count).step_by(stripe) {
                 let n = stripe.min(self.count - start);
                 let offset = |width: usize| (4 * start * width) as u64;
