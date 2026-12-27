@@ -36,14 +36,14 @@ template<int Steps> DEVICE float mx_packed_row(const u8* w,const float* x,int wi
     }
     return reduce32(total);
 }
-template<bool Up> DEVICE void fast_experts(Args a){
-    auto job=a.at<Task>(0)[gy()];
+template<bool Up> DEVICE void fast_experts(Args a,int pos=gy()){
+    auto job=a.at<Task>(0)[pos];
     int r=gx()*8+tid()/32;
     constexpr int width=Up?768:4096;
     auto w=reinterpret_cast<const u8*>(Up?job.up:job.down);
-    auto x=a.at(1)+(Up?job.input:gy())*width;
+    auto x=a.at(1)+(Up?job.input:pos)*width;
     float v=mx_packed_row<Up?3:4>(w+r*(width/32*17),x,width);
-    if(!(tid()&31))a.at(2)[(Up?gy():job.output)*(Up?4096:768)+r]=Up?square_relu(v):v;
+    if(!(tid()&31))a.at(2)[(Up?pos:job.output)*(Up?4096:768)+r]=Up?square_relu(v):v;
 }
 KERNEL void fast_up(Args a){fast_experts<true>(a);}
 KERNEL void fast_down(Args a){fast_experts<false>(a);}
@@ -71,37 +71,74 @@ KERNEL void merge_host(Args a){
     a.at<f4>(1)[slot*192+tid()]=src[gx()*192+tid()];
 }
 
-// Four output features share each read of the 768-float latent.
-// One wave covers three consecutive windows of eight weight packets.
-KERNEL void quad_up(Args a){
-    auto job=a.at<Task>(0)[gy()];
-    const int first=(gx()*8+tid()/32)*4;
+// A wave handles one or two tokens for the same expert. Reuse its
+// unpacked weights and keep independent accumulators per token.
+template<bool Up,int Rows,int Steps,int Tokens>
+DEVICE void expert_rows(Args a,int pos,int stripe){
+    constexpr int width=Up?768:4096;
+    constexpr int height=Up?4096:768;
+    constexpr int blocks=width/32;
+    const auto jobs=a.at<Task>(0)+pos;
+    const auto w=reinterpret_cast<const u8*>(Up?jobs[0].up:jobs[0].down);
+    const int first=(stripe*8+tid()/32)*Rows;
     const int lane=tid()&31,q=(lane&3)*4;
-    auto w=reinterpret_cast<const u8*>(job.up);
-    auto x=a.at(1)+job.input*768;
-    float total[4]={};
-    #pragma unroll
-    for(int p=0;p<3;p++){
-        const int b=(lane>>2)+8*p;
-        const f4 xx=*reinterpret_cast<const f4*>(x+b*32+q);
-        const f4 yy=*reinterpret_cast<const f4*>(x+b*32+q+16);
+    float total[Rows][Tokens]={};
+    for(int base=lane>>2;base<blocks;base+=8*Steps){
         #pragma unroll
-        for(int r=0;r<4;r++){
-            auto packet=w+((first+r)*24+b)*17;
-            u32 code=load4(packet+1+q);
-            f4 lo=unpack_levels(code), hi=unpack_levels(code>>4);
-            float left=0,right=0;
+        for(int p=0;p<Steps;p++){
+            const int b=base+8*p;
+            f4 xx[Tokens],yy[Tokens];
             #pragma unroll
-            for(int k=0;k<4;k++){
-                left=fma(lo[k],xx[k],left);
-                right=fma(hi[k],yy[k],right);
+            for(int t=0;t<Tokens;t++){
+                auto x=a.at(1)+(Up?jobs[t].input:pos+t)*width+b*32+q;
+                xx[t]=*reinterpret_cast<const f4*>(x);
+                yy[t]=*reinterpret_cast<const f4*>(x+16);
             }
-            total[r]=fma(left+right,mxscale(*packet),total[r]);
+            #pragma unroll
+            for(int r=0;r<Rows;r++){
+                auto packet=w+((first+r)*blocks+b)*17;
+                u32 code=load4(packet+1+q);
+                f4 lo=unpack_levels(code), hi=unpack_levels(code>>4);
+                float scale=mxscale(*packet);
+                #pragma unroll
+                for(int t=0;t<Tokens;t++){
+                    float left=0,right=0;
+                    #pragma unroll
+                    for(int k=0;k<4;k++){
+                        left=fma(lo[k],xx[t][k],left);
+                        right=fma(hi[k],yy[t][k],right);
+                    }
+                    total[r][t]=fma(left+right,scale,total[r][t]);
+                }
+            }
         }
     }
     #pragma unroll
-    for(int r=0;r<4;r++){
-        float v=reduce32(total[r]);
-        if(!lane)a.at(2)[gy()*4096+first+r]=square_relu(v);
+    for(int t=0;t<Tokens;t++){
+        const int offset=(Up?pos+t:jobs[t].output)*height;
+        #pragma unroll
+        for(int r=0;r<Rows;r++){
+            float v=reduce32(total[r][t]);
+            if(!lane)a.at(2)[offset+first+r]=Up?square_relu(v):v;
+        }
     }
+}
+KERNEL void quad_up(Args a){expert_rows<true,4,3,1>(a,gy(),gx());}
+
+// The paired jobs occupy the prefix of this dispatch. Each remaining
+// group reads a single record after those pairs.
+KERNEL void paired_up(Args a){
+    const int pairs=a.n[0];
+    if(gy()<pairs)expert_rows<true,4,1,2>(a,gy()*2,gx());
+    else expert_rows<true,4,3,1>(a,gy()+pairs,gx());
+}
+// Each pair takes 48 blocks, each single takes 96. Skip the unused
+// half row of blocks for an odd number of pairs.
+KERNEL void paired_down(Args a){
+    const int pairs=a.n[0];
+    const int heads=(pairs+1)/2;
+    if(gy()<heads){
+        const int idx=2*gy()+gx()/48;
+        if(idx<pairs)expert_rows<false,2,2,2>(a,idx*2,gx()%48);
+    }else fast_experts<false>(a,gy()-heads+2*pairs);
 }

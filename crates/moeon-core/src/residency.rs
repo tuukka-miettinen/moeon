@@ -331,6 +331,8 @@ pub(crate) struct Transfer {
 pub(crate) struct Plan {
     /// Prefix lengths that can run before the last weight arrives.
     pub ready_singles: usize,
+    /// Number of leading two-token pairs on the ready and pending sides.
+    pub pairs: [usize; 2],
     pub ready_groups: usize,
     pub jobs: Vec<[u64; 3]>,
     pub host: Vec<moeon_router::host::Job>,
@@ -360,6 +362,39 @@ impl Plan {
                 ((i as u64) << 32) | (i / SELECT) as u64,
             ]
         };
+        // The output tag lets us reconstruct a descriptor from its rank.
+        // Write matching pairs to the front of each residency partition.
+        // A pair always consumes two inputs before writing two slots, so
+        // no unread record can be overwritten. Only singles remain at end.
+        let pair = |jobs: &mut [[u64; 3]]| {
+            if ids.len() <= SELECT || jobs.len() < 4 {
+                return 0;
+            }
+            let mut waiting = [EMPTY; EXPERTS];
+            let mut next = 0;
+            for i in 0..jobs.len() {
+                let rank = (jobs[i][2] >> 32) as usize;
+                let id = ids[rank];
+                let prior = waiting[id];
+                if prior == EMPTY {
+                    waiting[id] = rank;
+                } else {
+                    jobs[next] = record(prior, id);
+                    jobs[next + 1] = record(rank, id);
+                    waiting[id] = EMPTY;
+                    next += 2;
+                }
+            }
+            let pairs = next / 2;
+            for (id, &rank) in waiting.iter().enumerate() {
+                if rank != EMPTY {
+                    jobs[next] = record(rank, id);
+                    next += 1;
+                }
+            }
+            debug_assert_eq!(next, jobs.len());
+            pairs
+        };
         if !tile {
             let mut jobs = Vec::with_capacity(ids.len());
             let mut ready_singles = 0;
@@ -383,6 +418,10 @@ impl Plan {
             }
             return Self {
                 singles: jobs.len(),
+                pairs: [
+                    pair(&mut jobs[..ready_singles]),
+                    pair(&mut jobs[ready_singles..]),
+                ],
                 jobs,
                 host,
                 weights,
@@ -452,6 +491,10 @@ impl Plan {
         }
         debug_assert_eq!(jobs.len() + host.len(), ids.len());
         Self {
+            pairs: [
+                pair(&mut jobs[..ready_singles]),
+                pair(&mut jobs[ready_singles..singles]),
+            ],
             jobs,
             host,
             weights,
@@ -731,6 +774,23 @@ mod tests {
                 let weights = ids.iter().map(|&id| id as f32).collect::<Vec<_>>();
                 let p = Plan::arrange(&ids, &counts, &addresses, weights.clone(), tiled, &cold);
                 assert_eq!(p.weights, weights);
+                for (offset, end, pairs) in [
+                    (0, p.ready_singles, p.pairs[0]),
+                    (p.ready_singles, p.singles, p.pairs[1]),
+                ] {
+                    let bound = offset + 2 * pairs;
+                    assert!(bound <= end);
+                    for pair in p.jobs[offset..bound].as_chunks::<2>().0 {
+                        assert_eq!(pair[0][..2], pair[1][..2]);
+                        assert_ne!(pair[0][2], pair[1][2]);
+                    }
+                    if end - offset >= 4 {
+                        let mut seen = std::collections::BTreeSet::new();
+                        for job in &p.jobs[bound..end] {
+                            assert!(seen.insert(job[0]));
+                        }
+                    }
+                }
                 let mut by_output = vec![None; ids.len()];
                 let mut group = 0;
                 for (i, &[up, _, tag]) in p.jobs.iter().enumerate() {

@@ -1456,6 +1456,10 @@ impl Pass<'_> {
                 b.described.record(&b.transfer)?;
             }
         } else {
+            // The first pairs still form a prefix when the lists join.
+            if plan.ready_singles > 0 {
+                plan.pairs[1] = plan.pairs[0];
+            }
             plan.ready_singles = 0;
             plan.ready_groups = 0;
         }
@@ -1526,31 +1530,35 @@ impl Pass<'_> {
             let records = tasks + (start * 24) as u64;
             // Four features can share the input loads once there are
             // enough routes to occupy the smaller grid.
-            let (up, grid) = match (self.use_tiles, count) {
-                (true, 4..) => ("quad_up", 128),
-                (true, _) => ("fast_up", 512),
-                (false, _) => ("mx_up", 512),
+            // Split stripes use the ordinary kernels. The complete pair
+            // prefix may straddle a stripe boundary in a small workspace.
+            let pairs = if self.use_tiles && count == singles.len() {
+                plan.pairs[usize::from(start == plan.ready_singles)]
+            } else {
+                0
+            };
+            let (up, down, grid, used) = match (self.use_tiles, count, pairs) {
+                (true, _, 2..) => ("paired_up", "paired_down", 128, pairs),
+                (true, 4.., _) => ("quad_up", "fast_down", 128, 0),
+                (true, _, _) => ("fast_up", "fast_down", 512, 0),
+                (false, _, _) => ("mx_up", "mx_down", 512, 0),
             };
             self.run(
                 up,
                 grid,
-                count,
+                count - used,
                 &[records, b.latent.addr(), b.raw.addr()],
-                &[],
+                &[used],
             )?;
             if let Some(h) = &b.census {
                 self.run("nonzero_groups", 16, count, &[b.raw.addr(), h.addr()], &[])?;
             }
             self.run(
-                if self.use_tiles {
-                    "fast_down"
-                } else {
-                    "mx_down"
-                },
+                down,
                 96,
-                count,
+                count - 2 * used + used.div_ceil(2),
                 &[records, b.raw.addr(), b.z.addr()],
-                &[],
+                &[used],
             )?;
         }
         if !singles.is_empty() {

@@ -498,3 +498,11 @@ The six short-batch projections for recurrent layers now compute two adjacent ou
 All six projections matched independent Q8 matrix-vector calls bit for bit at every batch size from 1 through 16. Run `cargo run --release --example projections` to repeat the check. In a sweep of one through four packets per iteration, the fused projection at three input rows went from 86 to 80 microseconds, at five from 469 to 117 and at eight from 564 to 167. The final binary measured 81, 122 and 218 microseconds respectively in a separate run. One and two rows showed little change.
 
 On the same 128-token quiet suite, all 14 response and reasoning hashes matched. The first token at 4k took 2.23 seconds and the first token at 16k took 10.08 seconds. Eight clients completed 1,024 tokens in 12.40 seconds, or 82.6 tokens/s combined. At this scale weight transfers and the time allowed for cooling have a larger effect than a few microseconds of arithmetic.
+
+### Two tokens can share one expert
+
+When multiple tokens select the same expert, the vector path can unpack each weight once and apply it to both inputs. The planner groups pairs separately in the resident and waiting lists. Every job still carries its original rank. Matrix tiles, CPU jobs and the final weighted sum retain their existing math. Dispatches with fewer than two pairs or multiple activation stripes use the ordinary kernels.
+
+`cargo run --release --example pairs` checks both products on 17 mixtures, including odd pair counts, unpaired rows and fully paired inputs. All outputs were bit-identical to independent vector calls. At 24 jobs with nine matching pairs the up and down projections together fell from 137 to 116 microseconds. At 80 jobs with 34 matching pairs they fell from 443 to 350 microseconds.
+
+The 14 single-client hashes matched the previous build. Time to first token was 2.19 seconds at 4k and 9.87 at 16k. Generation measured 61.0, 50.8 and 46.6 tokens/s on the short, 4k and 16k prompts. The eight-client run measured 84.8 tokens/s. Five of eight concurrent output hashes matched the previous build. Repeating the exact same eight prompts on this build also matched five of eight. These are separate checks of the HTTP service and the arithmetic kernels.
