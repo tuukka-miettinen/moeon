@@ -996,3 +996,37 @@ Two controlled studies used the [same test settings](results/expert-dispatch.jso
 Compute descriptors with a GPU wait beat the DMA baseline at 64 of 80 solo positions and 66 of 80 concurrent positions. In a separate experiment the GPU launched resident work before host planning. In isolation this reduced the solo mean from 23.03 to 22.88 ms, and the eight-session mean from 54.39 to 54.22 ms. Pairing repeated expert IDs on the GPU gave 22.90 and 54.69 ms. The extra routing kernels showed little benefit and were removed.
 
 Every rotation matched all 66 greedy output fields per row bit for bit, including the winning text ID and score. This check covers the compact scores returned to greedy decoding. The first attempt hit a local 72 °C CPU cutoff. We reran with cooling breaks between steps outside the timers. Both complete experiments stayed at or below 69.13 °C CPU and 79 °C GPU junction.
+
+After switching to compute descriptors, a [three-round HTTP replay](results/compute-descriptors.json) using blocking waits passed all 12 sanity tasks. All 26 sequential and 24 concurrent text and reasoning hashes matched the [standard run](#standard-mode-on-the-radeon-rx-7900-xtx). The medians were 90.24 tokens/s short, 83.04 at 4K and 79.70 at 16K. Eight clients shared 143.05 tokens/s. This run reached 84 °C at the GPU junction and 70.5 °C on the CPU, with no observed swap growth. Small differences between runs can include cooling effects and the change to blocking waits.
+
+### Gathering expert inputs once
+
+When many tokens choose the same expert, scattering their input reads over different rows wastes work. A HIP kernel now gathers the 768 activations per route once. It stores the same half-precision values the matrix instruction would have received, in feature-major fragments of 16. A wave computes up to 64 tokens by 32 features in each projection. The gather reuses the 4,096-float scratch row after the shared feed-forward layer. Ten routed rows need 15,360 bytes, leaving 1,024 bytes unused. The step adds no persistent VRAM allocation.
+
+Run `cargo run --release --example wide` with `MOEON_MODEL` set. The test uses 144 experts from block 3, a nonzero starting descriptor, repeated token indices and reversed output ranks. It rotates the first kernel on each of 12 rounds. The table shows median microseconds for both projections, including the gather. All outputs were bitwise identical on all ten shapes.
+
+| Tokens per expert | Direct, narrow | Previous wide kernel | Gathered |
+| ---: | ---: | ---: | ---: |
+| 6 | **1,084** | 1,502 | 1,213 |
+| 12 | **1,154** | 1,397 | 1,183 |
+| 24 | 1,482 | 1,610 | **1,356** |
+| 64 | 2,954 | 2,268 | **2,109** |
+| 128 | 5,338 | 4,014 | **3,581** |
+| Mixed (15,480 routes) | 4,810 | 4,302 | **3,922** |
+
+Small groups still use direct reads if the average is at most 16 and every group fits in 32 rows. The new gather, up and down kernels reported zero scratch bytes on gfx1100 with Clang 21. Their vector register counts were 27, 145 and 146 respectively.
+
+The first HTTP run completed the 26 sequential requests, all 12 sanity checks within them, and two of three eight-client rounds. The measured median time to the first token changed from 1.823 to 1.795 seconds at 4K and from 8.016 to 7.948 seconds at 16K. All 42 completed response hashes matched the compute-descriptor run. A 72 °C CPU cutoff stopped the last burst, so those timings are exploratory.
+
+### CPU pacing with the standard GPU settings
+
+Set `MOEON_CPU_PACING=1` to read the Linux AMD k10temp sensor alongside the GPU sensors. The server pauses at 69.5 °C CPU and resumes below 69 °C once the GPU has also cooled. For large batches the CPU sleeps briefly between HIP event queries. This option requires a readable CPU sensor. Quiet mode keeps its own 67 °C CPU threshold when a sensor is available. Both modes leave system power and fan settings unchanged. The guard checks temperatures periodically, so actual peaks may exceed the pause thresholds. In particular, model loading and shutdown occur outside generation pacing.
+
+The first pacing experiment used a 68 °C CPU threshold and a full synchronization on large batches. The next experiment used the settings above. Each completed all three rounds and returned the same 50 response hashes as [compute descriptors](#dispatching-experts-on-the-compute-stream), including all 12 sanity responses.
+
+| Pacing experiment | Total cooling | 1,058-token first token | 4K generation | 16K first token | Eight clients together |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 68 °C and synchronization | 69.18 s | 2.167 s | 80.74 tok/s | 11.21 s | 91.39 tok/s |
+| 69.5 °C and event polling | 28.64 s | 0.879 s | 80.99 tok/s | 8.21 s | 126.67 tok/s |
+
+Cooling totals include all prompts and warmups. The other columns are medians. CPU pacing is opt-in. The earlier unpaced run could complete eight simultaneous streams faster, at 143.05 tokens/s combined. The later experiment also changed the expert kernels, so the two paced runs are the more direct comparison. The CPU and GPU readings describe this one system. The second run peaked at 69.5 °C on the CPU and 82 °C at the GPU junction. Neither run showed growth in swap use.

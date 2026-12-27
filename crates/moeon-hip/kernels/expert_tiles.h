@@ -59,7 +59,7 @@ KERNEL void tile_down(Args a){expert_tile<false,2>(a);}
 // next 16-feature panel. Down can load both halves of a 32-feature
 // packet contiguously, with one binary16 conversion at the producer.
 // When two token tiles share a weight packet we decode it only once.
-template<bool Up,int TM,int TN> DEVICE void expert_panel(Args a,Group group,int first=0){
+template<bool Up,int TM,int TN,bool Staged=false> DEVICE void expert_panel(Args a,Group group,int first=0){
     constexpr int width=Up?768:4096;
     constexpr int height=Up?4096:768;
     const int lane=tid()&31, u=lane%16;
@@ -74,17 +74,18 @@ template<bool Up,int TM,int TN> DEVICE void expert_panel(Args a,Group group,int 
     for(int i=0;i<TM;i++){
         int src=u+16*i+first;
         src=src<group.count?src:0;
-        if constexpr(Up)x[i]=a.at(1)+tasks[src].input*width;
+        if constexpr(Up&&!Staged)x[i]=a.at(1)+tasks[src].input*width;
         else packed[i]=a.at<h16>(1)+base*(width/16)+src;
     }
     acc8 acc[TM][TN]={};
+    #pragma unroll 1
     for(int k=0;k<width;k+=32){
         h16 v[TM][2];
         #pragma unroll
         for(int i=0;i<TM;i++){
             #pragma unroll
             for(int side=0;side<2;side++){
-                if constexpr(Up)v[i][side]=afragment(x[i]+k+side*16);
+                if constexpr(Up&&!Staged)v[i][side]=afragment(x[i]+k+side*16);
                 else v[i][side]=packed[i][(k/16+side)*group.count];
             }
         }
@@ -149,3 +150,28 @@ KERNEL void spread_down(Args a){
     else if(g.count>16)expert_panel<false,2,1>(a,g);
     else expert_panel<false,1,1>(a,g);
 }
+
+// Map the current panel's inputs to half fragments, ordered by K and
+// then token. The result requires 1536 bytes per route.
+KERNEL void pack_expert(Args a){
+    auto g=a.at<Group>(3)[gy()];
+    int t=8*gx()+tid()/32, pair=tid()%32;
+    if(t>=g.count||pair>=24)return;
+    const auto tasks=a.at<Task>(0)+g.first;
+    int base=g.first-a.n[0];
+    const auto input=a.at(1)+tasks[t].input*768+pair*32;
+    auto packed=a.at<h16>(2)+base*48+t+pair*2*g.count;
+    packed[0]=afragment(input);
+    packed[g.count]=afragment(input+16);
+}
+
+// One wave covers up to 64 tokens and 32 output features.
+// Both projections reuse the same half-fragment layout.
+template<bool Up> DEVICE void staged_job(Args a){
+    auto g=a.at<Group>(3)[gy()];
+    if(g.count>32)expert_panel<Up,4,2,true>(a,g);
+    else if(g.count>16)expert_panel<Up,2,2,true>(a,g);
+    else expert_panel<Up,1,2,true>(a,g);
+}
+KERNEL void staged_up(Args a){staged_job<true>(a);}
+KERNEL void staged_down(Args a){staged_job<false>(a);}

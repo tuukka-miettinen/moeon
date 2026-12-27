@@ -64,7 +64,13 @@ impl Monitor {
         let quiet = std::env::var("MOEON_QUIET").as_deref() == Ok("1");
         // Ryzen systems normally expose Tctl as k10temp/temp1_input.
         // Leave quiet mode usable on hosts without this driver.
-        let cpu = if quiet { Self::cpu_sensor() } else { None };
+        let cpu = if std::env::var("MOEON_CPU_PACING").as_deref() == Ok("1") {
+            Some(Self::cpu_sensor().context("MOEON_CPU_PACING requires the AMD k10temp sensor")?)
+        } else if quiet {
+            Self::cpu_sensor()
+        } else {
+            None
+        };
         let mut monitor = Self {
             quiet,
             cpu,
@@ -123,9 +129,12 @@ impl Monitor {
         self.pace(d, false)
     }
     fn should_pause(&self, large: bool, margin: f32) -> bool {
-        self.cpu
-            .as_ref()
-            .is_some_and(|s| s.current_c >= 67. - margin.min(1.))
+        let cpu_limit = if self.quiet {
+            67. - margin.min(1.)
+        } else {
+            69.5 - margin.min(0.5)
+        };
+        self.cpu.as_ref().is_some_and(|s| s.current_c >= cpu_limit)
             || self.sensors.iter().any(|s| {
                 let threshold = match s.name.as_str() {
                     "junction" if self.quiet => 69.,
@@ -177,7 +186,10 @@ impl Monitor {
     /// Long prefill dispatches can last longer than the sampling interval.
     /// Drain pending work between such blocks to bound thermal overshoot.
     pub fn pace(&mut self, d: &Device, large: bool) -> Result<()> {
-        if large && self.quiet {
+        // A long wait can heat the CPU just from polling. In either
+        // CPU-paced mode let the calling thread sleep between event
+        // queries, then retire the event before sampling temperatures.
+        if large && (self.quiet || self.cpu.is_some()) {
             d.stream.park()?;
         } else if large {
             d.sync()?;
@@ -268,7 +280,15 @@ mod tests {
         m.sensors[1].current_c = 60.;
         m.cpu = Some(sensor("cpu", 66.));
         assert!(m.cooling_ratio(false) >= 1.);
+        m.quiet = false;
+        assert!(!m.should_pause(false, 0.));
+        m.cpu = Some(sensor("cpu", 69.25));
+        assert!(!m.should_pause(false, 0.));
+        assert!(m.should_pause(false, 1.));
+        m.cpu = Some(sensor("cpu", 69.5));
+        assert!(m.should_pause(false, 0.));
         m.cpu = None;
+        m.quiet = true;
         for rpm in [800, 850, 950, 1050, 1150] {
             let prev = m.cooling_ratio(false);
             m.rpm = rpm;

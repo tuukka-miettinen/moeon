@@ -957,7 +957,7 @@ impl Pass<'_> {
                     | "delta_pair"
                     | "mqa_sum"
                     | "thin_down"
-                    | "spread_down"
+                    | "staged_down"
                     | "index_scores"
                     | "index_pair_keys"
             ) || ((key.starts_with("tile") || key.starts_with("panel"))
@@ -1640,32 +1640,42 @@ impl Pass<'_> {
             self.tick("vector_experts")?;
         }
         let mut first = tiles.start;
-        // Up fills two halves of one 64-row panel. Down consumes both.
+        // Storing half fragments doubles the number of rows per stripe.
         let panel_cap = cap * 2;
         for stripe in plan.groups[tiles.clone()].chunks((panel_cap / 64).max(1)) {
             let table = groups + (first * 8) as u64;
             let base = stripe[0][0] as usize;
             let last = stripe.last().unwrap();
             debug_assert!(last[0] as usize + last[1] as usize - base <= panel_cap);
-            // Small groups have little weight reuse. Avoid launching a
-            // second half for each of them when it would be empty.
+            // Keep the direct gather when the pack would see little reuse.
             let narrow = last[0] as usize + last[1] as usize - base <= 16 * stripe.len()
                 && stripe.iter().all(|g| g[1] <= 32);
-            let (up, down, grid, halves) = if narrow {
-                ("thin_up", "thin_down", 32, 1)
+            // The shared FFN has consumed x. We can reuse that space
+            // until the final expand. At most ten routes per input row
+            // need 10 * 768 * 2 bytes, below x's 4096 * 4 bytes per row.
+            let (up, down, grid, src) = if narrow {
+                ("thin_up", "thin_down", 32, b.latent.addr())
             } else {
-                ("spread_up", "spread_down", 8, 2)
+                debug_assert!((last[0] as usize + last[1] as usize - base) * 768 * 2 <= b.x.size());
+                self.run(
+                    "pack_expert",
+                    8,
+                    stripe.len(),
+                    &[tasks, b.latent.addr(), b.x.addr(), table],
+                    &[base],
+                )?;
+                ("staged_up", "staged_down", 16, b.x.addr())
             };
             self.run(
                 up,
                 grid,
-                stripe.len() * halves,
-                &[tasks, b.latent.addr(), b.raw.addr(), table],
+                stripe.len(),
+                &[tasks, src, b.raw.addr(), table],
                 &[base],
             )?;
             self.run(
                 down,
-                6,
+                grid / 16 * 3,
                 stripe.len(),
                 &[tasks, b.raw.addr(), b.z.addr(), table],
                 &[base],

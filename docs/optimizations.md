@@ -22,10 +22,10 @@ This checklist covers the Uncensored MXFP4_MOE NemoChonk path on one Radeon RX 7
 | RDNA 3 kernels | [Native HIP kernels](../crates/moeon-hip/kernels) target gfx1100 with wave32 for the RX 7900 XTX. |
 | GPU matrix instructions | [WMMA](../crates/moeon-hip/kernels/tiles.h) accelerates larger groups. Small batches use wave-level vector kernels. |
 | Register pressure | Kernel tuning includes inspection of register allocation and scratch memory in the compiled device code. Resource use depends on the shape and compiler. |
-| Memory tiling and reuse | [Dense panels](../crates/moeon-hip/kernels/panels.h), [expert groups](../crates/moeon-hip/kernels/expert_tiles.h) and [shared weight reads](../crates/moeon-hip/kernels/vector.h) reduce repeated loads. |
+| Memory tiling and reuse | [Dense panels](../crates/moeon-hip/kernels/panels.h), [gathered expert inputs](performance.md#gathering-expert-inputs-once) and [shared weight reads](../crates/moeon-hip/kernels/vector.h) reduce repeated loads. |
 | Mixed precision | [Supported layout](../crates/moeon-core/src/gguf.rs) uses MXFP4 experts, Q8_0 dense matrices and floating-point routing. GSQ-RCO IQ3_S is planned. IQ2 is unsupported. |
 | Sparse attention | [Active](performance.md#reusing-sparse-attention-reads). The index selects up to 2,048 positions for the attention step. The recurrent blocks use their own state. |
-| CPU/GPU synchronization | [HIP events](performance.md#letting-the-cpu-sleep-without-extra-gpu-rest-periods) order transfers and compute. `MOEON_BLOCKING_SYNC=1` lets the CPU yield during waits. The host still participates in layer scheduling. |
+| CPU/GPU synchronization | [The compute stream](performance.md#dispatching-experts-on-the-compute-stream) reads the expert assignments directly. HIP events order the larger weight transfers. `MOEON_BLOCKING_SYNC=1` lets the CPU yield during waits. The host still participates in layer scheduling. |
 
 ## Coding agents
 
