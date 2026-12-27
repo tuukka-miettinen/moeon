@@ -4,7 +4,7 @@ use moeon_core::gguf::{Kind, Weights};
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(version, about = "moeon • MoE unleashed.")]
+#[command(version, about)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
