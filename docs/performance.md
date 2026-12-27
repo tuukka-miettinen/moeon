@@ -354,3 +354,9 @@ Run `cargo run --release --example stripe`. It compares all output bits on four 
 | 11 | 1,432 µs | 1,130 µs |
 
 With the shorter draft search, the 14 single-client replies matched the previous development run. Eight clients together generated 1,024 tokens in 13.39 seconds including prompt processing. Stream tracing was disabled for this run, so the end-to-end change also includes lower measurement overhead.
+
+## Reading the next recurrent inputs early
+
+One wave maintains a row of the gated delta state. It now fetches projections, decay factors and gates for two consecutive positions together and applies both updates in their original order. An odd tail uses only the first position. Each update still supports an independent recurrent checkpoint.
+
+Run `cargo run --release --example recurrence` to check the output, final state and optional interior snapshot against the single-position loop. All ten synthetic cases matched bit for bit. The medians for this kernel alone at 128, 512, 2,048 and 4,096 positions changed from 246, 1,059, 3,770 and 7,357 µs to 210, 820, 2,445 and 3,635 µs respectively. For fewer than eight inputs the engine keeps the simpler loop.

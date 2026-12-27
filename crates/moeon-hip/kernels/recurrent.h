@@ -106,3 +106,55 @@ KERNEL void norm_values(Args a){
     p[0]=u*inv*a.at(1)[i];
     p[32]=v*inv*a.at(1)[i+32];
 }
+
+// Advance several projections in order. Collect future inputs before
+// touching the dependent state to overlap their latency with earlier dots.
+KERNEL void delta_pair(Args a){
+    constexpr int Window=2;
+    Sequence seq=a.at<Sequence>(0)[gy()];
+    int i=gx()*8+tid()/32, h=i/64, lane=tid()&31;
+    auto memory=reinterpret_cast<f4*>(gdp_memory(seq,a.n[0]))+i*32+lane;
+    f4 row=*memory;
+    for(u32 at=0;at<seq.count;at+=Window){
+        f4 query[Window],keys[Window][3];
+        float values[Window][3],beta[Window][3],decay[Window],gate[Window];
+        #pragma unroll
+        for(int p=0;p<Window;p++){
+            u32 t=seq.start+(at+p<seq.count?at+p:at);
+            const float* qkv=a.at(1)+t*CHANNELS;
+            auto proj=reinterpret_cast<const f4*>(qkv+128*h)+lane;
+            decay[p]=a.at(2)[24*t+h];
+            gate[p]=a.at(4)[VALUES*t+i];
+            query[p]=*proj;
+            #pragma unroll
+            for(int j=0;j<3;j++){
+                keys[p][j]=proj[(1+j)*24*32];
+                values[p][j]=qkv[12288+j*VALUES+i];
+                beta[p][j]=a.at(3)[72*t+24*j+h];
+            }
+        }
+        #pragma unroll
+        for(int p=0;p<Window;p++){
+            if(at+p<seq.count){
+                row*=decay[p];
+                #pragma unroll
+                for(int j=0;j<3;j++){
+                    f4 key=keys[p][j];
+                    float delta=beta[p][j]*(values[p][j]-reduce32(inner4(row,key)));
+                    row+=key*delta;
+                }
+                int slot=record_at(seq,at+p);
+                if(slot>=0){
+                    auto checkpoint=a.at(6)+slot*RECORD+a.n[0]*MEMORY;
+                    reinterpret_cast<f4*>(checkpoint)[i*32+lane]=row;
+                }
+                float y=reduce32(inner4(row,query[p]))*0.08838834765f;
+                if(!lane){
+                    float g=gate[p];
+                    a.at(5)[VALUES*(seq.start+at+p)+i]=y*g*sigmoid(g);
+                }
+            }
+        }
+    }
+    *memory=row;
+}

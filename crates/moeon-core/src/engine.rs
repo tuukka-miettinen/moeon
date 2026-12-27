@@ -1001,7 +1001,11 @@ impl Pass<'_> {
         }
         self.tick("gdp_prepare")?;
         self.run(
-            "delta_state",
+            if self.use_tiles && self.count >= 8 {
+                "delta_pair"
+            } else {
+                "delta_state"
+            },
             192,
             self.seq,
             &[
