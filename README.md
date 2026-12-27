@@ -2,7 +2,7 @@
 
 **MoE unleashed.**
 
-[Getting started](#getting-started-for-ai-agents) · [Pi and Hermes](docs/agents.md) · [How it works](docs/design.md) · [Benchmarks](docs/performance.md) · [MIT](LICENSE)
+[Getting started](#getting-started-for-ai-agents) · [Pi and Hermes](docs/agents.md) · [How it works](docs/design.md) · [Optimizations](docs/optimizations.md) · [Benchmarks](docs/performance.md) · [MIT](LICENSE)
 
 A Rust inference engine for coding agents on one AMD GPU. The first target is [NemoChonk Nano 95B A7B](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) running on a Radeon RX 7900 XTX. The goal is to keep Pi and Hermes responsive when one agent is reading a long file and another is waiting for a tool.
 

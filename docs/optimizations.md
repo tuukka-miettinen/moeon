@@ -1,0 +1,46 @@
+# Which optimizations does moeon use?
+
+This checklist covers the Uncensored MXFP4_MOE NemoChonk path on one Radeon RX 7900 XTX. See the [standard benchmark](performance.md#standard-mode-on-the-radeon-rx-7900-xtx) for measured speeds and [how the engine works](design.md) for the execution order. Options apply at server startup unless a request parameter is shown.
+
+## Placement and CPU work
+
+| Technique | Current behavior |
+| --- | --- |
+| Dynamic expert caching in VRAM | [Active](../crates/moeon-core/src/residency.rs). Each layer scores recent routes, promotes useful experts and protects active slots. Context growth can borrow expert memory. The [measured resident fraction](performance.md#following-expert-weights-through-a-4k-prompt) was 82–86% during generation and 47–65% during prefill. |
+| Expert prewarming | [Optional](performance.md#build-a-local-expert-profile). Set `MOEON_EXPERT_PROFILE` to a local histogram. Placement continues to adapt. |
+| Parallel CPU and GPU experts | [Optional](performance.md#keeping-some-routes-on-the-cpu). Try `MOEON_CPU_WORKERS=4` and `MOEON_CPU_SHARE=35`. The GPU runs shared and resident work while the CPU computes selected misses. |
+| Asynchronous PCIe transfers | [Active](performance.md#computing-while-weights-move). One HIP stream stages missing weights while another computes. Some layers still have to wait. |
+| Adaptive workload balancing | Partial. The planner changes its assignment based on misses, batch size, repeated routes and the CPU budget. Worker count and target share stay fixed during a run. |
+| AVX2 and AVX-512 | [AVX2, FMA and F16C](../crates/moeon-router/src/host.rs) are used on the Ryzen 7 5700X. There is no AVX-512 implementation. |
+| Activation sparsity | [Measured and prototyped](performance.md#exact-zeros-in-the-down-projection). One vector-path sweep saw about 84% exact zeros, but most groups of 32 still had live values. Sparse CPU layouts failed to improve end-to-end speed consistently. Production kernels retain the full computation. |
+| SSD expert offload | Unsupported. The GGUF lives on disk. Its 44.62 GiB of expert weights stay in host RAM during inference. |
+
+## GPU work and model precision
+
+| Technique | Current behavior |
+| --- | --- |
+| RDNA 3 kernels | [Native HIP kernels](../crates/moeon-hip/kernels) target gfx1100 with wave32 for the RX 7900 XTX. |
+| GPU matrix instructions | [WMMA](../crates/moeon-hip/kernels/tiles.h) accelerates larger groups. Small batches use wave-level vector kernels. |
+| Register pressure | Kernel tuning includes inspection of register allocation and scratch memory in the compiled device code. Resource use depends on the shape and compiler. |
+| Memory tiling and reuse | [Dense panels](../crates/moeon-hip/kernels/panels.h), [expert groups](../crates/moeon-hip/kernels/expert_tiles.h) and [shared weight reads](../crates/moeon-hip/kernels/vector.h) reduce repeated loads. |
+| Mixed precision | [Supported layout](../crates/moeon-core/src/gguf.rs) uses MXFP4 experts, Q8_0 dense matrices and floating-point routing. GSQ-RCO IQ3_S is planned. IQ2 is unsupported. |
+| Sparse attention | [Active](performance.md#reusing-sparse-attention-reads). The index selects up to 2,048 positions for the attention step. The recurrent blocks use their own state. |
+| CPU/GPU synchronization | [HIP events](performance.md#letting-the-cpu-sleep-without-extra-gpu-rest-periods) order transfers and compute. `MOEON_BLOCKING_SYNC=1` lets the CPU yield during waits. The host still participates in layer scheduling. |
+
+## Coding agents
+
+| Technique | Current behavior |
+| --- | --- |
+| Multi-token prediction | [Optional Q8_0 prediction head](performance.md#neural-proposals). With `MOEON_MTP_ADAPTIVE=1`, confidence can vary proposal depth for a single greedy stream. The target model verifies proposals. |
+| Prompt lookup | [Enabled for eligible requests](performance.md#verified-copies). Matches can come from the prompt or recent output. Use `"moeon_lookup": false` to disable it for a request. |
+| Repeated source code | [Included in lookup](../crates/moeon-cache/src/lookup.rs). Decoded file contents can supply matching spans. This is token matching with source boundaries. |
+| Prefix reuse | [Active](performance.md#checkpoints-inside-prefill). The cache matches exact token prefixes and checkpoints both recurrent state and attention pages. |
+| KV cache quantization | Active attention pages store [FP16 keys and values](../crates/moeon-hip/kernels/attention.h). There is no integer KV quantization. |
+| KV offload to host RAM | [Optional checkpoint storage](performance.md#switching-between-conversations). `MOEON_HOST_CACHE_MIB` stores evicted conversation prefixes for restoration. Active attention reads VRAM. |
+| Concurrent requests | [Up to eight live sessions](agents.md#protocol) can share a pass. The scheduler can suspend long prompt processing between layers to advance another conversation. |
+
+## Verify on your workload
+
+Use `GET /stats` before and after a run on an otherwise idle server. Subtract the starting values of `traffic.resident` and `traffic.routed` from their ending values. Divide the first difference by the second to get the resident fraction when the denominator is nonzero. A repeated route can reuse the same transfer within a pass. Consequently `traffic.pairs_copied` counts transferred expert pairs and can be much smaller than the number of missed routes.
+
+Use [the two-agent check](agents.md#two-clients-using-normal-gpu-pacing) for tool correctness. Use [the streaming benchmark](performance.md#repeatable-http-measurements) for first-token latency and throughput. Different prompts and cooling settings can move both numbers.

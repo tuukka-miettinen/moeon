@@ -930,3 +930,27 @@ On the [standard setup](#standard-mode-on-the-radeon-rx-7900-xtx), the [new run]
 | Eight clients combined, tok/s | 143.17 | 141.33 |
 
 Both suites passed all 12 sanity tests. The blocking run started after 40 client and workflow requests, so its expert residency differed even though all timed inputs were uncached. Of 26 individual responses including warmups, 25 agreed on visible text and tool arguments. The first short explanation changed. In concurrent generation 20 of 24 text hashes matched. The results show similar speed with different CPU waiting behavior. Standard waits remain the default.
+
+### Following expert weights through a 4K prompt
+
+Why does a larger expert cache yield a small change in generation speed? We traced the first 4,096-token record summary on three fresh processes. All three produced the same 404 tokens including reasoning, with 188 target passes after the prompt and 215 accepted speculative tokens. [Full measurements](results/expert-transfers.json) also include a one-token code check, a short explanation and a 16,360-token input. The short response changed between the two cache sizes. Both longer responses matched.
+
+The test used the [standard setup](#standard-mode-on-the-radeon-rx-7900-xtx) with blocking HIP waits and added CPU and GPU timing probes. A 1,058-token code warmup and a single timed code check preceded the chat warmup and the three single-stream requests. Four seconds separated requests. The profiler adds overhead. The 4K request in the first column took 6.38 seconds versus 6.07 seconds in the first standard round. The standard round also used two more code samples and different CPU wait flags. These one-round diagnostics show where time went. Use the uninstrumented benchmark for headline throughput.
+
+| 4,096-token input | 144 slots per layer, 4 workers at 35% | 165 slots, 4 workers at 35% | 165 slots, 6 workers at 45% |
+| --- | ---: | ---: | ---: |
+| Prefill weight transfers | 24.51 GB | 23.27 GB | 23.27 GB |
+| Decode weight transfers | 54.44 GB | 47.86 GB | 42.53 GB |
+| Decode routes already in VRAM | 82.11% | 84.66% | 84.66% |
+| GPU interval waiting for CPU experts | 662 ms | 517 ms | 643 ms |
+| Further GPU wait for transferred weights | 423 ms | 379 ms | 183 ms |
+| First token | 1.71 s | 1.74 s | 1.71 s |
+| Generation | 85.6 tok/s | 88.2 tok/s | 88.6 tok/s |
+
+Each transferred expert includes both matrices, 3,342,336 bytes in total. The transfer figures count logical bytes submitted to HIP in decimal gigabytes. The larger cache started at 4,620 expert slots. During the 4K request, context allocations reduced it to 4,480. The 165-slot run left little VRAM headroom, with observed device usage reaching 24,487 MiB. Start with the smaller cache for concurrent or long sessions.
+
+The first run spent 4.71 seconds generating after the first token. The two GPU wait intervals above account for about 1.09 seconds. The host clock also recorded 1.83 seconds waiting for routing results and 1.53 seconds in CPU expert work. **The clocks overlap.** The host can wait while the GPU computes, or compute while copies run. Adding the host times to the GPU waits would double count work. Actual route planning on the host took only 20 ms across the entire decode.
+
+Moving more work to the CPU reduced transfers again, but more CPU work became visible on the GPU timeline. Going from the second to the third setting saved almost 196 ms of transfer wait and added 126 ms to the CPU expert interval. Generation changed by less than one token/s. A larger cache or more CPU workers alone did little to close the gap to [the previous engine](#comparing-the-previous-engine).
+
+Across these runs the fraction of all routes that hit VRAM ranged from 81.85% to 85.97% during generation and 46.63% to 64.53% during prefill. The cache counter measures route hits. It differs from prefix reuse, which was zero on the measured prompts. All three processes exited normally, with no observed growth in swap use. A previous attempt to start profiling immediately after loading reached the development CPU guard during warmup. We let the CPU return to 54 °C or lower before each successful run.
