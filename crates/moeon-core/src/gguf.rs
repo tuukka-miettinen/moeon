@@ -242,6 +242,8 @@ pub struct Weights {
     pub meta: Metadata,
     pub tensors: BTreeMap<String, Tensor>,
     files: Vec<Mmap>,
+    shards: Vec<File>,
+    copied: std::collections::VecDeque<(usize, usize, usize)>,
 }
 
 impl Weights {
@@ -264,12 +266,15 @@ impl Weights {
             paths.len()
         );
         let mut files = Vec::new();
+        let mut shards = Vec::new();
         let mut tensors = BTreeMap::new();
         let mut meta = None;
         for (i, p) in paths.iter().enumerate() {
+            let handle = File::open(p)?;
             // SAFETY: local read-only checkpoint. Replacing or truncating
             // the mapped files while the engine runs is unsupported.
-            let file = unsafe { Mmap::map(&File::open(p)?)? };
+            let file = unsafe { Mmap::map(&handle)? };
+            shards.push(handle);
             let h = parse(&file, i).with_context(|| format!("parsing {}", p.display()))?;
             h.meta.require("split.count", 2)?;
             h.meta.require("split.no", i as u64)?;
@@ -319,6 +324,8 @@ impl Weights {
         ensure!(meta.tokens.len() == 262144, "missing tokenizer");
         let w = Self {
             files,
+            shards,
+            copied: Default::default(),
             tensors,
             meta,
         };
@@ -349,8 +356,9 @@ impl Weights {
     /// One extra NemoChonk prediction block in a separate, unsplit GGUF.
     /// The two large Q8 vocab matrices are shared only after a byte check.
     pub(crate) fn draft(path: &Path, target: &Self) -> Result<Self> {
+        let handle = File::open(path)?;
         // SAFETY: the draft has the same read-only lifetime as other weights.
-        let file = unsafe { Mmap::map(&File::open(path)?)? };
+        let file = unsafe { Mmap::map(&handle)? };
         let h = parse(&file, 0)?;
         ensure!(
             h.meta
@@ -382,6 +390,8 @@ impl Weights {
         }
         let draft = Self {
             files: vec![file],
+            shards: vec![handle],
+            copied: Default::default(),
             meta: h.meta,
             tensors,
         };
@@ -410,6 +420,50 @@ impl Weights {
         }
     }
 
+    /// Keep a small pool of free pages while building the pinned banks.
+    /// Drop only previously consumed expert data, and only under pressure.
+    /// The kernel may ignore this hint. The file contents never change.
+    pub(crate) fn release_experts(&mut self, block: usize) {
+        self.release_window();
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            for side in ["up", "down"] {
+                let Some(t) = self
+                    .tensors
+                    .get(&format!("blk.{block}.ffn_{side}_exps.weight"))
+                else {
+                    continue;
+                };
+                self.copied.push_back((t.shard, t.offset, t.size));
+            }
+            let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") else {
+                return;
+            };
+            let mut shortfall = cache_shortfall(&meminfo);
+            while shortfall > 0
+                && let Some((i, offset, size)) = self.copied.pop_front()
+            {
+                // Keep the original open handle even if its path was renamed.
+                // SAFETY: this is a valid, read-only descriptor and an already
+                // checked, finite tensor range on the same mapping.
+                let rc = unsafe {
+                    libc::posix_fadvise(
+                        self.shards[i].as_raw_fd(),
+                        offset as libc::off_t,
+                        size as libc::off_t,
+                        libc::POSIX_FADV_DONTNEED,
+                    )
+                };
+                if rc == 0 {
+                    shortfall = shortfall.saturating_sub(size);
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = block;
+    }
+
     pub fn bytes(&self) -> usize {
         self.files.iter().map(|m| m.len()).sum()
     }
@@ -435,9 +489,35 @@ impl Weights {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn cache_shortfall(info: &str) -> usize {
+    let Some(free) = info
+        .lines()
+        .find(|line| line.starts_with("MemFree:"))
+        .and_then(|line| line.split_ascii_whitespace().nth(1))
+        .and_then(|v| v.parse::<usize>().ok())
+    else {
+        return 0;
+    };
+    (6usize << 30).saturating_sub(free.saturating_mul(1024))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn use_only_free_pages_to_estimate_loader_pressure() {
+        assert_eq!(
+            cache_shortfall("MemFree: 5242880 kB\nMemAvailable: 65000000 kB"),
+            1usize << 30
+        );
+        assert_eq!(cache_shortfall("MemFree: 6291456 kB"), 0);
+        assert_eq!(cache_shortfall("MemFree: 67108864 kB"), 0);
+        assert_eq!(cache_shortfall("MemFree: unavailable"), 0);
+        assert_eq!(cache_shortfall("MemAvailable: 12345 kB"), 0);
+    }
+
     #[test]
     fn storage() {
         assert_eq!(Kind::Mx4.bytes(768 * 4096).unwrap() * 2, 3342336);

@@ -761,3 +761,54 @@ These figures isolate CPU service time. GPU work and PCIe transfers
 can hide part of it in a real agent turn. Use
 `cargo run -p moeon-router --release --example host -- 4` to measure
 the shipping kernel with the standard synthetic fixture.
+
+### Keeping RAM available during startup
+
+The loader copies each expert into pinned host memory. The original GGUF
+pages can also remain in Linux's file cache, even after the loader has
+dropped its own page-table entries. On a 96 GiB system that left very
+little completely free memory during a cold load.
+
+After copying a layer, the loader checks `MemFree`. Below 6 GiB it asks
+Linux to [reclaim cached ranges](https://man7.org/linux/man-pages/man2/posix_fadvise.2.html)
+of the oldest completed expert tensors. This is a best-effort hint on
+read-only file handles. No global cache or swap setting changes. If you
+restart the engine immediately, Linux may need to read more data from disk.
+
+During an experimental load with an extra 22.31 GiB copy of the down
+projections, system swap use reached 6.29 GiB and the run was stopped.
+That design was discarded. With one host copy, a guard stopped a second
+load when it saw an increase of 210 MiB. The same guard recorded no
+growth in swap usage in either of the next two complete server runs with
+the file-cache hint. Both retained more than 44 GiB of `MemAvailable`,
+which includes memory reclaimable from the file cache.
+
+### Exact zeros in the down projection
+
+A local test packed down weights in 128-row stripes and skipped only
+input columns where the activation was exactly zero. In a synthetic
+fixture with 16% nonzero inputs, a four-worker AVX2 down projection took
+about 25 µs per expert instead of 56 µs. A HIP transfer kernel converted
+the same host bytes back to ordinary GPU packets, avoiding a second host
+copy. The reconstructed packets matched the input byte for byte.
+
+That microbenchmark did not predict agent performance. We ran the same
+short replay with the ordinary and transposed layouts, twice each,
+including 1K, 4K and 16K inputs and eight concurrent clients. All 14
+individual response hashes agreed. Two of eight concurrent hashes differed
+between layouts. CPU accumulation order can affect those responses.
+
+| Host layout | Replay wall time¹ | Cooling pauses | Wall time less pauses |
+| --- | ---: | ---: | ---: |
+| Rows | 39.86 s | 12.20 s | 27.66 s |
+| Columns | 35.59 s | 6.05 s | 29.54 s |
+| Rows | 36.89 s | 9.78 s | 27.11 s |
+| Columns | 42.03 s | 10.89 s | 31.14 s |
+
+¹ Sum of request times with the eight-client burst counted once. All
+runs used four workers, a 35% host share, adaptive MTP, 128-token caps
+on the performance requests and quiet mode. Cooling varied with the
+starting conditions. Subtracting pauses estimates active elapsed time
+and still includes transfer and scheduling costs. The overall cost of
+changing the layout outweighed the isolated CPU gain. The engine retains
+the original row layout.

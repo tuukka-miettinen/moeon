@@ -297,7 +297,7 @@ impl Model {
                 l.block(i, &mut ng, &mut nm, hot)
                     .with_context(|| format!("loading block {i}"))?,
             );
-            w.release_window();
+            w.release_experts(i);
             if i % 5 == 4 {
                 eprintln!(
                     "loaded {:2}/40 blocks in {:.1}s",
