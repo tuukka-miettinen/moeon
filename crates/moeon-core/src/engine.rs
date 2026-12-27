@@ -332,6 +332,13 @@ impl Engine {
             }
             eprintln!("seeded expert cache from local histogram");
         }
+        if buf.host.is_some() && std::env::var("MOEON_CPU_STABLE").as_deref() == Ok("1") {
+            for b in &mut model.blocks {
+                if let Some(r) = b.ffn.as_mut().and_then(|f| f.routed.as_mut()) {
+                    r.bank.track_session();
+                }
+            }
+        }
         dev.sync()?;
         eprintln!(
             "{} experts per routed layer fit in cache, {:.2} GiB VRAM free",
@@ -689,6 +696,13 @@ impl Engine {
         let d = &self.dev;
         let b = &self.buf;
         let c = &self.config;
+        if b.host.is_some() && batch.iter().all(|i| i.state.seen == 0) {
+            for block in &mut self.model.blocks {
+                if let Some(r) = block.ffn.as_mut().and_then(|f| f.routed.as_mut()) {
+                    r.bank.begin_session();
+                }
+            }
+        }
         let mut time = 0;
         let mut inputs = vec![];
         let mut seq = vec![];

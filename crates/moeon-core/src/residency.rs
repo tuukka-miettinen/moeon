@@ -18,6 +18,7 @@ pub struct Traffic {
     pub promotions: u64,
 }
 
+#[derive(Clone)]
 struct Policy {
     slot: [usize; EXPERTS],
     owner: Vec<usize>,
@@ -56,6 +57,19 @@ impl Policy {
                 (count as u32 * 32).div_ceil(n as u32).min(16)
             };
         }
+    }
+
+    fn host_budget(&self, counts: &[u16; EXPERTS], share: usize, tile: bool) -> usize {
+        if share == 0 {
+            return 0;
+        }
+        let misses = counts
+            .iter()
+            .zip(&self.slot)
+            .filter(|&(&hits, &slot)| hits > 0 && slot == EMPTY)
+            .count();
+        let wanted = (misses * share + 50) / 100;
+        if tile { wanted.min(64) } else { wanted }
     }
 
     /// Keep every current hit stable until its last use. Never evict
@@ -137,10 +151,49 @@ impl Staging {
     }
 }
 
+// Replay CPU choices from the same starting scores on a fresh prompt.
+// The live cache keeps its useful contents. These two small tables
+// contain only expert IDs and counters, never weights or activations.
+struct Session {
+    initial: Policy,
+    current: Policy,
+}
+impl Session {
+    fn new(initial: &Policy) -> Self {
+        Self {
+            initial: initial.clone(),
+            current: initial.clone(),
+        }
+    }
+    fn reset(&mut self) {
+        self.current.clone_from(&self.initial);
+    }
+    fn hosts(
+        &mut self,
+        counts: &[u16; EXPERTS],
+        n: usize,
+        share: usize,
+        tile: bool,
+    ) -> [bool; EXPERTS] {
+        let p = &mut self.current;
+        let mut budget = p.host_budget(counts, share, tile);
+        let mut result = [false; EXPERTS];
+        p.observe(counts, n);
+        for (id, &count) in counts.iter().enumerate() {
+            if count != 0 && p.admit(id, counts).is_none() && count == 1 && budget > 0 {
+                result[id] = true;
+                budget -= 1;
+            }
+        }
+        result
+    }
+}
+
 pub(crate) struct Bank {
     raw: Host,
     hot: Vec<Buffer>,
     policy: Policy,
+    session: Option<Box<Session>>,
     pub(crate) observed: Option<Histogram>,
 }
 impl Bank {
@@ -174,6 +227,7 @@ impl Bank {
             raw,
             hot,
             policy: Policy::new(capacity),
+            session: None,
             observed: None,
         })
     }
@@ -207,6 +261,15 @@ impl Bank {
             }
         }
         dev.sync()
+    }
+
+    pub(super) fn track_session(&mut self) {
+        self.session = Some(Box::new(Session::new(&self.policy)));
+    }
+    pub(super) fn begin_session(&mut self) {
+        if let Some(s) = self.session.as_mut() {
+            s.reset();
+        }
     }
 
     pub(super) fn release(&mut self) -> Option<Buffer> {
@@ -250,16 +313,12 @@ impl Bank {
             ids.push(id);
             weights.push(w);
         }
-        let mut budget = if host_share > 0 {
-            let misses = counts
-                .iter()
-                .enumerate()
-                .filter(|&(id, &count)| count > 0 && self.policy.slot[id] == EMPTY)
-                .count();
-            let proposed = (misses * host_share + 50) / 100;
-            if tile { proposed.min(64) } else { proposed }
+        let mut budget = 0;
+        let assigned = if let Some(s) = &mut self.session {
+            s.hosts(&counts, n, host_share, tile)
         } else {
-            0
+            budget = self.policy.host_budget(&counts, host_share, tile);
+            [false; EXPERTS]
         };
         if let Some(obs) = &mut self.observed {
             obs.record(&counts, n);
@@ -273,6 +332,10 @@ impl Bank {
             if count == 0 {
                 continue;
             }
+            if assigned[id] {
+                traffic.cpu_jobs += 1;
+                continue;
+            }
             let slot = self.policy.slot[id];
             if slot != EMPTY {
                 addresses[id] = address(&self.hot, slot);
@@ -283,8 +346,8 @@ impl Bank {
                 traffic.promotions += 1;
                 address(&self.hot, index)
             } else if count == 1 && budget > 0 {
-                // Only cold, non-promoted singletons use CPU. Keep a
-                // null address as a planning marker, never a GPU job.
+                // Without a session table, the live policy chooses the
+                // non-promoted singletons. A null address marks each one.
                 budget -= 1;
                 traffic.cpu_jobs += 1;
                 continue;
@@ -584,6 +647,34 @@ pub(crate) fn profile(path: &std::path::Path) -> Result<Vec<u64>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn replay_chooses_only_singletons_and_resets_to_initial_scores() {
+        let p = Policy::new(4);
+        let mut s = Session::new(&p);
+        let mut counts = [0u16; EXPERTS];
+        for i in [3, 11, 23, 41, 92, 114, 200, 300, 370, 431, 462, 470, 510] {
+            counts[i] = 1;
+        }
+        counts[92] = 3;
+        counts[220..235].fill(1);
+        let first = s.hosts(&counts, 3, 35, false);
+        assert!(first.iter().any(|&v| v));
+        assert!(!first[92]);
+        assert!(
+            first
+                .iter()
+                .enumerate()
+                .all(|(id, &v)| !v || counts[id] == 1)
+        );
+        assert!(s.hosts(&counts, 3, 0, false).iter().all(|&v| !v));
+        let mut churn = [1; EXPERTS];
+        churn[384..].fill(2);
+        let hot = s.hosts(&churn, 64, 100, true);
+        assert_eq!(hot.iter().filter(|&&v| v).count(), 64);
+        s.reset();
+        assert_eq!(s.hosts(&counts, 3, 35, false), first);
+    }
+
     #[test]
     fn host_jobs_leave_gpu_output_indices_intact() {
         let ids = [2usize, 8, 7, 9, 13, 16, 7, 23, 11, 0];
