@@ -1,0 +1,81 @@
+// Each wave handles one output row. Four lanes cover each packed MXFP4
+// block. The two nibbles in byte j multiply inputs j and j + 16.
+using f4 = float __attribute__((ext_vector_type(4)));
+DEVICE u32 load4(const u8* p) {
+    u32 t;
+    __builtin_memcpy(&t,p,4);
+    return t;
+}
+DEVICE float mxscale(u32 e) {
+    return __builtin_bit_cast(float,e>1 ? ((e-1)<<23) : ((1u<<21)<<e));
+}
+DEVICE float e2m1(u32 bits) {
+    int a=(0xc8643210u>>((bits&7)*4))&15;
+    return float((bits&8)?-a:a);
+}
+DEVICE float mxrow(const u8* w,const float* x,int width) {
+    const int lane=tid()&31, q=(lane&3)*4;
+    float dot=0;
+    for(int b=lane>>2;b<width/32;b+=8){
+        const u8* packet=w+17*b;
+        u32 code=load4(packet+1+q);
+        float lo=0, hi=0;
+        f4 xx=*reinterpret_cast<const f4*>(x+b*32+q);
+        f4 yy=*reinterpret_cast<const f4*>(x+b*32+q+16);
+        #pragma unroll
+        for(int j=0;j<4;j++) {
+            lo=fma(e2m1(code>>(j*8)),xx[j],lo);
+            hi=fma(e2m1(code>>(j*8+4)),yy[j],hi);
+        }
+        dot=fma(lo+hi,mxscale(*packet),dot);
+    }
+    return reduce32(dot);
+}
+
+DEVICE float qrow(const u8* w,const float* x,int width) {
+    const int lane=tid()&31, q=(lane&7)*4;
+    float dot=0;
+    for(int b=lane>>3;b<width/32;b+=4) {
+        const u8* packet=w+34*b;
+        u32 code=load4(packet+2+q);
+        float s=0.f;
+        f4 xx=*reinterpret_cast<const f4*>(x+b*32+q);
+        #pragma unroll
+        for(int j=0;j<4;j++)s=fma((float)(signed char)(code>>(8*j)),xx[j],s);
+        dot=fma(s,(float)*reinterpret_cast<const f16*>(packet),dot);
+    }
+    return reduce32(dot);
+}
+
+DEVICE float frow(const float* w,const float* x,int width){
+    float dot=0;
+    for(int j=tid()&31;j<width;j+=32)dot=fma(w[j],x[j],dot);
+    return reduce32(dot);
+}
+
+template<bool Q> DEVICE void mat(Args a){
+    unsigned r=gx()*8+tid()/32, t=gy(), width=a.n[0], height=a.n[1];
+    if(r>=height)return;
+    const float* x=a.at(1)+t*width;
+    float v=Q?qrow(a.at<u8>(0)+r*(width/32)*34,x,width):frow(a.at(0)+r*width,x,width);
+    if(!(tid()&31)) a.at(2)[t*a.n[2]+r]=a.n[3]?square_relu(v):v;
+}
+KERNEL void mat8(Args a){mat<true>(a);}
+KERNEL void mat32(Args a){mat<false>(a);}
+
+// The same dispatch can reference resident weights and the staging area.
+// A work descriptor contains the two weight addresses and token indices.
+struct Task { u64 up,down; u32 input,output; };
+static_assert(sizeof(Task)==24);
+
+template<bool Up> DEVICE void experts(Args a){
+    const Task job=a.at<Task>(0)[gy()];
+    const int row=gx()*8+tid()/32;
+    const int width=Up?768:4096;
+    auto w=reinterpret_cast<const u8*>(Up?job.up:job.down);
+    const float* x=a.at(1)+(Up?job.input:gy())*width;
+    float v=mxrow(w+row*(width/32*17),x,width);
+    if(!(tid()&31))a.at(2)[(Up?gy():job.output)*(Up?4096:768)+row]=Up?square_relu(v):v;
+}
+KERNEL void mx_up(Args a){experts<true>(a);}
+KERNEL void mx_down(Args a){experts<false>(a);}

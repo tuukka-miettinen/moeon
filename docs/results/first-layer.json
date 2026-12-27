@@ -1,0 +1,80 @@
+{
+  "version": "0.0.1",
+  "model": "NemoChonk Nano 95B A7B Preview Uncensored",
+  "workload": "injected embeddings, top-10 expert pairs, warm weights",
+  "scope": "one routed layer; excludes routing, transfer and setup; CPU includes mixture, GPU matrices only",
+  "samples": [
+    {
+      "block": 3,
+      "token": 4721,
+      "routed": [
+        299,
+        298,
+        230,
+        111,
+        233,
+        352,
+        192,
+        210,
+        310,
+        87
+      ],
+      "iterations": 20,
+      "cpu_mixture_us": 1268.83095,
+      "gpu_resident_pair_us": 106.3137,
+      "pair_nrmse": 1.4839869875446706e-6,
+      "projection_nrmse": 2.2635545987209336e-7,
+      "gpu": "AMD Radeon RX 7900 XTX",
+      "cpu_fast_path": true,
+      "threads": 8
+    },
+    {
+      "block": 3,
+      "token": 7654,
+      "routed": [
+        76,
+        505,
+        403,
+        435,
+        350,
+        258,
+        228,
+        247,
+        194,
+        447
+      ],
+      "iterations": 20,
+      "cpu_mixture_us": 1227.7615,
+      "gpu_resident_pair_us": 105.0207,
+      "pair_nrmse": 1.5828775541517655e-6,
+      "projection_nrmse": 2.1791308775659087e-7,
+      "gpu": "AMD Radeon RX 7900 XTX",
+      "cpu_fast_path": true,
+      "threads": 8
+    },
+    {
+      "block": 3,
+      "token": 30001,
+      "routed": [
+        352,
+        2,
+        169,
+        302,
+        136,
+        227,
+        438,
+        59,
+        501,
+        156
+      ],
+      "iterations": 20,
+      "cpu_mixture_us": 1199.35365,
+      "gpu_resident_pair_us": 105.24719999999999,
+      "pair_nrmse": 1.4111897277391665e-6,
+      "projection_nrmse": 2.2684317484111315e-7,
+      "gpu": "AMD Radeon RX 7900 XTX",
+      "cpu_fast_path": true,
+      "threads": 8
+    }
+  ]
+}

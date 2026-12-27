@@ -1,0 +1,13 @@
+[package]
+name = "moeon-hip"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+libloading.workspace = true
+bytemuck = "1"

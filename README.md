@@ -1,0 +1,39 @@
+# moeon
+
+**MoE unleashed.**
+
+A Rust inference engine for coding agents on one AMD GPU. The first target is [NemoChonk Nano 95B A7B](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) running on a Radeon RX 7900 XTX. The goal is to keep Pi and Hermes responsive when one agent is reading a long file and another is waiting for a tool.
+
+**0.0.1 · in development.** You can inspect the checkpoint, run native HIP kernels and benchmark a routed layer against a CPU reference. Full generation and the agent API are being built. [Engineering plan](docs/design.md) · [Measured layer results](docs/results/first-layer.json)
+
+## Getting started for AI agents
+
+1. Check for Linux x86-64, a Radeon RX 7900 XTX visible to HIP, and access to `/dev/kfd` and the render node. Check for other GPU jobs. Leave running services alone unless your operator explicitly asks you to stop one.
+2. Use Rust 1.90 or later with Cargo, Clang and LLD with AMDGPU support, and a working HIP runtime. Development uses Clang/LLD 21 and ROCm 7.1. Set `MOEON_CLANG`, `MOEON_LLD` and `MOEON_HIP` to the compiler, linker and libamdhip64 shared library paths if auto-detection fails.
+3. Set `MOEON_MODEL` to a directory containing just the two GGUF shards of **NemoChonk Nano 95B A7B Preview Uncensored MXFP4_MOE**. Keep draft models in another directory. Check that the operator has these weights and has reviewed their license. Keep weights and prompts outside Git.
+4. Build and verify the host before running a benchmark.
+
+```sh
+git clone https://github.com/tuukka-miettinen/moeon.git
+cd moeon
+cargo build --release --locked
+export PATH="$PWD/target/release:$PATH"
+export MOEON_MODEL=/path/to/nemochonk
+moeon inspect nemochonk
+moeon devices --check
+RAYON_NUM_THREADS=8 moeon bench nemochonk --layer 3 --iterations 20
+```
+
+The development host has a Ryzen 7 5700X and 96 GiB of DDR4-3200. The fast CPU path detects AVX2, FMA and F16C at runtime. The CPU model is unrestricted. The native GPU code targets gfx1100 with wave32.
+
+For offline development after fetching the locked dependencies, run `MOEON_CPU_ONLY=1 cargo test --workspace --locked --offline`. Unset `MOEON_CPU_ONLY` before building GPU binaries.
+
+## What the first test measures
+
+The loader reads 1,048 tensors, including 44.62 GiB of routed experts in a 49.72 GiB checkpoint. It preserves the stored MXFP4 experts, Q8_0 dense matrices and floating-point routing weights.
+
+On block 3 the test projects three token embeddings, selects ten experts per input and compares the weighted GPU result with the CPU reference. Relative L2 error stayed below 0.000002. GPU matrix execution with those experts already in VRAM took 105–107 µs per input across 20 iterations. The test excludes transfers, attention, the rest of the model and sampling. It cannot predict tokens per second.
+
+## License
+
+[MIT](LICENSE) for moeon. Model weights and their licenses are separate.

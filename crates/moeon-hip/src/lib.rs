@@ -1,0 +1,453 @@
+//! Single-device HIP backend. Buffers, streams and the module share one
+//! runtime handle. Keep them on the thread that selected the device.
+use anyhow::{Context, Result, bail, ensure};
+use bytemuck::Pod;
+use libloading::Library;
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    env,
+    ffi::{CStr, CString, c_char, c_int, c_void},
+    fmt, ptr,
+    rc::Rc,
+};
+
+type Handle = *mut c_void;
+type Code = c_int;
+type Addr = u64;
+static HSACO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gfx1100.hsaco"));
+
+macro_rules! runtime {
+    ($($name:ident($($arg:ty),*) $(-> $ret:ty)?;)*)=>{
+        #[allow(non_snake_case)]
+        struct Runtime{
+            $($name:unsafe extern "C" fn($($arg),*) $(-> $ret)?,)*
+            _lib:Library,
+        }
+        impl Runtime{
+            fn load()->Result<Rc<Self>>{
+                let specified=env::var("MOEON_HIP").ok();
+                let mut errors=vec![];
+                let names=if let Some(path)=specified.as_deref(){vec![path]}else{vec!["libamdhip64.so.7","libamdhip64.so"]};
+                for path in names{
+                    // SAFETY: bind the public C ABI of the system HIP runtime.
+                    // Keep the library alive until its last resource is freed.
+                    unsafe {
+                        let lib=match Library::new(path){Ok(x)=>x,Err(e)=>{errors.push(e.to_string());continue;}};
+                        let driver=Self{
+                            $($name:*lib.get(concat!(stringify!($name),"\0").as_bytes())?,)*
+                            _lib:lib,
+                        };
+                        driver.check((driver.hipInit)(0),"hipInit")?;
+                        return Ok(Rc::new(driver));
+                    }
+                }
+                bail!("cannot load HIP (set MOEON_HIP if needed): {}",errors.join(", "))
+            }
+        }
+    }
+}
+
+runtime! {
+    hipInit(u32)->Code;
+    hipGetErrorString(Code)->*const c_char;
+    hipGetDeviceCount(*mut c_int)->Code;
+    hipDeviceGetName(*mut c_char,c_int,c_int)->Code;
+    hipDeviceGetPCIBusId(*mut c_char,c_int,c_int)->Code;
+    hipDeviceTotalMem(*mut usize,c_int)->Code;
+    hipSetDevice(c_int)->Code;
+    hipMemGetInfo(*mut usize,*mut usize)->Code;
+    hipMalloc(*mut Handle,usize)->Code;
+    hipFree(Handle)->Code;
+    hipHostMalloc(*mut Handle,usize,u32)->Code;
+    hipHostFree(Handle)->Code;
+    hipHostGetDevicePointer(*mut Handle,Handle,u32)->Code;
+    hipMemcpy(Handle,*const c_void,usize,c_int)->Code;
+    hipMemcpyAsync(Handle,*const c_void,usize,c_int,Handle)->Code;
+    hipMemsetAsync(Handle,c_int,usize,Handle)->Code;
+    hipStreamCreateWithFlags(*mut Handle,u32)->Code;
+    hipStreamDestroy(Handle)->Code;
+    hipStreamSynchronize(Handle)->Code;
+    hipModuleLoadData(*mut Handle,*const c_void)->Code;
+    hipModuleGetFunction(*mut Handle,Handle,*const c_char)->Code;
+    hipModuleUnload(Handle)->Code;
+    hipModuleLaunchKernel(Handle,u32,u32,u32,u32,u32,u32,u32,Handle,*mut Handle,*mut Handle)->Code;
+}
+
+impl Runtime {
+    fn check(&self, rc: Code, op: &str) -> Result<()> {
+        if rc == 0 {
+            return Ok(());
+        }
+        // SAFETY: HIP owns the static error string.
+        let reason = unsafe {
+            let p = (self.hipGetErrorString)(rc);
+            if p.is_null() {
+                "unknown error".into()
+            } else {
+                CStr::from_ptr(p).to_string_lossy()
+            }
+        };
+        bail!("{op} failed ({rc}): {reason}")
+    }
+    fn info(&self, i: c_int) -> Result<Info> {
+        let mut name = [0i8; 256];
+        let mut pci = [0i8; 64];
+        let mut bytes = 0;
+        // SAFETY: HIP receives valid buffers and their byte lengths.
+        unsafe {
+            self.check(
+                (self.hipDeviceGetName)(name.as_mut_ptr(), 255, i),
+                "GPU name",
+            )?;
+            self.check(
+                (self.hipDeviceGetPCIBusId)(pci.as_mut_ptr(), 63, i),
+                "PCI address",
+            )?;
+            self.check((self.hipDeviceTotalMem)(&mut bytes, i), "GPU memory")?;
+            Ok(Info {
+                index: i,
+                name: CStr::from_ptr(name.as_ptr()).to_string_lossy().into(),
+                pci: CStr::from_ptr(pci.as_ptr())
+                    .to_string_lossy()
+                    .to_lowercase(),
+                bytes,
+            })
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Info {
+    pub index: i32,
+    pub name: String,
+    pub pci: String,
+    pub bytes: usize,
+}
+impl fmt::Display for Info {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}  {}  {:.1} GiB  {}",
+            self.index,
+            self.name,
+            self.bytes as f64 / 1073741824.,
+            self.pci
+        )
+    }
+}
+
+pub fn devices() -> Result<Vec<Info>> {
+    let rt = Runtime::load()?;
+    let mut count = 0;
+    rt.check(
+        unsafe { (rt.hipGetDeviceCount)(&mut count) },
+        "device count",
+    )?;
+    (0..count).map(|i| rt.info(i)).collect()
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Launch {
+    pointers: [u64; 12],
+    scalars: [u32; 12],
+}
+
+impl Launch {
+    pub fn args(p: &[u64], n: &[u32]) -> Self {
+        let mut a = Self::default();
+        a.pointers[..p.len()].copy_from_slice(p);
+        a.scalars[..n.len()].copy_from_slice(n);
+        a
+    }
+}
+const _: () = assert!(size_of::<Launch>() == 144);
+
+pub struct Device {
+    rt: Rc<Runtime>,
+    module: Handle,
+    kernels: RefCell<HashMap<&'static str, Handle>>,
+    pub info: Info,
+    pub stream: Stream,
+}
+pub struct Stream {
+    rt: Rc<Runtime>,
+    handle: Handle,
+}
+pub struct Buffer {
+    rt: Rc<Runtime>,
+    ptr: Handle,
+    bytes: usize,
+}
+pub struct Host {
+    rt: Rc<Runtime>,
+    cpu: Handle,
+    gpu: Handle,
+    bytes: usize,
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        unsafe {
+            (self.rt.hipStreamDestroy)(self.handle);
+        }
+    }
+}
+impl Drop for Device {
+    fn drop(&mut self) {
+        let _ = self.sync();
+        unsafe {
+            (self.rt.hipModuleUnload)(self.module);
+        }
+    }
+}
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        unsafe {
+            (self.rt.hipFree)(self.ptr);
+        }
+    }
+}
+impl Drop for Host {
+    fn drop(&mut self) {
+        unsafe {
+            (self.rt.hipHostFree)(self.cpu);
+        }
+    }
+}
+
+impl Device {
+    pub fn open() -> Result<Self> {
+        ensure!(!HSACO.is_empty(), "rebuild with MOEON_CPU_ONLY unset");
+        let rt = Runtime::load()?;
+        let info = rt.info(0)?;
+        ensure!(
+            info.name.contains("7900 XTX"),
+            "this build targets RX 7900 XTX on device 0, found {}",
+            info.name
+        );
+        rt.check(unsafe { (rt.hipSetDevice)(0) }, "select 7900 XTX")?;
+        let stream = Stream::new(&rt)?;
+        let mut module = ptr::null_mut();
+        rt.check(
+            unsafe { (rt.hipModuleLoadData)(&mut module, HSACO.as_ptr().cast()) },
+            "load gfx1100 code",
+        )?;
+        Ok(Self {
+            rt,
+            module,
+            kernels: Default::default(),
+            stream,
+            info,
+        })
+    }
+    pub fn free(&self) -> Result<usize> {
+        let (mut free, mut total) = (0, 0);
+        self.rt.check(
+            unsafe { (self.rt.hipMemGetInfo)(&mut free, &mut total) },
+            "VRAM availability",
+        )?;
+        Ok(free)
+    }
+    pub fn allocate(&self, bytes: usize) -> Result<Buffer> {
+        ensure!(bytes > 0, "empty device allocation");
+        let mut p = ptr::null_mut();
+        self.rt
+            .check(
+                unsafe { (self.rt.hipMalloc)(&mut p, bytes) },
+                "allocate VRAM",
+            )
+            .with_context(|| format!("requesting {} bytes", bytes))?;
+        Ok(Buffer {
+            rt: self.rt.clone(),
+            ptr: p,
+            bytes,
+        })
+    }
+    pub fn upload<T: Pod>(&self, data: &[T]) -> Result<Buffer> {
+        let b = self.allocate(size_of_val(data))?;
+        b.write(0, data)?;
+        Ok(b)
+    }
+    pub fn mapped(&self, bytes: usize) -> Result<Host> {
+        ensure!(bytes > 0, "empty host allocation");
+        let mut cpu = ptr::null_mut();
+        self.rt.check(
+            unsafe { (self.rt.hipHostMalloc)(&mut cpu, bytes, 2) },
+            "allocate pinned RAM",
+        )?;
+        let mut h = Host {
+            rt: self.rt.clone(),
+            cpu,
+            gpu: ptr::null_mut(),
+            bytes,
+        };
+        self.rt.check(
+            unsafe { (self.rt.hipHostGetDevicePointer)(&mut h.gpu, cpu, 0) },
+            "map pinned RAM",
+        )?;
+        Ok(h)
+    }
+    pub fn extra_stream(&self) -> Result<Stream> {
+        Stream::new(&self.rt)
+    }
+    pub fn sync(&self) -> Result<()> {
+        self.stream.sync()
+    }
+
+    /// # Safety
+    /// Pointers must match the selected kernel's shapes, access rights and
+    /// lifetimes through stream completion. Order all conflicting accesses.
+    #[inline]
+    pub unsafe fn run(
+        &self,
+        key: &'static str,
+        grid: [u32; 3],
+        threads: u32,
+        mut a: Launch,
+    ) -> Result<()> {
+        let mut kernels = self.kernels.borrow_mut();
+        let k = match kernels.get(key) {
+            Some(&f) => f,
+            None => {
+                let mut f = ptr::null_mut();
+                let name = CString::new(key)?;
+                self.rt.check(
+                    unsafe { (self.rt.hipModuleGetFunction)(&mut f, self.module, name.as_ptr()) },
+                    key,
+                )?;
+                kernels.insert(key, f);
+                f
+            }
+        };
+        let mut args = [(&mut a as *mut Launch).cast()];
+        self.rt.check(
+            unsafe {
+                (self.rt.hipModuleLaunchKernel)(
+                    k,
+                    grid[0],
+                    grid[1],
+                    grid[2],
+                    threads,
+                    1,
+                    1,
+                    0,
+                    self.stream.handle,
+                    args.as_mut_ptr(),
+                    ptr::null_mut(),
+                )
+            },
+            key,
+        )
+    }
+
+    pub fn check(&self) -> Result<()> {
+        let data: Vec<_> = (0..707).map(|n| n as f32 - 210.).collect();
+        let x = self.upload(&data)?;
+        let y = self.allocate(x.size())?;
+        // SAFETY: kernel checks its tail and both buffers hold 707 floats.
+        unsafe {
+            self.run(
+                "smoke",
+                [3, 1, 1],
+                256,
+                Launch::args(&[x.addr(), y.addr()], &[707]),
+            )?;
+        }
+        self.sync()?;
+        let mut dst = vec![0f32; 707];
+        y.read(0, &mut dst)?;
+        ensure!(
+            dst.iter().zip(data).all(|(&y, x)| y == x * 2. + 1.),
+            "gfx1100 round trip mismatch"
+        );
+        Ok(())
+    }
+}
+
+impl Stream {
+    fn new(rt: &Rc<Runtime>) -> Result<Self> {
+        let mut handle = ptr::null_mut();
+        rt.check(
+            unsafe { (rt.hipStreamCreateWithFlags)(&mut handle, 1) },
+            "create stream",
+        )?;
+        Ok(Self {
+            rt: rt.clone(),
+            handle,
+        })
+    }
+    pub fn sync(&self) -> Result<()> {
+        self.rt.check(
+            unsafe { (self.rt.hipStreamSynchronize)(self.handle) },
+            "finish stream",
+        )
+    }
+    /// # Safety
+    /// Keep both allocations alive and free of races until sync().
+    pub unsafe fn copy(&self, dst: Addr, src: Addr, bytes: usize) -> Result<()> {
+        self.rt.check(
+            unsafe { (self.rt.hipMemcpyAsync)(dst as Handle, src as _, bytes, 4, self.handle) },
+            "queue copy",
+        )
+    }
+    /// # Safety
+    /// The destination must be writable and large enough through sync().
+    pub unsafe fn zero(&self, dst: Addr, bytes: usize) -> Result<()> {
+        self.rt.check(
+            unsafe { (self.rt.hipMemsetAsync)(dst as Handle, 0, bytes, self.handle) },
+            "clear device memory",
+        )
+    }
+}
+impl Buffer {
+    #[inline]
+    pub fn addr(&self) -> Addr {
+        self.ptr as _
+    }
+    pub fn size(&self) -> usize {
+        self.bytes
+    }
+    pub fn write<T: Pod>(&self, offset: usize, data: &[T]) -> Result<()> {
+        let len = size_of_val(data);
+        ensure!(
+            offset <= self.bytes && len <= self.bytes - offset,
+            "device write out of range"
+        );
+        self.rt.check(
+            unsafe { (self.rt.hipMemcpy)(self.ptr.byte_add(offset), data.as_ptr().cast(), len, 1) },
+            "upload",
+        )
+    }
+    pub fn read<T: Pod>(&self, offset: usize, data: &mut [T]) -> Result<()> {
+        let len = size_of_val(data);
+        ensure!(
+            offset <= self.bytes && len <= self.bytes - offset,
+            "device read out of range"
+        );
+        self.rt.check(
+            unsafe {
+                (self.rt.hipMemcpy)(data.as_mut_ptr().cast(), self.ptr.byte_add(offset), len, 2)
+            },
+            "download",
+        )
+    }
+}
+impl Host {
+    pub fn addr(&self) -> Addr {
+        self.gpu as _
+    }
+    pub fn size(&self) -> usize {
+        self.bytes
+    }
+    pub fn cpu(&self) -> *mut u8 {
+        self.cpu.cast()
+    }
+    /// # Safety
+    /// No in-flight HIP operations may touch this allocation while borrowed.
+    /// Only read bytes previously initialized by a writer.
+    pub unsafe fn as_bytes_mut(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.cpu.cast(), self.bytes) }
+    }
+}

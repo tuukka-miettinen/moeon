@@ -1,0 +1,13 @@
+/target/
+*.gguf
+*.safetensors
+*.eprof
+*.hsaco
+*.log
+.env
+.env.*
+/models/
+/results/
+*.profraw
+*.trace
+.DS_Store
