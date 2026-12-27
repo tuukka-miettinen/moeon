@@ -1,5 +1,6 @@
 //! Compute and transfer streams per engine. Device resources never cross worker threads.
 mod draft;
+mod trace;
 use crate::{
     gguf::Weights,
     model::*,
@@ -96,6 +97,8 @@ impl Trial<'_> {
 
 struct Work {
     undo: Option<Buffer>,
+    census: Option<Buffer>,
+    trace: Option<std::cell::RefCell<trace::Trace>>,
     ids: Buffer,
     guesses: Buffer,
     seq: Buffer,
@@ -136,6 +139,12 @@ impl Work {
         let rows = |width| d.allocate(c.batch * width * 4);
         Ok(Self {
             undo: None,
+            trace: std::env::var_os("MOEON_TRACE").map(|_| Default::default()),
+            census: if std::env::var_os("MOEON_ACTIVATIONS").is_some() {
+                Some(d.upload(&[0u32; 33])?)
+            } else {
+                None
+            },
             ids: rows(1)?,
             guesses: d.allocate(4 * MAX_SEQUENCES * MAX_PROPOSALS)?,
             seq: d.allocate(32 * MAX_SEQUENCES)?,
@@ -378,6 +387,7 @@ impl Engine {
                 .filter(|&v| count >= v)
                 .map(|_| std::cell::RefCell::new(std::collections::BTreeMap::new())),
         };
+        pass.tick("begin")?;
         pass.run(
             "embed",
             12,
@@ -385,8 +395,10 @@ impl Engine {
             &[self.model.embed.addr(), b.ids.addr(), b.streams.addr()],
             &[],
         )?;
+        pass.tick("embed")?;
         for (i, block) in self.model.blocks.iter_mut().enumerate() {
             self.monitor.pace(d, count >= 512)?;
+            pass.tick("pace")?;
             pass.layer(block, &mut self.traffic)
                 .with_context(|| format!("running block {i}"))?;
         }
@@ -410,9 +422,11 @@ impl Engine {
                 last.len(),
             )?;
         }
+        pass.tick("output")?;
         if let Some(head) = &self.model.draft {
             pass.draft_keys(&self.model, head, true, false)?;
         }
+        pass.tick("draftKV")?;
         d.sync()?;
         let mut predictions = vec![];
         for i in 0..last.len() {
@@ -424,8 +438,33 @@ impl Engine {
             );
             predictions.push(logits);
         }
+        if b.trace.is_some() {
+            pass.tick("download")?;
+            d.sync()?;
+            pass.report("target")?;
+        }
         for item in batch {
             item.state.seen += item.ids.len();
+        }
+        if let Some(h) = &b.census {
+            let mut hist = [0u32; 33];
+            h.read(0, &mut hist)?;
+            h.write(0, &[0u32; 33])?;
+            let n: u64 = hist.iter().map(|&x| x as u64).sum();
+            let nnz: u64 = hist
+                .iter()
+                .enumerate()
+                .map(|(i, &x)| i as u64 * x as u64)
+                .sum();
+            if n > 0 {
+                eprintln!(
+                    "activation rows={} fraction={:.5} groups={:.5} {:?}",
+                    count,
+                    nnz as f64 / (n * 32) as f64,
+                    1. - hist[0] as f64 / n as f64,
+                    hist
+                );
+            }
         }
         if let Some(times) = pass.profile {
             eprintln!("profile {count} rows us {:?}", times.into_inner());
@@ -767,6 +806,7 @@ impl Pass<'_> {
         let before = self.profile.as_ref().map(|_| std::time::Instant::now());
         // Wait just for the shortcut. Attention and the shared FFN are
         // already in flight, so PCIe transfers can run concurrently.
+        self.tick("shared_ffn")?;
         b.routed.sync()?;
         // SAFETY: the routes kernel completed on this generation of the
         // fence. Its mapped buffer has room for ten id/weight pairs per row.
@@ -803,11 +843,21 @@ impl Pass<'_> {
         }
         b.transferred.record(&b.transfer)?;
         b.transferred.wait_on(&self.d.stream)?;
+        self.tick("wait_experts")?;
         self.mark("place", before)?;
         let up = [tasks, b.latent.addr(), b.inter.addr(), groups];
         let down = [tasks, b.inter.addr(), b.mixture.addr(), groups];
         if plan.singles > 0 {
             self.run("mx_up", 512, plan.singles, &up, &[])?;
+            if let Some(h) = &b.census {
+                self.run(
+                    "nonzero_groups",
+                    16,
+                    plan.singles,
+                    &[b.inter.addr(), h.addr()],
+                    &[],
+                )?;
+            }
             self.run("mx_down", 96, plan.singles, &down, &[])?;
         }
         if !plan.groups.is_empty() {
@@ -842,6 +892,7 @@ impl Pass<'_> {
                 &[],
             )?;
             b.routed.record(&self.d.stream)?;
+            self.tick("routing")?;
             self.mat(&r.shrink, b.x.addr(), b.latent.addr(), D, 768)?;
         }
         self.read(&layer.read)?;
@@ -850,6 +901,10 @@ impl Pass<'_> {
             Attention::Sparse(m) => self.sparse(layer, m)?,
         }
         self.write(&layer.write, 0)?;
+        self.tick(match &layer.attention {
+            Attention::Delta(_) => "GDP",
+            Attention::Sparse(_) => "MQA",
+        })?;
         if let Some(ffn) = &mut layer.ffn {
             self.read(&ffn.read)?;
             let height = if ffn.routed.is_some() { 4096 } else { 12288 };
@@ -862,6 +917,7 @@ impl Pass<'_> {
                 0
             };
             self.write(&ffn.write, routed)?;
+            self.tick(if routed == 0 { "dense" } else { "routed_ffn" })?;
         }
         Ok(())
     }

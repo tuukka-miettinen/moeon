@@ -56,3 +56,4 @@ KERNEL void smoke(Args a){
 #include "split.h"
 #include "mqa_tiles.h"
 #include "draft.h"
+#include "diagnostics.h"

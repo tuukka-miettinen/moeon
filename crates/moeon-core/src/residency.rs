@@ -92,8 +92,18 @@ impl Bank {
         // SAFETY: private, newly allocated memory, all bytes filled here.
         unsafe {
             let dst = raw.as_bytes_mut();
-            dst[..up.len()].copy_from_slice(up);
-            dst[up.len()..].copy_from_slice(down);
+            // A PCIe miss fetches both projections. Lay each pair out as
+            // one contiguous region without changing either matrix.
+            for ((pair, a), b) in dst
+                .as_chunks_mut::<PAIR>()
+                .0
+                .iter_mut()
+                .zip(up.as_chunks::<PLANE>().0.iter())
+                .zip(down.as_chunks::<PLANE>().0.iter())
+            {
+                pair[..PLANE].copy_from_slice(a);
+                pair[PLANE..].copy_from_slice(b);
+            }
         }
         let hot = if capacity > 0 {
             Some(dev.allocate(PAIR * capacity)?)
@@ -125,14 +135,12 @@ impl Bank {
         for (slot, &id) in order.iter().take(self.policy.owner.len()).enumerate() {
             self.policy.slot[id] = slot;
             self.policy.owner[slot] = id;
-            let src = self.raw.addr() + (PLANE * id) as u64;
+            let src = self.raw.addr() + (PAIR * id) as u64;
             let dst = hot.addr() + (PAIR * slot) as u64;
             // SAFETY: this bank is unused until initialization completes,
             // each source is a checked expert plane, every slot is distinct.
             unsafe {
-                dev.stream.copy(dst, src, PLANE)?;
-                dev.stream
-                    .copy(dst + PLANE as u64, src + (PLANE * EXPERTS) as u64, PLANE)?;
+                dev.stream.copy(dst, src, PAIR)?;
             }
         }
         dev.sync()
@@ -163,6 +171,12 @@ impl Bank {
         self.policy.observe(&counts, n);
         let mut addresses = [0u64; EXPERTS];
         let mut staging = 0;
+        let mut run: Option<(u64, u64, usize)> = None;
+        let send = |(dest, base, bytes)| {
+            // SAFETY: this stream owns the staging buffer. A run consists
+            // of adjacent complete pairs in both source and destination.
+            unsafe { transfer.copy(dest, base, bytes) }
+        };
         for (id, &count) in counts.iter().enumerate() {
             if count == 0 {
                 continue;
@@ -181,15 +195,20 @@ impl Bank {
                 staging += 1;
                 p
             };
-            let base = self.raw.addr() + (PLANE * id) as u64;
-            // SAFETY: initialized, permanently mapped host weights, one unique
-            // destination per id. The next layer reuses staging on this stream.
-            unsafe {
-                transfer.copy(dest, base, PLANE)?;
-                transfer.copy(dest + PLANE as u64, base + (PLANE * EXPERTS) as u64, PLANE)?;
+            let base = self.raw.addr() + (PAIR * id) as u64;
+            if let Some((dst, src, size)) = run.as_mut()
+                && dest == *dst + *size as u64
+                && base == *src + *size as u64
+            {
+                *size += PAIR;
+            } else if let Some(previous) = run.replace((dest, base, PAIR)) {
+                send(previous)?;
             }
             traffic.pairs_copied += 1;
             addresses[id] = dest;
+        }
+        if let Some(last) = run {
+            send(last)?;
         }
         traffic.routed += ids.len() as u64;
         let jobs: Vec<_> = ids

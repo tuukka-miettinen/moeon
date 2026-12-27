@@ -78,3 +78,13 @@ On a quiet 2,048-row server with 144 resident experts per layer and a 512 MiB pr
 | Rust parser, 3,940 tokens | 26.1 | 36.3 | 39.5 | 37.4 | 32.8 |
 
 All depths returned identical messages on these prompts. To compare on your system run `python3 tools/compare.py --no-lookup --mtp-depth 2` with MTP loaded. The public suite also covers sampling and tools. One eight-client read and resume check took 6.67 seconds with source lookup alone and 7.01 seconds with both predictors. All 16 answers were correct. More concurrent work leaves less room for useful guesses, so the single-client gains do not predict multi-client throughput.
+
+## Diagnosing bottlenecks
+
+`cargo run --release --example bandwidth` measures copies and decode kernels on synthetic data. Reported GB/s counts weight bytes once per dispatch. Repeated inputs can hit GPU caches, so these numbers can exceed physical memory bandwidth. On the development host, moving the two MXFP4 matrices separately reached 23.7 GB/s. Moving them as a contiguous pair reached 26.2 GB/s. The loader now places the matrices next to one another in pinned RAM and combines consecutive misses where both addresses are contiguous. This preserves weight values.
+
+The following environment variables enable diagnostics on standard error. Use each separately with a short replay. Instrumentation affects performance.
+
+- `MOEON_TRACE=1` records coarse [HIP event timings](https://rocm.docs.amd.com/projects/HIP/en/latest/reference/hip_runtime_api/modules/event_management.html) in microseconds on the compute stream. The wait for experts counts only time still exposed after overlap. The pace interval can include deliberate thermal pauses.
+- `MOEON_PROFILE_MIN=512` synchronizes each dispatch for batches with at least 512 rows. This changes CPU and transfer overlap.
+- `MOEON_ACTIVATIONS=1` counts nonzero values in groups of 32 entering the routed down projection on the vector path. Grouped matrix tiles are excluded. In one decode sweep 16% of values were active, yet about 97% of groups contained an active value. Skipping entire quantization blocks would save very little on this workload.

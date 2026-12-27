@@ -64,8 +64,13 @@ impl Engine {
                 use_tiles: false,
                 profile: None,
             };
+            pass.tick("draft_pace")?;
             pass.draft_keys(&self.model, head, false, step > 0)?;
             pass.predict(&self.model, head, step)?;
+            if step + 1 == depth && b.trace.is_some() {
+                d.sync()?;
+                pass.report("draft")?;
+            }
         }
         d.sync()?;
         let mut guesses = vec![0u32; n * depth];
@@ -206,7 +211,9 @@ impl Pass<'_> {
         )?;
         self.mat(&head.expand, b.latent.addr(), b.expanded.addr(), 768, D)?;
         self.norm(&head.head, y, b.expanded.addr())?;
+        self.tick("projection")?;
         self.mat(&model.output, x, b.logits.addr(), D, VOCAB)?;
+        self.tick("vocab")?;
         self.run(
             "draft_max",
             256,
@@ -225,6 +232,7 @@ impl Pass<'_> {
                 b.seq.addr(),
             ],
             &[step * n],
-        )
+        )?;
+        self.tick("argmax")
     }
 }

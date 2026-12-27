@@ -72,6 +72,7 @@ runtime! {
     hipEventDestroy(Handle)->Code;
     hipEventRecord(Handle,Handle)->Code;
     hipEventSynchronize(Handle)->Code;
+    hipEventElapsedTime(*mut f32,Handle,Handle)->Code;
     hipStreamWaitEvent(Handle,Handle,u32)->Code;
     hipModuleLoadData(*mut Handle,*const c_void)->Code;
     hipModuleGetFunction(*mut Handle,Handle,*const c_char)->Code;
@@ -457,16 +458,22 @@ impl Host {
     }
 }
 
-/// Reusable same-device stream dependency with timing disabled.
+/// Reusable same-device stream dependency. Timing is opt-in.
 pub struct Fence {
     rt: Rc<Runtime>,
     handle: Handle,
 }
 impl Device {
     pub fn fence(&self) -> Result<Fence> {
+        self.event(2)
+    }
+    pub fn timestamp(&self) -> Result<Fence> {
+        self.event(0)
+    }
+    fn event(&self, flags: u32) -> Result<Fence> {
         let mut handle = ptr::null_mut();
         self.rt.check(
-            unsafe { (self.rt.hipEventCreateWithFlags)(&mut handle, 2) },
+            unsafe { (self.rt.hipEventCreateWithFlags)(&mut handle, flags) },
             "create fence",
         )?;
         Ok(Fence {
@@ -476,6 +483,15 @@ impl Device {
     }
 }
 impl Fence {
+    /// Both timestamps must have been recorded and have completed.
+    pub fn micros_since(&self, start: &Fence) -> Result<f32> {
+        let mut ms = 0.;
+        self.rt.check(
+            unsafe { (self.rt.hipEventElapsedTime)(&mut ms, start.handle, self.handle) },
+            "timing event",
+        )?;
+        Ok(ms * 1000.)
+    }
     pub fn record(&self, on: &Stream) -> Result<()> {
         self.rt.check(
             unsafe { (self.rt.hipEventRecord)(self.handle, on.handle) },
