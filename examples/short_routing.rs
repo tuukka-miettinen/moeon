@@ -118,7 +118,11 @@ fn main() -> Result<()> {
                     )?;
                 } else {
                     d.run(
-                        "route_input",
+                        if id == 3 {
+                            "route_input_wave"
+                        } else {
+                            "route_input"
+                        },
                         [n * 2, 1, 1],
                         256,
                         Launch::args(
@@ -136,7 +140,7 @@ fn main() -> Result<()> {
             }
             Ok(())
         };
-        let count = 3;
+        let count = 4;
         for i in 0..weights.len() {
             let mut baseline = vec![];
             for id in 0..count {
@@ -180,6 +184,64 @@ fn main() -> Result<()> {
                 }
             }
         }
+        // Deliberate ties include all 512 experts, two equal values
+        // inside one lane, every lane boundary and both ends of a row.
+        if rows == 8 {
+            let zero = d.upload(&[0.0f32; 512])?;
+            let logits = (0..rows * 512)
+                .map(|idx| {
+                    let i = idx % 512;
+                    let chosen = match idx / 512 {
+                        0 => false,
+                        1 => i < 16,
+                        2 => i >= 496,
+                        3 => i.is_multiple_of(16),
+                        4 => i % 16 == 15,
+                        5 => i % 16 < 2,
+                        6 => i % 3 == 2,
+                        _ => i.is_multiple_of(19),
+                    };
+                    if chosen { 1.0f32 } else { 0.0 }
+                })
+                .collect::<Vec<_>>();
+            let equal = d.upload(&logits)?;
+            let mut reference = Vec::new();
+            for key in ["routes", "routes_wave"] {
+                // SAFETY: eight rows of 512 logits and one bias vector
+                // remain live until sync. Each row emits ten id/weight pairs.
+                unsafe {
+                    std::ptr::write_bytes(routes.cpu(), 0, rows * 10 * 8);
+                    d.run(
+                        key,
+                        [n, 1, 1],
+                        256,
+                        Launch::args(&[equal.addr(), zero.addr(), routes.addr()], &[]),
+                    )?;
+                }
+                d.sync()?;
+                // SAFETY: the writer above completed before this read.
+                let pairs =
+                    unsafe { std::slice::from_raw_parts(routes.cpu().cast::<u32>(), rows * 20) };
+                for (i, row) in pairs.as_chunks::<20>().0.iter().enumerate() {
+                    let mut order: Vec<_> = (0..512).collect();
+                    order.sort_by(|&a, &b| logits[i * 512 + b].total_cmp(&logits[i * 512 + a]));
+                    for (&id, pair) in order.iter().zip(row.as_chunks::<2>().0.iter()) {
+                        ensure!(
+                            pair[0] == id as u32,
+                            "{key} returned the wrong expert in row {i}"
+                        );
+                    }
+                }
+                if key == "routes" {
+                    reference.extend_from_slice(pairs);
+                } else {
+                    ensure!(
+                        reference == pairs,
+                        "the wave reduction changed weights on ties"
+                    );
+                }
+            }
+        }
         let mut times = vec![Vec::<f32>::new(); count];
         for trial in 0..21 {
             for index in 0..count {
@@ -200,8 +262,8 @@ fn main() -> Result<()> {
             median.push(v[v.len() / 2]);
         }
         println!(
-            "{rows} rows, µs separate={:.2} combined_output={:.2} combined_both={:.2}",
-            median[0], median[1], median[2]
+            "{rows} rows, µs separate={:.2} combined_output={:.2} combined_both={:.2} wave={:.2}",
+            median[0], median[1], median[2], median[3]
         );
     }
     Ok(())

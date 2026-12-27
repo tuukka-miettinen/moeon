@@ -1732,3 +1732,73 @@ On the same server we varied `moeon_mtp_depth` with `moeon_lookup=false` and `re
 | 1.3 | 1 | 48 | 63.6 | 66.5 | 60.3 | 51.9 |
 
 All 18 explicitly seeded messages with guesses matched their corresponding direct draws. Supplying the seed keeps the experts on GPU to reduce rounding differences. With the seed omitted, the request still starts from the same default random state, but it can use CPU experts. At 1.3, five of six such messages differed from direct generation. Only 14 of 218 guesses were accepted at depth two. At 0.6 and 1.0 all twelve messages matched, and depth two saved time. The two groups have different token caps, so compare across each row. This small sample does not establish a universal cutoff.
+
+### Reducing the cost of the draft vocabulary
+
+For [the same five continuations](#shorter-draft-searches), we tried eight ways to make the Q8_0 head propose four tokens. Each of the 1,295 positions got the same target state, and the order rotated at every step. Timing includes the prediction layer and reading the guesses. It excludes preparing a list of unusual tokens and any measured thermal pauses. The matches count how often the first one, two or four guesses agreed with the recorded continuation.
+
+| Draft search | Median ms per guess | First | First two | All four |
+| --- | ---: | ---: | ---: | ---: |
+| 65,536 Q8 rows | 0.578 | 973 | 707 | 333 |
+| 65,536 Q8 rows with history | 0.584 | 1,000 | 749 | 372 |
+| 49,152 Q8 rows with history | 0.520 | 988 | 735 | 368 |
+| 32,768 Q8 rows | 0.466 | 906 | 622 | 291 |
+| 32,768 Q8 rows with history | 0.467 | 970 | 712 | 356 |
+| 16,384 Q8 rows with history | 0.400 | 932 | 669 | 328 |
+| 65,536 four-bit rows, six stripes unrolled | 0.472 | 973 | 707 | 332 |
+| 65,536 four-bit rows, two stripes unrolled | 0.472 | 973 | 707 | 332 |
+
+The history variant replaces the last 1,024 entries of the short list with distinct high IDs from the current conversation, filling any gaps with the usual tokens. A few recycled names made a difference. On the Rust task, ten of the 21 response tokens above the usual cutoff had already occurred. On the review task, seven of 30 had.
+
+We also tried using another match from the prompt after the neural draft. For the ordinary 65,536-row head, 11 of 18 such extensions matched at least once. Only 21 of 48 added positions agreed. The change saved six passes out of 552 in a replay, with extra work in those passes. We kept the existing priority for source lookup.
+
+In the four-bit experiment, a separate draft matrix uses the same scales and rounds signed Q8 codes to multiples of 18. The maximum temporary cost is 108 MiB at 65,536 rows. The target still scores every position with its original weights and all 262,144 tokens. A correct guess can save a pass. These timings alone cannot establish the speed of a full response.
+
+### Checking the shorter draft on new tasks
+
+A separate server test used the same target checkpoint, a warm prompt cache and two rounds per setting. The first four tasks were the [Rust, Python, review and JSON prompts](../tools/draft.py), with 224 output tokens per response and source lookup disabled. Their second round reverses the order within each prompt to reduce the effect of a cold expert cache. The 4K case used the same record summarization prompt as the first historical 4K request. The last column used four other [coding tasks](../tools/replay.py) covering iterators, an LRU cache, a shell function and a UTF-8 byte limit. We warmed those tasks with a full generation and then requested 176 tokens. Source lookup was available on the record and additional coding tasks.
+
+| Draft search | Initial four, both rounds | Initial four, second round | Cached 4K | Other coding tasks |
+| --- | ---: | ---: | ---: | ---: |
+| 65,536 Q8 rows | 158.5 | 161.0 | 129.3 | 153.8 |
+| 65,536 Q8 rows with history | 162.4 | 164.1 | 128.7 | — |
+| 65,536 four-bit rows | 162.4 | 166.3 | 130.6 | — |
+| 65,536 four-bit rows with history | 164.7 | 166.6 | 130.3 | 154.5 |
+| 32,768 four-bit rows with history | 166.5 | 166.9 | 125.7 | 153.6 |
+
+Each cell is total tokens after the first divided by total generation seconds, including cooling. All 74 timed messages matched the corresponding baseline, including each 438-token reply on the 4K task. Those 4K replies differ from the historical 404-token response. Comparing the trials on the same process, the largest draft changes helped repetitive output more than the other coding tasks. We kept the original draft head to leave the additional 108 MiB available for other uses. Peak GPU hotspot was 84 °C, the CPU reached 67.25 °C and swap usage did not increase.
+
+### Overlapping the CPU thread pool with GPU submission
+
+We repeated [the 404-token replay](#timing-the-same-404-token-continuation) with the CPU pool starting at different points between the routing fence and the last GPU launch for the shared feed-forward network. The original code queues both resident and cold GPU jobs before the CPU calculation. Starting the CPU earlier also means reaching the synchronization point before the GPU has had as much time to finish the previous layer.
+
+The two original runs averaged 14.85 ms per target pass. Six placements with a concurrent CPU task took 14.75–15.13 ms. Moving just the transfer submission took 14.93–15.29 ms. We retained the original schedule. All eleven timed replays agreed on all 34,386 score fields. The GPU hotspot reached 81 °C and the CPU reached 68.9 °C.
+
+### Fitting the 16K prompt into one batch
+
+We rendered the historical 16,360-token prompt and ran it with a 16,384-token workspace, 130 permanent experts per routed layer and stage tracing. Each row is the average of two timed runs in opposite order. We restored the same expert cache before each run. Cooling used a soft target of 82 °C on short calls and 79 °C on long ones. The first column includes measured cooling pauses. These are isolated prefill calls with all scores downloaded, excluding tokenization and HTTP.
+
+| Tokens per chunk | Wall time | Excluding pauses | Expert pairs copied | CPU assignments |
+| --- | ---: | ---: | ---: | ---: |
+| 4,096 | 6.27 s | 4.59 s | 16,857 | 41,265 |
+| 8,192 | 5.60 s | 4.10 s | 16,334 | 0 |
+| 8,192 with CPU work | 5.60 s | 4.24 s | 10,454 | 21,038 |
+| 12,288 with CPU work | 5.67 s | 4.29 s | 10,122 | 20,885 |
+| 16,360 | 5.23 s | 4.01 s | 8,853 | 0 |
+| 16,360 with CPU work | 5.28 s | 4.13 s | 6,150 | 10,457 |
+
+A second single-batch control measured 5.29 s including pauses. Dividing the transfers into additional waves with CPU work took 5.31 s. Every repeated configuration reproduced its own scores exactly, and all 16 timed runs chose the same first token. The largest absolute difference across configurations was 1.08 in a final score. Different group sizes can change how a dot product is accumulated. Peak hotspot was 86 °C, the CPU reached 66.75 °C and swap usage stayed flat.
+
+### Explicit global addresses and a two-row expert kernel
+
+A test build told the HIP compiler which pointers refer to global memory. We also assigned two rows of the expert up projection to each wave and let separate lanes apply the clamped activation. On a synthetic group of 22 jobs, the faster up projection took 49.6 µs against 62.3 µs for the original. The next test rotated the individual changes and their combinations over 13 replays of the same 193 verification groups. All 34,386 score fields matched on every replay.
+
+The two control replays averaged 16.40 ms per step, including the neural draft and excluding cooling. Applying the alternate kernels throughout averaged 16.42 ms. Changing just the two expert projections took 16.39 ms. On the [16,360-token prompt](#fitting-the-16k-prompt-into-one-batch), switching all the kernels at once reduced active prefill time from 3.97 to 3.89 s. The two 4K controls averaged 1.28 s including pauses, against 1.30 s with the changes. Both prefill tests reproduced all output scores. We kept the original kernels.
+
+### Selecting ten experts in one wave
+
+For a target batch of at most eight rows, each 32-lane wave selects the ten experts for a token. Each lane holds sixteen consecutive router scores. On ties, the lowest winning lane and then the lowest matching column give the smallest expert ID. The bias affects selection alone. We normalize the original sigmoid values in their original order.
+
+We checked twelve routed blocks at every batch size from one to eight and 192 additional synthetic rows including exact ties. The faster candidate reduced the median for the combined router, latent projection and host copy at three rows from 36.7 to 33.0 µs. Run `cargo run --release --example short_routing` with `MOEON_MODEL` set to compare routing kernels, including ties.
+
+We then rotated the two methods through the [404-token continuation](#timing-the-same-404-token-continuation) eight times. Each method handled the same 193 groups four times. Average target time went from 14.91 to 14.78 ms and time including the neural draft from 16.40 to 16.31 ms, excluding cooling. All 34,386 score fields matched on every pass through the continuation. Peak hotspot was 80 °C and the CPU reached 68.4 °C. These measurements isolate routing. They do not predict the duration of a complete tool call.

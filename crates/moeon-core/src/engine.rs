@@ -1912,14 +1912,20 @@ impl Pass<'_> {
         )?;
         if let Some(dest) = host {
             self.run(
-                "route_input",
+                "route_input_wave",
                 2 * n,
                 1,
                 &[b.router.addr(), bias.addr(), routes, b.latent.addr(), dest],
                 &[n],
             )
         } else {
-            self.run("routes", n, 1, &[b.router.addr(), bias.addr(), routes], &[])
+            self.run(
+                "routes_wave",
+                n,
+                1,
+                &[b.router.addr(), bias.addr(), routes],
+                &[],
+            )
         }
     }
     fn attention_and_shared(&self, layer: &Block) -> Result<()> {

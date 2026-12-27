@@ -144,3 +144,67 @@ KERNEL void twin5(Args a){twin<5,5>(a);}
 KERNEL void twin6(Args a){twin<6,6>(a);}
 KERNEL void twin7(Args a){twin<7,4>(a);}
 KERNEL void twin8(Args a){twin<8,4>(a);}
+
+// For up to eight rows, let one wave select the experts for a token.
+// Each lane owns 16 consecutive IDs. The lowest winning lane and its
+// lowest matching column resolve exact ties in ascending ID order.
+// Only ranks include the router bias. Normalize the original sigmoids.
+DEVICE float highest_route(float value){
+    value=__builtin_fmaxf(value,partner<16>(value));
+    value=__builtin_fmaxf(value,partner<8>(value));
+    value=__builtin_fmaxf(value,partner<4>(value));
+    value=__builtin_fmaxf(value,partner<2>(value));
+    return __builtin_fmaxf(value,partner<1>(value));
+}
+DEVICE void short_routes(Args a){
+    const u32 lane=tid(), t=gx();
+    if(lane>=32)return;
+    const auto logits=a.at(0)+512*t,bias=a.at(1);
+    float scores[16],ranks[16];
+    #pragma unroll
+    for(int q=0;q<16;q++){
+        u32 i=lane*16+q;
+        scores[q]=sigmoid(logits[i]);
+        ranks[q]=scores[q]+bias[i];
+    }
+    u32 out=0;
+    float total=0,take=0;
+    #pragma unroll 1
+    for(u32 k=0;k<10;k++){
+        float local=ranks[0];
+        #pragma unroll
+        for(int q=1;q<16;q++)local=__builtin_fmaxf(local,ranks[q]);
+        float high=highest_route(local);
+        u32 mask=__builtin_amdgcn_ballot_w32(high==local);
+        u32 src=mask?__builtin_ctz(mask):0;
+        u32 col=0;
+        float value=0;
+        #pragma unroll
+        for(int j=15;j>=0;j--){
+            if(ranks[j]==local){
+                col=j;
+                value=scores[j];
+            }
+        }
+        u32 id=__builtin_amdgcn_readlane(16*lane+col,src);
+        int bits=__builtin_amdgcn_readlane(__builtin_bit_cast(int,value),src);
+        float win=__builtin_bit_cast(float,bits);
+        #pragma unroll
+        for(int j=0;j<16;j++){
+            if(id==16*lane+j)ranks[j]=-__builtin_inff();
+        }
+        total+=win;
+        if(lane==k){out=id;take=win;}
+    }
+    if(lane<10)a.at<Selected>(2)[10*t+lane]={out,take*(3.16f/total)};
+}
+
+KERNEL void routes_wave(Args a){short_routes(a);}
+KERNEL void route_input_wave(Args a){
+    if(gx()<a.n[0]){
+        short_routes(a);
+    }else if(tid()<192){
+        int i=(gx()-a.n[0])*192+tid();
+        a.at<f4>(4)[i]=a.at<f4>(3)[i];
+    }
+}
