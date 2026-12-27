@@ -16,5 +16,5 @@ export MOEON_BLOCKING_SYNC=${MOEON_BLOCKING_SYNC:-1}
 export MOEON_CPU_PACING=${MOEON_CPU_PACING:-1}
 
 exec "${MOEON_BIN:-target/release/moeon}" serve nemochonk \
-    --batch "${MOEON_BATCH:-4096}" --hot "${MOEON_HOT:-159}" \
+    --batch "${MOEON_BATCH:-4096}" --hot "${MOEON_HOT:-176}" \
     --cache-mib "${MOEON_CACHE_MIB:-512}" "$@"

@@ -193,3 +193,62 @@ KERNEL void head5(Args a){head<5,2,1>(a);}
 KERNEL void head6(Args a){head<6,2,1>(a);}
 KERNEL void head7(Args a){head<7,2,2>(a);}
 KERNEL void head8(Args a){head<8,2,2>(a);}
+
+// Fused MQA projections sharing the same 3072-wide input x using double_row:
+// q(4096) + k(256) + v(256) + idx_k(128) + optional idx_p(4).
+template<int Batch> DEVICE void mqa_fused(Args a){
+    u32 g=(gx()*8+(tid()>>5))*2;
+    u64 w, dst;
+    u32 row, height;
+    if(g<4096){
+        w=a.p[0]; dst=a.p[6]; row=g; height=4096;
+    }else if(g<4352){
+        w=a.p[2]; dst=a.p[7]; row=g-4096; height=256;
+    }else if(g<4608){
+        w=a.p[3]; dst=a.p[8]; row=g-4352; height=256;
+    }else if(g<4736){
+        w=a.p[4]; dst=a.p[9]; row=g-4608; height=128;
+    }else if(g<4736+a.n[0]){
+        w=a.p[5]; dst=a.p[10]; row=g-4736; height=a.n[0];
+    }else{
+        return;
+    }
+    a.p[0]=w; a.p[2]=dst;
+    a.n[0]=3072; a.n[1]=height; a.n[2]=height; a.n[3]=0;
+    constexpr int Steps=Batch==3?3:(Batch<5?4:2);
+    double_row<Batch,Steps,1>(a,row);
+}
+KERNEL void mqa_proj1(Args a){mqa_fused<1>(a);}
+KERNEL void mqa_proj2(Args a){mqa_fused<2>(a);}
+KERNEL void mqa_proj3(Args a){mqa_fused<3>(a);}
+KERNEL void mqa_proj4(Args a){mqa_fused<4>(a);}
+KERNEL void mqa_proj5(Args a){mqa_fused<5>(a);}
+KERNEL void mqa_proj6(Args a){mqa_fused<6>(a);}
+KERNEL void mqa_proj7(Args a){mqa_fused<7>(a);}
+KERNEL void mqa_proj8(Args a){mqa_fused<8>(a);}
+
+// Fused K+V+idx_k for draft_keys (256+256+128 = 640 rows = 40 WGs).
+template<int Batch> DEVICE void mqa_kv_fused(Args a){
+    u32 g=(gx()*8+(tid()>>5))*2;
+    u64 w, dst;
+    u32 row, height;
+    if(g<256){
+        w=a.p[0]; dst=a.p[4]; row=g; height=256;
+    }else if(g<512){
+        w=a.p[2]; dst=a.p[5]; row=g-256; height=256;
+    }else{
+        w=a.p[3]; dst=a.p[6]; row=g-512; height=128;
+    }
+    a.p[0]=w; a.p[2]=dst;
+    a.n[0]=3072; a.n[1]=height; a.n[2]=height; a.n[3]=0;
+    constexpr int Steps=Batch==3?3:(Batch<5?4:2);
+    double_row<Batch,Steps,1>(a,row);
+}
+KERNEL void mqa_kv1(Args a){mqa_kv_fused<1>(a);}
+KERNEL void mqa_kv2(Args a){mqa_kv_fused<2>(a);}
+KERNEL void mqa_kv3(Args a){mqa_kv_fused<3>(a);}
+KERNEL void mqa_kv4(Args a){mqa_kv_fused<4>(a);}
+KERNEL void mqa_kv5(Args a){mqa_kv_fused<5>(a);}
+KERNEL void mqa_kv6(Args a){mqa_kv_fused<6>(a);}
+KERNEL void mqa_kv7(Args a){mqa_kv_fused<7>(a);}
+KERNEL void mqa_kv8(Args a){mqa_kv_fused<8>(a);}

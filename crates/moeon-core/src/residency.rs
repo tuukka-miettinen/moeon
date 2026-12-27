@@ -8,6 +8,27 @@ use serde::Serialize;
 
 const EMPTY: usize = usize::MAX;
 pub(crate) const PAIR: usize = PLANE * 2;
+pub(crate) const STAGING_WAVE: usize = 64;
+pub(crate) const STAGING_PAIRS: usize = 2 * STAGING_WAVE;
+
+/// Distribute `total_slots` permanent hot expert slots across the 28 routed
+/// layers by global top-K frequency from an `.eprof` histogram.
+pub(crate) fn global_allocation(histogram: &[u64], total_slots: usize) -> [usize; 28] {
+    debug_assert_eq!(histogram.len(), 28 * EXPERTS);
+    let mut ranked: Vec<(u64, u8)> = Vec::with_capacity(28 * EXPERTS);
+    for l in 0..28 {
+        let base = l * EXPERTS;
+        for e in 0..EXPERTS {
+            ranked.push((histogram[base + e], l as u8));
+        }
+    }
+    ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut per_layer = [0usize; 28];
+    for &(_, l) in ranked.iter().take(total_slots.min(28 * EXPERTS)) {
+        per_layer[l as usize] += 1;
+    }
+    per_layer
+}
 
 #[derive(Default, Debug, Clone, Copy, Serialize)]
 pub struct Traffic {
@@ -178,46 +199,25 @@ fn address(slabs: &[Buffer], slot: usize) -> u64 {
 
 pub(crate) struct Staging {
     base: Buffer,
-    extra: Vec<Buffer>,
-    slots: Vec<u64>,
+    capacity: usize,
 }
 impl Staging {
     pub fn new(dev: &Device, capacity: usize) -> Result<Self> {
         Ok(Self {
             base: dev.allocate(PAIR * capacity)?,
-            extra: Vec::new(),
-            slots: Vec::new(),
+            capacity,
         })
+    }
+    pub fn capacity(&self) -> usize {
+        self.capacity
     }
     // Only the base buffer persists through context growth and shrinkage.
     pub(super) fn spare(&self, keep: usize) -> impl Iterator<Item = u64> + '_ {
-        (keep..self.base.size() / PAIR).map(|i| self.base.addr() + (i * PAIR) as u64)
+        (keep..self.capacity).map(|i| self.base.addr() + (i * PAIR) as u64)
     }
-    // A cold slot serves all layers, so for each step down in capacity
-    // we retain just one slab and release the other 27.
-    pub fn extend(&mut self, slab: Buffer) {
-        self.slots
-            .extend((0..slab.size() / PAIR).map(|i| slab.addr() + (PAIR * i) as u64));
-        self.extra.push(slab);
-    }
-    pub fn shrink(&mut self) -> Option<Buffer> {
-        let slab = self.extra.pop()?;
-        self.slots.truncate(self.slots.len() - slab.size() / PAIR);
-        Some(slab)
-    }
-    pub fn additional(&self) -> usize {
-        self.slots.len()
-    }
-    pub fn last_size(&self) -> Option<usize> {
-        self.extra.last().map(Buffer::size)
-    }
-    fn next(&self, slot: usize) -> Option<u64> {
-        let capacity = self.base.size() / PAIR;
-        if slot < capacity {
-            Some(self.base.addr() + (PAIR * slot) as u64)
-        } else {
-            self.slots.get(slot - capacity).copied()
-        }
+    fn addr(&self, slot: usize) -> u64 {
+        debug_assert!(slot < self.capacity);
+        self.base.addr() + (PAIR * slot) as u64
     }
 }
 
@@ -412,6 +412,9 @@ impl Bank {
     pub(super) fn has_temporary(&self) -> bool {
         !self.temporary.is_empty()
     }
+    pub(super) fn permanent(&self) -> usize {
+        self.policy.owner.len() - self.temporary.len()
+    }
     fn locate(&self, slot: usize) -> u64 {
         let start = self.policy.owner.len() - self.temporary.len();
         if slot < start {
@@ -460,7 +463,7 @@ impl Bank {
         traffic: &mut Traffic,
         tile: bool,
         host: HostBudget,
-    ) -> Result<(Plan, Vec<Transfer>)> {
+    ) -> Result<Plan> {
         let HostBudget {
             share: host_share,
             decode_share,
@@ -501,9 +504,11 @@ impl Bank {
             obs.record(&counts, n);
         }
         let mut addresses = [0u64; EXPERTS];
-        let mut staging = 0;
-        let mut copies: Vec<Transfer> = vec![];
-        let mut cold_ids = [false; EXPERTS];
+        let mut staging = 0usize;
+        let mut wave_copies: Vec<Vec<Transfer>> = Vec::new();
+        let mut wave_of = [0usize; EXPERTS];
+        let multi_wave = n > super::engine::SHORT_ROWS;
+        let half = (cold.capacity() / 2).max(1);
         for (id, &count) in counts.iter().enumerate() {
             if count == 0 {
                 continue;
@@ -518,9 +523,9 @@ impl Bank {
                 traffic.resident += u64::from(count);
                 continue;
             }
-            let dest = if let Some(index) = self.policy.admit(id, &counts) {
+            let (dest, w_idx) = if let Some(index) = self.policy.admit(id, &counts) {
                 traffic.promotions += 1;
-                self.locate(index)
+                (self.locate(index), 0usize)
             } else if budget > 0
                 && (Policy::host_ok(n, count, tile)
                     || (self.columns && !tile && n <= 8 && count == 2))
@@ -530,15 +535,23 @@ impl Bank {
                 budget -= 1;
                 traffic.cpu_jobs += u64::from(count);
                 continue;
-            } else {
-                let p = cold
-                    .next(staging)
-                    .ok_or_else(|| anyhow::anyhow!("expert staging budget exceeded"))?;
+            } else if !multi_wave {
+                ensure!(staging < cold.capacity(), "expert staging budget exceeded");
+                let p = cold.addr(staging);
                 staging += 1;
-                p
+                (p, 0usize)
+            } else {
+                let w = staging / half;
+                let phys = (w & 1) * half + (staging % half);
+                staging += 1;
+                (cold.addr(phys), w)
             };
             let base = self.raw.addr() + (PAIR * id) as u64;
-            cold_ids[id] = true;
+            wave_of[id] = w_idx + 1;
+            if wave_copies.len() <= w_idx {
+                wave_copies.resize_with(w_idx + 1, Vec::new);
+            }
+            let copies = &mut wave_copies[w_idx];
             if let Some(last) = copies.last_mut()
                 && (dest >= cold.base.addr() && dest < cold.base.addr() + cold.base.size() as u64)
                 && last.dst >= cold.base.addr()
@@ -557,9 +570,14 @@ impl Bank {
             addresses[id] = dest;
         }
         traffic.routed += ids.len() as u64;
-        Ok((
-            Plan::arrange(&ids, &counts, &addresses, weights, tile, &cold_ids),
-            copies,
+        Ok(Plan::arrange(
+            &ids,
+            &counts,
+            &addresses,
+            weights,
+            tile,
+            &wave_of,
+            wave_copies,
         ))
     }
 }
@@ -643,71 +661,41 @@ pub(crate) struct Transfer {
     pub bytes: usize,
 }
 
+/// One pipelined transfer wave of cold experts using one half of the staging ring.
+pub(crate) struct Wave {
+    pub copies: Vec<Transfer>,
+    pub singles_end: usize,
+    pub groups_end: usize,
+    pub pairs: usize,
+}
+
 pub(crate) struct Plan {
-    /// Prefix lengths that can run before the last weight arrives.
-    // False for an all-resident layer or when every miss ran on the CPU.
-    pub needs_transfer: bool,
+    /// Prefix lengths that can run before any cold transfer arrives.
     pub ready_singles: usize,
-    /// Number of leading two-token pairs on the ready and pending sides.
-    pub pairs: [usize; 2],
+    pub ready_pairs: usize,
     pub ready_groups: usize,
-    /// Exclusive end of a cold panel range released by an intermediate event.
-    pub early_end: usize,
+    pub waves: Vec<Wave>,
     pub jobs: Vec<[u64; 3]>,
     pub host: Vec<moeon_router::host::Job>,
     pub weights: Vec<f32>,
+    #[cfg(test)]
     pub singles: usize,
     pub groups: Vec<[u32; 2]>,
 }
 
 impl Plan {
-    // Each run holds whole consecutive expert pairs. The pending groups
-    // are in expert ID order, but the GPU addresses need not be sorted.
-    // Check each panel against the destinations before the marker.
-    pub fn first_wave(&self, copies: &[Transfer]) -> (usize, usize) {
-        if self.ready_groups == self.groups.len() {
-            return (0, 0);
-        }
-        let total = copies.iter().map(|r| r.bytes / PAIR).sum::<usize>();
-        if total < 64 {
-            return (0, 0);
-        }
-        // The last 15% of copies can overlap these panels. Finish a whole
-        // contiguous run even if it straddles the chosen split.
-        let need = total * 85 / 100;
-        let mut ready = std::collections::HashSet::with_capacity(total);
-        for (i, copy) in copies.iter().enumerate() {
-            ready.extend((0..copy.bytes / PAIR).map(|p| copy.dst + (p * PAIR) as u64));
-            if ready.len() >= need {
-                if i + 1 == copies.len() {
-                    break;
-                }
-                let pending = &self.groups[self.ready_groups..];
-                let take = pending
-                    .iter()
-                    .take_while(|g| ready.contains(&self.jobs[g[0] as usize][0]))
-                    .count();
-                if take < 8 {
-                    break;
-                }
-                return (i + 1, self.ready_groups + take);
-            }
-        }
-        (0, 0)
-    }
-
-    /// Counting sort directly into the descriptor array. Up to five
-    /// leftover rows per expert occupy the vector prefix. The remaining
-    /// rows are grouped in panels of up to 64. The inverse output index
-    /// keeps the weighted sum in the target's original rank order.
+    /// Counting sort directly into the descriptor array, partitioned by transfer wave.
+    /// Wave 0 holds resident GPU experts; waves 1..=K hold pipelined cold transfers.
     fn arrange(
         ids: &[usize],
         counts: &[u16; EXPERTS],
         addresses: &[u64; EXPERTS],
         weights: Vec<f32>,
         tile: bool,
-        cold: &[bool; EXPERTS],
+        wave_of: &[usize; EXPERTS],
+        wave_copies: Vec<Vec<Transfer>>,
     ) -> Self {
+        let num_waves = wave_copies.len();
         let record = |i: usize, id: usize| {
             let up = addresses[id];
             [
@@ -716,10 +704,6 @@ impl Plan {
                 ((i as u64) << 32) | (i / SELECT) as u64,
             ]
         };
-        // The output tag lets us reconstruct a descriptor from its rank.
-        // Write matching pairs to the front of each residency partition.
-        // A pair always consumes two inputs before writing two slots, so
-        // no unread record can be overwritten. Only singles remain at end.
         let pair = |jobs: &mut [[u64; 3]]| {
             if ids.len() <= SELECT || jobs.len() < 4 {
                 return 0;
@@ -753,9 +737,12 @@ impl Plan {
             let mut jobs = Vec::with_capacity(ids.len());
             let mut ready_singles = 0;
             let mut host = vec![];
-            for pending in [false, true] {
+            let mut waves = Vec::with_capacity(num_waves);
+            let mut copies_iter = wave_copies.into_iter();
+            for w in 0..=num_waves {
+                let start = jobs.len();
                 for (i, &id) in ids.iter().enumerate() {
-                    if cold[id] == pending {
+                    if wave_of[id] == w {
                         if addresses[id] == 0 {
                             host.push(moeon_router::host::Job {
                                 expert: id,
@@ -766,63 +753,81 @@ impl Plan {
                         }
                     }
                 }
-                if !pending {
+                if w == 0 {
                     ready_singles = jobs.len();
+                } else {
+                    let pairs = pair(&mut jobs[start..]);
+                    waves.push(Wave {
+                        copies: copies_iter.next().unwrap_or_default(),
+                        singles_end: jobs.len(),
+                        groups_end: 0,
+                        pairs,
+                    });
                 }
             }
+            if ids.len() > SELECT && host.len() >= 2 {
+                host.sort_unstable_by_key(|j| (counts[j.expert] == 1, j.expert));
+            }
+            let ready_pairs = pair(&mut jobs[..ready_singles]);
             return Self {
-                needs_transfer: cold.iter().any(|&v| v),
+                #[cfg(test)]
                 singles: jobs.len(),
-                pairs: [
-                    pair(&mut jobs[..ready_singles]),
-                    pair(&mut jobs[ready_singles..]),
-                ],
+                ready_pairs,
+                waves,
                 jobs,
                 host,
                 weights,
                 ready_singles,
                 groups: vec![],
                 ready_groups: 0,
-                early_end: 0,
             };
         }
 
-        // Stable partition by residency within both dispatch types. A
-        // change to placement never changes which rows use matrix math.
-        let order = [false, true].into_iter().flat_map(|pending| {
-            (0..EXPERTS)
-                .filter(move |&id| cold[id] == pending && counts[id] != 0 && addresses[id] != 0)
-        });
+        // Stable partition by transfer wave within both dispatch types.
         let mut tails = [0usize; EXPERTS];
         let mut first = [0usize; EXPERTS];
         let mut singles = 0;
         let mut ready_singles = 0;
-        let mut ready_groups = 0;
-        for id in order.clone() {
-            first[id] = singles;
-            let spare = usize::from(counts[id]) % 16;
-            if spare < 6 {
-                tails[id] = spare;
-                singles += spare;
-                if !cold[id] {
-                    ready_singles = singles;
+        let mut wave_singles_end = vec![0usize; num_waves];
+        for w in 0..=num_waves {
+            for id in 0..EXPERTS {
+                if wave_of[id] == w && counts[id] != 0 && addresses[id] != 0 {
+                    first[id] = singles;
+                    let spare = usize::from(counts[id]) % 16;
+                    if spare < 6 {
+                        tails[id] = spare;
+                        singles += spare;
+                    }
                 }
+            }
+            if w == 0 {
+                ready_singles = singles;
+            } else {
+                wave_singles_end[w - 1] = singles;
             }
         }
         let mut cursor = singles;
         let mut groups = Vec::with_capacity(ids.len() / 16 + EXPERTS);
         let mut bulk = [0usize; EXPERTS];
-        for id in order {
-            let count = counts[id];
-            bulk[id] = cursor;
-            let end = cursor + usize::from(count) - tails[id];
-            while cursor < end {
-                let size = 64.min(end - cursor);
-                groups.push([cursor as u32, size as u32]);
-                cursor += size;
+        let mut ready_groups = 0;
+        let mut wave_groups_end = vec![0usize; num_waves];
+        for w in 0..=num_waves {
+            for id in 0..EXPERTS {
+                if wave_of[id] == w && counts[id] != 0 && addresses[id] != 0 {
+                    let count = counts[id];
+                    bulk[id] = cursor;
+                    let end = cursor + usize::from(count) - tails[id];
+                    while cursor < end {
+                        let size = 64.min(end - cursor);
+                        groups.push([cursor as u32, size as u32]);
+                        cursor += size;
+                    }
+                }
             }
-            if !cold[id] {
+            if w == 0 {
                 ready_groups = groups.len();
+            } else {
+                wave_groups_end[w - 1] = groups.len();
             }
         }
         let mut host = Vec::with_capacity(ids.len() - cursor);
@@ -845,25 +850,35 @@ impl Plan {
             jobs[*at] = record(i, id);
             *at += 1;
         }
-        // Keep repeated experts together. The original ranks still determine the reduction.
         if ids.len() >= 64 * SELECT {
             host.sort_unstable_by_key(|j| (counts[j.expert] == 1, j.expert));
         }
         debug_assert_eq!(jobs.len() + host.len(), ids.len());
+        let ready_pairs = pair(&mut jobs[..ready_singles]);
+        let mut waves = Vec::with_capacity(num_waves);
+        let mut prev_s = ready_singles;
+        for (w, copies) in wave_copies.into_iter().enumerate() {
+            let end_s = wave_singles_end[w];
+            let pairs = pair(&mut jobs[prev_s..end_s]);
+            waves.push(Wave {
+                copies,
+                singles_end: end_s,
+                groups_end: wave_groups_end[w],
+                pairs,
+            });
+            prev_s = end_s;
+        }
         Self {
-            needs_transfer: cold.iter().any(|&v| v),
-            pairs: [
-                pair(&mut jobs[..ready_singles]),
-                pair(&mut jobs[ready_singles..singles]),
-            ],
+            ready_pairs,
+            waves,
             jobs,
             host,
             weights,
+            #[cfg(test)]
             singles,
             ready_singles,
             groups,
             ready_groups,
-            early_end: 0,
         }
     }
 }
@@ -1031,44 +1046,30 @@ mod tests {
         assert_eq!([requests[0].next(), requests[1].next()], [EXPERTS, EXPERTS]);
     }
     #[test]
-    fn early_panels_require_the_whole_transfer_prefix() {
-        // Four resident experts and 80 cold ones. The first 68 cold
-        // experts are split over two runs with reversed address order.
+    fn multi_wave_arrangement_partitions_cold_experts_cleanly() {
         let mut counts = [0u16; EXPERTS];
         counts[..84].fill(16);
-        counts[6] = 80; // two panels for one transferred pair
-        let mut addresses = std::array::from_fn(|i| (4096 + (i + 100) * PAIR) as u64);
-        let cold = std::array::from_fn(|i| i >= 4);
-        let mut runs = Vec::new();
-        for (start, len, slot) in [(4, 12, 56), (16, 56, 0), (72, 12, 68)] {
-            for p in 0..len {
-                addresses[start + p] = (4096 + (slot + p) * PAIR) as u64;
-            }
-            runs.push(Transfer {
-                dst: addresses[start],
-                src: 0,
-                bytes: len * PAIR,
-            });
-        }
+        counts[6] = 80;
+        let addresses = std::array::from_fn(|i| (4096 + (i + 100) * PAIR) as u64);
+        let wave_of = std::array::from_fn(|i| if i < 4 { 0 } else { 1 + (i - 4) / 40 });
         let ids = counts
             .iter()
             .enumerate()
             .flat_map(|(id, &n)| std::iter::repeat_n(id, n as usize))
             .collect::<Vec<_>>();
-        let mut p = Plan::arrange(&ids, &counts, &addresses, vec![1.; ids.len()], true, &cold);
+        let p = Plan::arrange(
+            &ids,
+            &counts,
+            &addresses,
+            vec![1.; ids.len()],
+            true,
+            &wave_of,
+            vec![vec![], vec![]],
+        );
         assert_eq!(p.ready_groups, 4);
-        assert_eq!(p.groups.len(), 85);
-        assert_eq!(p.first_wave(&runs), (2, 73));
-        // A missing address ends the eligible range even if subsequent
-        // groups have already arrived. The pending suffix stays intact.
-        let mid = p.groups[30][0] as usize;
-        p.jobs[mid][0] = addresses[83];
-        assert_eq!(p.first_wave(&runs), (2, 30));
-        assert_eq!(p.first_wave(&runs[1..]), (0, 0));
-        assert_eq!(p.first_wave(&runs[..1]), (0, 0));
-        let first_pending = p.groups[4][0] as usize;
-        p.jobs[first_pending][0] = addresses[80];
-        assert_eq!(p.first_wave(&runs), (0, 0));
+        assert_eq!(p.waves.len(), 2);
+        assert_eq!(p.waves[0].groups_end, 4 + 41);
+        assert_eq!(p.waves[1].groups_end, 85);
     }
 
     #[test]
@@ -1106,11 +1107,19 @@ mod tests {
         for id in ids {
             counts[id] += 1;
         }
-        let cold = std::array::from_fn(|i| i % 2 == 0);
+        let wave_of = std::array::from_fn(|i| usize::from(i % 2 == 0));
         let mut addresses = std::array::from_fn(|i| (4096 + PAIR * i) as u64);
         addresses[8] = 0;
         addresses[9] = 0;
-        let p = Plan::arrange(&ids, &counts, &addresses, vec![1.; 10], false, &cold);
+        let p = Plan::arrange(
+            &ids,
+            &counts,
+            &addresses,
+            vec![1.; 10],
+            false,
+            &wave_of,
+            vec![vec![]],
+        );
         assert_eq!(p.host.len(), 2);
         assert_eq!(p.singles, 8);
         let mut seen = [false; 10];
@@ -1177,7 +1186,7 @@ mod tests {
         for &id in &ids {
             counts[id] += 1;
         }
-        let cold = std::array::from_fn(|i| i % 3 == 0);
+        let wave_of = std::array::from_fn(|i| usize::from(i % 3 == 0));
         let addresses = std::array::from_fn(|i| {
             if Policy::host_ok(ids.len() / SELECT, counts[i], true) && i % 2 == 0 {
                 0
@@ -1185,7 +1194,16 @@ mod tests {
                 (4096 + PAIR * i) as u64
             }
         });
-        let p = Plan::arrange(&ids, &counts, &addresses, vec![1.; ids.len()], true, &cold);
+        let p = Plan::arrange(
+            &ids,
+            &counts,
+            &addresses,
+            vec![1.; ids.len()],
+            true,
+            &wave_of,
+            vec![vec![]],
+        );
+        let cold = std::array::from_fn::<bool, EXPERTS, _>(|i| wave_of[i] != 0);
         assert!(
             p.singles > 0
                 && p.ready_groups > 0
@@ -1243,8 +1261,17 @@ mod tests {
             counts[id] += 1;
         }
         let addresses = std::array::from_fn(|i| (4096 + i * PAIR) as u64);
-        let cold = std::array::from_fn(|i| i % 3 == 0);
-        let p = Plan::arrange(&ids, &counts, &addresses, vec![], true, &cold);
+        let wave_of = std::array::from_fn(|i| usize::from(i % 3 == 0));
+        let cold = std::array::from_fn::<bool, EXPERTS, _>(|i| wave_of[i] != 0);
+        let p = Plan::arrange(
+            &ids,
+            &counts,
+            &addresses,
+            vec![],
+            true,
+            &wave_of,
+            vec![vec![]],
+        );
         for (j, job) in p.jobs[..p.singles].iter().enumerate() {
             assert_eq!(cold[ids[(job[2] >> 32) as usize]], j >= p.ready_singles);
         }
@@ -1294,13 +1321,24 @@ mod tests {
         for tiled in [false, true] {
             let mut reference = None;
             for k in 0..5 {
-                let cold = std::array::from_fn(|id| id % 4 < k);
+                let wave_of = std::array::from_fn(|id| usize::from(id % 4 < k));
+                let cold = std::array::from_fn::<bool, EXPERTS, _>(|id| wave_of[id] != 0);
                 let weights = ids.iter().map(|&id| id as f32).collect::<Vec<_>>();
-                let p = Plan::arrange(&ids, &counts, &addresses, weights.clone(), tiled, &cold);
+                let waves = if k == 0 { vec![] } else { vec![vec![]] };
+                let p = Plan::arrange(
+                    &ids,
+                    &counts,
+                    &addresses,
+                    weights.clone(),
+                    tiled,
+                    &wave_of,
+                    waves,
+                );
                 assert_eq!(p.weights, weights);
+                let wave_pairs = p.waves.first().map_or(0, |w| w.pairs);
                 for (offset, end, pairs) in [
-                    (0, p.ready_singles, p.pairs[0]),
-                    (p.ready_singles, p.singles, p.pairs[1]),
+                    (0, p.ready_singles, p.ready_pairs),
+                    (p.ready_singles, p.singles, wave_pairs),
                 ] {
                     let bound = offset + 2 * pairs;
                     assert!(bound <= end);

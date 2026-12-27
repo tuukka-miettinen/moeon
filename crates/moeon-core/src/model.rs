@@ -273,7 +273,12 @@ impl Loader<'_> {
     }
 }
 impl Model {
-    pub fn load(d: &Device, w: &mut Weights, hot: usize, columns: bool) -> Result<Self> {
+    pub fn load(
+        d: &Device,
+        w: &mut Weights,
+        per_layer: &[usize; 28],
+        columns: bool,
+    ) -> Result<Self> {
         let l = Loader {
             d,
             w,
@@ -304,9 +309,17 @@ impl Model {
         }
         w.release_window();
         let mut blocks = Vec::with_capacity(40);
-        let (mut ng, mut nm) = (0, 0);
+        let (mut ng, mut nm, mut nr) = (0, 0, 0);
         let start = std::time::Instant::now();
         for i in 0..40 {
+            let is_routed = ![2, 6, 11, 16, 21, 26, 31, 35].contains(&i) && (2..38).contains(&i);
+            let hot = if is_routed {
+                let h = per_layer[nr];
+                nr += 1;
+                h
+            } else {
+                0
+            };
             let l = Loader {
                 d,
                 w,
@@ -326,7 +339,7 @@ impl Model {
                 );
             }
         }
-        ensure!(ng == 32 && nm == 8, "invalid attention layout");
+        ensure!(ng == 32 && nm == 8 && nr == 28, "invalid attention layout");
         Ok(Model {
             draft: None,
             embed,

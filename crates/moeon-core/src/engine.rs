@@ -212,15 +212,16 @@ struct Work {
     descriptors: Host,
     tasks: Buffer,
     routed: Fence,
-    first_wave: Fence,
+    wave_ready: [Fence; 2],
+    wave_done: [Fence; 2],
     overlap: bool,
     columns: bool,
     quiet_wait: bool,
     host: Option<host::Transport>,
     host_allowed: bool,
-    transferred: Fence,
     transfer: Stream,
     cold: Staging,
+    released_slabs: Vec<Vec<(usize, usize)>>,
     decode_slots: Vec<u64>,
 }
 impl Work {
@@ -284,15 +285,16 @@ impl Work {
             descriptors: d.mapped(c.batch * 360)?,
             tasks: rows(90)?,
             routed: d.fence()?,
-            first_wave: d.fence()?,
+            wave_ready: [d.fence()?, d.fence()?],
+            wave_done: [d.fence()?, d.fence()?],
             quiet_wait: std::env::var("MOEON_QUIET").as_deref() == Ok("1"),
             host: host::Transport::open(d, columns)?,
             host_allowed: true,
             columns,
             overlap: std::env::var_os("MOEON_SERIAL_EXPERTS").is_none(),
-            transferred: d.fence()?,
             transfer: d.extra_stream()?,
-            cold: Staging::new(d, 512 - c.hot)?,
+            cold: Staging::new(d, crate::residency::STAGING_PAIRS)?,
+            released_slabs: Vec::new(),
             decode_slots: Vec::new(),
         };
         if std::env::var("MOEON_DECODE_CACHE").as_deref() == Ok("1") && c.hot > 0 {
@@ -359,8 +361,19 @@ impl Engine {
         dev.check()?;
         let monitor = crate::thermal::Monitor::new(&dev.info.pci)?;
         let buf = Work::new(&dev, &config)?;
+        let profile_hist = if let Some(path) = std::env::var_os("MOEON_EXPERT_PROFILE") {
+            Some(crate::residency::profile(Path::new(&path)).context("loading expert profile")?)
+        } else {
+            None
+        };
+        let per_layer = if let Some(hist) = &profile_hist {
+            crate::residency::global_allocation(hist, config.hot * 28)
+        } else {
+            [config.hot; 28]
+        };
+        let total_hot: usize = per_layer.iter().sum();
         ensure!(
-            dev.free()? > 5 * 1024 * 1024 * 1024 + PAIR * config.hot * 28,
+            dev.free()? > 4_850_000_000 + PAIR * total_hot,
             "insufficient VRAM, reduce the resident expert count"
         );
         let draft = if let Some(path) = std::env::var_os("MOEON_MTP") {
@@ -373,17 +386,15 @@ impl Engine {
             None
         };
         ensure!(
-            dev.free()? > 5 * 1024 * 1024 * 1024 + PAIR * config.hot * 28,
+            dev.free()? > 4_850_000_000 + PAIR * total_hot,
             "insufficient VRAM for this model configuration, reduce --hot"
         );
-        let mut model = Model::load(&dev, &mut w, config.hot, buf.columns)?;
+        let mut model = Model::load(&dev, &mut w, &per_layer, buf.columns)?;
         if buf.columns {
             eprintln!("sparse MXFP4 down projections enabled for CPU and GPU");
         }
         model.draft = draft;
-        if let Some(path) = std::env::var_os("MOEON_EXPERT_PROFILE") {
-            let hist =
-                crate::residency::profile(Path::new(&path)).context("loading expert profile")?;
+        if let Some(hist) = &profile_hist {
             let tables = hist.as_chunks::<512>().0;
             let banks = model
                 .blocks
@@ -392,7 +403,11 @@ impl Engine {
             for (r, counts) in banks.zip(tables) {
                 r.bank.prime(&dev, counts)?;
             }
-            eprintln!("seeded expert cache from local histogram");
+            let min_l = per_layer.iter().copied().min().unwrap_or(0);
+            let max_l = per_layer.iter().copied().max().unwrap_or(0);
+            eprintln!(
+                "seeded expert cache from local histogram ({total_hot} slots, per-layer {min_l}..={max_l})"
+            );
         }
         if buf.host.is_some() && std::env::var("MOEON_CPU_STABLE").as_deref() == Ok("1") {
             for b in &mut model.blocks {
@@ -508,9 +523,16 @@ impl Engine {
     pub fn restore(&self, s: &crate::state::Archived) -> Result<State> {
         s.load(&self.dev, &self.instance)
     }
-    /// Number of live VRAM cache slots per routed layer.
+    /// Average number of live permanent VRAM cache slots per routed layer.
     pub fn resident_limit(&self) -> usize {
-        self.config.hot - self.buf.cold.additional()
+        let total: usize = self
+            .model
+            .blocks
+            .iter()
+            .filter_map(|b| b.ffn.as_ref()?.routed.as_ref())
+            .map(|r| r.bank.permanent())
+            .sum();
+        total / 28
     }
     /// Return small equal-sized pieces of every expert bank to the
     /// context allocator. All experts retain a full, immutable host copy.
@@ -520,18 +542,24 @@ impl Engine {
             return Ok(true);
         }
         self.dev.sync()?;
-        while self.resident_limit() > 0 {
-            let mut slabs = self
+        loop {
+            let mut round = Vec::with_capacity(28);
+            for (idx, r) in self
                 .model
                 .blocks
                 .iter_mut()
                 .filter_map(|b| b.ffn.as_mut()?.routed.as_mut())
-                .map(|r| r.bank.release());
-            let first = slabs.next().flatten().context("missing expert slab")?;
-            self.buf.cold.extend(first);
-            for slab in slabs {
-                drop(slab.context("uneven expert cache")?);
+                .enumerate()
+            {
+                if let Some(slab) = r.bank.release() {
+                    round.push((idx, slab.size()));
+                    drop(slab);
+                }
             }
+            if round.is_empty() {
+                break;
+            }
+            self.buf.released_slabs.push(round);
             if self.free()? >= bytes {
                 return Ok(true);
             }
@@ -539,35 +567,32 @@ impl Engine {
         Ok(false)
     }
 
-    /// Restore one slab per layer when the extra context memory has
+    /// Restore one round of released slabs when extra context memory has
     /// become available again. New slots fill from future route requests.
     pub fn replenish(&mut self, reserve: usize) -> Result<()> {
-        let Some(bytes) = self.buf.cold.last_size() else {
+        let Some(round) = self.buf.released_slabs.last() else {
             return Ok(());
         };
-        let banks = self
+        let need: usize = round.iter().map(|&(_, b)| b).sum();
+        if self.dev.free()? < reserve.saturating_add(need) {
+            return Ok(());
+        }
+        let mut slabs = Vec::with_capacity(round.len());
+        for &(idx, bytes) in round {
+            let Ok(slab) = self.dev.allocate(bytes) else {
+                return Ok(());
+            };
+            slabs.push((idx, slab));
+        }
+        self.buf.released_slabs.pop();
+        let mut banks: Vec<_> = self
             .model
             .blocks
             .iter_mut()
             .filter_map(|b| b.ffn.as_mut()?.routed.as_mut())
-            .collect::<Vec<_>>();
-        let count = banks.len().saturating_sub(1);
-        ensure!(count > 0, "missing routed layers");
-        if self.dev.free()? < reserve.saturating_add(count * bytes) {
-            return Ok(());
-        }
-        let mut slabs = Vec::with_capacity(count + 1);
-        for _ in 0..count {
-            // Another application might have claimed the free VRAM.
-            // Retain the current layout if we cannot allocate the set.
-            let Ok(slab) = self.dev.allocate(bytes) else {
-                return Ok(());
-            };
-            slabs.push(slab);
-        }
-        slabs.push(self.buf.cold.shrink().context("missing cold slab")?);
-        for (r, slab) in banks.into_iter().zip(slabs) {
-            r.bank.restore(slab);
+            .collect();
+        for (idx, slab) in slabs {
+            banks[idx].bank.restore(slab);
         }
         Ok(())
     }
@@ -1047,8 +1072,13 @@ impl Pass<'_> {
         // SAFETY: this module supplies addresses from typed tensors and the
         // engine workspace. Grids use the bounded batch and sequence sizes.
         unsafe {
-            self.d
-                .run(key, [x as u32, y as u32, 1], 256, Launch::args(p, &values))?;
+            let threads = if key == "mqa_sum4" { 128 } else { 256 };
+            self.d.run(
+                key,
+                [x as u32, y as u32, 1],
+                threads,
+                Launch::args(p, &values),
+            )?;
         }
         self.mark(key, before)?;
         // Large prompts spend tens of milliseconds inside a layer. Bound
@@ -1060,6 +1090,7 @@ impl Pass<'_> {
                     | "delta_short"
                     | "delta_long"
                     | "mqa_sum"
+                    | "mqa_sum4"
                     | "thin_down"
                     | "staged_down"
                     | "index_scores"
@@ -1319,12 +1350,50 @@ impl Pass<'_> {
             )?;
         } else {
             let stride = 16896;
-            for (w, offset, height) in [
-                (&layer.q, 0, 3072),
-                (&layer.k, 3072, 9216),
-                (&layer.v, 12288, 4608),
-            ] {
-                self.proj(w, x, b.raw.addr() + 4 * offset, [D, height, stride], false)?;
+            // Each projection consumes the same D-wide activation. Until
+            // the recurrent output projection, y can hold the FP16 panels.
+            let shared = self.count >= 320 && self.use_tiles && self.b.panels.is_some();
+            if shared {
+                let workspace = self.b.panels.as_ref().unwrap();
+                let n = self.count;
+                let padded = n.next_multiple_of(96);
+                assert!(2 * padded * D <= 4 * n * D && padded * D * 2 <= b.y.size());
+                self.run("panel_x", D / 1024, padded / 8, &[x, b.y.addr()], &[D, n])?;
+                for (w, out, height, pitch) in [
+                    (&layer.q, b.raw.addr(), 3072, stride),
+                    (&layer.k, b.raw.addr() + 4 * 3072, 9216, stride),
+                    (&layer.v, b.raw.addr() + 4 * 12288, 4608, stride),
+                    (&g.gate, b.gate.addr(), 1536, 1536),
+                ] {
+                    assert!(2 * D * height <= workspace.size());
+                    self.run(
+                        "panel_w",
+                        D / 1024,
+                        height / 8,
+                        &[w.addr(), workspace.addr()],
+                        &[D, height],
+                    )?;
+                    let (key, cols, rows) = if height >= 2048 && n * height >= 8 * 1024 * 1024 {
+                        ("panel34", 64, 384)
+                    } else {
+                        ("panel22", 128, 64)
+                    };
+                    self.run(
+                        key,
+                        height.div_ceil(cols),
+                        n.div_ceil(rows),
+                        &[workspace.addr(), b.y.addr(), out],
+                        &[D, height, pitch, 0, n],
+                    )?;
+                }
+            } else {
+                for (w, offset, height) in [
+                    (&layer.q, 0, 3072),
+                    (&layer.k, 3072, 9216),
+                    (&layer.v, 12288, 4608),
+                ] {
+                    self.proj(w, x, b.raw.addr() + 4 * offset, [D, height, stride], false)?;
+                }
             }
             self.run(
                 "causal_filter",
@@ -1353,7 +1422,9 @@ impl Pass<'_> {
             self.run("norm_keys", 12, self.count, &[b.z.addr()], &[])?;
             self.mat(&g.alpha, x, b.alpha.addr(), D, 24)?;
             self.mat(&g.beta, x, b.beta.addr(), D, 72)?;
-            self.mat(&g.gate, x, b.gate.addr(), D, 1536)?;
+            if !shared {
+                self.mat(&g.gate, x, b.gate.addr(), D, 1536)?;
+            }
             self.run(
                 "delta_params",
                 self.count,
@@ -1402,16 +1473,91 @@ impl Pass<'_> {
     fn sparse(&self, layer: &Block, m: &Mqa) -> Result<()> {
         let b = self.b;
         let x = b.x.addr();
+        if self.use_tiles && self.count <= 8 {
+            const MQA: [&str; 8] = [
+                "mqa_proj1",
+                "mqa_proj2",
+                "mqa_proj3",
+                "mqa_proj4",
+                "mqa_proj5",
+                "mqa_proj6",
+                "mqa_proj7",
+                "mqa_proj8",
+            ];
+            let with_proj = self.time > 2048 && m.proj.size() != D * 4 * 4;
+            self.run(
+                MQA[self.count - 1],
+                if with_proj { 297 } else { 296 },
+                1,
+                &[
+                    layer.q.addr(),
+                    x,
+                    layer.k.addr(),
+                    layer.v.addr(),
+                    m.key.addr(),
+                    m.proj.addr(),
+                    b.mqa.q,
+                    b.gate.addr(),
+                    b.z.addr(),
+                    b.mqa.idx,
+                    b.mqa.proj,
+                ],
+                &[if with_proj { 4 } else { 0 }, 0, 0, 0, self.count],
+            )?;
+            self.run(
+                "center_index",
+                self.count,
+                1,
+                &[b.mqa.idx, m.kn.addr(), m.kb.addr(), b.mqa.idx],
+                &[],
+            )?;
+            self.run(
+                "append_kv",
+                self.count,
+                1,
+                &[
+                    b.seq.addr(),
+                    b.rows.addr(),
+                    b.gate.addr(),
+                    b.z.addr(),
+                    b.mqa.idx,
+                ],
+                &[m.index],
+            )?;
+            return self.attend(&layer.out, m, with_proj);
+        }
         self.mat(&layer.q, x, b.mqa.q, D, 4096)?;
         self.keys(&layer.k, &layer.v, m)?;
-        self.attend(&layer.out, m)
+        self.attend(&layer.out, m, false)
     }
     fn keys(&self, k: &Buffer, v: &Buffer, m: &Mqa) -> Result<()> {
         let b = self.b;
         let x = b.x.addr();
-        self.mat(k, x, b.gate.addr(), D, 256)?;
-        self.mat(v, x, b.z.addr(), D, 256)?;
-        self.mat(&m.key, x, b.mqa.idx, D, 128)?;
+        if self.use_tiles && self.count <= 8 {
+            const KV: [&str; 8] = [
+                "mqa_kv1", "mqa_kv2", "mqa_kv3", "mqa_kv4", "mqa_kv5", "mqa_kv6", "mqa_kv7",
+                "mqa_kv8",
+            ];
+            self.run(
+                KV[self.count - 1],
+                40,
+                1,
+                &[
+                    k.addr(),
+                    x,
+                    v.addr(),
+                    m.key.addr(),
+                    b.gate.addr(),
+                    b.z.addr(),
+                    b.mqa.idx,
+                ],
+                &[0, 0, 0, 0, self.count],
+            )?;
+        } else {
+            self.mat(k, x, b.gate.addr(), D, 256)?;
+            self.mat(v, x, b.z.addr(), D, 256)?;
+            self.mat(&m.key, x, b.mqa.idx, D, 128)?;
+        }
         self.run(
             "center_index",
             self.count,
@@ -1434,7 +1580,7 @@ impl Pass<'_> {
         )?;
         Ok(())
     }
-    fn attend(&self, out: &Buffer, m: &Mqa) -> Result<()> {
+    fn attend(&self, out: &Buffer, m: &Mqa, proj_done: bool) -> Result<()> {
         let b = self.b;
         let x = b.x.addr();
         if self.time > 2048 {
@@ -1446,16 +1592,18 @@ impl Pass<'_> {
                 &[],
             )?;
             self.mat(&m.query, b.mqa.inq, b.mqa.query, D, 512)?;
-            if m.proj.size() == D * 4 * 4 {
-                self.run(
-                    "mat32",
-                    1,
-                    self.count,
-                    &[m.proj.addr(), x, b.mqa.proj],
-                    &[D, 4, 4, 0],
-                )?;
-            } else {
-                self.mat(&m.proj, x, b.mqa.proj, D, 4)?;
+            if !proj_done {
+                if m.proj.size() == D * 4 * 4 {
+                    self.run(
+                        "mat32",
+                        1,
+                        self.count,
+                        &[m.proj.addr(), x, b.mqa.proj],
+                        &[D, 4, 4, 0],
+                    )?;
+                } else {
+                    self.mat(&m.proj, x, b.mqa.proj, D, 4)?;
+                }
             }
             // Stripe by actual history. This bounds scratch at max(expert
             // workspace, one score row) even for a million-token capacity.
@@ -1526,7 +1674,7 @@ impl Pass<'_> {
                 )?;
                 self.run("mqa_prob", 16, n, &[b.seq.addr(), rows, z], &[])?;
                 self.run(
-                    "mqa_sum",
+                    "mqa_sum4",
                     n,
                     1,
                     &[b.seq.addr(), rows, z, b.x.addr() + offset(4096), top],
@@ -1591,7 +1739,7 @@ impl Pass<'_> {
         let picks = unsafe {
             std::slice::from_raw_parts(b.routes.cpu().cast::<[u32; 2]>(), self.count * 10)
         };
-        let (mut plan, copies) = r.bank.plan(
+        let mut plan = r.bank.plan(
             picks,
             &b.cold,
             traffic,
@@ -1635,42 +1783,28 @@ impl Pass<'_> {
             &[b.descriptors.addr(), tasks],
             &[size / 4],
         )?;
-        debug_assert_eq!(plan.needs_transfer, !copies.is_empty());
-        // A CPU-only miss can still overlap the resident prefix.
-        if (copies.is_empty() && plan.host.is_empty())
-            || !b.overlap
-            || !self.use_tiles
-            || (self.count < 2 && plan.host.is_empty())
+        // When there is a single wave and no overlap benefit, merge ready into wave 0.
+        if plan.waves.len() == 1
+            && (!b.overlap || !self.use_tiles || (self.count < 2 && plan.host.is_empty()))
         {
-            // The first pairs still form a prefix when the lists join.
-            if plan.ready_singles > 0 {
-                plan.pairs[1] = plan.pairs[0];
+            if plan.ready_singles > 0 && plan.waves[0].singles_end == plan.ready_singles {
+                plan.waves[0].pairs = plan.ready_pairs;
+            } else if plan.ready_singles > 0 {
+                plan.waves[0].pairs = 0;
             }
             plan.ready_singles = 0;
+            plan.ready_pairs = 0;
             plan.ready_groups = 0;
         }
-        // Start the first cold panels as the remaining transfers finish.
-        // Large batches usually cover the copies with attention alone.
-        let mut marker = 0;
-        if b.overlap
-            && self.use_tiles
-            && (512..=4096).contains(&self.count)
-            && (!b.quiet_wait || self.count <= 2048)
-        {
-            (marker, plan.early_end) = plan.first_wave(&copies);
-        }
-        for (i, run) in copies.into_iter().enumerate() {
-            // SAFETY: every run is made up of consecutive in-bounds
-            // expert pairs. Both allocations live through this pass.
-            unsafe {
-                b.transfer.copy(run.dst, run.src, run.bytes)?;
+        for (w, wave) in plan.waves.iter().take(2).enumerate() {
+            for run in &wave.copies {
+                // SAFETY: every run is made up of consecutive in-bounds
+                // expert pairs. Both allocations live through this pass.
+                unsafe {
+                    b.transfer.copy(run.dst, run.src, run.bytes)?;
+                }
             }
-            if i + 1 == marker {
-                b.first_wave.record(&b.transfer)?;
-            }
-        }
-        if plan.needs_transfer && !b.quiet_wait {
-            b.transferred.record(&b.transfer)?;
+            b.wave_ready[w].record(&b.transfer)?;
         }
         self.host_mark("submit", t);
         self.mark("schedule", before)?;
@@ -1684,7 +1818,12 @@ impl Pass<'_> {
         let weights = groups + (plan.groups.len() * 8) as u64;
         if plan.ready_singles + plan.ready_groups > 0 {
             self.tick("descriptors")?;
-            self.expert_rows(&plan, 0..plan.ready_singles, 0..plan.ready_groups)?;
+            self.expert_rows(
+                &plan,
+                0..plan.ready_singles,
+                0..plan.ready_groups,
+                plan.ready_pairs,
+            )?;
         }
         // CPU jobs read complete expert pairs from RAM and write distinct
         // output ranks. Allow them to run while DMA feeds the cold GPU list.
@@ -1705,38 +1844,47 @@ impl Pass<'_> {
         if !queue_first {
             cpu()?;
         }
-        // Panel metadata is in compute order, so only the corresponding
-        // weight transfers have to complete before this section. All
-        // vector tails still wait for the full transfer as before.
-        let mut first = plan.ready_groups;
-        if plan.early_end > first {
+        let mut prev_s = plan.ready_singles;
+        let mut prev_g = plan.ready_groups;
+        for (w, wave) in plan.waves.iter().enumerate() {
+            let slot = w & 1;
             if b.quiet_wait {
-                b.first_wave.sync()?;
+                b.wave_ready[slot].sync()?;
             } else {
-                b.first_wave.wait_on(&self.d.stream)?;
+                b.wave_ready[slot].wait_on(&self.d.stream)?;
             }
-            self.tick("first_transfer")?;
-            self.expert_rows(&plan, 0..0, first..plan.early_end)?;
-            first = plan.early_end;
-        }
-        if plan.needs_transfer {
-            if b.quiet_wait {
-                if self.count >= 64 {
-                    b.transfer.park()?;
+            if w == 0 {
+                self.tick("wait_experts")?;
+                self.mark("place", before)?;
+            }
+            self.expert_rows(
+                &plan,
+                prev_s..wave.singles_end,
+                prev_g..wave.groups_end,
+                wave.pairs,
+            )?;
+            if w + 2 < plan.waves.len() {
+                if b.quiet_wait {
+                    self.d.stream.park()?;
                 } else {
-                    b.transfer.rest()?;
+                    b.wave_done[slot].record(&self.d.stream)?;
+                    b.wave_done[slot].wait_on(&b.transfer)?;
                 }
-            } else {
-                b.transferred.wait_on(&self.d.stream)?;
+                for run in &plan.waves[w + 2].copies {
+                    // SAFETY: wave_done[slot] ensures GPU finished wave w before overwriting half `slot`.
+                    unsafe {
+                        b.transfer.copy(run.dst, run.src, run.bytes)?;
+                    }
+                }
+                b.wave_ready[slot].record(&b.transfer)?;
             }
+            prev_s = wave.singles_end;
+            prev_g = wave.groups_end;
         }
-        self.tick("wait_experts")?;
-        self.mark("place", before)?;
-        self.expert_rows(
-            &plan,
-            plan.ready_singles..plan.singles,
-            first..plan.groups.len(),
-        )?;
+        if plan.waves.is_empty() {
+            self.tick("wait_experts")?;
+            self.mark("place", before)?;
+        }
         if queue_first {
             cpu()?;
         }
@@ -1754,6 +1902,7 @@ impl Pass<'_> {
         plan: &Plan,
         singles: std::ops::Range<usize>,
         tiles: std::ops::Range<usize>,
+        wave_pairs: usize,
     ) -> Result<()> {
         let b = self.b;
         let tasks = b.tasks.addr();
@@ -1764,12 +1913,8 @@ impl Pass<'_> {
         for start in singles.clone().step_by(cap) {
             let count = cap.min(singles.end - start);
             let records = tasks + (start * 24) as u64;
-            // Four features can share the input loads once there are
-            // enough routes to occupy the smaller grid.
-            // Split stripes use the ordinary kernels. The complete pair
-            // prefix may straddle a stripe boundary in a small workspace.
             let pairs = if self.use_tiles && count == singles.len() {
-                plan.pairs[usize::from(start == plan.ready_singles)]
+                wave_pairs
             } else {
                 0
             };

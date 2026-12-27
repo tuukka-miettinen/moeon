@@ -1,10 +1,12 @@
 //! Optional transposed MXFP4 down projection with exact-zero input masks.
-use super::{EXPANDED, Job, LATENT, PLANE, SCALE, quant};
+#[cfg(test)]
+use super::Job;
+use super::{EXPANDED, LATENT, PLANE, SCALE, quant};
 use anyhow::{Result, ensure};
-use rayon::prelude::*;
 use std::arch::x86_64::*;
 
-const STRIPE: usize = 128;
+pub(super) const STRIPE: usize = 128;
+pub(super) const BLOCKS: usize = EXPANDED / 32;
 /// Pack 128 rows of one 32-feature block at a time. The 128 scales
 /// precede 32 cache lines, one for each input feature. Byte k holds
 /// the low row and the row eight places later within a group of 16.
@@ -20,32 +22,30 @@ pub fn pack_columns(down: &[u8], output: &mut [u8]) -> Result<()> {
     }
     Ok(())
 }
-pub(super) fn apply(weights: &[u8], jobs: &[Job], mid: &[f32], output: &mut [f32]) {
-    let masks = mid
-        .as_chunks::<EXPANDED>()
-        .0
-        .iter()
-        // SAFETY: workers require AVX2. Each input has exactly 4096 values.
-        .map(|x| unsafe { indices(x) })
-        .collect::<Vec<_>>();
-    output
-        .par_chunks_exact_mut(STRIPE)
-        .enumerate()
-        .for_each(|(i, y)| {
-            let j = i / (LATENT / STRIPE);
-            let start =
-                (jobs[j].expert * 2 + 1) * PLANE + i % (LATENT / STRIPE) * (BLOCKS * STRIPE * 17);
-            let w = &weights[start..start + BLOCKS * STRIPE * 17];
-            let input = &mid[j * EXPANDED..(j + 1) * EXPANDED];
-            // SAFETY: the columns were checked on construction. Each slice
-            // contains one full stripe, a known-size input and its mask.
-            unsafe {
-                cols::<STRIPE, 4>(w, input, &masks[j], y);
-            }
-        })
+
+#[inline]
+pub(super) fn compute_mask(x: &[f32; EXPANDED]) -> [u32; BLOCKS] {
+    // SAFETY: callers check AVX2 support in Workers::new.
+    unsafe { indices(x) }
 }
 
-const BLOCKS: usize = EXPANDED / 32;
+#[inline]
+pub(super) fn apply_stripe(
+    weights: &[u8],
+    expert: usize,
+    stripe: usize,
+    input: &[f32],
+    mask: &[u32; BLOCKS],
+    y: &mut [f32],
+) {
+    let start = (expert * 2 + 1) * PLANE + stripe * (BLOCKS * STRIPE * 17);
+    let w = &weights[start..start + BLOCKS * STRIPE * 17];
+    // SAFETY: columns validated at construction, stripe and input bounds fixed.
+    unsafe {
+        cols::<STRIPE, 4>(w, input, mask, y);
+    }
+}
+
 #[target_feature(enable = "avx2")]
 unsafe fn indices(x: &[f32; EXPANDED]) -> [u32; BLOCKS] {
     // All four comparisons include unordered values, just like != 0.0.

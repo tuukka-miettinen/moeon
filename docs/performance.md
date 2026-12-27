@@ -4,6 +4,40 @@ moeon 0.0.1 is under development. The main question is how long a coding agent w
 
 For the eight-core AVX2 host, start with [the tuned launch](#one-launch-for-the-rx-7900-xtx-and-a-ryzen-with-avx2). The [CPU placement](#automatic-placement-for-one-or-more-agents) and [seeded comparison](#comparing-seeded-replies-between-builds) sections cover the latest experiments. Older entries preserve the settings used for each measurement.
 
+## Windowed staging, sleeping CPU pool, fused MQA and prefill pacing
+
+Building on `4ed57ca`, the following changes were verified bit-for-bit (`0` score flips, `0.00e0` max error on `examples/verify` and fixed replays) on the RX 7900 XTX + Ryzen 7 5700X (96 GiB DDR4-3200, ROCm 7.1, 283 W cap, `<85 °C` peak junction, zero swap growth):
+
+1. **Sleeping AVX2 worker pool & sorted short-batch host jobs** (`crates/moeon-router/src/host.rs`, `residency.rs`):
+   - Replaced Rayon busy-wait spinning with a custom condvar-sleeping pool (caller as worker 0, ~1.5 µs spin then park) and enabled `1..=4` duplicate-expert `up` grouping across all batch sizes, with short-batch `host` jobs sorted by expert ID.
+   - Sparse 16%-density CPU microbenchmark (`examples/host`): 7 workers improved from `69.6 / 66.4 / 60.8` to `42.5 / 37.7 / 38.8 µs/expert` (**36–43% faster**), reaching `40.8 GB/s` dense.
+   - Fixed 8-lane replay (8 diverse source files, 113 steps): active rate rose from `219.4` to `226.5 tok/s` (+3.2%) with 5–7% fewer CPU ticks; fixed 4K single-stream decode replay improved from `129.8` to `132.3 tok/s`.
+2. **Double-buffered windowed staging ring & global non-uniform permanent residency** (`residency.rs`, `model.rs`, `engine.rs`):
+   - Replaced the full `512 - hot` staging allocation (`~1.12 GiB`) with a 128-pair (`2 × 64` wave) double-buffered staging ring (`408 MiB`, freeing `~717 MiB` of VRAM permanently), distributed permanent slots non-uniformly across the 28 routed layers by global `.eprof` frequency, and updated `reserve`/`replenish` for lossless dynamic slab borrowing.
+   - Raised permanent pre-primed experts with MTP loaded from `4,452` (`159/layer`) to `4,984` (`178/layer`, per-layer `154..=223`, `0.52 GiB` VRAM free; `examples/xtx-avx2.sh` defaults to `--hot 176` = `4,928` permanent experts with `~0.70 GiB` free).
+   - Fixed 8-lane replay at `--hot 192` (5,376 permanent experts, no MTP, `share=56%`): jumped from `219.4` to **`263.6 tok/s` active (+20.1%)** with 31.7% fewer CPU ticks (`2,950 → 2,016`, peak GPU `80 °C`, CPU `68.9 °C`).
+   - Fixed 4K single-stream decode replay (`--hot 178`, with MTP): improved to **`135.2 tok/s`** (`14.01 ms` target + `1.48 ms` draft, peak GPU `78 °C`, CPU `65.3 °C`).
+3. **Fused short-batch MQA projections** (`packed.h`, `engine.rs`):
+   - Fused `q`, `k`, `v`, `idx_k`, and Q8 `idx_p` into `mqa_proj1..8` (and `k`, `v`, `idx_k` into `mqa_kv1..8`) using `double_row`, eliminating 32 launches/pass on target MQA and 2 launches/token on MTP draft.
+   - Fixed 4K single-stream decode replay improved to **`136.1 tok/s`** (`13.93 ms` target + `1.46 ms` draft, `0` flips, `0.00e0` max error).
+4. **Prefill `mqa_sum4`, shared GDP `panel_x`, and non-draining periodic thermal polling** (`mqa_tiles.h`, `engine.rs`, `thermal.rs`):
+   - Added 4-column `mqa_sum4` (39–43% faster attention value sum), shared FP16 `panel_x` across the four GDP input projections, and switched normal-mode `Monitor::pace` to periodic non-draining temperature polling (still enforcing the `<90 °C` stop and `MOEON_JUNCTION_C` cooling pauses without draining the GPU pipeline on every large kernel).
+   - Fixed prefill replay (`batch=16384`, `hot=145`, `MOEON_JUNCTION_C=82`, peak GPU `84 °C`, CPU `70.8 °C`, `0.00e0` max error):
+     - **4K prompt (4,096 tokens)**: `1,218 ms → 1,034.5 ms` (**`-184 ms`**, `3,959 tok/s`, `0.0 ms` pause).
+     - **16K prompt (16,360 tokens, single chunk)**: `4,972 ms → 3,991.9 ms` (**`-980 ms`** vs prior single-chunk trace, `4,098 tok/s`, `0.4 ms` pause).
+
+### Measured regressions and rejected experiments (not merged)
+
+- **Aligned Q8 packets (`Word4`/`Scale4` 544-byte super-blocks & 2-row aligned packets)**: Bit-exact on `examples/verify`, but neutral on decode (`11.280 ms` vs `11.287 ms` on 100%-resident ablation) because RDNA 3 already coalesces existing `duo`/`gdp` loads at `690–750 GB/s`. Not merged to keep the kernel set lean.
+- **2-wave-per-row `split2` Q8 decode**: Regressed `+0.84 ms/step` on `shared_ffn` / `gdp.out` due to 4× higher activation reads and LDS sync overhead vs `double_row`.
+- **Tiny decode kernel fusions & direct mapped PCIe descriptors**: Fusing `read`/`write_streams`, `combine`, and `gdp_out`+`norm_values` was neutral (`+0.002` to `+0.112 ms`); direct PCIe descriptor reads regressed `+0.90 ms/step`.
+- **Async background promotion of all CPU misses**: Regressed `+2.70–2.83 ms/step` due to DDR4-3200 contention between background PCIe DMA (`34.7 → 53.6` copies) and AVX2 CPU reads (`71 → 99` jobs).
+- **2-row AVX2 unroll (`rows_pair`)**: Spilled 17 > 16 YMM registers and regressed dense host GEMV (`113 → 139 µs/expert`).
+- **LDS-tiled WMMA `panel_lds` (96×128)**: Regressed prefill +38% (`1,040 → 1,419 ms` at 4K, `3,992 → 5,893 ms` at 16K) due to `28 KiB` LDS pressure and two workgroup barriers per `k=32` tile vs register-streaming `panel34`.
+- **FP16 WMMA `index_wmma` & `gate4x4_f4`**: `index_wmma` saved `117 ms` active at 16K (`3,992 → 3,875 ms`) but introduced `0.73` max logit drift from FP16 query rounding near the top-2048 cutoff; `gate4x4_f4` was neutral (`3,992 ms`) with `1.0` drift from summation reordering. Both deferred to preserve exact agreement.
+
+Note: Full 3-round HTTP server benchmarks, `tools/workflow.py`, `tools/edits.py`, and live Pi/Hermes checks on this commit are the next validation step before updating the top-level published server table.
+
 ## Standard mode on the Radeon RX 7900 XTX
 
 The [three recorded rounds](results/standard-mxfp4.json) on [7325042](https://github.com/tuukka-miettinen/moeon/commit/7325042) used the same executable source, Uncensored MXFP4_MOE weights, Q8_0 MTP head, expert profile and test inputs as the [adaptive quiet run](#quiet-mxfp4-with-adaptive-drafting). This time the server used its normal pacing. The power limit and fan curve were unchanged. Normal mode also changes how the CPU waits for GPU work, so the difference covers both effects.

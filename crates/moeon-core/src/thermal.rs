@@ -166,8 +166,8 @@ impl Monitor {
                     // Automatic fans can be stationary after an idle period.
                     // Ramp up on a lower budget until the tachometer reports
                     // rotation. A missing reading keeps the same margin.
-                    "junction" if self.rpm == 0 && large => (self.junction_c - 3.).min(69.),
-                    "junction" if self.rpm == 0 => self.junction_c.min(72.),
+                    "junction" if self.rpm == 0 && large => (self.junction_c - 3.).min(72.),
+                    "junction" if self.rpm == 0 => self.junction_c.min(74.),
                     "junction" if large => self.junction_c - 3.,
                     "junction" => self.junction_c,
                     "mem" => 83.,
@@ -212,20 +212,16 @@ impl Monitor {
     }
 
     /// Long prefill dispatches can last longer than the sampling interval.
-    /// Drain pending work between such blocks to bound thermal overshoot.
+    /// Poll periodically in normal mode and only drain when pacing triggers.
     pub fn pace(&mut self, d: &Device, large: bool) -> Result<()> {
-        // Retire one stream event before sampling temperatures. Blocking
-        // waits can use the driver's wakeup. Quiet mode and nonblocking
-        // waits sleep between event queries to limit CPU activity.
-        if large && (self.quiet || self.cpu.is_some()) {
-            d.stream.park()?;
-        } else if large {
-            d.sync()?;
+        if self.quiet {
+            if large {
+                d.stream.park()?;
+            } else {
+                d.sync()?;
+            }
         } else if Instant::now() < self.deadline {
             return Ok(());
-        }
-        if self.quiet && !large {
-            d.sync()?;
         }
         self.read()?;
         if self.quiet {
@@ -321,10 +317,10 @@ mod tests {
         assert!(!m.should_pause(false, 0.));
         m.junction_c = 85.;
         m.rpm = 0;
-        m.sensors[0].current_c = 70.;
+        m.sensors[0].current_c = 72.;
         assert!(m.should_pause(true, 0.));
         assert!(!m.should_pause(false, 0.));
-        m.sensors[0].current_c = 72.;
+        m.sensors[0].current_c = 74.;
         assert!(m.should_pause(false, 0.));
         m.rpm = 450;
         m.sensors[0].current_c = 82.;

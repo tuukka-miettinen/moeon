@@ -91,3 +91,49 @@ KERNEL void mqa_sum(Args a){
         dst[0]=even[r];dst[1]=odd[r];
     }
 }
+
+// Four output columns per lane in 4 waves (128 threads), halving address
+// setup and doubling value-vector load width over mqa_sum.
+KERNEL void mqa_sum4(Args a){
+    constexpr int V=4;
+    SHARED u64 values[WINDOW];
+    const u32 width=512/V;
+    u32 t=gx(),lane=tid()&31,u=lane%16;
+    Row row=a.at<Row>(1)[t];
+    Sequence seq=a.at<Sequence>(0)[row.sequence];
+    u32 history=seq.history+row.offset+1;
+    u32 n=history<WINDOW?history:WINDOW;
+    for(u32 j=tid();j<((n+15)&~15u);j+=width){
+        u32 i=j<n?j:0;
+        if(history>WINDOW)i=a.at<u32>(4)[t*WINDOW+i];
+        values[j]=reinterpret_cast<u64>(position(seq,a.n[0],i)+256);
+    }
+    sync();
+    const auto weights=reinterpret_cast<const h16*>(a.at(2)+(16*t+u)*WINDOW);
+    const int column=((tid()/32)*16+u)*V;
+    acc8 acc[V]={};
+    using Vec=u32 __attribute__((ext_vector_type(V/2)));
+    using Word8=u32 __attribute__((ext_vector_type(8)));
+    #pragma unroll 1
+    for(u32 j=0;j<n;j+=16){
+        h16 x=weights[j/16];
+        Word8 val[V];
+        #pragma unroll
+        for(int r=0;r<8;r++){
+            const auto ptr=reinterpret_cast<const f16*>(values[j+2*r]);
+            const auto ptr2=reinterpret_cast<const f16*>(values[j+2*r+1]);
+            Vec y=*reinterpret_cast<const Vec*>(ptr+column);
+            Vec z=*reinterpret_cast<const Vec*>(ptr2+column);
+            #pragma unroll
+            for(int i=0;i<V;i++)val[i][r]=__builtin_amdgcn_perm(z[i/2],y[i/2],i%2?0x07060302u:0x05040100u);
+        }
+        #pragma unroll
+        for(int i=0;i<V;i++)acc[i]=product(x,__builtin_bit_cast(h16,val[i]),acc[i]);
+    }
+    #pragma unroll
+    for(int r=0;r<8;r++){
+        auto dst=a.at(3)+(16*t+2*r+lane/16)*256+column;
+        #pragma unroll
+        for(int i=0;i<V;i++)dst[i]=acc[i][r];
+    }
+}

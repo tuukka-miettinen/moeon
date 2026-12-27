@@ -225,7 +225,7 @@ impl Pass<'_> {
         let x = b.x.addr();
         let y = b.y.addr();
         self.mat(&head.q, x, b.mqa.q, D, 4096)?;
-        self.attend(&head.out, &head.indexer)?;
+        self.attend(&head.out, &head.indexer, false)?;
         self.norm(&head.shortcut, 0, 0)?;
         if self.use_tiles && n <= 8 {
             self.short_route(&head.gate, &head.bias, &head.shrink, b.raw.addr(), None)?;

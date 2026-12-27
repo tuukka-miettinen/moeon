@@ -4,7 +4,12 @@
 //! implementation. No worker holds a device handle or pointer.
 use super::{EXPANDED, LATENT, PLANE, SELECT, activate, quant};
 use anyhow::{Result, ensure};
-use rayon::prelude::*;
+use std::cell::UnsafeCell;
+use std::sync::{
+    Arc, Condvar, Mutex,
+    atomic::{AtomicU64, AtomicUsize, Ordering},
+};
+use std::thread::JoinHandle;
 
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
@@ -37,22 +42,150 @@ pub fn pack_columns(_: &[u8], _: &mut [u8]) -> Result<()> {
     anyhow::bail!("sparse columns require AVX2, FMA and F16C")
 }
 
+/// Low-heat thread pool where the caller acts as worker 0 and helpers
+/// sleep on a condvar after a brief spin window instead of busy-waiting
+/// across GPU phases.
+struct Shared {
+    epoch: AtomicU64,
+    done: AtomicUsize,
+    sleeping: AtomicUsize,
+    task: UnsafeCell<Option<*const (dyn Fn(usize) + Sync)>>,
+    mu: Mutex<()>,
+    cv: Condvar,
+}
+// SAFETY: `task` is only written by the single owning `Pool::run` caller
+// before releasing `gen` and cleared only after all helpers increment `done`.
+unsafe impl Sync for Shared {}
+unsafe impl Send for Shared {}
+
+struct Pool {
+    threads: usize,
+    shared: Arc<Shared>,
+    handles: Vec<JoinHandle<()>>,
+}
+
+impl Pool {
+    fn new(threads: usize) -> Result<Self> {
+        let shared = Arc::new(Shared {
+            epoch: AtomicU64::new(0),
+            done: AtomicUsize::new(0),
+            sleeping: AtomicUsize::new(0),
+            task: UnsafeCell::new(None),
+            mu: Mutex::new(()),
+            cv: Condvar::new(),
+        });
+        let mut handles = Vec::with_capacity(threads.saturating_sub(1));
+        for id in 1..threads {
+            let s = shared.clone();
+            let h = std::thread::Builder::new()
+                .name(format!("moeon-expert-{id}"))
+                .spawn(move || {
+                    let mut seen = 0u64;
+                    loop {
+                        let mut g = s.epoch.load(Ordering::Acquire);
+                        if g == seen {
+                            // Very brief spin (~1.5 us) to catch phase-2 inside a layer, then sleep immediately.
+                            for _ in 0..60 {
+                                std::hint::spin_loop();
+                                g = s.epoch.load(Ordering::Acquire);
+                                if g != seen {
+                                    break;
+                                }
+                            }
+                        }
+                        if g == seen {
+                            let mut guard = s.mu.lock().unwrap();
+                            s.sleeping.fetch_add(1, Ordering::Release);
+                            loop {
+                                g = s.epoch.load(Ordering::Acquire);
+                                if g != seen {
+                                    break;
+                                }
+                                guard = s.cv.wait(guard).unwrap();
+                            }
+                            s.sleeping.fetch_sub(1, Ordering::Relaxed);
+                            drop(guard);
+                        }
+                        if g == u64::MAX {
+                            break;
+                        }
+                        seen = g;
+                        // SAFETY: caller guarantees pointer stays valid until done == helpers.
+                        let f = unsafe { &*(*s.task.get()).unwrap() };
+                        f(id);
+                        s.done.fetch_add(1, Ordering::Release);
+                    }
+                })?;
+            handles.push(h);
+        }
+        Ok(Self {
+            threads,
+            shared,
+            handles,
+        })
+    }
+
+    fn run<F: Fn(usize) + Sync>(&self, f: F) {
+        let helpers = self.handles.len();
+        if helpers == 0 {
+            f(0);
+            return;
+        }
+        let erased: &(dyn Fn(usize) + Sync) = &f;
+        // SAFETY: we erase lifetime strictly for the duration of this call and
+        // wait until every helper finishes before returning or dropping `f`.
+        let ptr: *const (dyn Fn(usize) + Sync) = unsafe { std::mem::transmute(erased) };
+        unsafe {
+            *self.shared.task.get() = Some(ptr);
+        }
+        self.shared.done.store(0, Ordering::Relaxed);
+        self.shared.epoch.fetch_add(1, Ordering::Release);
+        if self.shared.sleeping.load(Ordering::Acquire) > 0 {
+            let _guard = self.shared.mu.lock().unwrap();
+            self.shared.cv.notify_all();
+        }
+        f(0);
+        while self.shared.done.load(Ordering::Acquire) < helpers {
+            std::hint::spin_loop();
+        }
+        unsafe {
+            *self.shared.task.get() = None;
+        }
+    }
+}
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        if self.handles.is_empty() {
+            return;
+        }
+        {
+            let _guard = self.shared.mu.lock().unwrap();
+            self.shared.epoch.store(u64::MAX, Ordering::Release);
+            self.shared.cv.notify_all();
+        }
+        for h in self.handles.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
 pub struct Workers {
-    pool: rayon::ThreadPool,
+    pool: Pool,
     mid: Vec<f32>,
+    #[cfg(target_arch = "x86_64")]
+    masks: Vec<[u32; columns::BLOCKS]>,
 }
 
 impl Workers {
     pub fn new(threads: usize) -> Result<Self> {
         ensure!(quant::fast_cpu(), "host offload needs AVX2, FMA and F16C");
         ensure!((1..=16).contains(&threads), "expected 1 to 16 host workers");
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .thread_name(|i| format!("moeon-expert-{i}"))
-            .build()?;
         Ok(Self {
-            pool,
+            pool: Pool::new(threads)?,
             mid: Vec::new(),
+            #[cfg(target_arch = "x86_64")]
+            masks: Vec::new(),
         })
     }
 
@@ -67,6 +200,7 @@ impl Workers {
     ) -> Result<()> {
         self.execute_with_columns(weights, false, x, jobs, output)
     }
+
     /// With columns enabled, the input must contain unmodified first
     /// projections paired with down projections from pack_columns.
     pub fn execute_with_columns(
@@ -95,9 +229,13 @@ impl Workers {
             return Ok(());
         }
 
-        // Large batches may start with a run of pairs. Split these
-        // between workers by expert. The output rank stays in job order.
-        let paired = if !columns && jobs.len() >= 16 {
+        #[cfg(target_arch = "x86_64")]
+        if columns {
+            return self.execute_sparse(weights, w, inputs, jobs, output);
+        }
+
+        // Dense fallback path (non-columns)
+        let paired = if jobs.len() >= 16 {
             jobs.as_chunks::<2>()
                 .0
                 .iter()
@@ -107,102 +245,259 @@ impl Workers {
         } else {
             0
         };
-        let (pairs, jobs) = jobs.split_at(paired);
-        let (both, output) = output.split_at_mut(paired * LATENT);
-        self.mid.resize(jobs.len() * EXPANDED, 0.);
-        let mid = &mut self.mid;
-        self.pool.install(|| {
-            if !pairs.is_empty() {
-                pairs
-                    .par_chunks_exact(2)
-                    .zip(both.par_chunks_exact_mut(2 * LATENT))
-                    .for_each(|(j, y)| {
-                        let p = &w[j[0].expert];
-                        let x = [
-                            &inputs[j[0].output / SELECT][..],
-                            &inputs[j[1].output / SELECT][..],
-                        ];
-                        let mut a = [0f32; 2 * EXPANDED];
-                        product::<LATENT, true, 2>(&p[..PLANE], x, &mut a);
-                        product::<EXPANDED, false, 2>(
-                            &p[PLANE..],
-                            [&a[..EXPANDED], &a[EXPANDED..]],
-                            y,
-                        );
-                    });
-            }
-            // Schedule a whole first projection per job when there is
-            // enough work for every thread. Nearby rows using the same
-            // sparse expert can share decoding of the MXFP4 packets.
-            #[cfg(target_arch = "x86_64")]
-            if columns && inputs.len() >= 64 && jobs.len() >= 16 {
-                grouped_up(w, inputs, jobs, mid);
-                return columns::apply(weights, jobs, mid, output);
-            }
-            const UP: usize = 64;
-            const DOWN: usize = 32;
-            mid.par_chunks_mut(UP).enumerate().for_each(|(i, dst)| {
-                let job = jobs[i / (EXPANDED / UP)];
+        let (pairs, rest_jobs) = jobs.split_at(paired);
+        let (both, rest_out) = output.split_at_mut(paired * LATENT);
+        if !pairs.is_empty() {
+            let pair_count = pairs.len() / 2;
+            let cursor = AtomicUsize::new(0);
+            let both_ptr = both.as_mut_ptr() as usize;
+            self.pool.run(|_| {
+                let mut a = [0f32; 2 * EXPANDED];
+                loop {
+                    let i = cursor.fetch_add(1, Ordering::Relaxed);
+                    if i >= pair_count {
+                        break;
+                    }
+                    let j = &pairs[i * 2..i * 2 + 2];
+                    let p = &w[j[0].expert];
+                    let inp = [
+                        &inputs[j[0].output / SELECT][..],
+                        &inputs[j[1].output / SELECT][..],
+                    ];
+                    product::<LATENT, true, 2>(&p[..PLANE], inp, &mut a);
+                    // SAFETY: disjoint 2*LATENT slices per i.
+                    let y = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            (both_ptr as *mut f32).add(i * 2 * LATENT),
+                            2 * LATENT,
+                        )
+                    };
+                    product::<EXPANDED, false, 2>(&p[PLANE..], [&a[..EXPANDED], &a[EXPANDED..]], y);
+                }
+            });
+        }
+        if rest_jobs.is_empty() {
+            return Ok(());
+        }
+        self.mid.resize(rest_jobs.len() * EXPANDED, 0.);
+        const UP: usize = 64;
+        const DOWN: usize = 32;
+        let up_tasks = rest_jobs.len() * (EXPANDED / UP);
+        let mid_ptr = self.mid.as_mut_ptr() as usize;
+        let cursor = AtomicUsize::new(0);
+        self.pool.run(|_| {
+            loop {
+                let i = cursor.fetch_add(1, Ordering::Relaxed);
+                if i >= up_tasks {
+                    break;
+                }
+                let job = rest_jobs[i / (EXPANDED / UP)];
                 let off = (i * UP % EXPANDED) * (PLANE / EXPANDED);
                 let src = &w[job.expert][off..off + UP * (PLANE / EXPANDED)];
+                // SAFETY: disjoint UP-sized chunks per i.
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut((mid_ptr as *mut f32).add(i * UP), UP)
+                };
                 product::<LATENT, true, 1>(src, [&inputs[job.output / SELECT][..]], dst);
-            });
-            #[cfg(target_arch = "x86_64")]
-            if columns {
-                return columns::apply(weights, jobs, mid, output);
             }
-            output
-                .par_chunks_mut(DOWN)
-                .enumerate()
-                .for_each(|(i, dst)| {
-                    let j = i / (LATENT / DOWN);
-                    let off = PLANE + (i * DOWN % LATENT) * (PLANE / LATENT);
-                    let src = &w[jobs[j].expert][off..off + DOWN * (PLANE / LATENT)];
-                    product::<EXPANDED, false, 1>(
-                        src,
-                        [&mid[j * EXPANDED..(j + 1) * EXPANDED]],
-                        dst,
-                    );
-                });
+        });
+        let down_tasks = rest_jobs.len() * (LATENT / DOWN);
+        let out_ptr = rest_out.as_mut_ptr() as usize;
+        let mid_ref: &[f32] = &self.mid;
+        let cursor = AtomicUsize::new(0);
+        self.pool.run(|_| {
+            loop {
+                let i = cursor.fetch_add(1, Ordering::Relaxed);
+                if i >= down_tasks {
+                    break;
+                }
+                let j = i / (LATENT / DOWN);
+                let off = PLANE + (i * DOWN % LATENT) * (PLANE / LATENT);
+                let src = &w[rest_jobs[j].expert][off..off + DOWN * (PLANE / LATENT)];
+                // SAFETY: disjoint DOWN-sized chunks per i.
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut((out_ptr as *mut f32).add(i * DOWN), DOWN)
+                };
+                product::<EXPANDED, false, 1>(
+                    src,
+                    [&mid_ref[j * EXPANDED..(j + 1) * EXPANDED]],
+                    dst,
+                );
+            }
         });
         Ok(())
     }
-}
 
-#[cfg(target_arch = "x86_64")]
-fn grouped_up(
-    weights: &[[u8; 2 * PLANE]],
-    inputs: &[[f32; LATENT]],
-    jobs: &[Job],
-    mid: &mut [f32],
-) {
-    // Split destinations on the scheduling thread. Each worker receives
-    // disjoint storage for up to four outputs, in the original job order.
-    let mut groups = Vec::with_capacity(jobs.len());
-    let mut rest = mid;
-    let mut left = jobs;
-    while let Some(first) = left.first() {
-        let n = left
-            .iter()
-            .take(4)
-            .take_while(|j| j.expert == first.expert)
-            .count();
-        let (dst, tail) = rest.split_at_mut(n * EXPANDED);
-        groups.push((&left[..n], dst));
-        left = &left[n..];
-        rest = tail;
-    }
-    groups.into_par_iter().for_each(|(batch, dst)| {
-        let plane = &weights[batch[0].expert][..PLANE];
-        let input = |i: usize| &inputs[batch[i].output / SELECT][..];
-        match batch.len() {
-            1 => product::<LATENT, true, 1>(plane, [input(0)], dst),
-            2 => product::<LATENT, true, 2>(plane, [input(0), input(1)], dst),
-            3 => product::<LATENT, true, 3>(plane, [input(0), input(1), input(2)], dst),
-            4 => product::<LATENT, true, 4>(plane, [input(0), input(1), input(2), input(3)], dst),
-            _ => unreachable!(),
+    #[cfg(target_arch = "x86_64")]
+    fn execute_sparse(
+        &mut self,
+        weights: &[u8],
+        w: &[[u8; 2 * PLANE]],
+        inputs: &[[f32; LATENT]],
+        jobs: &[Job],
+        output: &mut [f32],
+    ) -> Result<()> {
+        // Group consecutive jobs sharing the same expert (up to 4 tokens per group)
+        // so the up projection weight decode is amortized across repeated routes.
+        let mut groups: [(usize, usize); 512] = [(0, 0); 512];
+        let mut ng = 0usize;
+        let mut pos = 0usize;
+        while pos < jobs.len() {
+            let expert = jobs[pos].expert;
+            let mut n = 1usize;
+            while n < 4 && pos + n < jobs.len() && jobs[pos + n].expert == expert {
+                n += 1;
+            }
+            groups[ng] = (pos, n);
+            ng += 1;
+            pos += n;
         }
-    });
+        let groups = &groups[..ng];
+        let out_ptr = output.as_mut_ptr() as usize;
+
+        // When there are enough expert groups (>= 3*threads) to balance load,
+        // fuse up + mask + sparse down per group so 16 KiB mid stays in L1/L2.
+        if groups.len() >= 3 * self.pool.threads {
+            let cursor = AtomicUsize::new(0);
+            self.pool.run(|_| {
+                let mut local_mid = [0f32; 4 * EXPANDED];
+                loop {
+                    let g = cursor.fetch_add(1, Ordering::Relaxed);
+                    if g >= groups.len() {
+                        break;
+                    }
+                    let (start, len) = groups[g];
+                    let batch = &jobs[start..start + len];
+                    let plane = &w[batch[0].expert][..PLANE];
+                    let dst = &mut local_mid[..len * EXPANDED];
+                    let inp = |i: usize| &inputs[batch[i].output / SELECT][..];
+                    match len {
+                        1 => product::<LATENT, true, 1>(plane, [inp(0)], dst),
+                        2 => product::<LATENT, true, 2>(plane, [inp(0), inp(1)], dst),
+                        3 => product::<LATENT, true, 3>(plane, [inp(0), inp(1), inp(2)], dst),
+                        4 => {
+                            product::<LATENT, true, 4>(plane, [inp(0), inp(1), inp(2), inp(3)], dst)
+                        }
+                        _ => unreachable!(),
+                    }
+                    for k in 0..len {
+                        let act: &[f32; EXPANDED] =
+                            dst[k * EXPANDED..(k + 1) * EXPANDED].try_into().unwrap();
+                        let mask = columns::compute_mask(act);
+                        // SAFETY: each (start + k) owns a disjoint LATENT slice in output.
+                        let y = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                (out_ptr as *mut f32).add((start + k) * LATENT),
+                                LATENT,
+                            )
+                        };
+                        for stripe in 0..(LATENT / columns::STRIPE) {
+                            columns::apply_stripe(
+                                weights,
+                                batch[k].expert,
+                                stripe,
+                                act,
+                                &mask,
+                                &mut y[stripe * columns::STRIPE..(stripe + 1) * columns::STRIPE],
+                            );
+                        }
+                    }
+                }
+            });
+            return Ok(());
+        }
+
+        // Few expert groups (e.g. 1-4 jobs in single-stream decode): split each
+        // projection across all cores with fine-grained 64-row / 128-row tiles.
+        self.mid.resize(jobs.len() * EXPANDED, 0.);
+        self.masks.resize(jobs.len(), [0u32; columns::BLOCKS]);
+        const UP: usize = 64;
+        const CHUNKS: usize = EXPANDED / UP;
+        let up_tasks = groups.len() * CHUNKS;
+        let mid_ptr = self.mid.as_mut_ptr() as usize;
+        let cursor = AtomicUsize::new(0);
+        self.pool.run(|_| {
+            loop {
+                let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                if idx >= up_tasks {
+                    break;
+                }
+                let (start, len) = groups[idx / CHUNKS];
+                let chunk = idx % CHUNKS;
+                let batch = &jobs[start..start + len];
+                let off = (chunk * UP) * (PLANE / EXPANDED);
+                let src = &w[batch[0].expert][off..off + UP * (PLANE / EXPANDED)];
+                let inp = |i: usize| &inputs[batch[i].output / SELECT][..];
+                if len == 1 {
+                    // SAFETY: disjoint UP slice inside job `start`.
+                    let dst = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            (mid_ptr as *mut f32).add(start * EXPANDED + chunk * UP),
+                            UP,
+                        )
+                    };
+                    product::<LATENT, true, 1>(src, [inp(0)], dst);
+                } else {
+                    let mut tmp = [0f32; 4 * UP];
+                    let dst = &mut tmp[..len * UP];
+                    match len {
+                        2 => product::<LATENT, true, 2>(src, [inp(0), inp(1)], dst),
+                        3 => product::<LATENT, true, 3>(src, [inp(0), inp(1), inp(2)], dst),
+                        4 => product::<LATENT, true, 4>(src, [inp(0), inp(1), inp(2), inp(3)], dst),
+                        _ => unreachable!(),
+                    }
+                    for k in 0..len {
+                        // SAFETY: disjoint UP slice inside job `start + k`.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                dst.as_ptr().add(k * UP),
+                                (mid_ptr as *mut f32).add((start + k) * EXPANDED + chunk * UP),
+                                UP,
+                            );
+                        }
+                    }
+                }
+            }
+        });
+        // Compute masks for the few jobs (<= threads - 1) without heap allocation.
+        for (j, slot) in self.masks[..jobs.len()].iter_mut().enumerate() {
+            let act: &[f32; EXPANDED] = self.mid[j * EXPANDED..(j + 1) * EXPANDED]
+                .try_into()
+                .unwrap();
+            *slot = columns::compute_mask(act);
+        }
+        let stripes_per_job = LATENT / columns::STRIPE;
+        let down_tasks = jobs.len() * stripes_per_job;
+        let mid_ref: &[f32] = &self.mid;
+        let masks_ref: &[[u32; columns::BLOCKS]] = &self.masks[..jobs.len()];
+        let cursor = AtomicUsize::new(0);
+        self.pool.run(|_| {
+            loop {
+                let i = cursor.fetch_add(1, Ordering::Relaxed);
+                if i >= down_tasks {
+                    break;
+                }
+                let j = i / stripes_per_job;
+                let stripe = i % stripes_per_job;
+                // SAFETY: disjoint STRIPE slice per i.
+                let y = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        (out_ptr as *mut f32).add(i * columns::STRIPE),
+                        columns::STRIPE,
+                    )
+                };
+                columns::apply_stripe(
+                    weights,
+                    jobs[j].expert,
+                    stripe,
+                    &mid_ref[j * EXPANDED..(j + 1) * EXPANDED],
+                    &masks_ref[j],
+                    y,
+                );
+            }
+        });
+        Ok(())
+    }
 }
 
 fn product<const WIDTH: usize, const UP: bool, const N: usize>(
@@ -295,54 +590,6 @@ mod tests {
         }
     }
 
-    #[cfg(target_arch = "x86_64")]
-    #[test]
-    fn grouped_up_preserves_rows_and_tails() {
-        if !quant::fast_cpu() {
-            return;
-        }
-        let mut bytes = vec![0u8; 4 * PLANE];
-        let mut seed = 33417u32;
-        for packet in bytes.as_chunks_mut::<17>().0 {
-            packet[0] = 114 + (seed % 7) as u8;
-            for x in &mut packet[1..] {
-                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                *x = (seed >> 24) as u8;
-            }
-        }
-        let weights = bytes.as_chunks::<{ 2 * PLANE }>().0;
-        let mut inputs = vec![[0f32; LATENT]; 5];
-        for (i, x) in inputs.as_flattened_mut().iter_mut().enumerate() {
-            *x = ((i * 7) % 29) as f32 / 64. - 0.25;
-        }
-        let jobs = [1usize, 2, 3, 4, 7]
-            .into_iter()
-            .enumerate()
-            .flat_map(|(i, n)| {
-                (0..n).map(move |j| Job {
-                    expert: i % 2,
-                    output: (j % 5) * SELECT,
-                })
-            })
-            .collect::<Vec<_>>();
-        let mut expected = vec![0f32; EXPANDED * jobs.len()];
-        let mut result = vec![f32::NAN; expected.len()];
-        for (dst, j) in expected.as_chunks_mut::<EXPANDED>().0.iter_mut().zip(&jobs) {
-            product::<LATENT, true, 1>(
-                &weights[j.expert][..PLANE],
-                [&inputs[j.output / SELECT]],
-                dst,
-            );
-        }
-        grouped_up(weights, &inputs, &jobs, &mut result);
-        assert!(
-            expected
-                .iter()
-                .zip(&result)
-                .all(|(a, b)| a.to_bits() == b.to_bits())
-        );
-    }
-
     #[test]
     fn host_products_agree_and_reject_bad_routes() {
         if !quant::fast_cpu() {
@@ -385,8 +632,6 @@ mod tests {
             .sum::<f32>();
         let m = expected.iter().map(|x| x * x).sum::<f32>();
         assert!((e / m).sqrt() < 2e-6);
-        // Reference each of the two inputs separately. Mix a pair
-        // prefix with an odd remainder to exercise the split boundary.
         let mut first = vec![0f32; LATENT];
         p.execute(
             &w,
