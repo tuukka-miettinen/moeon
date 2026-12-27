@@ -812,3 +812,41 @@ starting conditions. Subtracting pauses estimates active elapsed time
 and still includes transfer and scheduling costs. The overall cost of
 changing the layout outweighed the isolated CPU gain. The engine retains
 the original row layout.
+
+### Interleaving Q8 vocabulary weights
+
+At load time one HIP workgroup per output row moves 96 original scales
+to the start of the row and gathers four 128-element stripes into aligned
+16-byte reads. Each row still occupies 3,264 bytes. The target and draft
+continue to share a single matrix. Neither the checkpoint nor the order of
+the multiply-adds changes. `MOEON_REFERENCE=1` at startup keeps the
+original layout.
+
+For 9 through 16 rows, divide the work into two balanced groups. A
+10-row verification pass used to run two groups sized for eight rows
+each. Now it uses two groups of five.
+
+`cargo run --release --example head` times the original and new
+vocabulary kernels in alternating order. All output scores were bitwise
+identical to a direct Q8 projection for batch sizes 1 through 16 and
+both vocabulary sizes. Here are medians of 11 timings per kernel on
+the RX 7900 XTX, in microseconds.
+
+| Vocabulary rows | Inputs | Original | Interleaved |
+| ---: | ---: | ---: | ---: |
+| 65,536 | 1 | 275 | 267 |
+| 65,536 | 8 | 547 | 649 |
+| 262,144 | 1 | 1,013 | 984 |
+| 262,144 | 3 | 1,188 | 1,063 |
+| 262,144 | 5 | 1,525 | 1,389 |
+| 262,144 | 8 | 2,096 | 1,980 |
+| 262,144 | 10 | 2,844 | 2,219 |
+| 262,144 | 16 | 2,905 | 2,771 |
+
+The small eight-input draft projection regressed in this run. The usual
+agent configuration uses neural drafts for one or two active sessions
+and checks every proposal against all 262,144 target scores. These
+timings measure only the final projection. The full-model
+`verify` example also matched all vocabulary scores for two sessions
+across a page boundary and the sparse attention switch, including the
+next steps after correcting a bad draft.

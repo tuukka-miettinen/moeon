@@ -815,14 +815,7 @@ impl Engine {
                     &[b.x.addr(), b.logit_rows.addr(), b.y.addr()],
                     &[],
                 )?;
-                pass.q8(
-                    &self.model.output,
-                    b.y.addr(),
-                    b.logits.addr(),
-                    [D, VOCAB, VOCAB],
-                    false,
-                    last.len(),
-                )?;
+                pass.project_head(&self.model, b.y.addr(), last.len(), VOCAB)?;
             }
             let compact = greedy && !last.is_empty();
             if compact {
@@ -1024,6 +1017,37 @@ impl Pass<'_> {
             )?;
         }
         Ok(())
+    }
+    // The target scores the entire vocabulary, while MTP can use a
+    // prefix. Both matrices share the exact same packed bytes.
+    fn project_head(&self, model: &Model, x: u64, n: usize, vocabulary: usize) -> Result<()> {
+        let y = self.b.logits.addr();
+        ensure!(
+            (1..=16).contains(&n)
+                && (1024..=VOCAB).contains(&vocabulary)
+                && vocabulary.is_multiple_of(1024),
+            "unexpected vocabulary projection"
+        );
+        if !model.interleaved {
+            return self.q8(&model.output, x, y, [D, vocabulary, vocabulary], false, n);
+        }
+        let batch = if !self.use_tiles {
+            1
+        } else if n > 8 {
+            n.div_ceil(2)
+        } else {
+            n
+        };
+        const HEADS: [&str; 8] = [
+            "head1", "head2", "head3", "head4", "head5", "head6", "head7", "head8",
+        ];
+        self.run(
+            HEADS[batch - 1],
+            vocabulary / if batch <= 2 { 8 } else { 16 },
+            n.div_ceil(batch),
+            &[model.output.addr(), x, y],
+            &[D, vocabulary, vocabulary, 0, n],
+        )
     }
     fn mat(&self, w: &Buffer, x: u64, y: u64, width: usize, height: usize) -> Result<()> {
         self.proj(w, x, y, [width, height, height], false)

@@ -285,7 +285,7 @@ impl Pass<'_> {
         self.norm(&head.head, y, b.x.addr())?;
         self.tick("projection")?;
         let vocabulary = b.draft_vocab;
-        self.mat(&model.output, x, b.logits.addr(), D, vocabulary)?;
+        self.project_head(model, x, n, vocabulary)?;
         self.tick("vocab")?;
         let tiles = vocabulary / 1024;
         // Up to 256 tiles per lane. Each stores the winning score,

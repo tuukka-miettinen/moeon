@@ -77,6 +77,7 @@ pub(crate) struct Model {
     pub blocks: Vec<Block>,
     pub head: Read,
     pub output: Buffer,
+    pub interleaved: bool,
 }
 
 /// A single in-VRAM prediction block. It has one residual stream and
@@ -283,6 +284,20 @@ impl Model {
             embed.as_bytes_mut().copy_from_slice(rows);
         }
         let output = l.q("output", D, VOCAB)?;
+        let interleaved = std::env::var_os("MOEON_REFERENCE").is_none();
+        if interleaved {
+            // SAFETY: the loader checked the whole 262144 by 3072 Q8
+            // matrix. Each group reorders one row in place, once.
+            unsafe {
+                d.run(
+                    "head_pack",
+                    [VOCAB as u32, 1, 1],
+                    256,
+                    moeon_hip::Launch::args(&[output.addr()], &[]),
+                )?;
+            }
+            d.sync()?;
+        }
         w.release_window();
         let mut blocks = Vec::with_capacity(40);
         let (mut ng, mut nm) = (0, 0);
@@ -312,6 +327,7 @@ impl Model {
             embed,
             head,
             output,
+            interleaved,
             blocks,
         })
     }
