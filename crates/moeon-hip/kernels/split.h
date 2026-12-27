@@ -55,3 +55,90 @@ KERNEL void attend_reduce(Args a){
     }
     a.at(3)[(16*t+h)*256+tid()]=y/mass;
 }
+
+
+// Adjacent query heads share each index lookup and each K/V read.
+// All reductions keep the lane and key order of attend_part, including
+// the fallback to chronological order before sparse selection begins.
+template<int Heads,int Step> DEVICE void joint_heads(Args a){
+    SHARED float scores[Heads][PART];
+    SHARED u64 values[PART];
+    u32 t=gy(),h=gx()%(16/Heads)*Heads,part=gx()/(16/Heads),lane=tid()&31;
+    Row row=a.at<Row>(1)[t];
+    Sequence s=a.at<Sequence>(0)[row.sequence];
+    u32 history=s.history+row.offset+1;
+    u32 n=history<2048?history:2048;
+    u32 begin=part*PART;
+    if(begin>=n)return;
+    n=n-begin<PART?n-begin:PART;
+    auto top=history>2048?a.at<u32>(4)+t*2048+begin:nullptr;
+    auto q=a.at(2)+(16*t+h)*256;
+    float largest[Heads],high[Heads],mass[Heads],y[Heads]={};
+    #pragma unroll
+    for(int u=0;u<Heads;++u)largest[u]=-__builtin_inff();
+    for(u32 j=tid()/32;j<n;j+=8){
+        auto src=position(s,a.n[0],top?top[j]:j+begin);
+        float dot[Heads]={};
+        #pragma unroll
+        for(int i=lane;i<256;i+=32){
+            float key=(float)src[i];
+            #pragma unroll
+            for(int u=0;u<Heads;u++)dot[u]=fma(q[u*256+i],key,dot[u]);
+        }
+        #pragma unroll
+        for(int u=0;u<Heads;u++){
+            float logit=reduce32(dot[u])*0.0625f;
+            largest[u]=__builtin_fmaxf(logit,largest[u]);
+            if(!lane)scores[u][j]=logit;
+        }
+        if(!lane)values[j]=reinterpret_cast<u64>(src+256);
+    }
+    // All heads publish their maxima together, then their exponent sums.
+    SHARED float peaks[Heads][8],sums[Heads][8];
+    #pragma unroll
+    for(int u=0;u<Heads;u++){
+        float peak=max_wave(largest[u]);
+        if(!lane)peaks[u][tid()/32]=peak;
+    }
+    sync();
+    #pragma unroll
+    for(int u=0;u<Heads;u++){
+        high[u]=max_wave(lane<8?peaks[u][lane]:-__builtin_inff());
+        float v=0;
+        if(tid()<n){
+            v=fast_exp(scores[u][tid()]-high[u]);
+            scores[u][tid()]=v;
+        }
+        float weight=reduce32(v);
+        if(!lane)sums[u][tid()/32]=weight;
+    }
+    sync();
+    #pragma unroll
+    for(int u=0;u<Heads;u++)mass[u]=reduce32(lane<8?sums[u][lane]:0.f);
+    // Group independent value loads before the dependent FP32 sums.
+    u32 pos=0;
+    for(;pos+Step<=n;pos+=Step){
+        float v[Step];
+        #pragma unroll
+        for(int j=0;j<Step;j++)v[j]=(float)reinterpret_cast<f16*>(values[pos+j])[tid()];
+        #pragma unroll
+        for(int j=0;j<Step;j++){
+            #pragma unroll
+            for(int u=0;u<Heads;u++)y[u]=fma(scores[u][pos+j],v[j],y[u]);
+        }
+    }
+    for(;pos<n;pos++){
+        float v=(float)reinterpret_cast<f16*>(values[pos])[tid()];
+        #pragma unroll
+        for(int u=0;u<Heads;u++)y[u]=fma(scores[u][pos],v,y[u]);
+    }
+    #pragma unroll
+    for(int u=0;u<Heads;u++){
+        float* dest=a.at(3)+((t*16+h+u)*16+part)*REDUCTION;
+        dest[tid()]=y[u];
+        if(!tid()){dest[256]=high[u];dest[257]=mass[u];}
+    }
+}
+KERNEL void attend_one(Args a){joint_heads<1,16>(a);}
+KERNEL void attend_two(Args a){joint_heads<2,16>(a);}
+KERNEL void attend_four(Args a){joint_heads<4,8>(a);}

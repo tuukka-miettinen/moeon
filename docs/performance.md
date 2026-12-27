@@ -1294,3 +1294,20 @@ For the model comparison we used the same two-step algorithm with one full wave 
 | 4,096 | 1,736.2 ms | 1,666.7 ms | 1,277.4 ms | 1,237.1 ms |
 
 All 36 final vocabulary vectors matched the corresponding warmup bit for bit. Prompt time at 4K fell by 4.0% including pauses and 3.2% excluding them. At shorter lengths the time spent fetching experts leaves less room for improvement here. GPU hotspot peaked at 79 °C and CPU temperature at 67.625 °C. Swap usage stayed flat.
+
+## Sharing key and value reads across attention heads
+
+The [split attention kernel](../crates/moeon-hip/kernels/split.h) now loads each key and value once for up to four adjacent query heads. It also issues independent value reads together before the dependent sums. With few queries or little history, processing fewer heads together keeps more workgroups available. The selector still supplies the same ordered set of positions. Each head keeps its original dot product and accumulation order.
+
+Run `cargo run --release --locked --example split_attention`. This checks partial value sums, maxima, normalization terms and final outputs against the original implementation. All 14 shapes matched bit for bit, including histories that cross 2,048 positions and a batch of eight different histories. The table shows medians of 19 timings with 15 launches of each kernel pair per timing. These measurements cover the split and reduction kernels on synthetic pages with predetermined indices.
+
+| Queries | Previous tokens | Original | Selected variant |
+| ---: | ---: | ---: | ---: |
+| 1 | 197 | 53.4 µs | 26.5 µs |
+| 1 | 4,096 | 51.1 µs | 34.6 µs |
+| 3 | 4,096 | 71.2 µs | 35.4 µs |
+| 8 | 4,096 | 188.8 µs | 79.8 µs |
+| 3 | 16,380 | 95.9 µs | 39.8 µs |
+| 16 | Eight different lengths | 241.5 µs | 77.8 µs |
+
+For the [fixed 4K continuation](#timing-the-same-404-token-continuation) we compared the original kernel, two heads, four heads and automatic grouping. Each method ran twice after warmup, reversing the order on the second sweep. With the sparse configuration, the average active time for drafting and target verification together fell from **19.00 to 18.70 ms per group** with automatic grouping. That is a 1.6% reduction across the model. All eight replays matched the 34,386 reference fields and reproduced the draft proposals. Including cooling, the original and selected kernels averaged 19.74 and 19.68 ms per group. The replay peaked at 80 °C GPU and 69.5 °C CPU.

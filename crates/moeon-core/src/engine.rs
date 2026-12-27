@@ -1449,9 +1449,21 @@ impl Pass<'_> {
                 )?;
             }
         } else if self.count <= 16 && self.time > 128 {
+            // A longer context or more queries supplies enough parallelism
+            // to reuse each cache read over several adjacent heads.
+            let parts = self.time.min(2048).div_ceil(128);
+            let (key, groups) = if !self.use_tiles {
+                ("attend_part", 16)
+            } else if parts * self.count <= 3 {
+                ("attend_one", 16)
+            } else if parts * self.count <= 16 {
+                ("attend_two", 8)
+            } else {
+                ("attend_four", 4)
+            };
             self.run(
-                "attend_part",
-                16 * self.time.min(2048).div_ceil(128),
+                key,
+                groups * parts,
                 self.count,
                 &[
                     b.seq.addr(),

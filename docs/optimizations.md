@@ -24,7 +24,7 @@ This checklist covers the Uncensored MXFP4_MOE NemoChonk path on one Radeon RX 7
 | Register pressure | Kernel tuning includes inspection of register allocation and scratch memory in the compiled device code. Resource use depends on the shape and compiler. |
 | Memory tiling and reuse | [Dense panels](../crates/moeon-hip/kernels/panels.h), [gathered expert inputs](performance.md#gathering-expert-inputs-once) and [shared weight reads](../crates/moeon-hip/kernels/vector.h) reduce repeated loads. |
 | Mixed precision | [Supported layout](../crates/moeon-core/src/gguf.rs) uses MXFP4 experts, Q8_0 dense matrices and floating-point routing. GSQ-RCO IQ3_S is planned. IQ2 is unsupported. |
-| Sparse attention | [Active](performance.md#reusing-sparse-attention-reads). The index selects up to 2,048 positions for the attention step. The recurrent blocks use their own state. |
+| Sparse attention | [Active](performance.md#reusing-sparse-attention-reads). The index selects up to 2,048 positions for the attention step. Several query heads can [share each cache read](performance.md#sharing-key-and-value-reads-across-attention-heads). The [recurrent blocks](performance.md#two-recurrent-state-rows-per-wave) keep their own state. |
 | CPU/GPU synchronization | [The compute stream](performance.md#dispatching-experts-on-the-compute-stream) reads the expert assignments directly. HIP events order the larger weight transfers. `MOEON_BLOCKING_SYNC=1` lets the CPU yield during waits. The host still participates in layer scheduling. |
 
 ## Coding agents
