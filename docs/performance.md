@@ -96,3 +96,9 @@ For short packed passes a single kernel dispatch now covers all six recurrent pr
 In a short instrumented comparison on the Rust and Python prompts, three-row target passes spent a median of 8.55 → 6.20 ms in recurrent layers and 9.23 → 6.73 ms in the routed feed-forward step. Use these timings to identify expensive kernels. Event overhead, transfers hidden behind compute and thermal pacing all affect end-to-end speed.
 
 Greedy decoding can return just the best ordinary text token and the supported control logits to the host. This reduces a 262,144-float download to 66 floats per row. Prompt checkpoints retain complete logits for other sampling settings. Tool name constraints and non-greedy sampling use dense scores. The verification example compares four selection masks on each of ten real rows and checks full-logit agreement between optimized and reference vector execution.
+
+## VRAM use
+
+The largest two working buffers serve different purposes at different points in each layer. Recurrent filtering, sparse attention and expert processing run in sequence. Attention and expert jobs run in stripes small enough to reuse the recurrent buffers. Only a single 3,264-byte embedding row per token must cross PCIe, so the 816 MiB input embedding table stays in mapped host RAM. The output table is still on the GPU. The staging buffer reserves space for at most 512 minus the resident expert count.
+
+With 144 hot experts per layer, a 2,048-row workspace and MTP enabled, free VRAM just after loading rose from **1.61 to 3.31 GiB**. This figure precedes conversation state, prefix snapshots and speculation undo records. Saving memory helps only when the freed space is put to work.

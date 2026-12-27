@@ -152,7 +152,7 @@ impl Pass<'_> {
         let n = self.count;
         let x = b.x.addr();
         let y = b.y.addr();
-        self.mat(&head.q, x, b.raw.addr(), D, 4096)?;
+        self.mat(&head.q, x, b.mqa.q, D, 4096)?;
         self.attend(&head.out, &head.indexer)?;
         self.norm(&head.shortcut, 0, 0)?;
         self.run(
@@ -166,7 +166,7 @@ impl Pass<'_> {
             "routes",
             n,
             1,
-            &[b.router.addr(), head.bias.addr(), b.inter.addr()],
+            &[b.router.addr(), head.bias.addr(), b.raw.addr()],
             &[],
         )?;
         self.mat(&head.shrink, x, b.latent.addr(), D, 768)?;
@@ -177,7 +177,7 @@ impl Pass<'_> {
             n,
             1,
             &[
-                b.inter.addr(),
+                b.raw.addr(),
                 head.up.addr(),
                 head.down.addr(),
                 tasks,
@@ -192,25 +192,25 @@ impl Pass<'_> {
             "fast_up",
             512,
             n * 10,
-            &[tasks, b.latent.addr(), b.inter.addr()],
+            &[tasks, b.latent.addr(), b.raw.addr()],
             &[],
         )?;
         self.run(
             "fast_down",
             96,
             n * 10,
-            &[tasks, b.inter.addr(), b.mixture.addr()],
+            &[tasks, b.raw.addr(), b.z.addr()],
             &[],
         )?;
         self.run(
             "combine",
             n,
             1,
-            &[b.mixture.addr(), weights, head.norm.addr(), b.latent.addr()],
+            &[b.z.addr(), weights, head.norm.addr(), b.latent.addr()],
             &[],
         )?;
-        self.mat(&head.expand, b.latent.addr(), b.expanded.addr(), 768, D)?;
-        self.norm(&head.head, y, b.expanded.addr())?;
+        self.mat(&head.expand, b.latent.addr(), b.x.addr(), 768, D)?;
+        self.norm(&head.head, y, b.x.addr())?;
         self.tick("projection")?;
         self.mat(&model.output, x, b.logits.addr(), D, VOCAB)?;
         self.tick("vocab")?;

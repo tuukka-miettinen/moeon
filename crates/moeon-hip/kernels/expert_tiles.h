@@ -26,7 +26,7 @@ template<bool Up,int TN> DEVICE void expert_tile(Args a){
     const auto tasks=a.at<Task>(0)+group.first;
     auto w=reinterpret_cast<const u8*>(Up?tasks[0].up:tasks[0].down);
     int src=u<group.count?u:0;
-    auto x=a.at(1)+(Up?tasks[src].input:group.first+src)*width;
+    auto x=a.at(1)+(Up?tasks[src].input:group.first+src-a.n[0])*width;
     acc8 acc[TN]={};
     for(int k=0;k<width;k+=32){
         h16 a0=afragment(x+k),a1=afragment(x+k+16);
@@ -42,7 +42,7 @@ template<bool Up,int TN> DEVICE void expert_tile(Args a){
     for(int i=0;i<8;i++){
         int t=i*2+lane/16;
         if(t<group.count){
-            int dest=Up?group.first+t:tasks[t].output;
+            int dest=Up?group.first+t-a.n[0]:tasks[t].output;
             #pragma unroll
             for(int j=0;j<TN;j++){
                 int r=out+16*j+u;

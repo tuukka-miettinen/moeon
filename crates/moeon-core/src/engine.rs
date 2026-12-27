@@ -136,7 +136,40 @@ impl Trial<'_> {
     }
 }
 
+/// The two largest arenas have different owners in each phase. During
+/// GDP they hold raw and filtered channels. During MQA the filtered arena
+/// holds value rows then the disjoint projections below. Scores use raw.
+/// During expert dispatch raw holds a stripe of activations and filtered
+/// holds all 10x768 outputs. The compute stream serializes phase changes.
+struct MqaRows {
+    q: u64,
+    idx: u64,
+    inq: u64,
+    query: u64,
+    proj: u64,
+    top: u64,
+}
+impl MqaRows {
+    fn new(z: &Buffer, n: usize) -> Self {
+        let mut used = 256 * n * 4;
+        let mut reserve = |width: usize| {
+            let at = z.addr() + used as u64;
+            used += n * width * 4;
+            assert!(used <= z.size());
+            at
+        };
+        Self {
+            q: reserve(4096),
+            idx: reserve(128),
+            inq: reserve(D),
+            query: reserve(512),
+            proj: reserve(4),
+            top: reserve(2048),
+        }
+    }
+}
 struct Work {
+    mqa: MqaRows,
     undo: Option<Buffer>,
     census: Option<Buffer>,
     trace: Option<std::cell::RefCell<trace::Trace>>,
@@ -154,13 +187,7 @@ struct Work {
     gate: Buffer,
     alpha: Buffer,
     beta: Buffer,
-    heads: Buffer,
-    idx: Buffer,
-    inq: Buffer,
-    query: Buffer,
-    proj: Buffer,
     partials: Buffer,
-    top: Buffer,
     logits: Buffer,
     router: Buffer,
     latent: Buffer,
@@ -170,14 +197,13 @@ struct Work {
     routed: Fence,
     transferred: Fence,
     transfer: Stream,
-    inter: Buffer,
-    mixture: Buffer,
-    expanded: Buffer,
     cold: Buffer,
 }
 impl Work {
     fn new(d: &Device, c: &Config) -> Result<Self> {
         let rows = |width| d.allocate(c.batch * width * 4);
+        let z = rows(16896)?;
+        let mqa = MqaRows::new(&z, c.batch);
         Ok(Self {
             undo: None,
             trace: std::env::var_os("MOEON_TRACE").map(|_| Default::default()),
@@ -186,6 +212,7 @@ impl Work {
             } else {
                 None
             },
+            mqa,
             ids: rows(1)?,
             guesses: d.allocate(4 * MAX_SEQUENCES * MAX_PROPOSALS)?,
             seq: d.allocate(32 * MAX_SEQUENCES)?,
@@ -193,20 +220,14 @@ impl Work {
             rows: rows(2)?,
             logit_rows: d.allocate(4 * (MAX_SEQUENCES + MAX_PROPOSALS))?,
             streams: rows(3 * D)?,
-            x: rows(D)?,
+            x: rows(4096)?, // also holds attention heads, then routed output
             y: rows(D)?,
-            raw: rows(16896)?,
-            z: rows(16896)?,
+            raw: d.allocate(4 * (16896 * c.batch).max(c.context).max(40960 * c.batch.min(8)))?,
+            z,
             gate: rows(1536)?,
             alpha: rows(24)?,
             beta: rows(72)?,
-            heads: rows(4096)?,
-            idx: rows(128)?,
-            inq: rows(D)?,
-            query: rows(512)?,
-            proj: rows(4)?,
             partials: d.allocate(16 * 16 * 260 * 4 * c.batch.min(16))?,
-            top: rows(2048)?,
             logits: d.allocate((MAX_SEQUENCES + MAX_PROPOSALS) * VOCAB * 4)?,
             router: rows(512)?,
             latent: rows(768)?,
@@ -216,12 +237,7 @@ impl Work {
             routed: d.fence()?,
             transferred: d.fence()?,
             transfer: d.extra_stream()?,
-            // Index scores, MQA and expert activations never overlap.
-            // One query must fit even at the largest context and batch=1.
-            inter: d.allocate(4 * (10 * 4096 * c.batch).max(c.context))?,
-            mixture: rows(10 * 768)?,
-            expanded: rows(D)?,
-            cold: d.allocate(PAIR * 512)?,
+            cold: d.allocate(PAIR * (512 - c.hot))?,
         })
     }
 }
@@ -502,7 +518,7 @@ impl Engine {
                 "compact_scores",
                 last.len(),
                 1,
-                &[b.logits.addr(), b.router.addr(), b.mixture.addr()],
+                &[b.logits.addr(), b.router.addr(), b.tasks.addr()],
                 &[],
             )?;
         }
@@ -515,7 +531,7 @@ impl Engine {
         let mut predictions = vec![];
         if compact {
             let mut rows = vec![0f32; 66 * last.len()];
-            b.mixture.read(0, &mut rows)?;
+            b.tasks.read(0, &mut rows)?;
             for row in rows.as_chunks::<66>().0 {
                 ensure!(
                     row.iter().all(|v| v.is_finite())
@@ -775,7 +791,7 @@ impl Pass<'_> {
                 b.alpha.addr(),
                 b.beta.addr(),
                 b.gate.addr(),
-                b.heads.addr(),
+                b.x.addr(),
                 b.undo.as_ref().map_or(0, Buffer::addr),
             ],
             &[g.index],
@@ -784,15 +800,15 @@ impl Pass<'_> {
             "norm_values",
             3,
             self.count,
-            &[b.heads.addr(), g.norm.addr()],
+            &[b.x.addr(), g.norm.addr()],
             &[],
         )?;
-        self.mat(&layer.out, b.heads.addr(), b.y.addr(), 1536, D)
+        self.mat(&layer.out, b.x.addr(), b.y.addr(), 1536, D)
     }
     fn sparse(&self, layer: &Block, m: &Mqa) -> Result<()> {
         let b = self.b;
         let x = b.x.addr();
-        self.mat(&layer.q, x, b.raw.addr(), D, 4096)?;
+        self.mat(&layer.q, x, b.mqa.q, D, 4096)?;
         self.keys(&layer.k, &layer.v, m)?;
         self.attend(&layer.out, m)
     }
@@ -801,12 +817,12 @@ impl Pass<'_> {
         let x = b.x.addr();
         self.mat(k, x, b.gate.addr(), D, 256)?;
         self.mat(v, x, b.z.addr(), D, 256)?;
-        self.mat(&m.key, x, b.idx.addr(), D, 128)?;
+        self.mat(&m.key, x, b.mqa.idx, D, 128)?;
         self.run(
             "center_index",
             self.count,
             1,
-            &[b.idx.addr(), m.kn.addr(), m.kb.addr(), b.idx.addr()],
+            &[b.mqa.idx, m.kn.addr(), m.kb.addr(), b.mqa.idx],
             &[],
         )?;
         self.run(
@@ -818,7 +834,7 @@ impl Pass<'_> {
                 b.rows.addr(),
                 b.gate.addr(),
                 b.z.addr(),
-                b.idx.addr(),
+                b.mqa.idx,
             ],
             &[m.index],
         )?;
@@ -832,25 +848,25 @@ impl Pass<'_> {
                 "center_query",
                 self.count,
                 1,
-                &[x, m.qn.addr(), m.qb.addr(), b.inq.addr()],
+                &[x, m.qn.addr(), m.qb.addr(), b.mqa.inq],
                 &[],
             )?;
-            self.mat(&m.query, b.inq.addr(), b.query.addr(), D, 512)?;
+            self.mat(&m.query, b.mqa.inq, b.mqa.query, D, 512)?;
             if m.proj.size() == D * 4 * 4 {
                 self.run(
                     "mat32",
                     1,
                     self.count,
-                    &[m.proj.addr(), x, b.proj.addr()],
+                    &[m.proj.addr(), x, b.mqa.proj],
                     &[D, 4, 4, 0],
                 )?;
             } else {
-                self.mat(&m.proj, x, b.proj.addr(), D, 4)?;
+                self.mat(&m.proj, x, b.mqa.proj, D, 4)?;
             }
             let grid = self.time.div_ceil(8).min(1024);
             // Stripe by actual history. This bounds scratch at max(expert
             // workspace, one score row) even for a million-token capacity.
-            let stripe = b.inter.size() / (4 * self.time);
+            let stripe = b.raw.size() / (4 * self.time);
             for start in (0..self.count).step_by(stripe) {
                 let n = stripe.min(self.count - start);
                 let offset = |width: usize| (4 * width * start) as u64;
@@ -862,9 +878,9 @@ impl Pass<'_> {
                     &[
                         b.seq.addr(),
                         rows,
-                        b.query.addr() + offset(512),
-                        b.proj.addr() + offset(4),
-                        b.inter.addr(),
+                        b.mqa.query + offset(512),
+                        b.mqa.proj + offset(4),
+                        b.raw.addr(),
                     ],
                     &[m.index, grid, self.time],
                 )?;
@@ -872,39 +888,36 @@ impl Pass<'_> {
                     "index_choose",
                     n,
                     1,
-                    &[
-                        b.seq.addr(),
-                        rows,
-                        b.inter.addr(),
-                        b.top.addr() + offset(2048),
-                    ],
+                    &[b.seq.addr(), rows, b.raw.addr(), b.mqa.top + offset(2048)],
                     &[self.time],
                 )?;
             }
         }
         if self.use_tiles && self.count > 16 && self.time > 48 {
-            let z = b.inter.addr();
-            self.run(
-                "mqa_logits",
-                self.time.min(2048).div_ceil(128),
-                self.count,
-                &[b.seq.addr(), b.rows.addr(), b.raw.addr(), z, b.top.addr()],
-                &[m.index],
-            )?;
-            self.run(
-                "mqa_prob",
-                16,
-                self.count,
-                &[b.seq.addr(), b.rows.addr(), z],
-                &[],
-            )?;
-            self.run(
-                "mqa_sum",
-                self.count,
-                1,
-                &[b.seq.addr(), b.rows.addr(), z, b.heads.addr(), b.top.addr()],
-                &[m.index],
-            )?;
+            let z = b.raw.addr();
+            let stripe = b.raw.size() / (4 * 16 * 2048);
+            for start in (0..self.count).step_by(stripe) {
+                let n = stripe.min(self.count - start);
+                let offset = |width: usize| (4 * start * width) as u64;
+                let rows = b.rows.addr() + offset(2);
+                let q = b.mqa.q + offset(4096);
+                let top = b.mqa.top + offset(2048);
+                self.run(
+                    "mqa_logits",
+                    self.time.min(2048).div_ceil(128),
+                    n,
+                    &[b.seq.addr(), rows, q, z, top],
+                    &[m.index],
+                )?;
+                self.run("mqa_prob", 16, n, &[b.seq.addr(), rows, z], &[])?;
+                self.run(
+                    "mqa_sum",
+                    n,
+                    1,
+                    &[b.seq.addr(), rows, z, b.x.addr() + offset(4096), top],
+                    &[m.index],
+                )?;
+            }
         } else if self.count <= 16 && self.time > 128 {
             self.run(
                 "attend_part",
@@ -913,9 +926,9 @@ impl Pass<'_> {
                 &[
                     b.seq.addr(),
                     b.rows.addr(),
-                    b.raw.addr(),
+                    b.mqa.q,
                     b.partials.addr(),
-                    b.top.addr(),
+                    b.mqa.top,
                 ],
                 &[m.index],
             )?;
@@ -923,12 +936,7 @@ impl Pass<'_> {
                 "attend_reduce",
                 16,
                 self.count,
-                &[
-                    b.seq.addr(),
-                    b.rows.addr(),
-                    b.partials.addr(),
-                    b.heads.addr(),
-                ],
+                &[b.seq.addr(), b.rows.addr(), b.partials.addr(), b.x.addr()],
                 &[],
             )?;
         } else {
@@ -936,17 +944,11 @@ impl Pass<'_> {
                 "attend",
                 16,
                 self.count,
-                &[
-                    b.seq.addr(),
-                    b.rows.addr(),
-                    b.raw.addr(),
-                    b.heads.addr(),
-                    b.top.addr(),
-                ],
+                &[b.seq.addr(), b.rows.addr(), b.mqa.q, b.x.addr(), b.mqa.top],
                 &[m.index],
             )?;
         }
-        self.mat(out, b.heads.addr(), b.y.addr(), 4096, D)
+        self.mat(out, b.x.addr(), b.y.addr(), 4096, D)
     }
     fn experts(&self, r: &mut Routed, traffic: &mut Traffic) -> Result<()> {
         let b = self.b;
@@ -992,24 +994,21 @@ impl Pass<'_> {
         b.transferred.wait_on(&self.d.stream)?;
         self.tick("wait_experts")?;
         self.mark("place", before)?;
-        let up = [tasks, b.latent.addr(), b.inter.addr(), groups];
-        let down = [tasks, b.inter.addr(), b.mixture.addr(), groups];
-        if plan.singles > 0 {
+        // Keep only one activation stripe. Task.output preserves the
+        // original routing order regardless of grouping or stripe cuts.
+        let cap = (b.raw.size() / (4 * 4096)).min(16384);
+        for start in (0..plan.singles).step_by(cap) {
+            let count = cap.min(plan.singles - start);
+            let records = tasks + (start * 24) as u64;
             self.run(
                 if self.use_tiles { "fast_up" } else { "mx_up" },
                 512,
-                plan.singles,
-                &up,
+                count,
+                &[records, b.latent.addr(), b.raw.addr()],
                 &[],
             )?;
             if let Some(h) = &b.census {
-                self.run(
-                    "nonzero_groups",
-                    16,
-                    plan.singles,
-                    &[b.inter.addr(), h.addr()],
-                    &[],
-                )?;
+                self.run("nonzero_groups", 16, count, &[b.raw.addr(), h.addr()], &[])?;
             }
             self.run(
                 if self.use_tiles {
@@ -1018,23 +1017,41 @@ impl Pass<'_> {
                     "mx_down"
                 },
                 96,
-                plan.singles,
-                &down,
+                count,
+                &[records, b.raw.addr(), b.z.addr()],
                 &[],
             )?;
         }
-        if !plan.groups.is_empty() {
-            self.run("tile_up", 16, plan.groups.len(), &up, &[])?;
-            self.run("tile_down", 3, plan.groups.len(), &down, &[])?;
+        let mut first = 0;
+        for stripe in plan.groups.chunks((cap / 16).max(1)) {
+            let table = groups + (first * 8) as u64;
+            let base = stripe[0][0] as usize;
+            let last = stripe.last().unwrap();
+            debug_assert!(last[0] as usize + last[1] as usize - base <= cap);
+            self.run(
+                "tile_up",
+                16,
+                stripe.len(),
+                &[tasks, b.latent.addr(), b.raw.addr(), table],
+                &[base],
+            )?;
+            self.run(
+                "tile_down",
+                3,
+                stripe.len(),
+                &[tasks, b.raw.addr(), b.z.addr(), table],
+                &[base],
+            )?;
+            first += stripe.len();
         }
         self.run(
             "combine",
             self.count,
             1,
-            &[b.mixture.addr(), weights, r.norm.addr(), b.latent.addr()],
+            &[b.z.addr(), weights, r.norm.addr(), b.latent.addr()],
             &[],
         )?;
-        self.mat(&r.expand, b.latent.addr(), b.expanded.addr(), 768, D)
+        self.mat(&r.expand, b.latent.addr(), b.x.addr(), 768, D)
     }
     fn layer(&self, layer: &mut Block, traffic: &mut Traffic) -> Result<()> {
         let b = self.b;
@@ -1075,7 +1092,7 @@ impl Pass<'_> {
             self.mat(&ffn.down, b.z.addr(), b.y.addr(), height, D)?;
             let routed = if let Some(r) = &mut ffn.routed {
                 self.experts(r, traffic)?;
-                b.expanded.addr()
+                b.x.addr()
             } else {
                 0
             };

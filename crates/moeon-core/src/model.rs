@@ -5,7 +5,7 @@ use crate::{
     residency::Bank,
 };
 use anyhow::{Context, Result, ensure};
-use moeon_hip::{Buffer, Device};
+use moeon_hip::{Buffer, Device, Host};
 
 pub(crate) const D: usize = 3072;
 pub const VOCAB: usize = 262144;
@@ -71,7 +71,9 @@ pub(crate) struct Block {
 }
 pub(crate) struct Model {
     pub draft: Option<Draft>,
-    pub embed: Buffer,
+    /// Only one 3,264-byte row is touched per token. Map this table
+    /// into the GPU address space and keep expert weights in its place.
+    pub embed: Host,
     pub blocks: Vec<Block>,
     pub head: Read,
     pub output: Buffer,
@@ -274,7 +276,12 @@ impl Model {
             prefix: String::new(),
         };
         let head = l.read("head", "output_norm")?;
-        let embed = l.q("token_embd", D, VOCAB)?;
+        let rows = l.tensor("token_embd", Kind::Q8, &[D, VOCAB])?;
+        let mut embed = d.mapped(rows.len())?;
+        // SAFETY: this new allocation has not been submitted to the GPU.
+        unsafe {
+            embed.as_bytes_mut().copy_from_slice(rows);
+        }
         let output = l.q("output", D, VOCAB)?;
         let mut blocks = Vec::with_capacity(40);
         let (mut ng, mut nm) = (0, 0);

@@ -191,6 +191,10 @@ impl Bank {
                 traffic.promotions += 1;
                 self.hot.as_ref().unwrap().addr() + (PAIR * index) as u64
             } else {
+                ensure!(
+                    (staging + 1) * PAIR <= cold.size(),
+                    "expert staging budget exceeded"
+                );
                 let p = cold.addr() + (PAIR * staging) as u64;
                 staging += 1;
                 p
