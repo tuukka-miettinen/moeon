@@ -25,10 +25,22 @@ pub struct Monitor {
     deadline: Instant,
     pub paused: Duration,
     quiet: bool,
+    junction_c: f32,
     fan: PathBuf,
     pub rpm: u32,
     pub peak_rpm: u32,
     resumed: Instant,
+}
+fn junction_target(setting: Option<&str>) -> Result<f32> {
+    let Some(value) = setting else { return Ok(79.) };
+    let c = value
+        .parse::<u8>()
+        .context("MOEON_JUNCTION_C needs an integer in Celsius")?;
+    ensure!(
+        (65..=85).contains(&c),
+        "MOEON_JUNCTION_C needs a value from 65 to 85"
+    );
+    Ok(f32::from(c))
 }
 impl Monitor {
     pub fn new(pci: &str) -> Result<Self> {
@@ -71,8 +83,12 @@ impl Monitor {
         } else {
             None
         };
+        // Leave extra margin for long dispatches. The independent 90 °C
+        // read limit and the quiet profile do not depend on this setting.
+        let junction_c = junction_target(std::env::var("MOEON_JUNCTION_C").ok().as_deref())?;
         let mut monitor = Self {
             quiet,
+            junction_c,
             cpu,
             fan,
             rpm: 0,
@@ -140,8 +156,8 @@ impl Monitor {
                     "junction" if self.quiet => 69.,
                     "edge" if self.quiet => 57.,
                     "mem" if self.quiet => 72.,
-                    "junction" if large => 76.,
-                    "junction" => 79.,
+                    "junction" if large => self.junction_c - 3.,
+                    "junction" => self.junction_c,
                     "mem" => 83.,
                     _ => 76.,
                 };
@@ -248,9 +264,18 @@ mod tests {
         }
     }
     #[test]
+    fn pacing_target_has_a_bounded_range() {
+        assert_eq!(junction_target(None).unwrap(), 79.);
+        assert_eq!(junction_target(Some("85")).unwrap(), 85.);
+        for setting in ["64", "86", "90", "-1", "bad", "NaN", ""] {
+            assert!(junction_target(Some(setting)).is_err());
+        }
+    }
+    #[test]
     fn cooling_increases_with_heat_or_fan_speed() {
         let mut m = Monitor {
             quiet: true,
+            junction_c: 79.,
             sensors: vec![
                 sensor("junction", 59.),
                 sensor("mem", 60.),
@@ -282,6 +307,13 @@ mod tests {
         assert!(m.cooling_ratio(false) >= 1.);
         m.quiet = false;
         assert!(!m.should_pause(false, 0.));
+        m.junction_c = 85.;
+        m.sensors[0].current_c = 82.;
+        assert!(m.should_pause(true, 0.));
+        assert!(!m.should_pause(false, 0.));
+        m.sensors[0].current_c = 85.;
+        assert!(m.should_pause(false, 0.));
+        m.sensors[0].current_c = 60.;
         m.cpu = Some(sensor("cpu", 69.25));
         assert!(!m.should_pause(false, 0.));
         assert!(m.should_pause(false, 1.));

@@ -1311,3 +1311,23 @@ Run `cargo run --release --locked --example split_attention`. This checks partia
 | 16 | Eight different lengths | 241.5 µs | 77.8 µs |
 
 For the [fixed 4K continuation](#timing-the-same-404-token-continuation) we compared the original kernel, two heads, four heads and automatic grouping. Each method ran twice after warmup, reversing the order on the second sweep. With the sparse configuration, the average active time for drafting and target verification together fell from **19.00 to 18.70 ms per group** with automatic grouping. That is a 1.6% reduction across the model. All eight replays matched the 34,386 reference fields and reproduced the draft proposals. Including cooling, the original and selected kernels averaged 19.74 and 19.68 ms per group. The replay peaked at 80 °C GPU and 69.5 °C CPU.
+
+## Adjusting software cooling pauses
+
+`MOEON_JUNCTION_C` sets the [GPU hotspot](https://docs.kernel.org/gpu/amdgpu/thermal.html) temperature at which standard mode pauses small batches. It accepts a whole number from 65 to 85 °C. Large batches pause three degrees earlier because a single dispatch can run longer between samples. The default remains 79 °C for small batches and 76 °C for large ones. For example, `MOEON_JUNCTION_C=84` selects 84 and 81 °C. Quiet mode continues to use its own thresholds.
+
+This changes when inference yields. It leaves GPU clocks, fan curves, power settings, memory and CPU thresholds alone. Sensor readings can rise above the pause trigger between checks. The runtime still fails a temperature check at 90 °C. On the development machine a separate supervisor stops the test at 89 °C GPU or 72 °C CPU. That supervisor is external to moeon.
+
+A first trial at 84 °C used a development build with the grouped attention kernels, 16 extra temporary expert slots per layer, a 50% CPU-first rule during short batches and GPU work queued ahead of the CPU results. The preceding run used the same placement rules with default cooling and the previous split attention kernel. All three continuations matched exactly. These are one-run results and include both changes.
+
+| Prompt | Default generation | Trial generation | Default first token | Trial first token |
+| --- | ---: | ---: | ---: | ---: |
+| 44 tokens | 123.8 tok/s | 125.1 tok/s | 206 ms | 206 ms |
+| 4,096 tokens | 112.4 tok/s | 124.0 tok/s | 1.579 s | 1.356 s |
+| 16,360 tokens | 97.2 tok/s | 115.0 tok/s | 6.939 s | 6.255 s |
+
+For the 441-token reply after 4K the total time fell from 5.47 s to 4.88 s. Pauses fell from 0.68 s to 0.14 s, accounting for most of the difference. With pauses subtracted, total request time improved about 1% at 4K and 2.5% at 16K.
+
+All 26 response digests matched, including eight simultaneous streams, and all 12 sanity tests passed. Eight-client throughput went from 161.7 to 172.3 tokens/s combined. With the 84 °C setting the supervisor and server together observed a peak of 87 °C GPU junction, 60 °C edge, 74 °C memory and 69.5 °C CPU. The system kept its 283 W cap and automatic fan profile. Of 5.83 seconds paused during the trial, 4.96 came from large GPU batches and 0.84 from CPU pacing. This is a local tuning option. Retest the complete workload when changing the threshold.
+
+We also ran the [two-client workflow](agents.md#two-clients-using-normal-gpu-pacing) on that trial server. All 36 turns passed with 82.3% prefix reuse across three runs. Completion times were 5.17, 3.23 and 2.67 s, including 1.37, 0.37 and 0.02 s of cooling respectively. The CPU reached 69.625 °C during this extra test. The larger gain in single-stream generation did not carry over to the median two-client time.
