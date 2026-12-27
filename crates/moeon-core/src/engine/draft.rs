@@ -8,7 +8,25 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use moeon_hip::Buffer;
 
+pub(super) fn validate_vocab(n: usize) -> Result<()> {
+    ensure!(
+        (1024..=VOCAB).contains(&n) && n.is_multiple_of(1024),
+        "draft vocabulary must be a multiple of 1024 up to {VOCAB}"
+    );
+    Ok(())
+}
+
 impl Engine {
+    /// Limit only the draft head's candidate search. Verification and
+    /// sampling always see the output of the full target vocabulary.
+    pub fn set_draft_vocabulary(&mut self, limit: usize) -> Result<()> {
+        validate_vocab(limit)?;
+        self.buf.draft_vocab = limit;
+        Ok(())
+    }
+    pub fn draft_vocabulary(&self) -> usize {
+        self.buf.draft_vocab
+    }
     pub fn has_draft(&self) -> bool {
         self.model.draft.is_some()
     }
@@ -61,7 +79,7 @@ impl Engine {
                 count: n,
                 seq: n,
                 time: time + step + 1,
-                use_tiles: false,
+                use_tiles: self.use_tiles,
                 monitor: None,
                 profile: None,
             };
@@ -213,14 +231,16 @@ impl Pass<'_> {
         self.mat(&head.expand, b.latent.addr(), b.x.addr(), 768, D)?;
         self.norm(&head.head, y, b.x.addr())?;
         self.tick("projection")?;
-        self.mat(&model.output, x, b.logits.addr(), D, VOCAB)?;
+        let vocabulary = b.draft_vocab;
+        self.mat(&model.output, x, b.logits.addr(), D, vocabulary)?;
         self.tick("vocab")?;
+        let tiles = vocabulary / 1024;
         self.run(
             "draft_max",
-            256,
+            tiles,
             n,
             &[b.logits.addr(), b.router.addr()],
-            &[],
+            &[vocabulary],
         )?;
         self.run(
             "draft_next",
@@ -232,7 +252,7 @@ impl Pass<'_> {
                 b.guesses.addr(),
                 b.seq.addr(),
             ],
-            &[step * n],
+            &[step * n, tiles],
         )?;
         self.tick("argmax")
     }

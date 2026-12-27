@@ -93,7 +93,7 @@ DEVICE Candidate block_best(Candidate local){
 }
 KERNEL void draft_max(Args a){
     u32 i=gx()*1024+tid();
-    auto scores=a.at(0)+gy()*262144;
+    auto scores=a.at(0)+gy()*a.n[0];
     Candidate c{scores[i],(float)i};
     #pragma unroll
     for(int k=1;k<4;k++){
@@ -105,7 +105,9 @@ KERNEL void draft_max(Args a){
 }
 KERNEL void draft_next(Args a){
     u32 t=gx();
-    auto best=block_best(a.at<Candidate>(0)[t*256+tid()]);
+    // Each lane still has a private 256-entry partials row.
+    Candidate c=tid()<a.n[1]?a.at<Candidate>(0)[t*256+tid()]:Candidate{-__builtin_inff(),0};
+    auto best=block_best(c);
     if(!tid()){
         a.at<u32>(1)[t]=(u32)best.id;
         a.at<u32>(2)[t+a.n[0]]=(u32)best.id;

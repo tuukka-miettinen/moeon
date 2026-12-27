@@ -198,7 +198,7 @@ The 44-token and two log prompts only emitted reasoning within this cap. The eig
 
 For an opt-in hybrid run use `MOEON_CPU_WORKERS=4 MOEON_CPU_SHARE=35` when starting the server. An x86-64 CPU with AVX2, FMA and F16C is required for these workers. With the variable unset all experts run on the GPU. Use `cargo run -p moeon-router --release --example host -- 4` to check the CPU path separately.
 
-For batches up to 63 tokens, the planner can leave some single-use experts in host memory. The percentage is a target fraction of distinct misses. A job that joins the persistent GPU cache still goes to VRAM. A CPU job sends a 768-element activation vector each way instead of transferring both weight matrices. The GPU runs the resident experts and receives the other cold weights at the same time. Both paths fill the original token and rank positions before the weighted sum. The server counts completed assignments under `traffic.cpu_jobs` in `/stats`.
+For batches up to 512 tokens, the planner can leave some single-use experts in host memory. At 64 or more tokens, the scheduler limits this work to 64 CPU jobs per layer and keeps repeated experts in GPU matrix tiles. The percentage is a target fraction of distinct misses. A job that joins the persistent GPU cache still goes to VRAM. A CPU job sends a 768-element activation vector each way instead of transferring both weight matrices. The GPU runs the resident experts and receives the other cold weights at the same time. Both paths fill the original token and rank positions before the weighted sum. The server counts completed assignments under `traffic.cpu_jobs` in `/stats`.
 
 The AVX2 implementation reads the original MXFP4 packets. Its float reduction order and activation math can change a close token decision. Treat this as a separate numerical configuration. In a synthetic product test the relative L2 error against the CPU reference was below 0.000002.
 
@@ -214,6 +214,8 @@ In two quiet runs with four workers and a 35% target, doing CPU work while the r
 These are single observations. Fourteen single-client responses matched between runs, including tool arguments and reasoning. The eight-client result measures throughput.
 
 A later experiment raised the token threshold from 16 to 63, changed the worker count from four to six and raised the share from 35% to 45%. In quiet mode with 4,096 rows per pass and 144 resident experts per layer, the 44-token request started in 353 ms versus 479 ms. The 4,096-token request went from 2.45 to 2.60 s and the 16,360-token request from 11.11 to 11.64 s. The eight-client result rose from 75.3 to 78.0 tok/s. All 14 individual responses matched. This comparison combines the changes and includes pacing, so it cannot isolate any one setting.
+
+Extending CPU eligibility to short tiled prompts helped in a subsequent trial. Four one-call fixtures with 85 to 113 fresh tokens waited 0.70, 0.92, 1.03 and 0.75 seconds for their first complete tool call. A previous run restricted CPU work to 63 tokens and took 0.87, 1.13, 1.28 and 0.94 seconds. The runs also used different wait strategies, and tracing was on for the second build. The two sets of 14 single-client outputs matched. The runs measure all these changes together.
 
 ## Sharing MXFP4 tiles
 
@@ -317,3 +319,22 @@ The HTTP test asks for the same six digits in a different format after editing o
 In the first 32K test, counting shared pages once per snapshot evicted the checkpoint from a 768 MiB cache. The edited prompt then took 30.538 seconds to first visible text. Counting the shared allocations once let the checkpoint survive within the same budget. The two shorter trials predate the change to byte accounting.
 
 The two-client workflow still passed all 12 turns. It took 62 model passes instead of 63. Its 7.31 and 7.79 second runs were slower than the earlier 7.16 seconds, so the main benefit here is the ability to reuse a partial prompt after an edit.
+
+## Shorter draft searches
+
+Set `MOEON_MTP_VOCAB=65536` when loading the Q8_0 draft head to try a shorter search. Valid widths are positive multiples of 1,024 up to the default 262,144. The draft scores that many rows from the beginning of the vocabulary. The target still scores all 262,144 rows and applies its own sampling and tool rules. A rare identifier or a less common language may reduce the acceptance rate. Set the variable only on the server process. The selected width appears as `mtp_vocab` in `/stats`.
+
+Two runs used quiet mode, a 4,096-token batch, 144 experts per layer in VRAM, a local histogram, four CPU workers at 35%, 512 MiB of cache, MTP and 128-token output caps. Both had stream timing enabled to attribute draft costs. The second version also uses the optimized single-row Q8 kernel in the prediction layer. A single-client draft pass usually proposes two tokens. Both timings include tracing overhead.
+
+| Measurement | Full draft vocabulary | 65,536 draft rows |
+| --- | ---: | ---: |
+| Median vocabulary time per draft pass | 2.20 ms | 0.51 ms |
+| Median time per draft pass | 3.6 ms | 1.7 ms |
+| Short decode | 44.8 tok/s | 47.1 tok/s |
+| Decode after 4,096 tokens | 39.4 tok/s | 41.7 tok/s |
+| Decode after 16,360 tokens | 33.1 tok/s | 36.5 tok/s |
+| Eight clients combined | 70.4 tok/s | 70.8 tok/s |
+
+All fourteen single-client responses matched, including reasoning and tool arguments. Shortening a draft search does not reduce prefill work. The wait for the first token at 16K moved from 13.79 to 14.53 seconds in these individual runs. The eight-client case disables MTP automatically.
+
+With a draft head loaded, run `cargo run --release --example draft_vocab` to check two lanes at 24 fixed steps in a repeated Rust fixture. The example tests the width bounds, the range of each prediction and the identity of winners still in the search window. The 131,072, 65,536 and 32,768 searches reproduced all 48 two-token proposals in this small example, while 16,384 reproduced 43. The median for a two-lane proposal fell from 3.16 ms to 1.71 ms at 65,536. This example checks draft behavior. Use `python3 tools/compare.py --tokens 128 --rounds 1` against the server to check actual answers. All six cases matched direct decoding at 65,536 on this machine.

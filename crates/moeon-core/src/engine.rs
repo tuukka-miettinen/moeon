@@ -170,6 +170,7 @@ impl MqaRows {
     }
 }
 struct Work {
+    draft_vocab: usize,
     mqa: MqaRows,
     panels: Option<Buffer>,
     undo: Option<Buffer>,
@@ -210,7 +211,12 @@ impl Work {
         let rows = |width| d.allocate(c.batch * width * 4);
         let z = rows(16896)?;
         let mqa = MqaRows::new(&z, c.batch);
+        let draft_vocab = std::env::var("MOEON_MTP_VOCAB").map_or(Ok(VOCAB), |s| {
+            s.parse::<usize>().context("invalid MOEON_MTP_VOCAB")
+        })?;
+        draft::validate_vocab(draft_vocab)?;
         Ok(Self {
+            draft_vocab,
             undo: None,
             panels: if c.batch >= 320 && std::env::var_os("MOEON_DIRECT_TILES").is_none() {
                 let cap = c.batch.min(2048).next_multiple_of(96);

@@ -178,13 +178,14 @@ impl Bank {
             ids.push(id);
             weights.push(w);
         }
-        let mut budget = if host_share > 0 && !tile {
+        let mut budget = if host_share > 0 {
             let misses = counts
                 .iter()
                 .enumerate()
                 .filter(|&(id, &count)| count > 0 && self.policy.slot[id] == EMPTY)
                 .count();
-            (misses * host_share + 50) / 100
+            let proposed = (misses * host_share + 50) / 100;
+            if tile { proposed.min(64) } else { proposed }
         } else {
             0
         };
@@ -322,7 +323,8 @@ impl Plan {
         // Stable partition by residency within both dispatch types. A
         // change to placement never changes which rows use matrix math.
         let order = [false, true].into_iter().flat_map(|pending| {
-            (0..EXPERTS).filter(move |&id| cold[id] == pending && counts[id] != 0)
+            (0..EXPERTS)
+                .filter(move |&id| cold[id] == pending && counts[id] != 0 && addresses[id] != 0)
         });
         let mut tails = [0usize; EXPERTS];
         let mut first = [0usize; EXPERTS];
@@ -356,9 +358,17 @@ impl Plan {
                 ready_groups = groups.len();
             }
         }
-        debug_assert_eq!(cursor, ids.len());
-        let mut jobs = vec![[0u64; 3]; ids.len()];
+        let mut host = Vec::with_capacity(ids.len() - cursor);
+        let mut jobs = vec![[0u64; 3]; cursor];
         for (i, &id) in ids.iter().enumerate() {
+            if addresses[id] == 0 {
+                debug_assert_eq!(counts[id], 1);
+                host.push(moeon_router::host::Job {
+                    expert: id,
+                    output: i,
+                });
+                continue;
+            }
             let at = if tails[id] > 0 {
                 tails[id] -= 1;
                 &mut first[id]
@@ -368,9 +378,10 @@ impl Plan {
             jobs[*at] = record(i, id);
             *at += 1;
         }
+        debug_assert_eq!(jobs.len() + host.len(), ids.len());
         Self {
             jobs,
-            host: vec![],
+            host,
             weights,
             singles,
             ready_singles,
@@ -520,6 +531,52 @@ mod tests {
         rows[18] = &empty;
         assert!(encode(&rows).is_err());
         assert!(encode(&rows[..27]).is_err());
+    }
+    #[test]
+    fn host_jobs_and_tiles_cover_each_output_exactly_once() {
+        let ids = (0..880)
+            .map(|i| if i % 17 == 0 { 60 + i / 17 } else { i % 39 })
+            .collect::<Vec<_>>();
+        let mut counts = [0u16; EXPERTS];
+        for &id in &ids {
+            counts[id] += 1;
+        }
+        let cold = std::array::from_fn(|i| i % 3 == 0);
+        let addresses = std::array::from_fn(|i| {
+            if counts[i] == 1 && i % 2 == 0 {
+                0
+            } else {
+                (4096 + PAIR * i) as u64
+            }
+        });
+        let p = Plan::arrange(&ids, &counts, &addresses, vec![1.; ids.len()], true, &cold);
+        assert!(
+            p.singles > 0
+                && p.ready_groups > 0
+                && p.ready_groups < p.groups.len()
+                && !p.host.is_empty()
+        );
+        let mut seen = vec![false; ids.len()];
+        for job in p.host {
+            assert_eq!(job.expert, ids[job.output]);
+            assert_eq!(addresses[job.expert], 0);
+            assert!(!std::mem::replace(&mut seen[job.output], true));
+        }
+        let mut expected = p.singles;
+        for (i, [start, n]) in p.groups.iter().copied().enumerate() {
+            assert_eq!(start as usize, expected);
+            expected += n as usize;
+            let id = ids[(p.jobs[start as usize][2] >> 32) as usize];
+            assert_eq!(cold[id], i >= p.ready_groups);
+        }
+        assert_eq!(expected, p.jobs.len());
+        for [w, _, slot] in p.jobs {
+            assert_ne!(w, 0);
+            let out = (slot >> 32) as usize;
+            assert_eq!(w, addresses[ids[out]]);
+            assert!(!std::mem::replace(&mut seen[out], true));
+        }
+        assert!(seen.into_iter().all(|v| v));
     }
     #[test]
     fn grouping_preserves_all_positions() {
