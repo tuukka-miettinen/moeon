@@ -623,3 +623,24 @@ The score kernel for one query is unchanged. For the all-tie test of three queri
 A 128-token replay before and after the index changes matched all 14 individual and eight concurrent output hashes. First token at 4k went from 2.41 to 2.13 seconds and at 16k from 11.34 to 10.02 seconds. The 16k generation rate went from 39.0 to 44.7 tokens/s. The replay on the new build paused for 10.8 seconds instead of 13.6. A short prompt that never reached sparse attention also ran faster. These are individual integration checks and the timings include that variation.
 
 An edit check using 32,768 tokens returned the correct answer after 21.96 seconds, with a second answer in 0.73 seconds after changing the last line. The edit reused 32,512 tokens. The previous observation was 30.34 and 1.02 seconds respectively. Pauses during the two requests fell from 15.30 to 8.41 seconds, explaining most of the difference.
+
+### A long prompt and a one-line edit
+
+The [130,048-token check](results/long-prompt.json) places a six-digit code 5% of the way through a synthetic log. It asks for the code, changes the final line, then asks for the same code in a different format. Both requests must stop on their own and the edited request must reuse a prefix. A single passcode checks the serving path at this length. It is a limited test of retrieval quality.
+
+To reproduce the larger workspace, use the same environment variables as the [quiet MXFP4 baseline](#quiet-mxfp4-baseline), add `MOEON_HOST_CACHE_MIB=4096` and start the server with the following options. Check that the GPU is idle and that you have at least another 4 GiB of host memory available.
+
+```sh
+moeon serve nemochonk --port 8080 --context 131072 --batch 16384 --hot 130 --cache-mib 2048
+# In another terminal
+python3 tools/context.py --lengths 130048 --marker 809315 --percent 5 --edit
+```
+
+Both runs retrieved the right code and then returned the revised answer using 129,792 cached tokens and 258 new ones. The first run ended with room for 110 resident experts per layer after making space for the conversation. All values in this table include cooling pauses in the measured request.
+
+| CPU wait setting | First visible text | Fresh tokens/s | First visible text after edit | Cooling across both requests |
+| --- | ---: | ---: | ---: | ---: |
+| Default | 213.37 s | 609.5 | 0.95 s | 132.55 s |
+| `HSA_ENABLE_MWAITX=1` | 240.77 s | 540.2 | 0.93 s | 159.51 s |
+
+The second process used [ROCr's MWAITX setting](https://rocm.docs.amd.com/projects/ROCR-Runtime/en/docs-7.1.0/api-reference/environment_variables.html), which can hint that an AMD CPU should save power while waiting. The CPU reached 67.1 °C in both runs. Subtracting logged pauses from the two complete requests left 82.20 and 82.62 seconds. These are single observations and do not establish that the setting caused the difference. We left the runtime default unchanged.

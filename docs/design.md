@@ -1,8 +1,6 @@
-# Scope and engineering plan
+# How moeon runs a coding agent
 
-Optimize for time to a correct tool call and time to resume after a tool result. Use synthetic Pi and Hermes transcripts that include file reads, code edits, a test failure and a follow-up. Measure prompt processing, first visible token, generation, cache hits, total turn time and peak GPU temperatures separately. Include a second agent so throughput cannot hide a slow interactive turn.
-
-The initial machine has one 24 GiB GPU and more model weights than VRAM. Keep common matrices on the GPU. Use host RAM for the remaining experts. Compare staged copies, direct CPU work and adaptive residency with the same model and token histories. A long prompt should have limited influence on expert placement for decoding.
+moeon runs one model on one AMD GPU. Pi or Hermes owns the tools, checks the arguments and decides whether to execute them. The server reads a chat transcript and returns text or a function call. Its most important latency measurements are the time until a usable call and the time to resume after a tool returns.
 
 ## Workspace
 
@@ -15,16 +13,32 @@ The initial machine has one 24 GiB GPU and more model weights than VRAM. Keep co
 | moeon-serve | Pi and Hermes chat protocol |
 | moeon-bench | Model checks, timing and machine-readable reports |
 
-## Work to verify
+## From a request to a token
 
-- Compare per-layer outputs on real weights before enabling a faster kernel. For generation, check token choices from the same history and validate tool names, argument objects and final answers.
-- Reuse state only at exact token boundaries. NemoChonk requires convolution and recurrent state alongside attention KV. Share complete immutable pages and isolate writes after a fork.
-- Bound cache bytes and queue depth. Test simultaneous decodes, short follow-ups during prefill, priority, cancellation and streaming heartbeats.
-- Try source-copy candidates from escaped tool output and numbered file listings. Verify every proposed token with the target model and the request's own constraints.
-- Characterize performance with a fixed power cap and all available GPU temperature sensors. Preserve system cooling settings.
+1. **Render the transcript.** The server formats the messages and function definitions for NemoChonk. A bounded cache holds tokenized tool blocks separated by model control tokens. Request permits cover tokenization and execution. A disconnected stream releases its place in the queue.
+2. **Restore an exact prefix.** The scheduler finds the longest usable token match. A checkpoint holds the convolution history and recurrent state alongside its attention pages. A hit covering the entire prompt also needs the next-token scores. Separate conversations can share immutable pages. An append to a shared page makes a private copy.
+3. **Pack independent work.** One worker owns the HIP device. It combines prefill and decode work from live conversations and can suspend a long prefill at a layer boundary. The suspended streams and any pending rollback records stay separate while short conversations advance.
+4. **Route by token.** On each routed layer, the GPU evaluates the original floating-point gate and selects ten of 512 experts per token. The device starts attention and the shared feed-forward work while a second stream stages missing weights. The planner groups repeated experts but records each route's original output position. Reduction follows routing order.
+5. **Choose and verify.** Source lookup can propose pieces of a file or tool result. The optional MTP layer can propose tokens when lookup has no match. The target model verifies proposals with the request's sampler and token constraints. On disagreement, the engine keeps the verified input prefix and uses the target's choice for the next step. No proposal can call a tool on its own.
+6. **Stream the result.** A bounded channel keeps a stalled client from blocking other agents. The server sends a finish reason and timing fields. Streaming clients request token counts with `stream_options.include_usage`. A tool response can reuse the resulting history on the next turn.
 
-The design draws on experience with a tuned Pyroclast installation. The runtime and kernels are written independently. The scope is a single GPU, a single model family and a text API. There is no web UI or tool execution service.
+## What fits where
+
+The initial 49.72 GiB Uncensored MXFP4_MOE checkpoint is larger than the 24 GiB GPU. moeon keeps the original packed experts in host memory. The default hot cache can hold 144 expert pairs per routed layer. A local histogram can seed the cache, which continues to adapt to the live workload. The router caps the contribution of a long prompt to keep it from dominating decode placement. Under memory pressure, the runtime can release expert slots for conversation state.
+
+The main arithmetic paths are WMMA matrix tiles for groups of similar inputs and wave32 vector kernels for small batches. Both run on gfx1100. CPU assistance uses AVX2, FMA and F16C for selected cold routes. It is optional. Different accumulation orders can change a generation, so test seeded samples and exact tool arguments as well as throughput. For explicitly seeded non-greedy requests the worker keeps expert computation on the GPU and restricts prefix reuse accordingly.
+
+Two settings address different types of reuse. `--cache-mib` sets the device budget for completed prefixes. `MOEON_HOST_CACHE_MIB` can add space in RAM for older conversation checkpoints. Neither controls the number of resident expert weights. Use `--hot` for that.
+
+## How to verify a change
+
+- Run `cargo test --workspace --locked` for the CPU tests. Test changed kernels on the GPU against their reference implementations with uneven shapes and partial groups.
+- Run the [real-model smoke test](../README.md#getting-started-for-ai-agents) before starting a server. Measure fresh, cached and interleaved calls separately.
+- Use [the agent checks](agents.md#client-and-workflow-checks) to validate function names, structured arguments and final answers. A repeated output hash measures text agreement. A tool test checks that the result works.
+- Report input and output lengths, CPU settings, draft configuration, the number of simultaneous clients, cooling pauses and peak temperatures with the [benchmarks](performance.md). Keep the power and fan settings unchanged between runs.
+
+The runtime and kernels were developed independently, drawing on experience running Pyroclast. The scope stays focused on single-GPU text inference. There is no web UI, tool execution service or multi-GPU scheduler.
 
 ## References
 
-[Model architecture](https://github.com/mistral/Mistral5-NemoChonk-Preview) · [GGUF format](https://github.com/ggml-org/ggml/blob/master/docs/gguf.md) · [Pi custom models](https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/docs/models.md)
+[Model architecture](https://github.com/mistral/Mistral5-NemoChonk-Preview) · [GGUF format](https://github.com/ggml-org/ggml/blob/master/docs/gguf.md) · [RDNA 3 matrix instructions](https://gpuopen.com/learn/wmma_on_rdna3/) · [Pi custom models](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/models.md) · [Hermes providers](https://github.com/NousResearch/hermes-agent/blob/main/apps/docs/content/en/integrations/providers.md)

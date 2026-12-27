@@ -1,0 +1,151 @@
+{
+  "server": {
+    "model": "Uncensored MXFP4_MOE",
+    "moeon": "896e79d",
+    "batch": 16384,
+    "cache_mib": 2048,
+    "context": 131072,
+    "hot_per_layer": 130,
+    "host_cache_mib": 4096,
+    "cpu_workers": 4,
+    "cpu_share": 35,
+    "mtp": "Q8_0",
+    "draft_vocab": 65536,
+    "expert_profile": "local",
+    "quiet": true
+  },
+  "runs": [
+    {
+      "HSA_ENABLE_MWAITX": "default",
+      "result": {
+        "target": 130048,
+        "actual": 130048,
+        "marker": 809315,
+        "percent": 5,
+        "correct": true,
+        "timing": {
+          "first_visible_ms": 213368.52378799813,
+          "turn_ms": 213607.50654199364,
+          "finish": "stop",
+          "prompt_n": 130048,
+          "cache_n": 0,
+          "predicted_n": 3,
+          "prompt_ms": 213362.035554,
+          "predicted_ms": 238.664931,
+          "queue_ms": 1.579718,
+          "cached_text_n": 0,
+          "decode_tps": 8.379949210049633
+        },
+        "edit": {
+          "timing": {
+            "first_visible_ms": 948.2632380022551,
+            "turn_ms": 1144.5352050068323,
+            "finish": "stop",
+            "prompt_n": 258,
+            "cache_n": 129792,
+            "predicted_n": 5,
+            "prompt_ms": 943.460874,
+            "predicted_ms": 196.157815,
+            "queue_ms": 0.08740099999999999,
+            "cached_text_n": 0,
+            "decode_tps": 20.391744269786038
+          },
+          "correct": true,
+          "reused": true
+        },
+        "prefill_tps": 609.5179944376094,
+        "pause_s": 132.55456476,
+        "passes": 14,
+        "peak_rpm": 1037,
+        "sensors": [
+          {
+            "name": "edge",
+            "current_c": 48.0,
+            "peak_c": 51.0
+          },
+          {
+            "name": "junction",
+            "current_c": 63.0,
+            "peak_c": 70.0
+          },
+          {
+            "name": "mem",
+            "current_c": 66.0,
+            "peak_c": 68.0
+          }
+        ],
+        "cpu": {
+          "name": "cpu",
+          "current_c": 65.5,
+          "peak_c": 67.125
+        }
+      }
+    },
+    {
+      "HSA_ENABLE_MWAITX": "1",
+      "result": {
+        "target": 130048,
+        "actual": 130048,
+        "marker": 809315,
+        "percent": 5,
+        "correct": true,
+        "timing": {
+          "first_visible_ms": 240764.80406799965,
+          "turn_ms": 240996.4839509994,
+          "finish": "stop",
+          "prompt_n": 130048,
+          "cache_n": 0,
+          "predicted_n": 3,
+          "prompt_ms": 240758.219138,
+          "predicted_ms": 231.305369,
+          "queue_ms": 1.565756,
+          "cached_text_n": 0,
+          "decode_tps": 8.646578368010125
+        },
+        "edit": {
+          "timing": {
+            "first_visible_ms": 932.9184390007867,
+            "turn_ms": 1128.921347000869,
+            "finish": "stop",
+            "prompt_n": 258,
+            "cache_n": 129792,
+            "predicted_n": 5,
+            "prompt_ms": 928.0775759999999,
+            "predicted_ms": 195.863406,
+            "queue_ms": 0.097402,
+            "cached_text_n": 0,
+            "decode_tps": 20.422395799652335
+          },
+          "correct": true,
+          "reused": true
+        },
+        "prefill_tps": 540.1601675972603,
+        "pause_s": 159.505119319,
+        "passes": 14,
+        "peak_rpm": 1017,
+        "sensors": [
+          {
+            "name": "edge",
+            "current_c": 48.0,
+            "peak_c": 51.0
+          },
+          {
+            "name": "junction",
+            "current_c": 63.0,
+            "peak_c": 68.0
+          },
+          {
+            "name": "mem",
+            "current_c": 66.0,
+            "peak_c": 66.0
+          }
+        ],
+        "cpu": {
+          "name": "cpu",
+          "current_c": 65.5,
+          "peak_c": 67.125
+        }
+      }
+    }
+  ]
+}
