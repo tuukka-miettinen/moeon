@@ -198,6 +198,7 @@ struct Work {
     routed: Fence,
     described: Fence,
     overlap: bool,
+    quiet_wait: bool,
     transferred: Fence,
     transfer: Stream,
     cold: Buffer,
@@ -245,6 +246,7 @@ impl Work {
             tasks: rows(90)?,
             routed: d.fence()?,
             described: d.fence()?,
+            quiet_wait: std::env::var("MOEON_QUIET").as_deref() == Ok("1"),
             overlap: std::env::var_os("MOEON_SERIAL_EXPERTS").is_none(),
             transferred: d.fence()?,
             transfer: d.extra_stream()?,
@@ -1081,7 +1083,18 @@ impl Pass<'_> {
                 );
                 size += chunk.len();
             }
-            b.transfer.copy(tasks, b.descriptors.addr(), size)?;
+            if !b.quiet_wait {
+                b.transfer.copy(tasks, b.descriptors.addr(), size)?;
+            }
+        }
+        if b.quiet_wait {
+            self.run(
+                "transfer_tasks",
+                size.div_ceil(1024),
+                1,
+                &[b.descriptors.addr(), tasks],
+                &[size / 4],
+            )?;
         }
         // Only wait for the descriptors before computing resident jobs.
         // Work from this layer never evicts a resident expert with hits.
@@ -1091,7 +1104,9 @@ impl Pass<'_> {
             && self.count >= 2
             && plan.ready_singles + plan.ready_groups > 0
         {
-            b.described.record(&b.transfer)?;
+            if !b.quiet_wait {
+                b.described.record(&b.transfer)?;
+            }
         } else {
             plan.ready_singles = 0;
             plan.ready_groups = 0;
@@ -1103,7 +1118,9 @@ impl Pass<'_> {
                 b.transfer.copy(run.dst, run.src, run.bytes)?;
             }
         }
-        b.transferred.record(&b.transfer)?;
+        if !b.quiet_wait {
+            b.transferred.record(&b.transfer)?;
+        }
         self.mark("schedule", before)?;
         Ok(plan)
     }
@@ -1114,11 +1131,17 @@ impl Pass<'_> {
         let groups = tasks + (plan.jobs.len() * 24) as u64;
         let weights = groups + (plan.groups.len() * 8) as u64;
         if plan.ready_singles + plan.ready_groups > 0 {
-            b.described.wait_on(&self.d.stream)?;
+            if !b.quiet_wait {
+                b.described.wait_on(&self.d.stream)?;
+            }
             self.tick("descriptors")?;
             self.expert_rows(&plan, 0..plan.ready_singles, 0..plan.ready_groups)?;
         }
-        b.transferred.wait_on(&self.d.stream)?;
+        if b.quiet_wait {
+            b.transfer.rest()?;
+        } else {
+            b.transferred.wait_on(&self.d.stream)?;
+        }
         self.tick("wait_experts")?;
         self.mark("place", before)?;
         self.expert_rows(

@@ -44,3 +44,10 @@ KERNEL void fast_down(Args a){fast_experts<false>(a);}
 KERNEL void pack3(Args a){packed_q8<3>(a);}
 KERNEL void pack5(Args a){packed_q8<5>(a);}
 KERNEL void pack6(Args a){packed_q8<6>(a);}
+
+// Descriptor data precedes each layer. The compute stream can read it
+// directly from the mapped CPU buffer while SDMA moves expert weights.
+KERNEL void transfer_tasks(Args a){
+    int i=gx()*256+tid();
+    if(i<a.n[0])a.at<u32>(1)[i]=a.at<u32>(0)[i];
+}

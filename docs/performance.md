@@ -147,3 +147,49 @@ Each wave can compute a 4 × 4 block of token and expert scores. Four tokens sha
 ## Loader memory
 
 On Linux the loader releases its view of consumed GGUF pages after each block. This lets the kernel reclaim the page cache as mapped expert banks grow. In one launch, resident process memory reached at least 87.6 GiB while loading the two shards. After the change, the process high-water mark was 51.4 GiB. Most of the difference is reclaimable file-backed data. These are Linux RSS figures, separate from VRAM and from free disk space. No files are modified or removed.
+
+## Quiet transfers
+
+In quiet mode, a small kernel reads the job list and the host checks for transfer completion between short sleeps while the GPU works on resident experts. This avoids two cross-stream waits per routed block. The ordinary path still uses HIP events.
+
+On the same 16,360-token input, time to the first streamed delta fell from 33.04 to 13.78 seconds with CPU and GPU pacing active. These are single cold samples at 128 and 48 output tokens respectively. All eight instruction and tool checks passed after the change. During the complete session an external sampler observed peaks of 68°C across the GPU sensors, 62°C on the CPU and 934 RPM on the GPU fan.
+
+
+## Repeatable HTTP measurements
+
+Start a fresh server for each configuration. Use the same `--run` and check for zero cache hits on the long prompts. To run a quick check followed by a longer measurement, choose different run IDs.
+
+```sh
+python3 tools/replay.py --cases short code clients --clients 2 --tokens 32 --run 60614813
+python3 tools/replay.py --rounds 3 --run 60614814 --tokens 128 > replay.json
+```
+
+This client uses Python's standard library. The synthetic prompts match the *lengths* of the earlier development tests. Their content differs. It checks token counts against the NemoChonk tokenizer and records the SHA-256 digest of each streamed response without saving the text. Digest comparisons require the same prompt, reasoning effort and output limit. The benchmark never runs generated code.
+
+| Case | Input tokens | Work |
+| --- | ---: | --- |
+| `short` | 44 | Explain a cache miss and write code |
+| `code` | 1,058 | Process Rust declarations and begin a response |
+| `4k` | 4,096 | Parse a job log, aggregate rows and write a test |
+| `16k` | 16,360 | Repeat with a longer log |
+| `clients` | Varies | Up to eight independent programming tasks released together |
+
+The code test asks for one token. The short and log tests use low reasoning effort. For the other cases reasoning is off. `first_ms` includes the queue, prompt processing and time until the first text or reasoning delta arrives. `visible_ms` measures first answer text, which can be absent at the token cap. Decode speed excludes the first token. `combined_tps` divides all generated tokens by the wall time from the first request to the last completion, including input and cooling. `last_start_ms` reports how long it took every client to start receiving output.
+
+Use `--mtp-depth 0 --no-lookup` for target-only decoding on the same loaded model. Use `--base http://127.0.0.1:18181` to change ports. The output includes all per-request samples, medians, cache counts, transfer counters and thermal pauses. Temperature and fan peaks are cumulative for the server process.
+
+
+If the cap only allows a control token, the client reports null for the missing first delta. Medians use observed deltas only.
+
+### Example from the public client
+
+Run `60614814` used 64 output tokens, a two-second gap between cases and one round after an earlier test on the same server. All prompts were uncached. The RX 7900 XTX used 144 resident experts per routed layer, a local frequency profile, MTP, a 2,048-token batch limit, a 512 MiB prefix cache and `MOEON_QUIET=1`. The host was a Ryzen 7 5700X with 96 GiB DDR4-3200.
+
+| Case | First delta | Prompt tok/s | Decode tok/s |
+| --- | ---: | ---: | ---: |
+| 44 tokens | 474 ms | 101 | 37.1 |
+| 1,058 tokens | 1,185 ms | 893 | — |
+| 4,096 tokens | 3,443 ms | 1,217 | 38.9 |
+| 16,360 tokens | 14,245 ms | 1,155 | 34.0 |
+
+The 44-token and two log prompts only emitted reasoning within this cap. The eight concurrent requests each received answer text within 1.12 seconds. Together they generated 512 tokens in 9.50 seconds, or 53.9 tok/s including input processing.

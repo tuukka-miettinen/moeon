@@ -1,0 +1,208 @@
+#!/usr/bin/env python3
+"""Compare cold first-token latency, generation and packed throughput.
+
+Use an idle server. Prompts are synthetic. This tool never executes model
+output and never stores completions. A run identifier and response digests
+make repeated configurations easy to compare.
+"""
+import argparse
+import concurrent.futures
+import hashlib
+import json
+import math
+import secrets
+import statistics
+import sys
+import threading
+import time
+import urllib.request
+
+CASES = ("short", "code", "4k", "16k", "clients")
+EXPECTED = {"short": 44, "code": 1058, "4k": 4096, "16k": 16360}
+
+TASKS = (
+    "Implement an iterator over neighboring items in Python. Include type hints and tests.",
+    "Write a Rust function for merging sorted lists and add two unit tests.",
+    "Review the trade-offs of appending to a file from several threads. Give a safe implementation.",
+    "Implement an LRU cache using the Python standard library. Explain the complexity.",
+    "How would you debug a flaky test that sometimes reads a partial JSON file? Give examples.",
+    "Write a shell function that processes file names containing spaces and newlines. Explain it.",
+    "Implement a UTF-8 byte limit in Rust that preserves character boundaries. Include tests.",
+    "Write a table-driven test for a Python function that normalizes relative paths. Explain each case.",
+)
+
+
+def prompt(case, run, index=0):
+    """Fixed-width run and client IDs avoid accidentally replaying a cached tail."""
+    marker = f"Run {run:08d} client {index:02d}\n"
+    if case == "clients":
+        return marker + TASKS[index]
+    if case == "short":
+        return marker + "How does an LRU cache handle a miss? Walk through a small example and write the code."
+    if case == "code":
+        rows = "\n".join(f"const SLOT_{i:03d}: usize = {i:03d};" for i in range(103))
+        return marker + rows + "\nSuggest a Rust refactor and write its tests. Include an executable example."
+    rows = 311 if case == "4k" else 1254
+    data = "\n".join(f"job {i:06d} queue {i % 5} state ready runtime {i % 100:02d}" for i in range(rows))
+    return marker + data + "\nWrite Python code that groups these jobs by queue, computes mean runtime and looks up a job by ID. Include one test. Use type hints." + ("" if case == "4k" else " Include an executable example.")
+
+
+def get(base, path):
+    with urllib.request.urlopen(base.rstrip("/") + path, timeout=10) as response:
+        return json.load(response)
+
+
+def idle(base):
+    for _ in range(60):
+        stats = get(base, "/stats")
+        if not (stats.get("active") or stats.get("queued")):
+            return stats
+        time.sleep(0.05)
+    raise RuntimeError("another request is active on the benchmark server")
+
+
+def per_second(count, ms):
+    return count * 1000 / ms if count > 0 and ms > 0 else None
+
+
+def measure(args, case, run, index, gate):
+    body = dict(
+        model="nemochonk", temperature=0, seed=index + 1,
+        messages=[{"role": "user", "content": prompt(case, run, index)}],
+        reasoning_effort="none" if case in ("clients", "code") else "low",
+        max_tokens=1 if case == "code" else args.tokens,
+        stream=True, stream_options={"include_usage": True},
+    )
+    if args.mtp_depth is not None:
+        body["moeon_mtp_depth"] = args.mtp_depth
+    if args.no_lookup:
+        body["moeon_lookup"] = False
+    req = urllib.request.Request(
+        args.base.rstrip("/") + "/v1/chat/completions",
+        json.dumps(body).encode(), {"Content-Type": "application/json"})
+    digest = hashlib.sha256()
+    visible = first = finish = timing = None
+    done = False
+    gate.wait(timeout=20)
+    start = time.monotonic()
+    with urllib.request.urlopen(req, timeout=600) as response:
+        for line in response:
+            if not line.startswith(b"data:"):
+                continue
+            data = line[5:].strip()
+            if data == b"[DONE]":
+                done = True
+                break
+            event = json.loads(data)
+            if "error" in event:
+                raise RuntimeError(event["error"])
+            timing = event.get("timings") or timing
+            for choice in event["choices"]:
+                now = time.monotonic()
+                delta = choice.get("delta") or {}
+                finish = choice.get("finish_reason") or finish
+                for field in ("reasoning_content", "content"):
+                    text = delta.get(field)
+                    if text:
+                        first = first or now
+                        digest.update(text.encode("utf-8"))
+                        if field == "content":
+                            visible = visible or now
+    end = time.monotonic()
+    if not (done and finish and timing):
+        raise RuntimeError(f"incomplete stream for {case} / client {index}")
+    fresh = timing["prompt_n"]
+    cached = timing["cache_n"]
+    if case in EXPECTED and fresh + cached != EXPECTED[case]:
+        raise RuntimeError(f"prompt length changed for {case}: {fresh + cached}")
+    count = timing["predicted_n"]
+    return dict(
+        client=index, start=start, end=end,
+        first_ms=(first-start)*1000 if first else None,
+        visible_ms=(visible-start)*1000 if visible else None,
+        total_ms=(end-start)*1000, finish=finish, generated=count,
+        fresh=fresh, cached=cached,
+        prefill_tps=per_second(fresh, timing["prompt_ms"]),
+        decode_tps=per_second(count-1, timing["predicted_ms"]),
+        queue_ms=timing.get("queue_ms"), sha256=digest.hexdigest(),
+    )
+
+
+def replay(args, pool, case, run):
+    clients = args.clients if case == "clients" else 1
+    gate = threading.Barrier(clients)
+    before = idle(args.base)
+    rows = list(pool.map(lambda i: measure(args, case, run, i, gate), range(clients)))
+    after = idle(args.base)
+    start = min(r["start"] for r in rows)
+    seconds = max(r["end"] for r in rows) - start
+    last = None
+    if all(r["first_ms"] is not None for r in rows):
+        last = max(1000*(r["start"]-start)+r["first_ms"] for r in rows)
+    count = sum(r["generated"] for r in rows)
+    for row in rows:
+        del row["start"], row["end"]
+    delta = {k: v - before.get("traffic", {}).get(k, 0)
+             for k, v in after.get("traffic", {}).items()}
+    report = dict(case=case, run=run, clients=clients, requests=rows,
+                  combined_tps=count/seconds, last_start_ms=last, elapsed_s=seconds,
+                  thermal_pause_s=after.get("thermal_pause_s", 0) - before.get("thermal_pause_s", 0),
+                  traffic=delta, peak_fan_rpm=after.get("peak_fan_rpm"),
+                  sensors=after.get("sensors"), cpu=after.get("cpu_sensor"))
+    started = f"{last:.1f} ms" if last is not None else "unavailable"
+    print(f"{run} {case} first {started}, {count} tokens, "
+          f"{count/seconds:.2f} tok/s including input", file=sys.stderr, flush=True)
+    return report
+
+
+def summarize(rows, cases):
+    result = {}
+    for case in cases:
+        runs = [r for r in rows if r["case"] == case]
+        group = {k: statistics.median(r[k] for r in runs)
+                 for k in ("combined_tps", "elapsed_s", "thermal_pause_s")}
+        starts = [r["last_start_ms"] for r in runs if r["last_start_ms"] is not None]
+        group["last_start_ms"] = statistics.median(starts) if starts else None
+        requests = [r for batch in runs for r in batch["requests"]]
+        for k in ("first_ms", "visible_ms", "prefill_tps", "decode_tps"):
+            values = [r[k] for r in requests if r[k] is not None]
+            group[k] = statistics.median(values) if values else None
+        group["cache_hits"] = sum(r["cached"] > 0 for r in requests)
+        result[case] = group
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--base", default="http://127.0.0.1:8080")
+    parser.add_argument("--cases", choices=CASES, nargs="+", default=CASES)
+    parser.add_argument("--rounds", type=int, default=1)
+    parser.add_argument("--clients", type=int, default=8, choices=range(1, 9))
+    parser.add_argument("--tokens", type=int, default=128)
+    parser.add_argument("--run", type=int, default=secrets.randbelow(90_000_000))
+    parser.add_argument("--mtp-depth", type=int, choices=range(5))
+    parser.add_argument("--no-lookup", action="store_true")
+    parser.add_argument("--pause", type=float, default=1)
+    args = parser.parse_args()
+    if not (1 <= args.rounds <= 100 and 0 <= args.run <= 99_999_900 and
+            1 <= args.tokens <= 8192 and math.isfinite(args.pause) and args.pause >= 0):
+        parser.error("check rounds, run, token limit and pause duration")
+    health = get(args.base, "/health")
+    if health.get("engine") != "moeon":
+        parser.error("expected a moeon endpoint")
+    opts = vars(args).copy()
+    opts.pop("base")
+    rows = []
+    with concurrent.futures.ThreadPoolExecutor(args.clients) as pool:
+        for i in range(args.rounds):
+            for case in args.cases:
+                if rows:
+                    time.sleep(args.pause)
+                rows.append(replay(args, pool, case, args.run + i))
+    json.dump(dict(engine=health, options=opts, medians=summarize(rows, args.cases),
+                   measurements=rows), sys.stdout, indent=2, allow_nan=False)
+    print()
+
+
+if __name__ == "__main__":
+    main()
