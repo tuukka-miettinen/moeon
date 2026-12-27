@@ -4,6 +4,30 @@ moeon 0.0.1 is under development. The main question is how long a coding agent w
 
 For the eight-core AVX2 host, start with [the tuned launch](#one-launch-for-the-rx-7900-xtx-and-a-ryzen-with-avx2). Older entries preserve the settings used for each measurement.
 
+## HTTP and agent results on 6ea5baf
+
+We ran the [same three rounds](#http-and-agent-results-on-3f54b1e) on `6ea5baf` with [two tiers of temporary expert storage](#keeping-experts-across-tool-replies). The [first run](results/workspace-mxfp4.json) followed a series of GPU checks. At the start of model loading, GPU junction was 47 °C and the CPU was 47.9 °C. For comparison, the previous build started at 37 °C and 36.5 °C. The [repeat after six minutes of idle time](results/workspace-mxfp4-idle.json) started at 45 °C and 40.25 °C. We kept the same cooling thresholds and four-second gaps between cases.
+
+The table gives median time to first token and median generation speed, including cooling. Each timed prompt started with zero cached tokens. The first token can be a reasoning token. The code test generated a single token. Each burst served eight clients with 128 output tokens per client, including prompt processing in the combined rate.
+
+| Workload | Previous build | After GPU checks | After idle |
+| --- | ---: | ---: | ---: |
+| 44 fresh tokens | 201 ms · 138.1 tok/s | 193 ms · 136.8 tok/s | 193 ms · 138.0 tok/s |
+| 1,058 tokens of code | 570 ms | 571 ms | 573 ms |
+| 4,096 fresh tokens | 1.034 s · 133.2 tok/s | 1.035 s · 133.9 tok/s | 1.026 s · 133.8 tok/s |
+| 16,360 fresh tokens | 4.113 s · 133.0 tok/s | 5.720 s · 121.6 tok/s | 4.280 s · 136.7 tok/s |
+| Eight clients combined | 241.7 tok/s | 202.1 tok/s | 233.4 tok/s |
+
+The three warm 16K requests spent 0.63, 1.55 and 3.32 seconds on cooling. After idle, those pauses fell to 0.005, 0.188 and 1.185 seconds. The server counts pauses across the whole request, including generation. Median time to first token after idle was still 167 ms longer than on `3f54b1e`.
+
+Eight clients also saw lower throughput in both runs. The warm bursts paused for 0.63, 0.89 and 1.02 seconds. After idle the pauses were 0.009, 0.019 and 0.248 seconds. Subtracting each burst's cooling time before calculating its rate gives medians of 246.1 tok/s warm and 247.5 tok/s after idle. The table reports what the clients experienced.
+
+All 26 sequential and 24 concurrent output hashes matched between the two runs of `6ea5baf`. The nine short, 4K and 16K generations also had identical pass counts and expert traffic. Compared with `3f54b1e`, seven sequential hashes and ten concurrent hashes changed. The server can assign the same route to different processors as capacity changes. Use [fixed continuations](#keeping-experts-across-tool-replies) to compare the cost of the same tokens.
+
+Both runs passed all 12 instruction, retrieval and tool checks. The first run continued with the [six-turn workflows](agents.md#client-and-workflow-checks) and passed all 126 turns. Median times were 1.27 seconds for one agent, 2.04 seconds for two and 3.18 seconds for four. The four-agent runs included a median of 0.31 seconds of cooling. The [file rewrite check](#rewriting-a-file-through-a-tool) returned 18 exact files. Pooled decode was 227.5 tok/s with source lookup off and 337.0 tok/s with lookup on, both using MTP. Pi read the fixture and Hermes called the ticket tool with the expected argument. Both returned the requested phrases.
+
+The full run peaked at 85 °C GPU junction and 69.75 °C CPU with zero swap growth. The repeat ended after the eight-client bursts.
+
 ## HTTP and agent results on 3f54b1e
 
 The [three recorded rounds](results/windowed-mxfp4.json) used a release build of [`3f54b1e`](https://github.com/tuukka-miettinen/moeon/commit/3f54b1e) with the default Rust CPU target, the two Uncensored MXFP4_MOE shards, a matching Q8_0 MTP head and a local expert histogram. The RX 7900 XTX started with 4,928 permanent expert slots distributed across 28 layers and 0.69 GiB free. The host had a Ryzen 7 5700X, 96 GiB DDR4-3200 and ROCm 7.1.

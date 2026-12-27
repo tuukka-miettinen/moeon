@@ -1,6 +1,6 @@
 # Which optimizations does moeon use?
 
-This checklist covers the Uncensored MXFP4_MOE NemoChonk path on one Radeon RX 7900 XTX. See the [standard benchmark](performance.md#standard-mode-on-the-radeon-rx-7900-xtx) for measured speeds and [how the engine works](design.md) for the execution order. Options apply at server startup unless a request parameter is shown.
+This checklist covers the Uncensored MXFP4_MOE NemoChonk path on one Radeon RX 7900 XTX. See the [HTTP benchmarks](performance.md#http-and-agent-results-on-6ea5baf) for measured speeds and [how the engine works](design.md) for the execution order. Options apply at server startup unless a request parameter is shown.
 
 ## Placement and CPU work
 

@@ -47,6 +47,12 @@
     "include_warmup": false,
     "observations": "Server counters cover warmups and checks through the final eight-stream run. External peak samples include startup, workflows, rewrites, both clients and shutdown."
   },
+  "startup": {
+    "gpu_junction_c": 37.0,
+    "gpu_memory_c": 44.0,
+    "gpu_edge_c": 34.0,
+    "cpu_c": 36.5
+  },
   "singles": [
     {
       "case": "code",

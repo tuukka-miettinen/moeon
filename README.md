@@ -51,7 +51,7 @@ The default context limit is 65,536 tokens per session. Set the same value in yo
 
 The API binds to loopback by default. Keep it private. There is no authentication. Run standalone benchmarks and the server one at a time.
 
-Full-model runs require at least 50 GiB of available host RAM and a free 24 GiB GPU with AMD Linux temperature sensors exposed. The default cache holds up to 144 experts per routed layer in VRAM. The server [returns expert memory to long conversations](docs/performance.md#making-room-for-conversation-history) as needed. Reduce `--hot` if the model does not fit at startup. The default GPU hotspot thresholds are 76 °C for large prompts and 79 °C for lighter passes. Until the fan sensor reports rotation, the engine uses [lower thresholds](docs/performance.md#starting-after-an-idle-period). A 90 °C sample stops inference. To let the CPU yield during GPU waits, try [`MOEON_BLOCKING_SYNC=1`](docs/performance.md#letting-the-cpu-sleep-without-extra-gpu-rest-periods). On a Ryzen system with k10temp, [`MOEON_CPU_PACING=1`](docs/performance.md#cpu-pacing-with-the-standard-gpu-settings) enables CPU cooling pauses independently. For a quieter server, set `MOEON_QUIET=1`. This trades speed for longer pauses and leaves the system fan curve alone. Monitor the machine independently during testing.
+Full-model runs require at least 50 GiB of available host RAM and a free 24 GiB GPU with AMD Linux temperature sensors exposed. The default GPU cache has 4,032 permanent slots, averaging 144 experts per routed layer. A local profile can distribute them unevenly. The server [returns expert memory to long conversations](docs/performance.md#making-room-for-conversation-history) as needed. Reduce `--hot` if the model does not fit at startup. The default GPU hotspot thresholds are 76 °C for large prompts and 79 °C for lighter passes. Until the fan sensor reports rotation, the engine uses [lower thresholds](docs/performance.md#starting-after-an-idle-period). A 90 °C sample stops inference. To let the CPU yield during GPU waits, try [`MOEON_BLOCKING_SYNC=1`](docs/performance.md#letting-the-cpu-sleep-without-extra-gpu-rest-periods). On a Ryzen system with k10temp, [`MOEON_CPU_PACING=1`](docs/performance.md#cpu-pacing-with-the-standard-gpu-settings) enables CPU cooling pauses independently. For a quieter server, set `MOEON_QUIET=1`. This trades speed for longer pauses and leaves the system fan curve alone. Monitor the machine independently during testing.
 
 The development host has a Ryzen 7 5700X and 96 GiB of DDR4-3200. The fast CPU path detects AVX2, FMA and F16C at runtime. Other x86-64 CPUs with those instructions can use the same path. [Try CPU workers](docs/performance.md#keeping-some-routes-on-the-cpu) or [collect a local expert profile](docs/performance.md#build-a-local-expert-profile) to tune weight placement. The native GPU code targets gfx1100 with wave32.
 
@@ -72,16 +72,19 @@ The draft consumes about 1.68 GiB of extra VRAM plus one extra KV layer. Reduce 
 
 ### Standard mode on the RX 7900 XTX
 
-On a Ryzen 7 5700X with 96 GiB DDR4-3200, the Uncensored MXFP4_MOE model gave these medians over [three HTTP rounds on `3f54b1e`](docs/performance.md#http-and-agent-results-on-3f54b1e). Each prompt started with zero cached tokens. We used the [tuned launcher](examples/xtx-avx2.sh) with a local expert profile, a Q8_0 MTP head, a 4,096-token batch limit, `--hot 176` and an explicit `MOEON_JUNCTION_C=84`. Timings include cooling pauses.
+On a Ryzen 7 5700X with 96 GiB DDR4-3200, we measured the Uncensored MXFP4_MOE model [after GPU checks and again after idle](docs/performance.md#http-and-agent-results-on-6ea5baf). Both runs used the [tuned launcher](examples/xtx-avx2.sh) with a local expert profile, a Q8_0 MTP head, a 4,096-token batch limit, `--hot 176` and an explicit `MOEON_JUNCTION_C=84`. Each figure is the median of three rounds with cooling pauses included.
 
-| Fresh tokens | Time to first token | Generation |
-| ---: | ---: | ---: |
-| 44 | 201 ms | 138.1 tok/s |
-| 1,058 | 570 ms | One-token code test |
-| 4,096 | 1.034 s | 133.2 tok/s |
-| 16,360 | 4.113 s | 133.0 tok/s |
+The table gives time to first token and generation speed for fresh prompts. The code test generated one token. The eight-client rate includes prompt processing.
 
-Eight clients produced **241.7 tok/s combined**, including prompt processing. Two simulated agents completed 12 turns in a median of 2.09 seconds and four completed 24 turns in 2.92 seconds. Both groups reused 82% of their prompt tokens. The [Pi and Hermes checks](docs/agents.md#client-and-workflow-checks) also passed. Time to first token can include reasoning. These results are specific to this computer and workload. [Earlier Pyroclast measurements](docs/performance.md#comparing-the-previous-engine) remain faster on the long prompts and eight-client test.
+| Workload | After GPU checks | After idle |
+| --- | ---: | ---: |
+| 44 fresh tokens | 193 ms · 136.8 tok/s | 193 ms · 138.0 tok/s |
+| 1,058 tokens of code | 571 ms | 573 ms |
+| 4,096 fresh tokens | 1.035 s · 133.9 tok/s | 1.026 s · 133.8 tok/s |
+| 16,360 fresh tokens | 5.720 s · 121.6 tok/s | 4.280 s · 136.7 tok/s |
+| Eight clients combined | 202.1 tok/s | 233.4 tok/s |
+
+Two simulated agents completed 12 turns in a median of 2.04 seconds and four completed 24 turns in 3.18 seconds. Both groups reused 82% of their prompt tokens. The [Pi and Hermes checks](docs/agents.md#client-and-workflow-checks) also passed. Time to first token can include reasoning. Results depend on the workload and cooling conditions. [Earlier Pyroclast measurements](docs/performance.md#comparing-the-previous-engine) remain faster on the long prompts and eight-client test.
 
 For full-file changes, [the edit benchmark](docs/performance.md#rewriting-a-file-through-a-tool) checks the exact proposed file, including whitespace. Run `python3 tools/edits.py` to compare source lookup on and off without writing files.
 
