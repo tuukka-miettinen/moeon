@@ -135,3 +135,7 @@ On two quiet-mode replays with tracing enabled, the median wait in a 2,048-row p
 | Eight clients, combined including prefill | 51.7 tok/s | 57.8 tok/s |
 
 All fourteen single-client responses matched and the eight instruction and tool checks passed in both runs. The eight-client measurement counts tokens and elapsed time.
+
+## Router scores
+
+Each wave can compute a 4 × 4 block of token and expert scores. Four tokens share each weight and each input is reused across four experts. The router stays in FP32, with the original 96 multiply-adds per lane followed by the same ordered reduction. Run `cargo run --release --example router` with `MOEON_MODEL` set. On the 2,048-row measurement, the median gate projection took 890 µs compared with 1,925 µs on the previous eight-token kernel. All logits matched the FP32 matrix-vector kernel bit for bit from one to 2,048 rows in the example. The optimized dispatch starts at eight inputs.

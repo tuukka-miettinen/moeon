@@ -1209,7 +1209,9 @@ impl Pass<'_> {
             // The routed shortcut reads pre-attention streams.
             self.read(&r.read)?;
             let gate = [r.gate.addr(), b.x.addr(), b.router.addr()];
-            if self.count >= 8 {
+            if self.count >= 8 && self.use_tiles {
+                self.run("gate4x4", 16, self.count.div_ceil(4), &gate, &[self.count])?;
+            } else if self.count >= 8 {
                 self.run("gate8", 64, self.count.div_ceil(8), &gate, &[self.count])?;
             } else {
                 self.run("mat32", 64, self.count, &gate, &[D, 512, 512, 0])?;
