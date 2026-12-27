@@ -1,0 +1,57 @@
+// Decode has few queries but many keys. Split each head across 128-key
+// ranges, then combine unnormalized vectors with the log-sum-exp identity.
+// Different sequences in the same dispatch can have different lengths.
+constexpr u32 PART=128, REDUCTION=260;
+KERNEL void attend_part(Args a){
+    SHARED float scores[PART];
+    SHARED u64 values[PART];
+    u32 t=gy(),h=gx()%16,part=gx()/16,lane=tid()&31;
+    Row row=a.at<Row>(1)[t];
+    Sequence s=a.at<Sequence>(0)[row.sequence];
+    u32 history=s.history+row.offset+1;
+    u32 n=history<2048?history:2048;
+    u32 begin=part*PART;
+    if(begin>=n)return;
+    n=n-begin<PART?n-begin:PART;
+    auto top=history>2048?a.at<u32>(4)+t*2048+begin:nullptr;
+    auto q=a.at(2)+(16*t+h)*256;
+    float largest=-__builtin_inff();
+    for(u32 j=tid()/32;j<n;j+=8){
+        auto src=position(s,a.n[0],top?top[j]:j+begin);
+        float dot=0;
+        #pragma unroll
+        for(int i=lane;i<256;i+=32)dot=fma(q[i],(float)src[i],dot);
+        float logit=reduce32(dot)*0.0625f;
+        largest=__builtin_fmaxf(logit,largest);
+        if(!lane){scores[j]=logit;values[j]=reinterpret_cast<u64>(src+256);}
+    }
+    float high=max_group(largest);
+    float v=0;
+    if(tid()<n){
+        v=fast_exp(scores[tid()]-high);
+        scores[tid()]=v;
+    }
+    float mass=sum_group(v);
+    float y=0;
+    for(u32 i=0;i<n;i++)y=fma(scores[i],(float)reinterpret_cast<f16*>(values[i])[tid()],y);
+    float* dest=a.at(3)+((t*16+h)*16+part)*REDUCTION;
+    dest[tid()]=y;
+    if(!tid()){dest[256]=high;dest[257]=mass;}
+}
+
+KERNEL void attend_reduce(Args a){
+    u32 t=gy(),h=gx();
+    Row r=a.at<Row>(1)[t];
+    Sequence s=a.at<Sequence>(0)[r.sequence];
+    u32 n=(s.history+r.offset+PART)/PART;
+    if(n>16)n=16;
+    float* parts=a.at(2)+(16*t+h)*16*REDUCTION;
+    float high=-__builtin_inff(),mass=0,y=0;
+    for(u32 i=0;i<n;i++)high=__builtin_fmaxf(high,parts[i*REDUCTION+256]);
+    for(u32 i=0;i<n;i++){
+        float f=fast_exp(parts[i*REDUCTION+256]-high);
+        mass=fma(f,parts[i*REDUCTION+257],mass);
+        y=fma(f,parts[i*REDUCTION+tid()],y);
+    }
+    a.at(3)[(16*t+h)*256+tid()]=y/mass;
+}

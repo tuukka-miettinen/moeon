@@ -2,11 +2,18 @@
 
 **MoE unleashed.**
 
-[Getting started](#getting-started-for-ai-agents) · [Pi and Hermes](docs/agents.md) · [Engineering plan](docs/design.md) · [Benchmarks](#what-the-first-test-measures) · [MIT](LICENSE)
+[Getting started](#getting-started-for-ai-agents) · [Pi and Hermes](docs/agents.md) · [Engineering plan](docs/design.md) · [Benchmarks](docs/performance.md) · [MIT](LICENSE)
 
 A Rust inference engine for coding agents on one AMD GPU. The first target is [NemoChonk Nano 95B A7B](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) running on a Radeon RX 7900 XTX. The goal is to keep Pi and Hermes responsive when one agent is reading a long file and another is waiting for a tool.
 
 **0.0.1 · in development.** The full 40-block model runs locally. The real-weight smoke test checks greedy generation, packed sessions, prefix restoration and retrieval beyond 2,048 tokens. [Use Pi or Hermes](docs/agents.md) through a local Chat Completions endpoint.
+
+## Model support
+
+| Checkpoint | Status |
+| --- | --- |
+| NemoChonk Nano 95B A7B Preview Uncensored MXFP4_MOE | First target. Local generation, tools and prefix reuse work on the RX 7900 XTX. |
+| [NemoChonk Nano 95B A7B Preview GSQ-RCO IQ3_S](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF) | Planned after MXFP4 optimization. Separate base-model quantization, pending loader and kernel validation. |
 
 ## Getting started for AI agents
 
@@ -41,13 +48,15 @@ python3 tools/agents.py --clients 2
 
 The API binds to loopback by default. Keep it private. There is no authentication. Run standalone benchmarks and the server one at a time.
 
-Full-model runs require at least 50 GiB of available host RAM and a free 24 GiB GPU with AMD Linux temperature sensors exposed. The default cache holds 144 experts per routed layer in VRAM. Reduce `--hot` to leave more room for long conversations. The runtime pauses at 81 °C and treats a 90 °C sample as an error. Monitor the machine independently during testing.
+Full-model runs require at least 50 GiB of available host RAM and a free 24 GiB GPU with AMD Linux temperature sensors exposed. The default cache holds 144 experts per routed layer in VRAM. Reduce `--hot` to leave more room for long conversations. The runtime starts pacing at a 76 °C hotspot for large prompts and 79 °C for lighter passes. A 90 °C sample stops inference. For a quieter server, set `MOEON_QUIET=1`. This trades speed for longer pauses and leaves the system fan curve alone. Monitor the machine independently during testing.
 
 The development host has a Ryzen 7 5700X and 96 GiB of DDR4-3200. The fast CPU path detects AVX2, FMA and F16C at runtime. The CPU model is unrestricted. The native GPU code targets gfx1100 with wave32.
 
 For offline development after fetching the locked dependencies, run `MOEON_CPU_ONLY=1 cargo test --workspace --locked --offline`. Unset `MOEON_CPU_ONLY` before building GPU binaries.
 
-## What the first test measures
+## Benchmarks
+
+[Measured performance and tradeoffs](docs/performance.md) cover time to first token, generation, kernel accuracy and quiet operation. In early tests, processing a fresh 4,096-token prompt took 2.69 seconds to first token after tuning, down from 19.16 seconds. This is a single-machine development result.
 
 `moeon bench nemochonk` measures prompt processing followed by fixed code continuations. Each step computes full logits and an argmax. Feeding known continuation tokens makes comparisons repeatable. Use the smoke test for actual generated answers. [Initial measurements](docs/results/initial-replay.json) include one cold prompt followed by one, two and eight clients sharing the prompt state.
 

@@ -46,7 +46,7 @@ pub(crate) enum Attention {
 pub(crate) struct Routed {
     pub read: Read,
     pub gate: Buffer,
-    pub bias: Vec<f32>,
+    pub bias: Buffer,
     pub shrink: Buffer,
     pub norm: Buffer,
     pub expand: Buffer,
@@ -137,13 +137,7 @@ impl Loader<'_> {
         })
     }
     fn routed(&self, hot: usize) -> Result<Routed> {
-        let bias = self
-            .tensor("exp_probs_b.bias", Kind::F32, &[512])?
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|x| f32::from_le_bytes(*x))
-            .collect();
+        let bias = self.vector("exp_probs_b.bias", 512)?;
         Ok(Routed {
             read: self.read("moe", "ffn_pre_exp_norm")?,
             gate: self.upload("ffn_gate_inp", Kind::F32, &[D, 512])?,

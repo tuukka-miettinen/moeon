@@ -68,6 +68,11 @@ runtime! {
     hipStreamCreateWithFlags(*mut Handle,u32)->Code;
     hipStreamDestroy(Handle)->Code;
     hipStreamSynchronize(Handle)->Code;
+    hipEventCreateWithFlags(*mut Handle,u32)->Code;
+    hipEventDestroy(Handle)->Code;
+    hipEventRecord(Handle,Handle)->Code;
+    hipEventSynchronize(Handle)->Code;
+    hipStreamWaitEvent(Handle,Handle,u32)->Code;
     hipModuleLoadData(*mut Handle,*const c_void)->Code;
     hipModuleGetFunction(*mut Handle,Handle,*const c_char)->Code;
     hipModuleUnload(Handle)->Code;
@@ -449,5 +454,51 @@ impl Host {
     /// Only read bytes previously initialized by a writer.
     pub unsafe fn as_bytes_mut(&mut self) -> &mut [u8] {
         unsafe { std::slice::from_raw_parts_mut(self.cpu.cast(), self.bytes) }
+    }
+}
+
+/// Reusable same-device stream dependency with timing disabled.
+pub struct Fence {
+    rt: Rc<Runtime>,
+    handle: Handle,
+}
+impl Device {
+    pub fn fence(&self) -> Result<Fence> {
+        let mut handle = ptr::null_mut();
+        self.rt.check(
+            unsafe { (self.rt.hipEventCreateWithFlags)(&mut handle, 2) },
+            "create fence",
+        )?;
+        Ok(Fence {
+            rt: self.rt.clone(),
+            handle,
+        })
+    }
+}
+impl Fence {
+    pub fn record(&self, on: &Stream) -> Result<()> {
+        self.rt.check(
+            unsafe { (self.rt.hipEventRecord)(self.handle, on.handle) },
+            "record fence",
+        )
+    }
+    pub fn sync(&self) -> Result<()> {
+        self.rt.check(
+            unsafe { (self.rt.hipEventSynchronize)(self.handle) },
+            "wait for fence",
+        )
+    }
+    pub fn wait_on(&self, on: &Stream) -> Result<()> {
+        self.rt.check(
+            unsafe { (self.rt.hipStreamWaitEvent)(on.handle, self.handle, 0) },
+            "stream dependency",
+        )
+    }
+}
+impl Drop for Fence {
+    fn drop(&mut self) {
+        unsafe {
+            (self.rt.hipEventDestroy)(self.handle);
+        }
     }
 }

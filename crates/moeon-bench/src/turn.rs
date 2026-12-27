@@ -157,7 +157,7 @@ pub fn bench(dir: &Path, c: Config, prefill: usize, steps: usize, clients: &[usi
         "scope":"model only, synchronized logits and CPU argmax, forced continuation, warm expert cache shared across client counts",
         "load_s":load,"batch":c.batch,"resident_experts_per_layer":c.hot,"context":c.context,
         "prefill":{"tokens":prefill,"seconds":cold,"tokens_per_second":prefill as f64/cold,
-            "first_prediction":first,"traffic":pp},"decode":rates_by_clients,"sensors":e.monitor.sensors(),"thermal_pause_s":e.monitor.paused.as_secs_f64()});
+            "first_prediction":first,"traffic":pp},"decode":rates_by_clients,"peak_fan_rpm":e.monitor.peak_rpm,"sensors":e.monitor.sensors(),"thermal_pause_s":e.monitor.paused.as_secs_f64()});
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
 }

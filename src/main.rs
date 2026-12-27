@@ -25,7 +25,7 @@ enum Cmd {
         slots: usize,
         #[arg(long, default_value_t = 1024)]
         cache_mib: usize,
-        #[arg(long, default_value_t = 128)]
+        #[arg(long, default_value_t = 2048)]
         batch: usize,
         #[arg(long, default_value_t = 32768)]
         context: usize,
@@ -45,7 +45,7 @@ enum Cmd {
         steps: usize,
         #[arg(long, value_delimiter = ',', default_value = "1,2,8")]
         clients: Vec<usize>,
-        #[arg(long, default_value_t = 128)]
+        #[arg(long, default_value_t = 2048)]
         batch: usize,
         #[arg(long, default_value_t = 32768)]
         context: usize,

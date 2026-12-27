@@ -50,3 +50,8 @@ KERNEL void smoke(Args a){
 #include "attention.h"
 #include "index.h"
 #include "packed.h"
+#include "tiles.h"
+#include "expert_tiles.h"
+#include "routing.h"
+#include "split.h"
+#include "mqa_tiles.h"

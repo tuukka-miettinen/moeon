@@ -2,8 +2,8 @@
 //! VRAM slot is separate from the per-batch cold staging area so long
 //! prefills can use all 512 experts without flushing the hot set.
 use anyhow::{Result, ensure};
-use moeon_hip::{Buffer, Device, Host};
-use moeon_router::{EXPERTS, PLANE, SELECT, route};
+use moeon_hip::{Buffer, Device, Host, Stream};
+use moeon_router::{EXPERTS, PLANE, SELECT};
 use serde::Serialize;
 
 const EMPTY: usize = usize::MAX;
@@ -107,24 +107,58 @@ impl Bank {
         })
     }
 
+    /// Seed the VRAM set from an optional local histogram. The counts
+    /// contain no token IDs or text. Online observations decay this prior.
+    pub fn prime(&mut self, dev: &Device, histogram: &[u64]) -> Result<()> {
+        ensure!(histogram.len() == EXPERTS, "invalid expert histogram");
+        let Some(hot) = &self.hot else { return Ok(()) };
+        let total = histogram
+            .iter()
+            .try_fold(0u64, |sum, &k| sum.checked_add(k))
+            .unwrap_or(0);
+        ensure!(total > 0 && total < 1 << 48, "invalid profile counts");
+        let mut order: Vec<_> = (0..EXPERTS).collect();
+        order.sort_by_key(|&id| std::cmp::Reverse(histogram[id]));
+        for (i, &freq) in histogram.iter().enumerate() {
+            self.policy.score[i] = (freq * 4096 / total) as u32;
+        }
+        for (slot, &id) in order.iter().take(self.policy.owner.len()).enumerate() {
+            self.policy.slot[id] = slot;
+            self.policy.owner[slot] = id;
+            let src = self.raw.addr() + (PLANE * id) as u64;
+            let dst = hot.addr() + (PAIR * slot) as u64;
+            // SAFETY: this bank is unused until initialization completes,
+            // each source is a checked expert plane, every slot is distinct.
+            unsafe {
+                dev.stream.copy(dst, src, PLANE)?;
+                dev.stream
+                    .copy(dst + PLANE as u64, src + (PLANE * EXPERTS) as u64, PLANE)?;
+            }
+        }
+        dev.sync()
+    }
+
     pub fn plan(
         &mut self,
-        dev: &Device,
-        gate: &[f32],
-        bias: &[f32],
+        transfer: &Stream,
+        picks: &[[u32; 2]],
         cold: &Buffer,
         traffic: &mut Traffic,
     ) -> Result<Plan> {
-        let n = gate.len() / EXPERTS;
+        let n = picks.len() / SELECT;
         let mut counts = [0u16; EXPERTS];
         let mut ids = Vec::with_capacity(n * SELECT);
         let mut weights = Vec::with_capacity(n * SELECT);
-        for row in gate.as_chunks::<EXPERTS>().0 {
-            for p in route(row, bias, 3.16)? {
-                counts[p.id as usize] += 1;
-                ids.push(p.id as usize);
-                weights.push(p.weight);
-            }
+        for &[expert, bits] in picks {
+            let id = expert as usize;
+            let w = f32::from_bits(bits);
+            ensure!(
+                id < EXPERTS && w.is_finite() && w >= 0.,
+                "invalid route from GPU"
+            );
+            counts[id] += 1;
+            ids.push(id);
+            weights.push(w);
         }
         self.policy.observe(&counts, n);
         let mut addresses = [0u64; EXPERTS];
@@ -151,15 +185,14 @@ impl Bank {
             // SAFETY: initialized, permanently mapped host weights, one unique
             // destination per id. The next layer reuses staging on this stream.
             unsafe {
-                dev.stream.copy(dest, base, PLANE)?;
-                dev.stream
-                    .copy(dest + PLANE as u64, base + (PLANE * EXPERTS) as u64, PLANE)?;
+                transfer.copy(dest, base, PLANE)?;
+                transfer.copy(dest + PLANE as u64, base + (PLANE * EXPERTS) as u64, PLANE)?;
             }
             traffic.pairs_copied += 1;
             addresses[id] = dest;
         }
         traffic.routed += ids.len() as u64;
-        let jobs = ids
+        let jobs: Vec<_> = ids
             .into_iter()
             .enumerate()
             .map(|(i, id)| {
@@ -171,12 +204,75 @@ impl Bank {
                 ]
             })
             .collect();
-        Ok(Plan { jobs, weights })
+        let singles = jobs.len();
+        Ok(Plan {
+            jobs,
+            weights,
+            singles,
+            groups: vec![],
+        })
     }
 }
 pub(crate) struct Plan {
     pub jobs: Vec<[u64; 3]>,
     pub weights: Vec<f32>,
+    pub singles: usize,
+    pub groups: Vec<[u32; 2]>,
+}
+
+impl Plan {
+    /// A sparse remainder with fewer than six rows runs on vector units.
+    /// Full and nearly full groups use the 16-row wave matrix path.
+    pub fn group(&mut self) {
+        self.jobs.sort_unstable_by_key(|t| t[0]);
+        let mut singles = Vec::new();
+        let mut bulk = Vec::with_capacity(self.jobs.len());
+        for bucket in self.jobs.chunk_by(|a, b| a[0] == b[0]) {
+            for chunk in bucket.chunks(16) {
+                if chunk.len() < 6 {
+                    singles.extend_from_slice(chunk);
+                } else {
+                    self.groups.push([bulk.len() as u32, chunk.len() as u32]);
+                    bulk.extend_from_slice(chunk);
+                }
+            }
+        }
+        self.singles = singles.len();
+        for g in &mut self.groups {
+            g[0] += self.singles as u32;
+        }
+        singles.append(&mut bulk);
+        self.jobs = singles;
+    }
+}
+
+/// Read a little-endian 28 by 512 histogram from a NemoChonk .eprof file.
+pub(crate) fn profile(path: &std::path::Path) -> Result<Vec<u64>> {
+    const SIZE: usize = 16 + 28 * EXPERTS * 8;
+    ensure!(
+        path.metadata()?.len() == SIZE as u64,
+        "wrong profile length"
+    );
+    let bytes = std::fs::read(path)?;
+    ensure!(
+        bytes.len() == SIZE && &bytes[..8] == b"NCEPROF1",
+        "expected NCEPROF1"
+    );
+    let mut values = bytes[8..]
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|x| u64::from_le_bytes(*x));
+    let samples = values.next().unwrap();
+    ensure!((1..1 << 40).contains(&samples), "invalid profile size");
+    let histogram: Vec<_> = values.collect();
+    for row in histogram.as_chunks::<EXPERTS>().0 {
+        ensure!(
+            row.iter().all(|&x| x <= samples) && row.iter().sum::<u64>() == 10 * samples,
+            "profile count mismatch"
+        );
+    }
+    Ok(histogram)
 }
 
 #[cfg(test)]

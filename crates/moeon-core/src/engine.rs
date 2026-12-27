@@ -1,4 +1,4 @@
-//! One HIP stream per engine. Device resources never cross worker threads.
+//! Compute and transfer streams per engine. Device resources never cross worker threads.
 use crate::{
     gguf::Weights,
     model::*,
@@ -7,7 +7,7 @@ use crate::{
     token::Tokenizer,
 };
 use anyhow::{Context, Result, ensure};
-use moeon_hip::{Buffer, Device, Launch};
+use moeon_hip::{Buffer, Device, Fence, Host, Launch, Stream};
 use std::{path::Path, sync::Arc};
 
 #[derive(Debug, Clone)]
@@ -19,7 +19,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            batch: 128,
+            batch: 2048,
             context: 32768,
             hot: 144,
         }
@@ -27,7 +27,7 @@ impl Default for Config {
 }
 impl Config {
     fn check(&self) -> Result<()> {
-        ensure!((1..=512).contains(&self.batch), "batch must be 1..512");
+        ensure!((1..=4096).contains(&self.batch), "batch must be 1..4096");
         ensure!(
             (1..=MAX_CONTEXT).contains(&self.context),
             "invalid context length"
@@ -45,6 +45,7 @@ pub struct Engine {
     pub tokenizer: Arc<Tokenizer>,
     pub traffic: Traffic,
     pub monitor: crate::thermal::Monitor,
+    use_tiles: bool,
 }
 struct Work {
     ids: Buffer,
@@ -65,13 +66,17 @@ struct Work {
     inq: Buffer,
     query: Buffer,
     proj: Buffer,
-    scores: Buffer,
+    partials: Buffer,
     top: Buffer,
     logits: Buffer,
     router: Buffer,
     latent: Buffer,
-    jobs: Buffer,
-    weights: Buffer,
+    routes: Host,
+    descriptors: Host,
+    tasks: Buffer,
+    routed: Fence,
+    transferred: Fence,
+    transfer: Stream,
     inter: Buffer,
     mixture: Buffer,
     expanded: Buffer,
@@ -99,14 +104,20 @@ impl Work {
             inq: rows(D)?,
             query: rows(512)?,
             proj: rows(4)?,
-            scores: rows(c.context)?,
+            partials: d.allocate(16 * 16 * 260 * 4 * c.batch.min(16))?,
             top: rows(2048)?,
             logits: d.allocate(MAX_SEQUENCES * VOCAB * 4)?,
             router: rows(512)?,
             latent: rows(768)?,
-            jobs: rows(10 * 6)?,
-            weights: rows(10)?,
-            inter: rows(10 * 4096)?,
+            routes: d.mapped(c.batch * 80)?,
+            descriptors: d.mapped(c.batch * 360)?,
+            tasks: rows(90)?,
+            routed: d.fence()?,
+            transferred: d.fence()?,
+            transfer: d.extra_stream()?,
+            // Index scores, MQA and expert activations never overlap.
+            // One query must fit even at the largest context and batch=1.
+            inter: d.allocate(4 * (10 * 4096 * c.batch).max(c.context))?,
             mixture: rows(10 * 768)?,
             expanded: rows(D)?,
             cold: d.allocate(PAIR * 512)?,
@@ -138,7 +149,20 @@ impl Engine {
             dev.free()? > 5 * 1024 * 1024 * 1024 + PAIR * config.hot * 28,
             "insufficient VRAM, reduce the resident expert count"
         );
-        let model = Model::load(&dev, &w, config.hot)?;
+        let mut model = Model::load(&dev, &w, config.hot)?;
+        if let Some(path) = std::env::var_os("MOEON_EXPERT_PROFILE") {
+            let hist =
+                crate::residency::profile(Path::new(&path)).context("loading expert profile")?;
+            let tables = hist.as_chunks::<512>().0;
+            let banks = model
+                .blocks
+                .iter_mut()
+                .filter_map(|b| b.ffn.as_mut()?.routed.as_mut());
+            for (r, counts) in banks.zip(tables) {
+                r.bank.prime(&dev, counts)?;
+            }
+            eprintln!("seeded expert cache from local histogram");
+        }
         dev.sync()?;
         eprintln!(
             "{} experts per routed layer fit in cache, {:.2} GiB VRAM free",
@@ -153,6 +177,7 @@ impl Engine {
             tokenizer,
             traffic: Traffic::default(),
             monitor,
+            use_tiles: std::env::var_os("MOEON_REFERENCE").is_none(),
         })
     }
     pub fn config(&self) -> &Config {
@@ -230,7 +255,12 @@ impl Engine {
             count,
             seq: batch.len(),
             time,
-            capacity: c.context,
+            use_tiles: self.use_tiles,
+            profile: std::env::var("MOEON_PROFILE_MIN")
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .filter(|&v| count >= v)
+                .map(|_| std::cell::RefCell::new(std::collections::BTreeMap::new())),
         };
         pass.run(
             "embed",
@@ -240,7 +270,7 @@ impl Engine {
             &[],
         )?;
         for (i, block) in self.model.blocks.iter_mut().enumerate() {
-            self.monitor.poll(d)?;
+            self.monitor.pace(d, count >= 512)?;
             pass.layer(block, &mut self.traffic)
                 .with_context(|| format!("running block {i}"))?;
         }
@@ -276,6 +306,9 @@ impl Engine {
         for item in batch {
             item.state.seen += item.ids.len();
         }
+        if let Some(times) = pass.profile {
+            eprintln!("profile {count} rows us {:?}", times.into_inner());
+        }
         Ok(predictions)
     }
 }
@@ -286,10 +319,19 @@ struct Pass<'a> {
     count: usize,
     seq: usize,
     time: usize,
-    capacity: usize,
+    use_tiles: bool,
+    profile: Option<std::cell::RefCell<std::collections::BTreeMap<&'static str, u64>>>,
 }
 impl Pass<'_> {
+    fn mark(&self, key: &'static str, before: Option<std::time::Instant>) -> Result<()> {
+        if let (Some(p), Some(t)) = (&self.profile, before) {
+            self.d.sync()?;
+            *p.borrow_mut().entry(key).or_default() += t.elapsed().as_micros() as u64;
+        }
+        Ok(())
+    }
     fn run(&self, key: &'static str, x: usize, y: usize, p: &[u64], n: &[usize]) -> Result<()> {
+        let before = self.profile.as_ref().map(|_| std::time::Instant::now());
         let mut values = [0; 12];
         for (out, &v) in values.iter_mut().zip(n) {
             *out = v.try_into()?;
@@ -298,8 +340,9 @@ impl Pass<'_> {
         // engine workspace. Grids use the bounded batch and sequence sizes.
         unsafe {
             self.d
-                .run(key, [x as u32, y as u32, 1], 256, Launch::args(p, &values))
+                .run(key, [x as u32, y as u32, 1], 256, Launch::args(p, &values))?;
         }
+        self.mark(key, before)
     }
     fn mat(&self, w: &Buffer, x: u64, y: u64, width: usize, height: usize) -> Result<()> {
         self.proj(w, x, y, [width, height, height], false)
@@ -309,6 +352,22 @@ impl Pass<'_> {
     }
     fn q8(&self, w: &Buffer, x: u64, y: u64, shape: [usize; 3], act: bool, n: usize) -> Result<()> {
         let [width, height, stride] = shape;
+        if self.use_tiles && n >= 96 && height >= 512 {
+            let (key, cols, rows) = if n < 160 || (height < 2048 && n < 512) {
+                ("tile12", 128, 32)
+            } else if n >= 512 && (2048..=4096).contains(&height) {
+                ("tile42", 128, 128)
+            } else {
+                ("tile22", 128, 64)
+            };
+            return self.run(
+                key,
+                height.div_ceil(cols),
+                n.div_ceil(rows),
+                &[w.addr(), x, y],
+                &[width, height, stride, act as usize, n],
+            );
+        }
         let (key, tile) = match n {
             1 => ("mat8", 1),
             2 => ("pack2", 2),
@@ -456,74 +515,163 @@ impl Pass<'_> {
             self.mat(&m.query, b.inq.addr(), b.query.addr(), D, 512)?;
             self.mat(&m.proj, x, b.proj.addr(), D, 4)?;
             let grid = self.time.div_ceil(8).min(1024);
+            // Stripe by actual history. This bounds scratch at max(expert
+            // workspace, one score row) even for a million-token capacity.
+            let stripe = b.inter.size() / (4 * self.time);
+            for start in (0..self.count).step_by(stripe) {
+                let n = stripe.min(self.count - start);
+                let offset = |width: usize| (4 * width * start) as u64;
+                let rows = b.rows.addr() + offset(2);
+                self.run(
+                    "index_scores",
+                    grid,
+                    n,
+                    &[
+                        b.seq.addr(),
+                        rows,
+                        b.query.addr() + offset(512),
+                        b.proj.addr() + offset(4),
+                        b.inter.addr(),
+                    ],
+                    &[m.index, grid, self.time],
+                )?;
+                self.run(
+                    "index_choose",
+                    n,
+                    1,
+                    &[
+                        b.seq.addr(),
+                        rows,
+                        b.inter.addr(),
+                        b.top.addr() + offset(2048),
+                    ],
+                    &[self.time],
+                )?;
+            }
+        }
+        if self.use_tiles && self.count > 16 && self.time > 48 {
+            let z = b.inter.addr();
             self.run(
-                "index_scores",
-                grid,
+                "mqa_logits",
+                self.time.min(2048).div_ceil(128),
+                self.count,
+                &[b.seq.addr(), b.rows.addr(), b.raw.addr(), z, b.top.addr()],
+                &[m.index],
+            )?;
+            self.run(
+                "mqa_prob",
+                16,
+                self.count,
+                &[b.seq.addr(), b.rows.addr(), z],
+                &[],
+            )?;
+            self.run(
+                "mqa_sum",
+                self.count,
+                1,
+                &[b.seq.addr(), b.rows.addr(), z, b.heads.addr(), b.top.addr()],
+                &[m.index],
+            )?;
+        } else if self.count <= 16 && self.time > 128 {
+            self.run(
+                "attend_part",
+                16 * self.time.min(2048).div_ceil(128),
                 self.count,
                 &[
                     b.seq.addr(),
                     b.rows.addr(),
-                    b.query.addr(),
-                    b.proj.addr(),
-                    b.scores.addr(),
+                    b.raw.addr(),
+                    b.partials.addr(),
+                    b.top.addr(),
                 ],
-                &[m.index, grid, self.capacity],
+                &[m.index],
             )?;
             self.run(
-                "index_choose",
+                "attend_reduce",
+                16,
                 self.count,
-                1,
-                &[b.seq.addr(), b.rows.addr(), b.scores.addr(), b.top.addr()],
-                &[self.capacity],
+                &[
+                    b.seq.addr(),
+                    b.rows.addr(),
+                    b.partials.addr(),
+                    b.heads.addr(),
+                ],
+                &[],
+            )?;
+        } else {
+            self.run(
+                "attend",
+                16,
+                self.count,
+                &[
+                    b.seq.addr(),
+                    b.rows.addr(),
+                    b.raw.addr(),
+                    b.heads.addr(),
+                    b.top.addr(),
+                ],
+                &[m.index],
             )?;
         }
-        self.run(
-            "attend",
-            16,
-            self.count,
-            &[
-                b.seq.addr(),
-                b.rows.addr(),
-                b.raw.addr(),
-                b.heads.addr(),
-                b.top.addr(),
-            ],
-            &[m.index],
-        )?;
         self.mat(&layer.out, b.heads.addr(), b.y.addr(), 4096, D)
     }
     fn experts(&self, r: &mut Routed, traffic: &mut Traffic) -> Result<()> {
         let b = self.b;
-        self.d.sync()?;
-        let mut logits = vec![0f32; 512 * self.count];
-        b.router.read(0, &mut logits)?;
-        let plan = r.bank.plan(self.d, &logits, &r.bias, &b.cold, traffic)?;
-        b.jobs.write(0, &plan.jobs)?;
-        b.weights.write(0, &plan.weights)?;
-        self.run(
-            "mx_up",
-            512,
-            plan.jobs.len(),
-            &[b.jobs.addr(), b.latent.addr(), b.inter.addr()],
-            &[],
-        )?;
-        self.run(
-            "mx_down",
-            96,
-            plan.jobs.len(),
-            &[b.jobs.addr(), b.inter.addr(), b.mixture.addr()],
-            &[],
-        )?;
+        let before = self.profile.as_ref().map(|_| std::time::Instant::now());
+        // Wait just for the shortcut. Attention and the shared FFN are
+        // already in flight, so PCIe transfers can run concurrently.
+        b.routed.sync()?;
+        // SAFETY: the routes kernel completed on this generation of the
+        // fence. Its mapped buffer has room for ten id/weight pairs per row.
+        let picks = unsafe {
+            std::slice::from_raw_parts(b.routes.cpu().cast::<[u32; 2]>(), self.count * 10)
+        };
+        let mut plan = r.bank.plan(&b.transfer, picks, &b.cold, traffic)?;
+        if self.use_tiles && self.count >= 64 {
+            plan.group();
+        }
+        let parts: [&[u8]; 3] = [
+            bytemuck::cast_slice(&plan.jobs),
+            bytemuck::cast_slice(&plan.groups),
+            bytemuck::cast_slice(&plan.weights),
+        ];
+        let tasks = b.tasks.addr();
+        let groups = tasks + parts[0].len() as u64;
+        let weights = groups + parts[1].len() as u64;
+        let mut size = 0;
+        // SAFETY: a later shortcut cannot run until the preceding layer
+        // consumed both the descriptors and the staging area. Every job
+        // uses 24 bytes plus at most one 8-byte group and one f32 weight.
+        unsafe {
+            for chunk in parts {
+                assert!(size + chunk.len() <= b.descriptors.size());
+                std::ptr::copy_nonoverlapping(
+                    chunk.as_ptr(),
+                    b.descriptors.cpu().add(size),
+                    chunk.len(),
+                );
+                size += chunk.len();
+            }
+            b.transfer.copy(tasks, b.descriptors.addr(), size)?;
+        }
+        b.transferred.record(&b.transfer)?;
+        b.transferred.wait_on(&self.d.stream)?;
+        self.mark("place", before)?;
+        let up = [tasks, b.latent.addr(), b.inter.addr(), groups];
+        let down = [tasks, b.inter.addr(), b.mixture.addr(), groups];
+        if plan.singles > 0 {
+            self.run("mx_up", 512, plan.singles, &up, &[])?;
+            self.run("mx_down", 96, plan.singles, &down, &[])?;
+        }
+        if !plan.groups.is_empty() {
+            self.run("tile_up", 16, plan.groups.len(), &up, &[])?;
+            self.run("tile_down", 3, plan.groups.len(), &down, &[])?;
+        }
         self.run(
             "combine",
             self.count,
             1,
-            &[
-                b.mixture.addr(),
-                b.weights.addr(),
-                r.norm.addr(),
-                b.latent.addr(),
-            ],
+            &[b.mixture.addr(), weights, r.norm.addr(), b.latent.addr()],
             &[],
         )?;
         self.mat(&r.expand, b.latent.addr(), b.expanded.addr(), 768, D)
@@ -533,13 +681,20 @@ impl Pass<'_> {
         if let Some(r) = layer.ffn.as_ref().and_then(|f| f.routed.as_ref()) {
             // The routed shortcut reads pre-attention streams.
             self.read(&r.read)?;
+            let gate = [r.gate.addr(), b.x.addr(), b.router.addr()];
+            if self.count >= 8 {
+                self.run("gate8", 64, self.count.div_ceil(8), &gate, &[self.count])?;
+            } else {
+                self.run("mat32", 64, self.count, &gate, &[D, 512, 512, 0])?;
+            }
             self.run(
-                "mat32",
-                64,
+                "routes",
                 self.count,
-                &[r.gate.addr(), b.x.addr(), b.router.addr()],
-                &[D, 512, 512, 0],
+                1,
+                &[b.router.addr(), r.bias.addr(), b.routes.addr()],
+                &[],
             )?;
+            b.routed.record(&self.d.stream)?;
             self.mat(&r.shrink, b.x.addr(), b.latent.addr(), D, 768)?;
         }
         self.read(&layer.read)?;
@@ -562,5 +717,12 @@ impl Pass<'_> {
             self.write(&ffn.write, routed)?;
         }
         Ok(())
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        let _ = self.buf.transfer.sync();
+        let _ = self.dev.sync();
     }
 }

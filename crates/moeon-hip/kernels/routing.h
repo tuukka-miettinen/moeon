@@ -1,0 +1,64 @@
+// Select ten routes on-device. Use lexicographic score/id order and
+// normalize the unbiased sigmoid values only after the final selection.
+struct Candidate{float rank,id;};
+DEVICE Candidate better(Candidate a,Candidate b){
+    return a.rank>b.rank || (a.rank==b.rank && a.id<b.id)?a:b;
+}
+DEVICE Candidate winner(Candidate c){
+    #pragma unroll
+    for(int k=16;k;k>>=1){
+        int peer=(tid()&31)^k;
+        c=better(c,{shuffle(c.rank,peer),shuffle(c.id,peer)});
+    }
+    return c;
+}
+struct Selected{u32 id;float weight;};
+KERNEL void routes(Args a){
+    SHARED Candidate waves[8];
+    SHARED Selected chosen[10];
+    int i=tid(), t=gx();
+    auto logits=a.at(0)+512*t;
+    auto bias=a.at(1);
+    float s=sigmoid(logits[i]),p=sigmoid(logits[i+256]);
+    Candidate x={s+bias[i],(float)i},y={p+bias[i+256],(float)(i+256)};
+    for(int k=0;k<10;k++){
+        Candidate local=winner(better(x,y));
+        if(!(i&31))waves[i/32]=local;
+        sync();
+        Candidate best=winner(waves[i&7]);
+        if(best.id==x.id){
+            chosen[k]={u32(best.id),s};x.rank=-__builtin_inff();
+        }
+        if(best.id==y.id){
+            chosen[k]={u32(best.id),p};y.rank=-__builtin_inff();
+        }
+        sync();
+    }
+    if(i<10){
+        float total=0;
+        #pragma unroll
+        for(int k=0;k<10;k++)total+=chosen[k].weight;
+        a.at<Selected>(2)[10*t+i]={chosen[i].id,chosen[i].weight*(3.16f/total)};
+    }
+}
+
+// One wave shares an unquantized router row across eight tokens. Keep
+// the accumulation order of frow so fine routing margins are preserved.
+KERNEL void gate8(Args a){
+    int row=gx()*8+tid()/32, first=gy()*8, n=a.n[0], lane=tid()&31;
+    const auto weight=a.at(0)+row*3072;
+    float acc[8]={};
+    for(int k=lane;k<3072;k+=32){
+        float g=weight[k];
+        #pragma unroll
+        for(int i=0;i<8;i++){
+            int t=first+i<n?first+i:first;
+            acc[i]=fma(g,a.at(1)[t*3072+k],acc[i]);
+        }
+    }
+    #pragma unroll
+    for(int i=0;i<8;i++){
+        float r=reduce32(acc[i]);
+        if(!lane&&first+i<n)a.at(2)[(first+i)*512+row]=r;
+    }
+}
