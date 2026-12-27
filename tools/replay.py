@@ -34,7 +34,10 @@ TASKS = (
 
 def prompt(case, run, index=0):
     """Fixed-width run and client IDs avoid accidentally replaying a cached tail."""
-    marker = f"Run {run:08d} client {index:02d}\n"
+    # Both log prompts start with the same 311 records. A shared
+    # marker used to let the long case restore the 4k checkpoint.
+    tag = 16 if case == "16k" else index
+    marker = f"Run {run:08d} client {tag:02d}\n"
     if case == "clients":
         return marker + TASKS[index]
     if case == "short":
@@ -150,7 +153,8 @@ def replay(args, pool, case, run):
                   traffic=delta, peak_fan_rpm=after.get("peak_fan_rpm"),
                   sensors=after.get("sensors"), cpu=after.get("cpu_sensor"))
     started = f"{last:.1f} ms" if last is not None else "unavailable"
-    print(f"{run} {case} first {started}, {count} tokens, "
+    cached = sum(r["cached"] for r in rows)
+    print(f"{run} {case} first {started}, {count} tokens, {cached} cached, "
           f"{count/seconds:.2f} tok/s including input", file=sys.stderr, flush=True)
     return report
 
@@ -187,7 +191,10 @@ def main():
     parser.add_argument("--base", default="http://127.0.0.1:8080")
     parser.add_argument("--cases", choices=CASES, nargs="+", default=CASES)
     parser.add_argument("--rounds", type=int, default=1)
-    parser.add_argument("--repeat-input", action="store_true",
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--require-cold", action="store_true",
+                      help="fail if any request restores a cached prefix")
+    mode.add_argument("--repeat-input", action="store_true",
                         help="reuse the first round's prompts and check response digests by client")
     parser.add_argument("--clients", type=int, default=8, choices=range(1, 9))
     parser.add_argument("--tokens", type=int, default=128)
@@ -211,7 +218,10 @@ def main():
                 if rows:
                     time.sleep(args.pause)
                 run = args.run if args.repeat_input else args.run + i
-                rows.append(replay(args, pool, case, run))
+                result = replay(args, pool, case, run)
+                if args.require_cold and any(r["cached"] for r in result["requests"]):
+                    parser.error(f"{case} reused a prefix. Pick a new run ID or start a fresh server.")
+                rows.append(result)
     json.dump(dict(engine=health, options=opts, medians=summarize(rows, args.cases),
                    measurements=rows), sys.stdout, indent=2, allow_nan=False)
     print()

@@ -2,6 +2,35 @@
 
 moeon 0.0.1 is under development. The main question is how long a coding agent waits for the next usable answer. A raw matrix rate, a fixed-history replay and a generated tool call measure different things.
 
+## Quiet MXFP4 baseline
+
+[Three recorded rounds](results/quiet-mxfp4.json) on [79c05f0](https://github.com/tuukka-miettinen/moeon/commit/79c05f0) used a Radeon RX 7900 XTX, Ryzen 7 5700X, 96 GiB DDR4-3200 and ROCm 7.1. The server used the Uncensored MXFP4_MOE checkpoint, a matching Q8_0 MTP file, a local [routing profile](#build-a-local-expert-profile), eight slots and a 65,536-token context. To try the same settings on a free GPU, set `MOEON_MODEL`, `MOEON_MTP` and `MOEON_EXPERT_PROFILE` to your own model directory and files as described in the [setup guide](../README.md#getting-started-for-ai-agents).
+
+```sh
+RUSTFLAGS="-C target-cpu=znver3" cargo build --release --locked
+MOEON_QUIET=1 MOEON_CPU_WORKERS=4 MOEON_CPU_SHARE=35 MOEON_MTP_VOCAB=65536 \
+  target/release/moeon serve nemochonk --port 8080 --batch 4096 --hot 144 --cache-mib 512
+```
+
+These are medians after warmup. Each test sent a fresh prompt with zero cached tokens. TTFT measures client time to the first generated text, which may be reasoning. Server prefill uses the number of fresh tokens. Generation excludes the first token. The code check requests a single token. All cooling pauses during a request count toward the result.
+
+| Input | TTFT | Prefill tok/s | Generation tok/s | Whole request | Cooling within request |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 44 tokens | 325 ms | 152 | 48.0 | 10.07 s | 3.32 s |
+| 1,058 tokens of code | 993 ms | 1,068 | — | 0.99 s | 0.09 s |
+| 4,096 tokens | 2.46 s | 1,715 | 46.3 | 12.50 s | 4.43 s |
+| 16,360 tokens | 11.20 s | 1,471 | 39.6 | 24.03 s | 9.46 s |
+
+Eight simultaneous streams reached **85.5 tokens/s combined** including prompt processing. Each client generated 128 tokens. The last stream started in 654 ms at the median. All 12 instruction, retrieval and tool checks passed. The hottest GPU sample was 72 °C, the CPU peaked at 65.1 °C and the highest observed GPU fan speed was 908 RPM. A cooler run, fewer generated tokens and a different expert profile can all shift these numbers.
+
+### Comparing the previous engine
+
+The external [chat](https://github.com/tuukka-miettinen/Pyroclast/blob/linux-avx2/tools/bench.py), [code](https://github.com/tuukka-miettinen/Pyroclast/blob/linux-avx2/tools/bench_prefill.py) and [concurrent](https://github.com/tuukka-miettinen/Pyroclast/blob/linux-avx2/tools/bench_agents.py) clients supplied the test bodies and scoring functions. We used loopback HTTP, four seconds between cases or bursts, greedy generation and the same record counts as the [saved Pyroclast 0.6.21 runs](https://github.com/tuukka-miettinen/Pyroclast/tree/linux-avx2/docs/bench-results/mainframe-ddr4-3200-20261226/upstream-0621). The chat prompts allowed 512 tokens with low reasoning effort. The sanity checks used a 256-token cap and disabled reasoning. The nonces and per-request counts are in the data file. For a self-contained alternative use [the public replay](#repeatable-http-measurements), which uses its own prompts.
+
+The older engine on this computer was faster. Its two recorded runs had a pooled median of 963 ms at 4k, 3.33 seconds at 16k and 282.7 tokens/s across eight clients. Single-stream generation at 4k was 157.4 tokens/s. It had a different memory layout and context configuration, with GPU junction peaks of 87–88 °C. Both engines passed the same 12 checks. The concatenated streamed text matched exactly for 11 and 14 of 24 concurrent responses against the two saved runs. Those runs agreed with each other for 15 of 24 responses. Exact text agreement and passing a task are separate measurements.
+
+The following sections record individual changes in development order. Runs with different token caps, draft settings or temperatures are useful for diagnosis but should be compared within each experiment.
+
 ## First kernel pass
 
 These are single observations on one RX 7900 XTX with a 283 W limit, a Ryzen 7 5700X, 96 GiB DDR4-3200 and ROCm 7.1. The model was the two-shard Uncensored MXFP4_MOE checkpoint, with 144 of 512 experts per routed layer cached on the GPU. The server used 32,768 positions, eight slots and a release build targeting Zen 3. No draft model was active. Model loading is excluded.
@@ -157,11 +186,11 @@ On the same 16,360-token input, time to the first streamed delta fell from 33.04
 
 ## Repeatable HTTP measurements
 
-Start a fresh server for each configuration. Use the same `--run` and check for zero cache hits on the long prompts. To run a quick check followed by a longer measurement, choose different run IDs.
+Start a fresh server for each configuration. Use the same `--run` and check for zero cache hits on the long prompts. To run a quick check followed by a longer measurement, choose different run IDs. Add `--require-cold` to fail on a cache hit. The two log lengths use distinct fixed-width markers so the longer one can no longer pick up a checkpoint from the shorter one.
 
 ```sh
 python3 tools/replay.py --cases short code clients --clients 2 --tokens 32 --run 60614813
-python3 tools/replay.py --rounds 3 --run 60614814 --tokens 128 > replay.json
+python3 tools/replay.py --rounds 3 --run 60614814 --tokens 128 --require-cold > replay.json
 ```
 
 This client uses Python's standard library. The synthetic prompts match the *lengths* of the earlier development tests. Their content differs. It checks token counts against the NemoChonk tokenizer and records the SHA-256 digest of each streamed response without saving the text. Digest comparisons require the same prompt, reasoning effort and output limit. The benchmark never runs generated code.

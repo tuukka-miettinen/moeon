@@ -53,7 +53,7 @@ The API binds to loopback by default. Keep it private. There is no authenticatio
 
 Full-model runs require at least 50 GiB of available host RAM and a free 24 GiB GPU with AMD Linux temperature sensors exposed. The default cache holds up to 144 experts per routed layer in VRAM. The server [returns expert memory to long conversations](docs/performance.md#making-room-for-conversation-history) as needed. Reduce `--hot` if the model does not fit at startup. The runtime starts pacing at a 76 °C hotspot for large prompts and 79 °C for lighter passes. A 90 °C sample stops inference. For a quieter server, set `MOEON_QUIET=1`. This trades speed for longer pauses and leaves the system fan curve alone. Monitor the machine independently during testing.
 
-The development host has a Ryzen 7 5700X and 96 GiB of DDR4-3200. The fast CPU path detects AVX2, FMA and F16C at runtime. The CPU model is unrestricted. [Try CPU workers](docs/performance.md#keeping-some-routes-on-the-cpu) or [collect a local expert profile](docs/performance.md#build-a-local-expert-profile) to tune weight placement. The native GPU code targets gfx1100 with wave32.
+The development host has a Ryzen 7 5700X and 96 GiB of DDR4-3200. The fast CPU path detects AVX2, FMA and F16C at runtime. Other x86-64 CPUs with those instructions can use the same path. [Try CPU workers](docs/performance.md#keeping-some-routes-on-the-cpu) or [collect a local expert profile](docs/performance.md#build-a-local-expert-profile) to tune weight placement. The native GPU code targets gfx1100 with wave32.
 
 For offline development after fetching the locked dependencies, run `MOEON_CPU_ONLY=1 cargo test --workspace --locked --offline`. Unset `MOEON_CPU_ONLY` before building GPU binaries.
 
@@ -70,7 +70,18 @@ The draft consumes about 1.68 GiB of extra VRAM plus one extra KV layer. Reduce 
 
 ## Benchmarks
 
-[Measured performance and tradeoffs](docs/performance.md) cover time to first token, generation, kernel accuracy and quiet operation. In early tests, processing a fresh 4,096-token prompt took 2.69 seconds to first token after tuning, down from 19.16 seconds. This is a single-machine development result.
+### Quiet mode on the RX 7900 XTX
+
+On a Ryzen 7 5700X with 96 GiB DDR4-3200, the Uncensored MXFP4_MOE model gave these medians over three fresh runs. [Settings, raw data and comparison with Pyroclast](docs/performance.md#quiet-mxfp4-baseline) include an optional Q8_0 draft, four AVX2 workers and a local expert profile.
+
+| Fresh tokens | Time to first token | Generation |
+| ---: | ---: | ---: |
+| 44 | 325 ms | 48.0 tok/s |
+| 1,058 | 993 ms | One-token code test |
+| 4,096 | 2.46 s | 46.3 tok/s |
+| 16,360 | 11.20 s | 39.6 tok/s |
+
+Eight clients together produced 85.5 tokens/s including prompt processing. One [two-agent workflow](docs/agents.md#client-and-workflow-checks) finished all 12 turns in 6.30 seconds, with 82% of input tokens served from cache. These are development results on one computer. Time to first token can include reasoning. The benchmark counts cooling pauses.
 
 For agents that switch between conversations, try `MOEON_HOST_CACHE_MIB=2048` with at least 2 GiB of extra host memory available. This optional [second prefix cache](docs/performance.md#switching-between-conversations) stores older checkpoints in RAM. Measure reuse with `python3 tools/rotate.py`.
 
