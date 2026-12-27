@@ -221,6 +221,7 @@ struct Work {
     transferred: Fence,
     transfer: Stream,
     cold: Staging,
+    decode_slots: Vec<u64>,
 }
 impl Work {
     fn new(d: &Device, c: &Config) -> Result<Self> {
@@ -237,7 +238,7 @@ impl Work {
             s.parse::<usize>().context("invalid MOEON_MTP_VOCAB")
         })?;
         draft::validate_vocab(draft_vocab)?;
-        Ok(Self {
+        let mut work = Self {
             draft_vocab,
             undo: None,
             panels: if c.batch >= 320 && std::env::var_os("MOEON_DIRECT_TILES").is_none() {
@@ -292,9 +293,51 @@ impl Work {
             transferred: d.fence()?,
             transfer: d.extra_stream()?,
             cold: Staging::new(d, 512 - c.hot)?,
-        })
+            decode_slots: Vec::new(),
+        };
+        if std::env::var("MOEON_DECODE_CACHE").as_deref() == Ok("1") && c.hot > 0 {
+            work.decode_slots = work.spare_pairs(c);
+        }
+        Ok(work)
     }
 }
+
+// Short target calls have at most 8 inputs. An independent draft call
+// handles at most MAX_SEQUENCES rows, also 8. The caller must revoke
+// temporary slots before dispatching a larger batch, including resumes.
+pub(crate) const SHORT_ROWS: usize = 8;
+const _: () = assert!(MAX_SEQUENCES <= SHORT_ROWS);
+impl Work {
+    fn spare_pairs(&self, c: &Config) -> Vec<u64> {
+        use moeon_router::{EXPANDED, LATENT, SELECT};
+        let picks = SHORT_ROWS * SELECT;
+        let mut slots: Vec<_> = self.cold.spare(picks).collect();
+        let mut add = |buf: &Buffer, skip: usize| {
+            let limit = buf.size().saturating_sub(skip) / PAIR;
+            slots.extend((0..limit).map(|i| buf.addr() + (skip + i * PAIR) as u64));
+        };
+        // Projection panels only run at 320 or more rows.
+        if let Some(q) = &self.panels {
+            add(q, 0);
+        }
+        // GDP uses 16,896 floats per input. The expert up projection
+        // needs 4,096 per pick and sparse scoring can need a full
+        // context per query. All use the beginning of raw.
+        let raw = (picks * EXPANDED)
+            .max(SHORT_ROWS * 16896)
+            .max(SHORT_ROWS * c.context);
+        add(&self.raw, (8usize << 20).max(raw * 4));
+        // MQA offsets are based on the configured batch capacity.
+        // Leave the entire area through 'top' intact, even on one row.
+        let end = (self.mqa.top - self.z.addr()) as usize + c.batch * 2048 * 4;
+        add(&self.z, (8usize << 20).max(end).max(4 * SHORT_ROWS * 16896));
+        // The largest short write in x is the split down projection.
+        add(&self.x, (4usize << 20).max(picks * 8 * LATENT * 4));
+        add(&self.y, (4usize << 20).max(4 * SHORT_ROWS * D));
+        slots
+    }
+}
+
 impl Engine {
     pub fn open(dir: &Path, config: Config) -> Result<Self> {
         config.check()?;
@@ -414,6 +457,26 @@ impl Engine {
     /// This changes dispatch, never the underlying weight representation.
     pub fn set_reference(&mut self, reference: bool) {
         self.use_tiles = !reference;
+    }
+    /// Let decoding use the unused ends of prefill buffers. This does
+    /// not allocate any more VRAM. Returns the number of available slots.
+    /// Calling this between batches also clears any previous assignment.
+    pub fn set_decode_cache(&mut self, enable: bool) -> Result<usize> {
+        self.dev.sync()?;
+        for routed in self
+            .model
+            .blocks
+            .iter_mut()
+            .filter_map(|b| b.ffn.as_mut()?.routed.as_mut())
+        {
+            routed.bank.use_temporary(&[]);
+        }
+        self.buf.decode_slots = if enable && self.config.hot > 0 {
+            self.buf.spare_pairs(&self.config)
+        } else {
+            Vec::new()
+        };
+        Ok(self.buf.decode_slots.len())
     }
     pub fn config(&self) -> &Config {
         &self.config
@@ -777,6 +840,30 @@ impl Engine {
         loop {
             let d = &self.dev;
             let b = &self.buf;
+            if !b.decode_slots.is_empty() {
+                // The old batch finished on this stream before the loop
+                // starts or resumes. Each bank gets a disjoint slice.
+                let lending = count <= SHORT_ROWS;
+                let active = self
+                    .model
+                    .blocks
+                    .iter()
+                    .filter_map(|b| b.ffn.as_ref()?.routed.as_ref())
+                    .any(|r| r.bank.has_temporary());
+                if active != lending {
+                    let slots = if lending {
+                        b.decode_slots.as_slice()
+                    } else {
+                        &[]
+                    };
+                    let banks = self
+                        .model
+                        .blocks
+                        .iter_mut()
+                        .filter_map(|b| Some(&mut b.ffn.as_mut()?.routed.as_mut()?.bank));
+                    crate::residency::share_workspace(banks, slots);
+                }
+            }
             b.ids.write(0, &inputs)?;
             b.rows.write(0, &rows)?;
             b.seq.write(0, &seq)?;
@@ -1512,6 +1599,7 @@ impl Pass<'_> {
             traffic,
             self.use_tiles && self.count >= 64,
             self.host_share(),
+            self.decode_share(),
         )?;
         self.host_mark("plan", t);
         let t = self.host_start();
@@ -1599,9 +1687,19 @@ impl Pass<'_> {
         }
         // CPU jobs read complete expert pairs from RAM and write distinct
         // output ranks. Allow them to run while DMA feeds the cold GPU list.
-        let t = self.host_start();
-        self.host_jobs(&r.bank, &plan.host)?;
-        self.host_mark("cpu_experts", t);
+        // For short batches, submit the wait on the device and queue
+        // both sets of GPU rows before starting the host calculation.
+        // Each route has a unique output. Only combine needs every row.
+        let cpu = || {
+            let t = self.host_start();
+            self.host_jobs(&r.bank, &plan.host)?;
+            self.host_mark("cpu_experts", t);
+            Ok::<_, anyhow::Error>(())
+        };
+        let queue_first = self.decode_share() > 0 && !b.quiet_wait;
+        if !queue_first {
+            cpu()?;
+        }
         // Panel metadata is in compute order, so only the corresponding
         // weight transfers have to complete before this section. All
         // vector tails still wait for the full transfer as before.
@@ -1634,6 +1732,9 @@ impl Pass<'_> {
             plan.ready_singles..plan.singles,
             first..plan.groups.len(),
         )?;
+        if queue_first {
+            cpu()?;
+        }
         self.run(
             "combine",
             self.count,

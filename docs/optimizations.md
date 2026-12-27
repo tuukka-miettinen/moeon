@@ -6,11 +6,11 @@ This checklist covers the Uncensored MXFP4_MOE NemoChonk path on one Radeon RX 7
 
 | Technique | Current behavior |
 | --- | --- |
-| Dynamic expert caching in VRAM | [Active](../crates/moeon-core/src/residency.rs). Each layer scores recent routes, promotes useful experts and protects active slots. Context growth can borrow expert memory. The [measured resident fraction](performance.md#following-expert-weights-through-a-4k-prompt) was 82–86% during generation and 47–65% during prefill. |
+| Dynamic expert caching in VRAM | [Active](../crates/moeon-core/src/residency.rs). Each layer scores recent routes, promotes useful experts and protects active slots. Context growth can borrow expert memory. [Short batches](performance.md#using-idle-prefill-memory-for-decoding) can also lend space back with `MOEON_DECODE_CACHE=1`. The [measured resident fraction](performance.md#following-expert-weights-through-a-4k-prompt) was 82–86% during generation and 47–65% during prefill. |
 | Expert prewarming | [Optional](performance.md#build-a-local-expert-profile). Set `MOEON_EXPERT_PROFILE` to a local histogram. Placement continues to adapt. |
 | Parallel CPU and GPU experts | [Optional](performance.md#keeping-some-routes-on-the-cpu). Try `MOEON_CPU_WORKERS=4` and `MOEON_CPU_SHARE=35`. The GPU runs shared and resident work while the CPU computes selected misses. |
 | Asynchronous PCIe transfers | [Active](performance.md#computing-while-weights-move). One HIP stream stages missing weights while another computes. Some layers still have to wait. |
-| Adaptive workload balancing | Partial. The planner changes its assignment based on misses, batch size, repeated routes and the CPU budget. Worker count and target share stay fixed during a run. |
+| Adaptive workload balancing | Partial. The planner changes its assignment based on misses, batch size, repeated routes and the CPU budget. Set `MOEON_DECODE_CPU_SHARE=50` for a separate short-batch budget with sparse workers. Worker count stays fixed during a run. |
 | AVX2 and AVX-512 | [AVX2, FMA and F16C](../crates/moeon-router/src/host.rs) are used on the Ryzen 7 5700X. There is no AVX-512 implementation. |
 | Activation sparsity | [Optional](performance.md#sharing-sparse-expert-weights-between-the-cpu-and-gpu). `MOEON_SPARSE_EXPERTS=1` packs MXFP4 down projections by column. The AVX2 and HIP vector paths skip exact zeros. Matrix batches keep the WMMA calculation. |
 | SSD expert offload | Unsupported. The GGUF lives on disk. Its 44.62 GiB of expert weights stay in host RAM during inference. |

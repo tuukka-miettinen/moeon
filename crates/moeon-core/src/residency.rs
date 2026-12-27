@@ -78,6 +78,24 @@ impl Policy {
         if tile { wanted.min(64) } else { wanted }
     }
 
+    // Assign lightweight misses to the CPU before the replacement
+    // policy decides which of the remaining pairs to transfer. Keep
+    // repeated routes together so one DMA serves all of their rows.
+    fn short_jobs(&self, counts: &[u16; EXPERTS], share: usize) -> [bool; EXPERTS] {
+        let mut ids = Vec::with_capacity(super::engine::SHORT_ROWS * SELECT);
+        for (id, &count) in counts.iter().enumerate() {
+            if count != 0 && self.slot[id] == EMPTY {
+                ids.push(id);
+            }
+        }
+        ids.sort_unstable_by_key(|&id| (counts[id], self.score[id], id));
+        let take = (ids.len() * share + 50) / 100;
+        let mut hosts = [false; EXPERTS];
+        for id in ids.into_iter().take(take) {
+            hosts[id] = true;
+        }
+        hosts
+    }
     /// Keep every current hit stable until its last use. Never evict
     /// something referenced by a pending descriptor in the same dispatch.
     fn admit(&mut self, id: usize, counts: &[u16; EXPERTS]) -> Option<usize> {
@@ -128,6 +146,10 @@ impl Staging {
             extra: Vec::new(),
             slots: Vec::new(),
         })
+    }
+    // Only the base buffer persists through context growth and shrinkage.
+    pub(super) fn spare(&self, keep: usize) -> impl Iterator<Item = u64> + '_ {
+        (keep..self.base.size() / PAIR).map(|i| self.base.addr() + (i * PAIR) as u64)
     }
     // A cold slot serves all layers, so for each step down in capacity
     // we retain just one slab and release the other 27.
@@ -204,6 +226,8 @@ pub(crate) struct Bank {
     // Host and device use the same second projection layout.
     pub(crate) columns: bool,
     hot: Vec<Buffer>,
+    // Addresses in engine-owned scratch, valid only during short batches.
+    temporary: Vec<u64>,
     policy: Policy,
     session: Option<Box<Session>>,
     pub(crate) observed: Option<Histogram>,
@@ -249,6 +273,7 @@ impl Bank {
             raw,
             columns,
             hot,
+            temporary: Vec::new(),
             policy: Policy::new(capacity),
             session: None,
             observed: None,
@@ -276,7 +301,7 @@ impl Bank {
             self.policy.slot[id] = slot;
             self.policy.owner[slot] = id;
             let src = self.raw.addr() + (PAIR * id) as u64;
-            let dst = address(&self.hot, slot);
+            let dst = self.locate(slot);
             // SAFETY: this bank is unused until initialization completes,
             // each source is a checked expert plane, every slot is distinct.
             unsafe {
@@ -295,13 +320,39 @@ impl Bank {
         }
     }
 
+    pub(super) fn has_temporary(&self) -> bool {
+        !self.temporary.is_empty()
+    }
+    fn locate(&self, slot: usize) -> u64 {
+        let start = self.policy.owner.len() - self.temporary.len();
+        if slot < start {
+            address(&self.hot, slot)
+        } else {
+            self.temporary[slot - start]
+        }
+    }
+    // A resumed prompt must forget every borrowed location before any
+    // kernel reuses it. The permanent slabs keep their original indices.
+    pub(super) fn use_temporary(&mut self, slots: &[u64]) {
+        if self.temporary == slots {
+            return;
+        }
+        let start = self.policy.owner.len() - self.temporary.len();
+        self.policy.truncate(start);
+        self.temporary.clear();
+        self.temporary.extend_from_slice(slots);
+        assert!(start + slots.len() <= EXPERTS);
+        self.policy.owner.resize(start + slots.len(), EMPTY);
+    }
     pub(super) fn release(&mut self) -> Option<Buffer> {
+        self.use_temporary(&[]);
         let slab = self.hot.pop()?;
         let keep = self.policy.owner.len() - slab.size() / PAIR;
         self.policy.truncate(keep);
         Some(slab)
     }
     pub(super) fn restore(&mut self, slab: Buffer) {
+        self.use_temporary(&[]);
         let size = self.policy.owner.len() + slab.size() / PAIR;
         self.policy.owner.resize(size, EMPTY);
         self.hot.push(slab);
@@ -320,6 +371,7 @@ impl Bank {
         traffic: &mut Traffic,
         tile: bool,
         host_share: usize,
+        decode_share: usize,
     ) -> Result<(Plan, Vec<Transfer>)> {
         let n = picks.len() / SELECT;
         let mut counts = [0u16; EXPERTS];
@@ -336,9 +388,15 @@ impl Bank {
             ids.push(id);
             weights.push(w);
         }
+        self.policy.observe(&counts, n);
         let mut budget = 0;
         let assigned = if let Some(s) = &mut self.session {
             s.hosts(&counts, n, host_share, tile)
+        } else if decode_share > 0 {
+            debug_assert!(
+                self.columns && host_share > 0 && !tile && n <= super::engine::SHORT_ROWS
+            );
+            self.policy.short_jobs(&counts, decode_share)
         } else {
             budget = self.policy.host_budget(&counts, host_share, tile);
             [false; EXPERTS]
@@ -346,7 +404,6 @@ impl Bank {
         if let Some(obs) = &mut self.observed {
             obs.record(&counts, n);
         }
-        self.policy.observe(&counts, n);
         let mut addresses = [0u64; EXPERTS];
         let mut staging = 0;
         let mut copies: Vec<Transfer> = vec![];
@@ -361,13 +418,13 @@ impl Bank {
             }
             let slot = self.policy.slot[id];
             if slot != EMPTY {
-                addresses[id] = address(&self.hot, slot);
+                addresses[id] = self.locate(slot);
                 traffic.resident += u64::from(count);
                 continue;
             }
             let dest = if let Some(index) = self.policy.admit(id, &counts) {
                 traffic.promotions += 1;
-                address(&self.hot, index)
+                self.locate(index)
             } else if budget > 0
                 && (Policy::host_ok(n, count, tile)
                     || (self.columns && !tile && n <= 8 && count == 2))
@@ -410,6 +467,79 @@ impl Bank {
         ))
     }
 }
+/// Estimate the fraction of routes still missing if a layer can
+/// keep its most frequent experts. Only used at a batch transition.
+struct Demand {
+    weights: [u32; EXPERTS],
+    base: usize,
+    extra: usize,
+    uncached: u64,
+    total: u64,
+}
+impl Demand {
+    fn new(policy: &Policy) -> Self {
+        let base = policy.owner.len();
+        let mut weights = policy.score;
+        if weights.iter().all(|w| *w == 0) {
+            weights.fill(1);
+        }
+        weights.sort_unstable_by(|a, b| b.cmp(a));
+        let sum = |row: &[u32]| row.iter().map(|&s| u64::from(s)).sum();
+        Self {
+            base,
+            extra: 0,
+            uncached: sum(&weights[base..]),
+            total: sum(&weights),
+            weights,
+        }
+    }
+    fn next(&self) -> usize {
+        self.base + self.extra
+    }
+}
+
+fn distribute(banks: &mut [Demand], capacity: usize) {
+    // Repeatedly give one more place to the highest remaining
+    // miss fraction. Compare fractions without rounding. Spread
+    // spare capacity evenly on a tie, including empty histograms.
+    for _ in 0..capacity {
+        let Some(bank) = banks
+            .iter_mut()
+            .filter(|b| b.next() < EXPERTS)
+            .max_by(|a, b| {
+                let x = u128::from(a.uncached) * u128::from(b.total);
+                let y = u128::from(b.uncached) * u128::from(a.total);
+                x.cmp(&y).then_with(|| b.extra.cmp(&a.extra))
+            })
+        else {
+            break;
+        };
+        bank.uncached -= u64::from(bank.weights[bank.next()]);
+        bank.extra += 1;
+    }
+}
+
+pub(super) fn share_workspace<'a>(banks: impl Iterator<Item = &'a mut Bank>, slots: &[u64]) {
+    if slots.is_empty() {
+        for bank in banks {
+            bank.use_temporary(&[]);
+        }
+        return;
+    }
+    let banks: Vec<_> = banks.collect();
+    let mut needs = banks
+        .iter()
+        .map(|b| Demand::new(&b.policy))
+        .collect::<Vec<_>>();
+    distribute(&mut needs, slots.len());
+    let mut offset = 0;
+    for (bank, need) in banks.into_iter().zip(needs) {
+        let end = offset + need.extra;
+        bank.use_temporary(&slots[offset..end]);
+        offset = end;
+    }
+}
+
 /// An adjacent run of whole expert pairs in both host and device memory.
 pub(crate) struct Transfer {
     pub dst: u64,
@@ -720,6 +850,37 @@ pub(crate) fn profile(path: &std::path::Path) -> Result<Vec<u64>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_jobs_keep_cached_and_reused_routes_on_the_gpu() {
+        let mut policy = Policy::new(1);
+        policy.owner[0] = 1;
+        policy.slot[1] = 0;
+        policy.score[3] = 11;
+        let mut counts = [0; EXPERTS];
+        counts[..5].copy_from_slice(&[2, 1, 1, 1, 1]);
+        let assigned = policy.short_jobs(&counts, 50);
+        assert_eq!(&assigned[..5], &[false, false, true, false, true]);
+        assert_eq!(assigned.iter().filter(|&&b| b).count(), 2);
+        let all = policy.short_jobs(&counts, 100);
+        assert_eq!(&all[..5], &[true, false, true, true, true]);
+    }
+    #[test]
+    fn scratch_follows_pressure_and_respects_the_expert_count() {
+        let mut concentrated = Policy::new(4);
+        concentrated.score[0] = 1_000_000;
+        let mut spread = Policy::new(4);
+        spread.score.fill(1);
+        let mut requests = [Demand::new(&concentrated), Demand::new(&spread)];
+        distribute(&mut requests, 16);
+        assert_eq!([requests[0].extra, requests[1].extra], [0, 16]);
+        let cold = Policy::new(EXPERTS - 3);
+        let mut requests = [Demand::new(&cold), Demand::new(&cold)];
+        distribute(&mut requests, 4);
+        assert_eq!([requests[0].extra, requests[1].extra], [2, 2]);
+        distribute(&mut requests, 12);
+        assert_eq!([requests[0].next(), requests[1].next()], [EXPERTS, EXPERTS]);
+    }
     #[test]
     fn early_panels_require_the_whole_transfer_prefix() {
         // Four resident experts and 80 cold ones. The first 68 cold

@@ -1372,3 +1372,34 @@ A repeated GPU-only run on the sparse MXFP4 path exposed a numerical issue. The 
 The test compared starting a prompt twice on the same loaded model. **44 of 162 results differed** even with temporary slots disabled both times. Using the original input batch size for both groups removed that dependence. Batches of 16 or fewer rows have at most 160 routes, which fit the split reduction. Larger batches always use the direct reduction for vector jobs.
 
 After the fix, the GPU-only comparison with temporary storage off and then on matched **24,117,248 full vocabulary scores and 280 draft IDs bit for bit**. The test switched between 1–8 and 9–4,096 rows, crossed the sparse attention threshold, resized the cache, ran decoding inside a suspended prompt and finished with eight parallel lanes. GPU hotspot peaked at 84 °C and the CPU at 68.625 °C. These guarantees concern identical batching and GPU execution. Changing the batch shape or moving reductions between AVX2 and HIP can still change their rounding.
+
+## Using idle prefill memory for decoding
+
+With `MOEON_DECODE_CACHE=1`, short batches reuse the unused portion of the transfer buffer and the unused space in the projection and attention workspaces. No model weight changes and no additional GPU allocation is needed. The engine reserves enough room for every active route, the maximum draft batch and sparse scores at the configured context length. It discards the temporary slot assignments before a batch larger than eight, including when resuming a larger suspended prompt and whenever the permanent cache changes size. The temporary slots do not count toward the permanent expert limit in `/health`.
+
+Allocation follows the routing histogram. For each layer the engine estimates how much of its traffic would remain uncached with the available spaces. It repeatedly assigns the next place to the layer with the highest remaining fraction. Between transitions it uses the usual online replacement policy. The split adapts to a new prompt without hard-coding layer IDs or requiring a saved profile.
+
+For sparse offload, `MOEON_DECODE_CPU_SHARE=50` gives the CPU first choice of half the missing experts during batches of up to eight rows. It favors experts used by just one token and then those with a lower recent score. In standard mode the GPU queues its remaining expert work before the CPU calculates its part. This can hide more CPU time behind the weight transfers and the two GPU projections. This option needs CPU workers and `MOEON_SPARSE_EXPERTS=1`. A stable CPU schedule takes precedence. Large batches continue using `MOEON_CPU_SHARE`.
+
+In a paired experiment we redistributed 448 temporary slots on top of 159 permanent slots per layer. The [fixed 4K replay](#timing-the-same-404-token-continuation) used the same 50% CPU policy throughout. We ran each of the following splits twice after warmup and reversed their order for the second sweep. The uneven split was calculated from the scores available after prefill.
+
+| Placement | Weight pairs transferred per group | CPU expert rows | Draft and verification time | With engine pauses |
+| --- | ---: | ---: | ---: | ---: |
+| 16 places for every layer | 44.40 | 59.02 | 17.47 ms | 17.49 ms |
+| Assigned by uncached fraction | 41.31 | 55.82 | 16.87 ms | 16.95 ms |
+
+This reduced transfers by 7.0% and active time by 3.5%. The draft IDs and best text IDs held for all 193 groups and 521 verification positions. Scores can differ when a route changes processors. On a GPU-only run, use `cargo run --release --locked --example workspace` to check the full vocabulary across both modes with real weights. Unset `MOEON_CPU_WORKERS` before running it. The check uses a 4,096-token workspace and deliberately triggers memory reclamation.
+
+### First API and tool checks with shared workspace
+
+The first live trial enabled the workspace and 50% short CPU share together. It used the 4,096-token workspace, 159 permanent places per layer, eight CPU workers, a 62% prefill budget, adaptive MTP, the sparse expert layout and an 84 °C hotspot setting. All 12 sanity tests passed. Compared with the preceding development build that shared the spare space equally, 15 of 18 individual response digests and six of eight concurrent digests matched. The three timed chat continuations changed. The [fixed replay](#using-idle-prefill-memory-for-decoding) gives a better estimate of the placement benefit than comparing the time to generate different answers.
+
+| Fresh tokens | First token | Generation |
+| ---: | ---: | ---: |
+| 44 | 207 ms | 126.7 tok/s |
+| 4,096 | 1.344 s | 126.9 tok/s |
+| 16,360 | 6.050 s | 112.7 tok/s |
+
+Eight simultaneous clients completed 1,024 tokens at 193.7 tokens/s combined, including 0.27 s of cooling. In a separate set of six bursts we compared the default settings, disabling both proposal types and forcing one neural draft per lane. With neural drafts, the engine needed 87–88 passes instead of 128, but the wider passes took more time each. Excluding cooling, the two runs with forced drafts yielded 174–179 tokens/s versus 200–225 tokens/s with the default. We left eight-lane neural drafts off by default.
+
+The [two-client tool loop](agents.md#two-clients-using-normal-gpu-pacing) passed 36/36 turns with 82.3% prefix reuse. The three times were 4.21, 2.87 and 2.66 seconds. A real Pi session retrieved the expected phrase from a local file, and a real Hermes session called the local verification tool with the required argument and reported its answer on the second request. Across the benchmark and subsequent checks on the same server, GPU junction reached 86 °C, the CPU reached 69.75 °C and swap did not grow.

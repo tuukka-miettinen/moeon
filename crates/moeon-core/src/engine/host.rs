@@ -20,6 +20,7 @@ pub(super) struct Transport {
     input: Host,
     output: Host,
     share: usize,
+    decode_share: usize,
 }
 fn number(option: &str, fallback: usize) -> Result<usize> {
     std::env::var(option).map_or(Ok(fallback), |v| {
@@ -37,6 +38,11 @@ impl Transport {
             (1..=100).contains(&share),
             "MOEON_CPU_SHARE needs an integer percentage from 1 to 100"
         );
+        let decode_share = number("MOEON_DECODE_CPU_SHARE", 0)?;
+        ensure!(
+            decode_share <= 100,
+            "MOEON_DECODE_CPU_SHARE needs a percentage from 0 to 100"
+        );
         let workers = RefCell::new(Workers::new(threads)?);
         let input = d.mapped(MAX_ROWS * LATENT * 4)?;
         let output = d.mapped(MAX_JOBS * (LATENT + 1) * 4)?;
@@ -51,6 +57,7 @@ impl Transport {
             input,
             output,
             share,
+            decode_share,
         }))
     }
 }
@@ -64,6 +71,13 @@ impl Pass<'_> {
     }
     pub(super) fn host_share(&self) -> usize {
         self.host().map_or(0, |h| h.share)
+    }
+    pub(super) fn decode_share(&self) -> usize {
+        if self.b.columns && self.count <= super::SHORT_ROWS {
+            self.host().map_or(0, |h| h.decode_share)
+        } else {
+            0
+        }
     }
     pub(super) fn host_latent(&self) -> Option<u64> {
         self.host().map(|h| h.input.addr())
