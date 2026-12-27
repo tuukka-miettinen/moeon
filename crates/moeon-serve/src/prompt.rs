@@ -20,6 +20,7 @@ pub struct Prompt {
     pub names: Vec<String>,
     pub effort: Option<String>,
     pub reused_text_tokens: usize,
+    pub sources: Vec<std::sync::Arc<[u32]>>,
 }
 
 fn name(function: &Value) -> Result<&str> {
@@ -109,6 +110,56 @@ fn args(v: &Value) -> Result<String> {
     Ok(spaced(x))
 }
 
+// File readers commonly wrap multiline text in JSON, add line numbers,
+// or do both. These alternatives are for proposing tokens only. The prompt
+// uses the exact original bytes, including any numbering and escaping.
+fn unnumber(text: &str) -> Option<String> {
+    let mut result = String::new();
+    let mut found = 0;
+    for raw in text.split_inclusive('\n') {
+        let line = raw.trim_start_matches([' ', '\t']);
+        if line.trim().is_empty() {
+            result.push_str(raw);
+            continue;
+        }
+        let width = line.bytes().take_while(u8::is_ascii_digit).count();
+        if width == 0 || width > 10 {
+            return None;
+        }
+        let rest = line[width..].trim_start_matches(' ');
+        let after = rest
+            .strip_prefix('|')
+            .or_else(|| rest.strip_prefix(':'))
+            .or_else(|| rest.strip_prefix('\t'))?;
+        // A tab or compact pipe ends the marker, so the following spaces
+        // all belong to the source. A spaced pipe convention adds one.
+        let body = if line[width..].starts_with(' ') && rest.starts_with('|') {
+            after.strip_prefix(' ').unwrap_or(after)
+        } else {
+            after
+        };
+        result.push_str(body);
+        found += 1;
+    }
+    (found >= 2).then_some(result)
+}
+fn source_text(s: &str) -> Vec<String> {
+    let mut out = vec![];
+    if s.trim_start().starts_with('{')
+        && let Ok(v) = serde_json::from_str::<Value>(s)
+    {
+        for key in ["content", "output"] {
+            if let Some(raw) = v[key].as_str().filter(|v| v.contains('\n')) {
+                out.push(raw.to_owned());
+                out.extend(unnumber(raw));
+            }
+        }
+    } else {
+        out.extend(unnumber(s));
+    }
+    out
+}
+
 struct Writer<'a> {
     codec: &'a Tokenizer,
     blocks: &'a mut ToolCache,
@@ -191,11 +242,26 @@ pub fn render(body: &Value, codec: &Tokenizer, cache: &mut ToolCache) -> Result<
             END_SETTINGS,
         );
     }
+    let mut sources = vec![];
+    let mut source_budget = 1 << 20;
     for m in rest {
         let s = text(&m["content"])?;
         match m["role"].as_str() {
             Some("user") => w.block(INST, &s, END_INST),
-            Some("tool") => w.block(RESULT, &s, END_RESULT),
+            Some("tool") => {
+                w.block(RESULT, &s, END_RESULT);
+                if s.len() <= source_budget && sources.len() < 32 {
+                    source_budget -= s.len();
+                    for raw in source_text(&s) {
+                        let ids = w.blocks.get(&raw).unwrap_or_else(|| {
+                            let tokens: std::sync::Arc<[u32]> = w.codec.encode(&raw).into();
+                            w.blocks.put(&raw, tokens.clone());
+                            tokens
+                        });
+                        sources.push(ids);
+                    }
+                }
+            }
             Some("assistant") => {
                 if let Some(r) = m["reasoning_content"].as_str().filter(|x| !x.is_empty()) {
                     w.block(THINK, r, END_THINK);
@@ -238,12 +304,28 @@ pub fn render(body: &Value, codec: &Tokenizer, cache: &mut ToolCache) -> Result<
         names,
         effort: effort.map(str::to_owned),
         reused_text_tokens: w.reused,
+        sources,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn file_guesses_do_not_erase_indentation() {
+        let src = "  72|fn here() {\n  73|    work();\n  74|}\n";
+        let expected = "fn here() {\n    work();\n}\n";
+        assert_eq!(source_text(src), [expected]);
+        for key in ["content", "output"] {
+            let wrapped = json!({key:src}).to_string();
+            assert_eq!(source_text(&wrapped), [src, expected]);
+        }
+        assert_eq!(
+            unnumber("1 | first\n2 |   second").unwrap(),
+            "first\n  second"
+        );
+        assert!(source_text("log output\n12:55 pm").is_empty());
+    }
     #[test]
     fn separators_are_outside_strings() {
         let a = json!({"name":"x: 1, \"a\"","args":[{},true]});

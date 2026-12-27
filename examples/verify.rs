@@ -1,0 +1,103 @@
+//! Real-weight verification. Force a correction after each possible prefix,
+//! including a page crossing and the 2048-position sparse attention switch.
+use anyhow::{Result, ensure};
+use moeon_core::{
+    engine::{Engine, Input},
+    state::State,
+    token::BOS,
+};
+
+fn run(engine: &mut Engine, state: &mut State, ids: &[u32]) -> Result<Vec<f32>> {
+    Ok(engine
+        .forward(&mut [Input {
+            state,
+            ids,
+            predict: true,
+        }])?
+        .pop()
+        .unwrap())
+}
+fn compare(a: &[f32], b: &[f32], step: usize) -> Result<()> {
+    let max = a
+        .iter()
+        .zip(b)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0., f32::max);
+    ensure!(
+        max == 0. && a.len() == b.len(),
+        "logit error {max} at row {step}"
+    );
+    Ok(())
+}
+fn main() -> Result<()> {
+    let mut engine = Engine::open(std::env::var("MOEON_MODEL")?.as_ref(), Default::default())?;
+    let mut ids = vec![BOS];
+    engine.tokenizer.append(
+        &"pub fn double(x: i32) -> i32 { x + x }\n".repeat(155),
+        &mut ids,
+    );
+    let mut left = engine.state()?;
+    let mut right = engine.state()?;
+    run(&mut engine, &mut left, &ids[..254])?;
+    run(&mut engine, &mut right, &ids[..2046])?;
+    let mut refs = [vec![], vec![]];
+    let mut follow = [vec![], vec![]];
+    let inputs = [&ids[51..56], &ids[716..721]];
+    let correct = [1552, 1250, 1824, 2535];
+    for (i, prefix) in [&left, &right].into_iter().enumerate() {
+        let mut state = engine.snapshot(prefix)?;
+        for (row, id) in inputs[i].iter().enumerate() {
+            refs[i].push(run(&mut engine, &mut state, &[*id])?);
+            let mut branch = engine.snapshot(&state)?;
+            follow[i].push(run(&mut engine, &mut branch, &correct[..=row.min(3)])?);
+        }
+    }
+    for keep in 1..=5 {
+        let mut a = engine.snapshot(&left)?;
+        let mut b = engine.snapshot(&right)?;
+        let trials = engine.verify(&mut [
+            Input {
+                state: &mut a,
+                ids: inputs[0],
+                predict: true,
+            },
+            Input {
+                state: &mut b,
+                ids: inputs[1],
+                predict: true,
+            },
+        ])?;
+        for (i, (trial, state)) in trials.into_iter().zip([&mut a, &mut b]).enumerate() {
+            ensure!(trial.logits.len() == 5);
+            for (row, logits) in trial.logits.iter().enumerate() {
+                compare(logits, &refs[i][row], row)?;
+            }
+            let n = if i == 0 { keep } else { 6 - keep };
+            trial.commit(state, n)?;
+            ensure!(state.len() == [254, 2046][i] + n);
+        }
+        for (i, state) in [&mut a, &mut b].into_iter().enumerate() {
+            let n = if i == 0 { keep } else { 6 - keep };
+            let actual = run(&mut engine, state, &correct[..n.min(4)])?;
+            compare(&actual, &follow[i][n - 1], n)?;
+        }
+        println!(
+            "verified two lanes with {keep} and {} inputs retained",
+            6 - keep
+        );
+    }
+    let trial = engine
+        .verify(&mut [Input {
+            state: &mut left,
+            ids: inputs[0],
+            predict: true,
+        }])?
+        .pop()
+        .unwrap();
+    ensure!(
+        trial.commit(&mut right, 1).is_err(),
+        "accepted foreign checkpoint"
+    );
+    println!("all logits matched direct execution including corrected continuations");
+    Ok(())
+}

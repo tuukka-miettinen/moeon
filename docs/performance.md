@@ -45,3 +45,22 @@ Reproduce the isolated comparisons with `cargo run --release --example tiles` an
 Run `MOEON_QUIET=1 moeon serve nemochonk --batch 2048 --cache-mib 512`. This spaces work based on sensor readings and fan RPM. It changes no hardware settings. Inspect `/stats` for sensor peaks, fan speed and time spent paused. If the driver exposes no fan tachometer the reported RPM is zero.
 
 In a separate quiet trial with 64 generated tokens the 4,096-token prompt took 5.129 s to first token and generated at 22.7 tok/s. The subsequent two-client `python3 tools/agents.py --clients 2 --rows 32 --marker phase1` run took 3.83 s wall time. Both clients called the right tool, used its result and reused 114 tokens each. The combined run peaked at 53 °C edge, 68 °C junction, 68 °C memory and 829 RPM. These observations depend on the machine, ambient temperature and fan curve.
+
+## Verified copies
+
+When a model repeats code, moeon can look up the last few tokens in that conversation and propose the text that followed. Tool output wrapped in JSON and line-numbered listings also supply guesses. Neither transformation touches the model prompt. Each sequence keeps its own index. The engine scores a pending token and its guesses together, samples from the target with the request's normal constraints, and stops at the first discrepancy. Saved recurrent and convolution states allow the next step to resume at that exact position.
+
+Run `cargo run --release --example verify` for a real-weight rollback test. In the first run, two sequences began at 254 and 2,046 positions. Keeping one through five inputs in opposite order on the two lanes gave identical full-vocabulary logits to serial evaluation, including after corrections. This tests a page crossing and switching to indexed attention.
+
+Run `python3 tools/compare.py --rounds 2 --tokens 128` on an otherwise idle server. The script primes the prompt cache, alternates the order of the two modes and checks equality of the response and finish reason, ignoring request-specific tool call IDs. Times below measure generation after the first token. They include cooling pauses. These two-round medians used the quiet configuration above, a warm expert cache and no neural draft.
+
+| Case | Ordinary decoding | Verified guesses | Speedup |
+| --- | ---: | ---: | ---: |
+| Copy six functions | 3.009 s | 1.196 s | 2.52× |
+| Copy from an escaped numbered tool result | 3.248 s | 1.488 s | 2.18× |
+| Write new Rust code | 4.270 s | 4.210 s | 1.01× |
+| Seeded Python generation | 4.155 s | 4.024 s | 1.03× |
+| Request a file | 0.404 s | 0.293 s | 1.38× |
+| Stop string inside a copied block | 1.253 s | 0.556 s | 2.25× |
+
+All six response comparisons matched. Copying six functions required 21 decoding passes instead of 108. New Rust code used 127 passes in both modes. Small timing differences on the latter are within run-to-run variation. This benchmark checks output agreement, not whether an arbitrary generated program passes its tests.

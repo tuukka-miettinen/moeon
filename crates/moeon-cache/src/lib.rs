@@ -3,6 +3,8 @@
 //! A shared KV prefix alone cannot restore the recurrent layers. A hit
 //! must end at a saved recurrent state and match every token leading to
 //! it. Entries belong to one loaded checkpoint and tokenizer.
+mod lookup;
+pub use lookup::Lookup;
 use std::{collections::VecDeque, sync::Arc};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

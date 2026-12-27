@@ -6,7 +6,8 @@ use std::rc::Rc;
 
 pub const PAGE: usize = 256;
 pub const PAGE_BYTES: usize = PAGE * 640 * 2 * 8;
-pub const STATE_BYTES: usize = 32 * (1536 * 128 + 3 * 16896) * 4;
+// The last row holds the final hidden vector for a future draft step.
+pub const STATE_BYTES: usize = (32 * (1536 * 128 + 3 * 16896) + 3072) * 4;
 pub const MAX_CONTEXT: usize = 1 << 20;
 pub const MAX_SEQUENCES: usize = 8;
 
@@ -14,6 +15,7 @@ pub const MAX_SEQUENCES: usize = 8;
 /// each step mutates every layer. Access is confined to the GPU worker.
 pub struct State {
     pub(crate) memory: Buffer,
+    pub(crate) identity: Rc<()>,
     pages: Vec<Rc<Buffer>>,
     pub(crate) seen: usize,
 }
@@ -27,6 +29,7 @@ impl State {
         }
         Ok(Self {
             memory,
+            identity: Rc::new(()),
             pages: vec![],
             seen: 0,
         })
@@ -53,9 +56,17 @@ impl State {
         }
         Ok(Self {
             memory,
+            identity: Rc::new(()),
             pages: self.pages.clone(),
             seen: self.seen,
         })
+    }
+    pub(crate) fn shorten(&mut self, len: usize) {
+        debug_assert!(len <= self.seen);
+        // Keep only pages containing committed positions. The next append
+        // overwrites any speculative tail in the last private partial page.
+        self.seen = len;
+        self.pages.truncate(len.div_ceil(PAGE));
     }
     pub(crate) fn prepare(&mut self, dev: &Device, count: usize, limit: usize) -> Result<()> {
         ensure!(

@@ -3,9 +3,9 @@ use crate::{
     prompt::{Prompt, render},
 };
 use anyhow::{Context, Result, ensure};
-use moeon_cache::{Boundary, PrefixCache, ToolCache, boundaries};
+use moeon_cache::{Boundary, Lookup, PrefixCache, ToolCache, boundaries};
 use moeon_core::{
-    engine::{Engine, Input},
+    engine::{Engine, Input, MAX_PROPOSALS},
     state::State,
     token::{END_RESULT, END_TOOLS, INST, Tokenizer},
 };
@@ -32,6 +32,7 @@ pub struct Job {
     sink: mpsc::Sender<Packet>,
     submitted: Instant,
     stream: bool,
+    speculate: bool,
     _permit: OwnedSemaphorePermit,
 }
 impl Job {
@@ -83,6 +84,8 @@ impl Job {
             sink: tx,
             submitted: Instant::now(),
             stream: b["stream"] == true,
+            speculate: b["moeon_speculation"] != false
+                && std::env::var("MOEON_LOOKUP").as_deref() != Ok("0"),
             _permit: permit,
         })
     }
@@ -98,6 +101,8 @@ struct Lane {
     input_len: usize,
     cache_hit: usize,
     marks: Vec<(usize, Boundary)>,
+    lookup: Option<Lookup>,
+    rejections: u8,
     done: bool,
 }
 impl Lane {
@@ -151,7 +156,14 @@ impl Saved {
     }
 }
 pub type Status = Arc<Mutex<Value>>;
+#[derive(Default, serde::Serialize)]
+struct Speculation {
+    passes: u64,
+    proposed: u64,
+    accepted: u64,
+}
 pub struct Worker {
+    spec: Speculation,
     model: Engine,
     active: Vec<Lane>,
     pending: Vec<Job>,
@@ -167,6 +179,7 @@ impl Worker {
     pub fn new(model: Engine, slots: usize, cache_bytes: usize, status: Status) -> Self {
         Self {
             model,
+            spec: Speculation::default(),
             active: vec![],
             pending: vec![],
             cache: PrefixCache::new(24, cache_bytes),
@@ -183,7 +196,7 @@ impl Worker {
             "decoding":self.active.iter().filter(|l|l.first.is_some()).count(),
             "max_packed":self.max_packed,"slots":self.slots,"passes":self.steps,
             "prefix_cache_bytes":self.cache.bytes(),"prefix_entries":self.cache.len(),
-            "prefix_hits":self.hits,"requests":self.admissions,"traffic":self.model.traffic,
+            "prefix_hits":self.hits,"requests":self.admissions,"speculation":self.spec,"traffic":self.model.traffic,
             "fan_rpm":self.model.monitor.rpm,"peak_fan_rpm":self.model.monitor.peak_rpm,"sensors":self.model.monitor.sensors(),"thermal_pause_s":self.model.monitor.paused.as_secs_f64(),
             "sessions":self.active.iter().map(|l|json!({"priority":l.job.priority,"generated":l.job.decoder.count,
                 "processed":l.state.len(),"prompt":l.input_len,"cached":l.cache_hit})).collect::<Vec<_>>()});
@@ -212,7 +225,16 @@ impl Worker {
         };
         marks.retain(|(n, _)| *n > cache_hit);
         self.admissions += 1;
+        let lookup = job.speculate.then(|| {
+            let mut cache = Lookup::new(input_len);
+            for s in &p.sources {
+                cache.source(s)
+            }
+            cache
+        });
         let mut lane = Lane {
+            lookup,
+            rejections: 0,
             state,
             job,
             cache_hit,
@@ -254,6 +276,95 @@ impl Worker {
         self.pending.retain(|j| !j.sink.is_closed());
     }
 
+    /// Speculation is restricted to decode passes. A fresh prompt gets
+    /// the prefill budget so its first token never waits for a draft.
+    fn speculate(&mut self) -> Result<bool> {
+        let n = self.active.len();
+        let spare = (self.model.config().batch - n).min(MAX_PROPOSALS);
+        if spare == 0 || self.model.free()? < (384 << 20) {
+            return Ok(false);
+        }
+        let mut order = (0..n).collect::<Vec<_>>();
+        let first = self.steps as usize % n;
+        order.sort_by_key(|&i| {
+            (
+                std::cmp::Reverse(self.active[i].job.priority),
+                (i + n - first) % n,
+            )
+        });
+        let mut budget = spare;
+        let mut inputs = vec![vec![]; n];
+        for i in order {
+            let lane = &mut self.active[i];
+            let j = &lane.job;
+            let ids = &j.prompt.ids;
+            debug_assert_eq!(ids.len(), lane.state.len() + 1);
+            inputs[i].push(*ids.last().unwrap());
+            let cap = budget
+                .min(spare.div_ceil(n))
+                .min(6)
+                .min((j.limit - j.decoder.count).saturating_sub(1));
+            if cap == 0 || lane.lookup.is_none() {
+                continue;
+            }
+            let mut candidates = j.decoder.forced_suffix(cap);
+            if candidates.is_empty() {
+                let min = if lane.rejections >= 2 { 7 } else { 4 };
+                candidates = lane.lookup.as_mut().unwrap().suggest(ids, cap, min);
+            }
+            budget -= candidates.len();
+            inputs[i].extend(candidates);
+        }
+        if budget == spare {
+            return Ok(false);
+        }
+        self.spec.passes += 1;
+        self.spec.proposed += (spare - budget) as u64;
+        let tok = self.model.tokenizer.clone();
+        let mut batch = self
+            .active
+            .iter_mut()
+            .zip(&inputs)
+            .map(|(l, ids)| Input {
+                state: &mut l.state,
+                ids,
+                predict: true,
+            })
+            .collect::<Vec<_>>();
+        let trials = self.model.verify(&mut batch)?;
+        self.steps += 1;
+        self.max_packed = self.max_packed.max(n);
+        for ((lane, trial), ids) in self.active.iter_mut().zip(trials).zip(inputs) {
+            let mut keep = 0;
+            for (row, logits) in trial.logits.iter().enumerate() {
+                keep = row + 1;
+                // Draw only from the ordinary target distribution. On a
+                // disagreement the freshly sampled token becomes pending.
+                if let Err(e) = lane.advance(&tok, logits) {
+                    lane.job.error(&e.to_string());
+                    lane.done = true;
+                    break;
+                }
+                if lane.done || lane.job.sink.is_closed() {
+                    break;
+                }
+                let Some(&guess) = ids.get(row + 1) else {
+                    break;
+                };
+                if lane.job.prompt.ids.last() != Some(&guess) {
+                    if row == 0 {
+                        lane.rejections = lane.rejections.saturating_add(1);
+                    }
+                    break;
+                }
+                self.spec.accepted += 1;
+                lane.rejections = 0;
+            }
+            trial.commit(&mut lane.state, keep)?;
+        }
+        Ok(true)
+    }
+
     fn step(&mut self) -> Result<()> {
         if self.model.free()? < 256 << 20 {
             self.cache.clear();
@@ -264,6 +375,9 @@ impl Worker {
         // First give every live decoder its next token. Divide the rest
         // among prefill jobs, cutting chunks at reusable prompt boundaries.
         let decodes = self.active.iter().filter(|l| l.first.is_some()).count();
+        if n == decodes && self.speculate()? {
+            return Ok(());
+        }
         let per = if n == decodes {
             1
         } else {

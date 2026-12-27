@@ -25,6 +25,15 @@ KERNEL void filter_tail(Args a){
     Sequence s=a.at<Sequence>(0)[gy()];
     float* prev=gdp_memory(s,a.n[0])+STATE;
     auto raw=a.at(1)+s.start*CHANNELS;
+    // Save the intermediate windows before mutating any previous row.
+    if(s.undo)for(u32 k=1;k<s.count;k++){
+        auto checkpoint=a.at(2)+(s.undo+k-2)*RECORD+a.n[0]*MEMORY+STATE;
+        #pragma unroll
+        for(int j=0;j<3;j++){
+            int z=j+k;
+            checkpoint[j*CHANNELS+i]=z<3?prev[z*CHANNELS+i]:raw[(z-3)*CHANNELS+i];
+        }
+    }
     #pragma unroll
     for(int j=0;j<3;j++){
         int z=j+s.count;
@@ -71,6 +80,10 @@ KERNEL void delta_state(Args a){
             float beta=a.at(3)[72*t+24*j+h];
             float delta=beta*(val-reduce32(inner4(row,key)));
             row+=key*delta;
+        }
+        if(seq.undo && t+1<seq.start+seq.count){
+            auto checkpoint=a.at(6)+(seq.undo-1+t-seq.start)*RECORD+a.n[0]*MEMORY;
+            reinterpret_cast<f4*>(checkpoint)[i*32+lane]=row;
         }
         float y=reduce32(inner4(row,*proj))*0.08838834765f;
         if(!lane){

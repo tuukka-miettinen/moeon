@@ -129,6 +129,35 @@ impl Decoder {
             finish: None,
         })
     }
+    /// Unambiguous prefix of the remaining tool name, including [ARGS]
+    /// if every surviving option ends at the same place.
+    pub fn forced_suffix(&self, limit: usize) -> Vec<u32> {
+        if self.mode != Mode::Name || limit == 0 {
+            return vec![];
+        }
+        let mut options = self
+            .names
+            .iter()
+            .filter(|(_, name)| name.starts_with(&self.name_prefix))
+            .map(|(_, ids)| ids[self.name_prefix.len()..].iter().copied().chain([ARGS]));
+        let Some(first) = options.next() else {
+            return vec![];
+        };
+        let mut out = first.take(limit).collect::<Vec<_>>();
+        for option in options {
+            let common = out
+                .iter()
+                .copied()
+                .zip(option)
+                .take_while(|(a, b)| a == b)
+                .count();
+            out.truncate(common);
+            if out.is_empty() {
+                break;
+            }
+        }
+        out
+    }
     pub fn sample(&mut self, logits: &[f32]) -> Result<u32> {
         let mut controls = vec![];
         let text = match self.mode {

@@ -3,7 +3,7 @@ use crate::{
     gguf::Weights,
     model::*,
     residency::{PAIR, Traffic},
-    state::{MAX_CONTEXT, MAX_SEQUENCES, PAGE, State},
+    state::{MAX_CONTEXT, MAX_SEQUENCES, PAGE, STATE_BYTES, State},
     token::Tokenizer,
 };
 use anyhow::{Context, Result, ensure};
@@ -47,7 +47,54 @@ pub struct Engine {
     pub monitor: crate::thermal::Monitor,
     use_tiles: bool,
 }
+/// Maximum extra target rows in one verification pass over all lanes.
+pub const MAX_PROPOSALS: usize = 8;
+
+/// Scores for a pending token and zero or more proposed continuations.
+/// Holding this value borrows the engine, protecting its undo buffers from
+/// the next forward pass. Leaving a trial alone keeps all its inputs.
+#[must_use]
+pub struct Trial<'e> {
+    pub logits: Vec<Vec<f32>>,
+    dev: &'e Device,
+    undo: &'e Buffer,
+    start: usize,
+    identity: std::rc::Rc<()>,
+    end: usize,
+    count: usize,
+}
+impl Trial<'_> {
+    /// Keep a nonempty prefix of the inputs including the pending token.
+    /// On a mismatch at proposal i (zero based), keep i+1 inputs.
+    pub fn commit(self, state: &mut State, keep: usize) -> Result<()> {
+        ensure!(
+            std::rc::Rc::ptr_eq(&self.identity, &state.identity) && state.len() == self.end,
+            "verification belongs to another state"
+        );
+        ensure!((1..=self.count).contains(&keep), "invalid accepted prefix");
+        if keep != self.count {
+            let offset = (self.start + keep - 1) * STATE_BYTES;
+            ensure!(
+                offset + STATE_BYTES <= self.undo.size(),
+                "invalid rollback record"
+            );
+            // SAFETY: this trial uniquely identifies the destination. The source
+            // was written by the preceding target pass on this same stream.
+            unsafe {
+                self.dev.stream.copy(
+                    state.memory.addr(),
+                    self.undo.addr() + offset as u64,
+                    STATE_BYTES,
+                )?;
+            }
+            state.shorten(self.end - self.count + keep);
+        }
+        Ok(())
+    }
+}
+
 struct Work {
+    undo: Option<Buffer>,
     ids: Buffer,
     seq: Buffer,
     pages: Buffer,
@@ -86,11 +133,12 @@ impl Work {
     fn new(d: &Device, c: &Config) -> Result<Self> {
         let rows = |width| d.allocate(c.batch * width * 4);
         Ok(Self {
+            undo: None,
             ids: rows(1)?,
             seq: d.allocate(32 * MAX_SEQUENCES)?,
             pages: d.allocate(8 * MAX_SEQUENCES * c.context.div_ceil(PAGE))?,
             rows: rows(2)?,
-            logit_rows: d.allocate(4 * MAX_SEQUENCES)?,
+            logit_rows: d.allocate(4 * (MAX_SEQUENCES + MAX_PROPOSALS))?,
             streams: rows(3 * D)?,
             x: rows(D)?,
             y: rows(D)?,
@@ -106,7 +154,7 @@ impl Work {
             proj: rows(4)?,
             partials: d.allocate(16 * 16 * 260 * 4 * c.batch.min(16))?,
             top: rows(2048)?,
-            logits: d.allocate(MAX_SEQUENCES * VOCAB * 4)?,
+            logits: d.allocate((MAX_SEQUENCES + MAX_PROPOSALS) * VOCAB * 4)?,
             router: rows(512)?,
             latent: rows(768)?,
             routes: d.mapped(c.batch * 80)?,
@@ -204,6 +252,50 @@ impl Engine {
     /// Run one packed forward pass. Returns logits only for the inputs
     /// requesting a prediction, in the same order as the batch.
     pub fn forward(&mut self, batch: &mut [Input<'_>]) -> Result<Vec<Vec<f32>>> {
+        self.execute(batch, false)
+    }
+
+    /// Score each untrusted proposal with the full target. The caller
+    /// applies its ordinary token sampler and commits through the first
+    /// disagreement independently for every sequence.
+    pub fn verify(&mut self, batch: &mut [Input<'_>]) -> Result<Vec<Trial<'_>>> {
+        ensure!(
+            !batch.is_empty() && batch.len() <= MAX_SEQUENCES,
+            "invalid lanes"
+        );
+        let mut extra = 0;
+        for input in batch.iter() {
+            ensure!(
+                input.predict && (1..=MAX_PROPOSALS + 1).contains(&input.ids.len()),
+                "invalid verification input"
+            );
+            extra += input.ids.len() - 1;
+        }
+        ensure!(extra <= MAX_PROPOSALS, "too many verification rows");
+        if self.buf.undo.is_none() {
+            self.buf.undo = Some(self.dev.allocate(STATE_BYTES * MAX_PROPOSALS)?);
+        }
+        let mut logits = self.execute(batch, true)?.into_iter();
+        let mut start = 0;
+        let mut trials = Vec::with_capacity(batch.len());
+        for item in batch {
+            let count = item.ids.len();
+            trials.push(Trial {
+                logits: logits.by_ref().take(count).collect(),
+                dev: &self.dev,
+                undo: self.buf.undo.as_ref().unwrap(),
+                start,
+                identity: item.state.identity.clone(),
+                end: item.state.seen,
+                count,
+            });
+            start += count - 1;
+        }
+        debug_assert_eq!(start, extra);
+        Ok(trials)
+    }
+
+    fn execute(&mut self, batch: &mut [Input<'_>], verify: bool) -> Result<Vec<Vec<f32>>> {
         ensure!(
             !batch.is_empty() && batch.len() <= MAX_SEQUENCES,
             "invalid number of sequences"
@@ -232,12 +324,19 @@ impl Engine {
                 s.memory.addr(),
                 table,
                 ((n as u64) << 32) | inputs.len() as u64,
-                s.seen as u64,
+                s.seen as u64
+                    | (if verify && n > 1 {
+                        ((inputs.len() - i + 1) as u64) << 32
+                    } else {
+                        0
+                    }),
             ]);
             rows.extend((0..n).map(|pos| [i as u32, pos as u32]));
             inputs.extend_from_slice(item.ids);
             time = time.max(s.seen + n);
-            if item.predict {
+            if verify {
+                last.extend((inputs.len() - n..inputs.len()).map(|r| r as u32));
+            } else if item.predict {
                 last.push((inputs.len() - 1) as u32);
             }
         }
@@ -440,7 +539,11 @@ impl Pass<'_> {
             "filter_tail",
             66,
             self.seq,
-            &[b.seq.addr(), b.raw.addr()],
+            &[
+                b.seq.addr(),
+                b.raw.addr(),
+                b.undo.as_ref().map_or(0, Buffer::addr),
+            ],
             &[g.index],
         )?;
         self.run("norm_keys", 12, self.count, &[b.z.addr()], &[])?;
@@ -465,6 +568,7 @@ impl Pass<'_> {
                 b.beta.addr(),
                 b.gate.addr(),
                 b.heads.addr(),
+                b.undo.as_ref().map_or(0, Buffer::addr),
             ],
             &[g.index],
         )?;

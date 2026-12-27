@@ -2,12 +2,13 @@
 // The recurrent state is private. Attention pages are immutable when shared.
 struct Sequence {
     u64 state, pages;
-    u32 start, count, history, unused;
+    u32 start, count, history, undo; // one-based first rollback record, zero during ordinary passes
 };
 struct Row { u32 sequence, offset; };
 static_assert(sizeof(Sequence)==32 && sizeof(Row)==8);
 constexpr int HIDDEN=3072, LATENT=768, CHANNELS=16896, VALUES=1536;
 constexpr int STATE=VALUES*128, MEMORY=STATE+3*CHANNELS;
+constexpr int RECORD=32*MEMORY+HIDDEN;
 constexpr int PAGE=256, KV=640;
 
 DEVICE float sum_group(float x){

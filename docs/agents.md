@@ -48,3 +48,7 @@ For a repeatable API check without any client-side tool execution, run `python3 
 - The default is greedy with reasoning disabled. Supply `reasoning_effort` as `low`, `high` or `max` to enable thinking. Set `max_tokens` or `max_completion_tokens` with room for reasoning and the answer. A capped result reports `finish_reason: length`.
 - One scheduler accepts up to eight live sessions. Higher `priority` values between −100 and 100 enter the next free slot first. Each request retains its own sampling state. The cache matches token histories across requests in the same process.
 - Sampled generation accepts `temperature`, `top_p`, `top_k`, `min_p` and `seed`. Only one choice per request is supported. Image messages, structured response schemas and the Responses API are outside the current scope.
+
+## Checking speculative output
+
+The server can propose continuations from the current conversation and unambiguous portions of a tool name. All proposals go through the target model and normal sampler. To compare with ordinary generation, set `"moeon_speculation": false` on an individual request. Set `MOEON_LOOKUP=0` to disable lookup at server start. Check `speculation` in `/stats` for passes, proposed positions and accepted positions. Run `python3 tools/compare.py` for six controlled comparisons after warming the prompt cache.
