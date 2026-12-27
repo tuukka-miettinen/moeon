@@ -955,7 +955,7 @@ impl Pass<'_> {
                     | "thin_down"
                     | "spread_down"
                     | "index_scores"
-                    | "index_four"
+                    | "index_pair_keys"
             ) || ((key.starts_with("tile") || key.starts_with("panel"))
                 && n.len() == 5
                 && n[0] * n[1] * n[4] >= 48_000_000_000))
@@ -1310,7 +1310,6 @@ impl Pass<'_> {
             } else {
                 self.mat(&m.proj, x, b.mqa.proj, D, 4)?;
             }
-            let grid = self.time.div_ceil(8).min(1024);
             // Stripe by actual history. This bounds scratch at max(expert
             // workspace, one score row) even for a million-token capacity.
             let mut stripe = b.raw.size() / (4 * self.time);
@@ -1326,10 +1325,15 @@ impl Pass<'_> {
                 // Only a consecutive run from one conversation can share
                 // previous keys across queries. A stripe can start mid-page.
                 let many = self.use_tiles && self.seq == 1 && n >= 4;
+                let grid = self.time.div_ceil(if many { 16 } else { 8 }).min(1024);
                 self.run(
-                    if many { "index_four" } else { "index_scores" },
+                    if many {
+                        "index_pair_keys"
+                    } else {
+                        "index_scores"
+                    },
                     grid,
-                    if many { n.div_ceil(4) } else { n },
+                    if many { n.div_ceil(12) } else { n },
                     &[
                         b.seq.addr(),
                         rows,
@@ -1340,10 +1344,12 @@ impl Pass<'_> {
                     &[m.index, grid, self.time, n],
                 )?;
                 self.run(
-                    if self.use_tiles {
-                        "index_banks"
-                    } else {
+                    if !self.use_tiles {
                         "index_choose"
+                    } else if self.time >= 65536 && n <= 64 {
+                        "index_bank32"
+                    } else {
+                        "index_bank8"
                     },
                     n,
                     1,

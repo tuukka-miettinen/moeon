@@ -36,11 +36,20 @@ fn main() -> Result<()> {
         (7usize, 2052usize, false),
         (3, 4096, false),
         (1, 16384, false),
+        (3, 16381, false),
+        (1, 65536, false),
+        (8, 131071, false),
         (1, LEN, false),
         (3, LEN, true),
+        (5, 3281, true),
+        (15, 32003, false),
         (16, 32768, false),
         (509, 4096, false),
         (256, 16384, false),
+        (193, 16091, false),
+        (507, 16384, false),
+        (256, 65536, false),
+        (128, 131072, false),
         (128, 32768, false),
         (32, LEN, false),
     ] {
@@ -64,114 +73,135 @@ fn main() -> Result<()> {
         )?;
         let scratch = dev.allocate(4 * count * len)?;
         let dst = dev.allocate(4 * 2048 * count)?;
-        let mut times = vec![];
-        let grid = len.div_ceil(8).min(1024);
+        let mut times = std::collections::BTreeMap::<&str, Vec<u128>>::new();
+
         let mut reference = vec![];
         let mut chosen = vec![];
-        let iterations = if count <= 16 { 12 } else { 2 };
-        for (key, tile) in [
-            ("index_scores", 1),
-            ("index_two", 2),
-            ("index_four", 4),
-            ("index_choose", 0),
-            ("index_scan", 0),
-            ("index_banks", 0),
-        ] {
-            monitor.poll(&dev)?;
-            let launch = || unsafe {
-                if tile > 0 {
-                    dev.run(
-                        key,
-                        [grid as u32, count.div_ceil(tile) as u32, 1],
-                        256,
-                        Launch::args(
-                            &[
-                                seq.addr(),
-                                rows.addr(),
-                                data.addr(),
-                                gate.addr(),
-                                scratch.addr(),
-                            ],
-                            &[0, grid as u32, len as u32, count as u32],
-                        ),
-                    )
-                } else {
-                    dev.run(
-                        key,
-                        [count as u32, 1, 1],
-                        256,
-                        Launch::args(
-                            &[seq.addr(), rows.addr(), scratch.addr(), dst.addr()],
-                            &[len as u32],
-                        ),
-                    )
+        let iterations = if count <= 16 { 5 } else { 1 };
+        let variants = [
+            ("index_scores", 1, 1),
+            ("index_two", 2, 1),
+            ("index_four", 4, 1),
+            ("index_pair_keys", 12, 2),
+            ("index_choose", 0, 1),
+            ("index_scan", 0, 1),
+            ("index_banks", 0, 1),
+            ("index_bank8", 0, 1),
+            ("index_bank32", 0, 1),
+        ];
+        // Establish bitwise agreement before timing. Vary launch order
+        // so no variant is always first after a cooling pause.
+        for round in 0..=11 {
+            for i in 0..variants.len() {
+                let (key, tile, cols) = variants[(i + round) % variants.len()];
+                if round > 0 && matches!(key, "index_choose" | "index_scan" | "index_two") {
+                    continue;
                 }
-            };
-            let output = if tile > 0 { &scratch } else { &dst };
-            unsafe {
-                dev.stream.zero(output.addr(), output.size())?;
-            }
-            launch()?;
-            dev.sync()?;
-            let mut observed = vec![0u32; output.size() / 4];
-            output.read(0, &mut observed)?;
-            let baseline = if tile > 0 {
-                &mut reference
-            } else {
-                &mut chosen
-            };
-            if baseline.is_empty() {
-                *baseline = observed;
-            } else if let Some((i, (a, b))) = observed
-                .iter()
-                .zip(baseline.iter())
-                .enumerate()
-                .find(|(_, (a, b))| a != b)
-            {
-                anyhow::bail!("{count} queries over {len}: {key} mismatch at {i}, {a} versus {b}");
-            }
-            if key == "index_choose" {
-                for (i, picks) in chosen.as_chunks::<2048>().0.iter().enumerate() {
-                    let live = len - count + i + 1;
-                    if live <= 2048 {
-                        continue;
-                    }
-                    let scores = &reference[i * len..i * len + live];
-                    let mut seen = vec![false; live];
-                    let mut floor = u32::MAX;
-                    for &p in picks {
-                        let p = p as usize;
-                        ensure!(p < live && !seen[p], "invalid position");
-                        floor = floor.min(scores[p]);
-                        seen[p] = true;
-                    }
-                    ensure!(
-                        scores
-                            .iter()
-                            .zip(&seen)
-                            .all(|(&v, &used)| used || v <= floor),
-                        "wrong top-k"
-                    );
-                }
-            }
-            let mut elapsed = vec![];
-            for _ in 0..5 {
                 monitor.poll(&dev)?;
-                let begin = Instant::now();
+                let grid = len.div_ceil(8 * cols).min(1024);
+                let launch = || unsafe {
+                    if tile > 0 {
+                        dev.run(
+                            key,
+                            [grid as u32, count.div_ceil(tile) as u32, 1],
+                            256,
+                            Launch::args(
+                                &[
+                                    seq.addr(),
+                                    rows.addr(),
+                                    data.addr(),
+                                    gate.addr(),
+                                    scratch.addr(),
+                                ],
+                                &[0, grid as u32, len as u32, count as u32],
+                            ),
+                        )
+                    } else {
+                        dev.run(
+                            key,
+                            [count as u32, 1, 1],
+                            256,
+                            Launch::args(
+                                &[seq.addr(), rows.addr(), scratch.addr(), dst.addr()],
+                                &[len as u32],
+                            ),
+                        )
+                    }
+                };
+                if round == 0 {
+                    let output = if tile > 0 { &scratch } else { &dst };
+                    unsafe {
+                        dev.stream.zero(output.addr(), output.size())?;
+                    }
+                    launch()?;
+                    dev.sync()?;
+                    let mut observed = vec![0u32; output.size() / 4];
+                    output.read(0, &mut observed)?;
+                    let baseline = if tile > 0 {
+                        &mut reference
+                    } else {
+                        &mut chosen
+                    };
+                    if baseline.is_empty() {
+                        *baseline = observed;
+                    } else if let Some((i, (a, b))) = observed
+                        .iter()
+                        .zip(baseline.iter())
+                        .enumerate()
+                        .find(|(_, (a, b))| a != b)
+                    {
+                        anyhow::bail!(
+                            "{count} queries over {len}: {key} mismatch at {i}, {a} versus {b}"
+                        );
+                    }
+                    if key == "index_choose" {
+                        for (i, picks) in chosen.as_chunks::<2048>().0.iter().enumerate() {
+                            let live = len - count + i + 1;
+                            if live <= 2048 {
+                                continue;
+                            }
+                            let scores = &reference[i * len..i * len + live];
+                            let mut seen = vec![false; live];
+                            let mut floor = u32::MAX;
+                            for &p in picks {
+                                let p = p as usize;
+                                ensure!(p < live && !seen[p], "invalid position");
+                                floor = floor.min(scores[p]);
+                                seen[p] = true;
+                            }
+                            ensure!(
+                                scores
+                                    .iter()
+                                    .zip(&seen)
+                                    .all(|(&v, &used)| used || v <= floor),
+                                "wrong top-k"
+                            );
+                        }
+                    }
+
+                    continue;
+                }
+                let start = Instant::now();
                 for _ in 0..iterations {
                     launch()?;
                 }
                 dev.sync()?;
-                elapsed.push(begin.elapsed().as_nanos() / iterations);
+                times
+                    .entry(key)
+                    .or_default()
+                    .push(start.elapsed().as_nanos() / iterations);
             }
-            elapsed.sort_unstable();
-            times.push(format!(
+        }
+        let mut results = vec![];
+        for (k, mut samples) in times {
+            samples.sort();
+            results.push(format!(
                 "{} {:.1}",
-                key.trim_start_matches("index_"),
-                elapsed[2] as f64 / 1000.
+                k.trim_start_matches("index_"),
+                samples[samples.len() / 2] as f64 / 1000.
             ));
         }
-        println!("{count}x{len} ties={tied} match, µs {}", times.join(" "));
+        println!("{count}x{len} ties={tied} match, µs {}", results.join(" "));
     }
     Ok(())
 }

@@ -602,3 +602,24 @@ The cache used to value older 32k checkpoints so highly that inserting the gener
 We ran `python3 tools/context.py --lengths 32768 --marker 809315 --edit` and followed it with `python3 tools/compare.py --rounds 2 --tokens 128` on a 512 MiB device cache. The test compares target-only decoding with speculation, including sampled text and tools. After the 32k edit, 14 of 24 measured requests restored their prompt in the earlier run and all 24 did after the change. All choices agreed in both runs. With the new policy, the 32k edit still reused 32,512 tokens. The first read and the edit took 30.34 and 1.02 seconds to first visible text. The prior build also achieved 24 hits in an immediate second comparison without the preceding long read. Cache history matters.
 
 A live Pi file read and a two-call Hermes tool request each returned the expected synthetic phrase after this sequence. The server also reserves one stream queue entry for a terminal event. A unit test fills a client's queue, checks that the overflow is explicit and verifies that a second client can continue streaming.
+
+### Reusing sparse attention reads
+
+The indexer scores the visible history to select up to 2,048 positions for sparse attention. In a single conversation a wave now reads two adjacent keys for up to 12 queries. The keys stay on one page because each page has 256 positions. Each dot product keeps its original FP32 order, and all writes respect the individual query's causal boundary. Packed conversations still score independently.
+
+The radix selector fetches independent scores in groups of eight before using them. Short batches over at least 65,536 positions can fetch 32 at once. The last partial group follows the scalar loop. This preserves the lane order used to break ties. Simply asking the compiler to unroll the old loop was much less effective.
+
+Run `cargo run --release --example index` on an idle GPU. Nineteen synthetic cases compared every score and selected index against the original kernels. This included all ties, incomplete pages, nonmultiples of 12 and crossing the 2,048-token dense boundary. These are medians in microseconds on the RX 7900 XTX with a rotating launch order. Clock speed varies with temperature.
+
+| Queries × history | Earlier score | New score | Earlier selection | New selection |
+| --- | ---: | ---: | ---: | ---: |
+| 256 × 16,384 | 1,268 | 899 | 149 | 109 |
+| 256 × 65,536 | 3,917 | 3,134 | 595 | 361 |
+| 128 × 131,072 | 3,748 | 2,967 | 1,074 | 369 |
+| 1 × 131,072 | 38 | 38 | 401 | 83 |
+
+The score kernel for one query is unchanged. For the all-tie test of three queries over 131,072 keys the selector took 266 µs, down from 424 µs. This is a more difficult case for the shared counters than the synthetic random inputs.
+
+A 128-token replay before and after the index changes matched all 14 individual and eight concurrent output hashes. First token at 4k went from 2.41 to 2.13 seconds and at 16k from 11.34 to 10.02 seconds. The 16k generation rate went from 39.0 to 44.7 tokens/s. The replay on the new build paused for 10.8 seconds instead of 13.6. A short prompt that never reached sparse attention also ran faster. These are individual integration checks and the timings include that variation.
+
+An edit check using 32,768 tokens returned the correct answer after 21.96 seconds, with a second answer in 0.73 seconds after changing the last line. The edit reused 32,512 tokens. The previous observation was 30.34 and 1.02 seconds respectively. Pauses during the two requests fell from 15.30 to 8.41 seconds, explaining most of the difference.
