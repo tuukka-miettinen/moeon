@@ -74,6 +74,20 @@ The AM4 launcher selected six workers for small jobs and eight for groups of 24 
 
 All six solo responses and 24 concurrent responses matched. The first burst took 4.77 s including 930 ms of cooling with the AM4 profile, compared with 4.09 s including 285 ms before. The next two bursts reached 250.7 and 248.1 tok/s. Lower CPU time in the controlled replay did not yield a clear throughput win under sustained load. Both runs peaked at 86 °C junction and 69.5 °C CPU with no swap growth. The AM4 run started at 51 °C junction and 54.8 °C CPU.
 
+## Copying only the activations needed on the CPU
+
+Each input token has 768 FP32 activations for a routed layer. Copying all 4,096 tokens across 28 layers costs 336 MiB, even when only a few tokens need CPU experts. Starting at 1,024 rows, the [host planner](../crates/moeon-core/src/engine/host.rs) can read the routing decisions while the GPU projects those activations. It sorts and deduplicates the selected token indices, then the [copy kernel](../crates/moeon-hip/kernels/vector.h) writes each row to its original position in the host buffer. The CPU waits for the copy before reading it.
+
+On the [same 4K replay](#keeping-the-gpu-busy-during-cpu-prefill) there were 10,301 CPU jobs. Even if every job needed a different input, the transfer would be at most 30.2 MiB. All six trials used the same 3,779 expert transfers and matched every one of the 262,144 logits. We tested the three schedules in order, then in reverse. The means include different amounts of cooling, so the active times help isolate the effect of the change.
+
+| Schedule | Wall time | Active time |
+| --- | ---: | ---: |
+| Copy all rows | 961.5 ms | 878.3 ms |
+| Copy selected rows | 938.4 ms | 863.5 ms |
+| Start planning during projection and copy selected rows | 941.7 ms | 852.6 ms |
+
+We kept the third schedule. Against `5c3044b`, the [packed input and checkpoint comparison](#keeping-the-gpu-busy-during-cpu-prefill) matched all 17,301,504 logits, 168 draft IDs and all CPU job and expert transfer counts.
+
 ## Keeping the GPU busy during CPU prefill
 
 In [mixed prefill](../crates/moeon-core/src/engine.rs) the CPU reads a separate copy of the input and writes its results into mapped host memory. The GPU can run its expert groups while the CPU is still working. Previously the GPU worker waited for the CPU immediately after submitting attention and the shared feed-forward layer. It now queues the GPU expert groups too, waits for the CPU before merging the host rows, then combines all ranks in their original order.
@@ -1363,6 +1377,7 @@ python3 tools/timings.py "$HOME/moeon-trace.log" --min-rows 17
 Each `host target` line reports wall time and expert traffic for one pass. Each `trace target` line gives intervals between events on the compute stream. The tool pairs them, sums the microsecond counters and reports milliseconds. The row filters select the total number of input rows in a pass across all sequences. A three-row verification counts once. A one-token extension of a cached prompt can also be small. The filters alone cannot distinguish the two. The `verification_passes` count is explicit. Draft events always cover the entire log and appear under `full_log`.
 
 - `route_wait` measures how long the host waited for the routing fence. Work already queued on the GPU can account for most of this interval.
+- `input_wait` measures the remaining wait for a selective activation copy after submitting weight transfers.
 - `plan` builds the placement plan. `submit` includes writing descriptors and submitting copies. The GPU and DMA engines can still be busy after submission.
 - `cpu_experts` covers inline CPU work and submission of its results. In [overlapped prefill](#keeping-the-gpu-busy-during-cpu-prefill), `prefill_join` measures only the remaining wait for the CPU after submitting the GPU work. `output_wait` ends at the final device synchronization before the host reads predictions.
 - `elapsed_target_ms` includes target preparation, execution, cooling and output reads. It excludes draft passes and HTTP work. Adding the CPU and GPU intervals would count overlapping work twice.

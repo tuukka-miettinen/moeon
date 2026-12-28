@@ -1883,17 +1883,21 @@ impl Pass<'_> {
                 .as_ref()
                 .is_some_and(|m| m.borrow().cpu.is_some())
     }
+    fn wait_routed(&self) -> Result<()> {
+        if self.sleep_on_fences() {
+            self.b.routed.rest()
+        } else {
+            self.b.routed.sync()
+        }
+    }
+
     fn stage(&self, r: &mut Routed, traffic: &mut Traffic) -> Result<Plan> {
         let b = self.b;
         let before = self.profile.as_ref().map(|_| std::time::Instant::now());
         // Only the shortcut must have completed. The following attention
         // and shared FFN dispatches can run concurrently with the DMA.
         let t = self.host_start();
-        if self.sleep_on_fences() {
-            b.routed.rest()?;
-        } else {
-            b.routed.sync()?;
-        }
+        self.wait_routed()?;
         self.host_mark("route_wait", t);
         let t = self.host_start();
         // SAFETY: the routes kernel completed on this generation of the
@@ -1912,6 +1916,7 @@ impl Pass<'_> {
                 prefill_rows: self.prefill_rows(),
             },
         )?;
+        let gathering = self.gather_inputs(&plan.host)?;
         self.host_mark("plan", t);
         let t = self.host_start();
         let parts: [&[u8]; 3] = [
@@ -1969,6 +1974,13 @@ impl Pass<'_> {
             b.wave_ready[w].record(&b.transfer)?;
         }
         self.host_mark("submit", t);
+        if gathering {
+            // The input copy runs during descriptor packing and transfer
+            // submission. The host can read its selected rows after this.
+            let t = self.host_start();
+            self.wait_routed()?;
+            self.host_mark("input_wait", t);
+        }
         self.mark("schedule", before)?;
         Ok(plan)
     }
@@ -2374,12 +2386,13 @@ impl Pass<'_> {
                     &[self.scratch.temp, r.bias.addr(), b.routes.addr()],
                     &[],
                 )?;
-                if self.host_share() == 0 {
+                let copy_all = self.host_share() > 0 && !self.selective_inputs();
+                if !copy_all {
                     b.routed.record(&self.d.stream)?;
                 }
                 self.tick("routing")?;
                 self.mat(&r.shrink, self.scratch.x, b.latent.addr(), D, 768)?;
-                if self.host_share() > 0 {
+                if copy_all {
                     self.save_inputs()?;
                     b.routed.record(&self.d.stream)?;
                 }
@@ -2392,8 +2405,7 @@ impl Pass<'_> {
         // host reads a private copy of the input and writes a separate
         // mapping. Submit the GPU ranks while the CPU works, then join
         // before merge_host reads the mapping and combine uses all ranks.
-        let overlap = if self.count >= 1024
-            && self.prefill_rows() != 0
+        let overlap = if self.selective_inputs()
             && let Some(plan) = &staged
             && !plan.host.is_empty()
             && let Some(r) = layer.ffn.as_ref().and_then(|f| f.routed.as_ref())

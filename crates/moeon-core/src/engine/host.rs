@@ -1,5 +1,5 @@
 //! Transfer activations instead of complete weight pairs for selected
-//! routes. A fence after the latent projection protects the CPU reader.
+//! routes. A fence after the activation copy protects the CPU reader.
 //! Only the engine thread can enqueue work or access these mappings.
 mod am4;
 
@@ -16,6 +16,19 @@ const MAX_ROWS: usize = 2048;
 // The prefill budget bounds the CPU rows even if every input uses a
 // different expert. Small batches need at most 8 * 10 results.
 const MAX_JOBS: usize = moeon_router::EXPERTS;
+
+fn input_rows(jobs: &[Job], count: usize) -> Result<Vec<u32>> {
+    ensure!(
+        jobs.len() <= MAX_JOBS && jobs.iter().all(|j| j.output < count * SELECT),
+        "host job outside the current batch"
+    );
+    // One token may use several CPU experts. Give each destination
+    // exactly one writer, keeping the original token index on the host.
+    let mut rows: Vec<_> = jobs.iter().map(|j| (j.output / SELECT) as u32).collect();
+    rows.sort_unstable();
+    rows.dedup();
+    Ok(rows)
+}
 
 pub(super) struct Transport {
     workers: RefCell<Workers>,
@@ -122,6 +135,35 @@ impl Pass<'_> {
     pub(super) fn host_latent(&self) -> Option<u64> {
         self.host().map(|h| h.input.addr())
     }
+    pub(super) fn selective_inputs(&self) -> bool {
+        self.count >= 1024 && self.prefill_rows() != 0
+    }
+
+    // The routing fence lets the CPU choose experts while the GPU
+    // projects the latent rows. Only selected rows need to cross PCIe.
+    pub(super) fn gather_inputs(&self, jobs: &[Job]) -> Result<bool> {
+        if jobs.is_empty() || !self.selective_inputs() {
+            return Ok(false);
+        }
+        let h = self.host().context("missing host buffers")?;
+        let rows = input_rows(jobs, self.count)?;
+        // SAFETY: the previous layer finished reading the output slots
+        // before the routing fence. These indices fit in the MAX_JOBS
+        // slots, which calculate_host reuses only after the new fence.
+        unsafe {
+            std::ptr::copy_nonoverlapping(rows.as_ptr(), h.output.cpu().cast(), rows.len());
+        }
+        self.run(
+            "gather_latent",
+            rows.len(),
+            1,
+            &[self.b.latent.addr(), h.input.addr(), h.output.addr()],
+            &[],
+        )?;
+        self.b.routed.record(&self.d.stream)?;
+        Ok(true)
+    }
+
     pub(super) fn save_inputs(&self) -> Result<()> {
         if let Some(h) = self.host() {
             self.run(
@@ -152,7 +194,7 @@ impl Pass<'_> {
             "host response does not fit"
         );
         let mut workers = h.workers.borrow_mut();
-        // SAFETY: stage synchronized the shortcut after save_latent. The
+        // SAFETY: stage synchronized the direct or selective copy. The
         // previous layer consumed any earlier output on that same stream.
         // Each of these slices is disjoint, aligned and bounded above.
         let (x, slots, dest) = unsafe {
@@ -201,5 +243,19 @@ impl Pass<'_> {
             &[h.output.addr(), self.scratch.x],
             &[MAX_JOBS],
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selected_inputs_have_one_writer_per_token() {
+        let jobs = [40959, 9, 0, 37, 40950, 39].map(|output| Job { expert: 0, output });
+        assert_eq!(input_rows(&jobs, 4096).unwrap(), [0, 3, 4095]);
+        assert!(input_rows(&jobs, 4095).is_err());
+        assert!(input_rows(&[jobs[0]; MAX_JOBS + 1], 4096).is_err());
+        assert!(input_rows(&[], 4096).unwrap().is_empty());
     }
 }

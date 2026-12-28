@@ -64,6 +64,12 @@ KERNEL void save_latent(Args a){
     int i=gx()*192+tid();
     if(tid()<192)a.at<f4>(1)[i]=a.at<f4>(0)[i];
 }
+// CPU placement supplied one index per distinct token row.
+KERNEL void gather_latent(Args a){
+    if(tid()>=192)return;
+    const unsigned i=a.at<u32>(2)[gx()]*192+tid();
+    a.at<f4>(1)[i]=a.at<f4>(0)[i];
+}
 KERNEL void merge_host(Args a){
     if(tid()>=192)return;
     const unsigned slot=a.at<u32>(0)[gx()];
