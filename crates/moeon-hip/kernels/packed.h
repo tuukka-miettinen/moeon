@@ -61,7 +61,7 @@ KERNEL WG256 void pack8(Args a){packed_q8<8>(a);}
 
 // Read an activation stripe once for several output rows. Each
 // accumulator keeps the same lane mapping and operation order as pack8.
-template<int Batch,int Steps,int Rows=2,int Spacing=8,bool WriteStreams=false,bool ReadNext=false>
+template<int Batch,int Steps,int Rows=2,int Spacing=8,bool WriteStreams=false,bool ReadNext=false,int DraftNorm=0>
 DEVICE void q8_rows(Args a, u32 row=gx()*(8*Rows)+wave_id()){
     const u32 width=a.n[0],stride=a.n[2];
     const u32 first=gy()*Batch, lane=tid()&31, q=(lane&7)*4;
@@ -180,6 +180,78 @@ DEVICE void q8_rows(Args a, u32 row=gx()*(8*Rows)+wave_id()){
                 }
             }
         }
+    }else if constexpr(DraftNorm!=0){
+        if constexpr(DraftNorm==2){
+            float ys[Rows][Batch];
+            #pragma unroll
+            for(int r=0;r<Rows;r++){
+                #pragma unroll
+                for(int k=0;k<Batch;k++)ys[r][k]=reduce32(acc[r][k]);
+            }
+            if(lane<Rows*Batch){
+                const u32 my_r=lane%Rows, my_k=lane/Rows;
+                float y=0;
+                #pragma unroll
+                for(int r=0;r<Rows;r++){
+                    #pragma unroll
+                    for(int k=0;k<Batch;k++){
+                        if(my_r==(u32)r && my_k==(u32)k)y=ys[r][k];
+                    }
+                }
+                const u32 col=row+Spacing*my_r, t=first+my_k;
+                float update=a.at(5)[t*HIDDEN+col]+y;
+                float GLOBAL* s=a.at(2)+t*HIDDEN+col;
+                *s=*s+update;
+            }
+        }else{
+            #pragma unroll
+            for(int r=0;r<Rows;r++){
+                #pragma unroll
+                for(int k=0;k<Batch;k++){
+                    float y=reduce32(acc[r][k]);
+                    if(!lane)a.at(2)[(first+k)*stride+row+Spacing*r]=y;
+                }
+            }
+        }
+        constexpr u32 total_wgs=HIDDEN/(8*Rows);
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE,"agent");
+        sync();
+        SHARED u32 is_last;
+        if(tid()==0){
+            u32 old=__scoped_atomic_fetch_add(a.at<u32>(6),1u,__ATOMIC_ACQ_REL,__MEMORY_SCOPE_DEVICE);
+            is_last=(old+1u==total_wgs)?1u:0u;
+        }
+        sync();
+        if(!is_last)return;
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE,"agent");
+        if(tid()==0)__scoped_atomic_store_n(a.at<u32>(6),0u,__ATOMIC_RELEASE,__MEMORY_SCOPE_DEVICE);
+        SHARED float dparts[8];
+        const u32 w=wave_id(), t0=tid();
+        const auto nw=a.at(3);
+        const auto rbase=DraftNorm==2?a.at(2):a.at(5);
+        #pragma unroll 1
+        for(u32 tok=0;tok<Batch;tok++){
+            const auto residual=rbase+tok*HIDDEN;
+            float sum=0.f, buf[12];
+            #pragma unroll
+            for(int k=0;k<12;k++){
+                float v=residual[k*256+t0];
+                sum=fma(v,v,sum);
+                buf[k]=v;
+            }
+            float ps=reduce32(sum);
+            if(!lane)dparts[w]=ps;
+            sync();
+            float total=reduce32(lane<8?dparts[lane]:0.f);
+            float inv=invsqrt(total/HIDDEN+1e-5f);
+            auto ndst=a.at(4)+tok*HIDDEN;
+            #pragma unroll
+            for(int k=0;k<12;k++){
+                u32 j=k*256+t0;
+                ndst[j]=buf[k]*inv*nw[j];
+            }
+            if(tok+1<Batch)sync();
+        }
     }else{
         #pragma unroll
         for(int r=0;r<Rows;r++){
@@ -194,9 +266,9 @@ DEVICE void q8_rows(Args a, u32 row=gx()*(8*Rows)+wave_id()){
 }
 // The dispatcher supplies whole pairs of eight rows. Only the last
 // group of the eight-token path can have fewer inputs than its width.
-template<int Batch,bool WriteStreams=false,bool ReadNext=false> DEVICE void paired_q8(Args a){
-    if(Batch<=4 && !(a.n[0]%512))q8_rows<Batch,4,2,8,WriteStreams,ReadNext>(a);
-    else q8_rows<Batch,2,2,8,WriteStreams,ReadNext>(a);
+template<int Batch,bool WriteStreams=false,bool ReadNext=false,int DraftNorm=0> DEVICE void paired_q8(Args a){
+    if(Batch<=4 && !(a.n[0]%512))q8_rows<Batch,4,2,8,WriteStreams,ReadNext,DraftNorm>(a);
+    else q8_rows<Batch,2,2,8,WriteStreams,ReadNext,DraftNorm>(a);
 }
 KERNEL WG256 void duo1(Args a){paired_q8<1>(a);}
 KERNEL WG256 void duo2(Args a){paired_q8<2>(a);}
@@ -217,6 +289,15 @@ KERNEL WG256 void duo_wr1(Args a){paired_q8<1,true,true>(a);}
 KERNEL WG256 void duo_wr2(Args a){paired_q8<2,true,true>(a);}
 KERNEL WG256 void duo_wr3(Args a){paired_q8<3,true,true>(a);}
 KERNEL WG256 void duo_wr4(Args a){paired_q8<4,true,true>(a);}
+// Fused Q8 projection + last-WG draft_norm (head.eh -> attn, head.out -> shortcut, head.expand -> head).
+KERNEL WG256 void duo_dnorm1(Args a){paired_q8<1,false,false,1>(a);}
+KERNEL WG256 void duo_dnorm2(Args a){paired_q8<2,false,false,1>(a);}
+KERNEL WG256 void duo_dnorm3(Args a){paired_q8<3,false,false,1>(a);}
+KERNEL WG256 void duo_dnorm4(Args a){paired_q8<4,false,false,1>(a);}
+KERNEL WG256 void duo_dnorm_add1(Args a){paired_q8<1,false,false,2>(a);}
+KERNEL WG256 void duo_dnorm_add2(Args a){paired_q8<2,false,false,2>(a);}
+KERNEL WG256 void duo_dnorm_add3(Args a){paired_q8<3,false,false,2>(a);}
+KERNEL WG256 void duo_dnorm_add4(Args a){paired_q8<4,false,false,2>(a);}
 
 // Single-row-per-wave Q8 decode for tall matrices (height >= 4096, width % 1024 == 0 or % 768 == 0).
 KERNEL WG256 void q8_r1_1(Args a){q8_rows<1,8,1,1>(a,gx()*8+wave_id());}
@@ -348,6 +429,18 @@ template<int Batch> DEVICE void mqa_fused(Args a){
     }else if(g<4736){
         w=a.p[4]; dst=a.p[9]; row=g-4608; height=128;
     }else if(g<4736+a.n[0]){
+        if constexpr(Batch<=4){
+            if(a.n[1]){
+                const u32 r=g-4736, lane=tid()&31;
+                const float GLOBAL* wp=a.at(5)+r*3072;
+                #pragma unroll
+                for(u32 tok=0;tok<Batch;tok++){
+                    float v=frow(wp,a.at(1)+tok*3072,3072);
+                    if(!lane)a.at(10)[tok*4+r]=v;
+                }
+                return;
+            }
+        }
         w=a.p[5]; dst=a.p[10]; row=g-4736; height=a.n[0];
     }else{
         return;

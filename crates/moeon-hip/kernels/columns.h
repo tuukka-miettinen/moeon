@@ -14,7 +14,7 @@ DEVICE f4 unpack_col_levels(u32 code){
     }
     return v;
 }
-template<int Parts,int Step> DEVICE void stripe_sum(Args a){
+template<int Parts,int Step,bool FuseSum=false> DEVICE void stripe_sum(Args a){
     constexpr int Ahead=8;
     const int lane=tid()&31,wave=wave_id(), stripe=gx()/Parts, part=gx()%Parts;
     const auto job=a.at<Task>(0)[gy()];
@@ -73,6 +73,28 @@ template<int Parts,int Step> DEVICE void stripe_sum(Args a){
         for(int k=0;k<8;k++)out+=tile[k*32+i][side];
         a.at(2)[((Parts==1?job.output:gy())*Parts+part)*768+stripe*128+first]=out;
     }
+    if constexpr(FuseSum){
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE,"agent");
+        sync();
+        SHARED u32 is_last;
+        const u32 slot=gy()*6+(u32)stripe;
+        if(tid()==0){
+            u32 old=__scoped_atomic_fetch_add(a.at<u32>(4)+slot,1u,__ATOMIC_ACQ_REL,__MEMORY_SCOPE_DEVICE);
+            is_last=(old+1u==(u32)Parts)?1u:0u;
+        }
+        sync();
+        if(!is_last)return;
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE,"agent");
+        if(tid()==0)__scoped_atomic_store_n(a.at<u32>(4)+slot,0u,__ATOMIC_RELEASE,__MEMORY_SCOPE_DEVICE);
+        if(tid()<128){
+            const u32 col=(u32)stripe*128+tid();
+            const float GLOBAL* data=a.at(2)+gy()*768*Parts+col;
+            float result=0;
+            #pragma unroll
+            for(int j=0;j<Parts;j++)result+=data[768*j];
+            a.at(3)[job.output*768+col]=result;
+        }
+    }
 }
 template<int Parts> DEVICE void stripe_reduce(Args a){
     const int idx=gx()*256+tid();
@@ -84,6 +106,7 @@ template<int Parts> DEVICE void stripe_reduce(Args a){
 }
 KERNEL WG256 void column_down(Args a){stripe_sum<1,2>(a);}
 KERNEL WG256 void column_parts(Args a){stripe_sum<8,2>(a);}
+KERNEL WG256 void column_parts_sum(Args a){stripe_sum<8,2,true>(a);}
 KERNEL WG256 void column_sum(Args a){stripe_reduce<8>(a);}
 
 // Four waves share 128 output rows, or 64 when processing two panels.

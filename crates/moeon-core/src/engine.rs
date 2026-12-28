@@ -236,7 +236,7 @@ impl Work {
             partials: d.allocate(16 * 16 * 260 * 4 * c.batch.min(16))?,
             logits: d.allocate((MAX_SEQUENCES + MAX_PROPOSALS) * VOCAB * 4)?,
             latent: rows(768)?,
-            route_flag: d.upload(&[0u32; 256])?,
+            route_flag: d.upload(&[0u32; 1024])?,
             routes: d.mapped(c.batch * 80)?,
             descriptors: d.mapped(c.batch * 360)?,
             tasks: rows(90)?,
@@ -1003,7 +1003,7 @@ impl Engine {
             }
             let last_layer = self.model.blocks.len();
             let can_fuse_next = hook.is_none() && self.use_tiles && count <= 4;
-            let mut read_done = false;
+            let mut read_done = ReadState::None;
             let start = next;
             for i in start..last_layer {
                 pass.pace(count >= 512)?;
@@ -1016,10 +1016,10 @@ impl Engine {
                             .as_ref()
                             .and_then(|f| f.routed.as_ref())
                             .map_or(&nb.read, |routed| &routed.read);
-                        Some(ReadAddrs::of(r))
+                        Some(NextRead::Single(ReadAddrs::of(r)))
                     } else {
                         (!last.is_empty() || self.model.draft.is_some())
-                            .then(|| ReadAddrs::of(&self.model.head))
+                            .then(|| NextRead::Single(ReadAddrs::of(&self.model.head)))
                     }
                 } else {
                     None
@@ -1044,35 +1044,56 @@ impl Engine {
                 }
                 continue;
             }
-            if (!last.is_empty() || self.model.draft.is_some()) && !read_done {
+            if (!last.is_empty() || self.model.draft.is_some()) && read_done == ReadState::None {
                 pass.read(&self.model.head)?;
             }
             if !last.is_empty() {
-                pass.run(
-                    "gather_hidden",
-                    12,
-                    last.len(),
-                    &[pass.scratch.x, pass.tables.logit_rows, b.y.addr()],
-                    &[],
-                )?;
-                pass.project_head(&self.model, b.y.addr(), last.len(), VOCAB)?;
+                let contiguous = last.windows(2).all(|w| w[1] == w[0] + 1);
+                let head_x = if contiguous {
+                    pass.scratch.x + (4 * D * last[0] as usize) as u64
+                } else {
+                    pass.run(
+                        "gather_hidden",
+                        12,
+                        last.len(),
+                        &[pass.scratch.x, pass.tables.logit_rows, b.y.addr()],
+                        &[],
+                    )?;
+                    b.y.addr()
+                };
+                pass.project_head(&self.model, head_x, last.len(), VOCAB)?;
             }
             let compact = greedy && !last.is_empty();
             if compact {
-                pass.run(
-                    "text_max",
-                    256,
-                    last.len(),
-                    &[b.logits.addr(), pass.scratch.temp],
-                    &[crate::token::TEXT as usize],
-                )?;
-                pass.run(
-                    "compact_scores",
-                    last.len(),
-                    1,
-                    &[b.logits.addr(), pass.scratch.temp, b.predictions.addr()],
-                    &[],
-                )?;
+                if pass.use_tiles && last.len() <= 1024 {
+                    pass.run(
+                        "text_max_compact",
+                        256,
+                        last.len(),
+                        &[
+                            b.logits.addr(),
+                            pass.scratch.temp,
+                            b.predictions.addr(),
+                            b.route_flag.addr(),
+                        ],
+                        &[crate::token::TEXT as usize],
+                    )?;
+                } else {
+                    pass.run(
+                        "text_max",
+                        256,
+                        last.len(),
+                        &[b.logits.addr(), pass.scratch.temp],
+                        &[crate::token::TEXT as usize],
+                    )?;
+                    pass.run(
+                        "compact_scores",
+                        last.len(),
+                        1,
+                        &[b.logits.addr(), pass.scratch.temp, b.predictions.addr()],
+                        &[],
+                    )?;
+                }
             }
             pass.tick("output")?;
             if let Some(head) = &self.model.draft {
@@ -1171,6 +1192,18 @@ impl ReadAddrs {
             norm: r.norm.addr(),
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum NextRead {
+    Single(ReadAddrs),
+    DraftNorm(u64),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadState {
+    None,
+    Single,
 }
 
 struct Pass<'a> {
@@ -1497,10 +1530,10 @@ impl Pass<'_> {
         width: usize,
         write: &Write,
         add: u64,
-        next_read: Option<ReadAddrs>,
-    ) -> Result<bool> {
+        next_read: Option<NextRead>,
+    ) -> Result<ReadState> {
         if self.use_tiles && self.count <= 4 && width.is_multiple_of(256) {
-            if let Some(nr) = next_read {
+            if let Some(NextRead::Single(nr)) = next_read {
                 const KEYS: [&str; 4] = ["duo_wr1", "duo_wr2", "duo_wr3", "duo_wr4"];
                 self.run(
                     KEYS[self.count - 1],
@@ -1520,7 +1553,7 @@ impl Pass<'_> {
                     ],
                     &[width, D, D, 0, self.count],
                 )?;
-                return Ok(true);
+                return Ok(ReadState::Single);
             }
             const KEYS: [&str; 4] = ["duo_write1", "duo_write2", "duo_write3", "duo_write4"];
             self.run(
@@ -1537,7 +1570,7 @@ impl Pass<'_> {
                 ],
                 &[width, D, D, 0, self.count],
             )?;
-            return Ok(false);
+            return Ok(ReadState::None);
         }
         let dest = if add != 0 {
             self.scratch.x
@@ -1546,15 +1579,15 @@ impl Pass<'_> {
         };
         self.mat(w, x, dest, width, D)?;
         self.write(write, if add != 0 { dest } else { 0 })?;
-        Ok(false)
+        Ok(ReadState::None)
     }
     fn delta(
         &self,
         layer: &Block,
         g: &Gdp,
         write: Option<&Write>,
-        next_read: Option<ReadAddrs>,
-    ) -> Result<bool> {
+        next_read: Option<NextRead>,
+    ) -> Result<ReadState> {
         let b = self.b;
         let x = self.scratch.x;
         let scratch = &self.scratch.gdp;
@@ -1682,7 +1715,7 @@ impl Pass<'_> {
             self.mat_write(&layer.out, self.scratch.x, 1536, write, 0, next_read)
         } else {
             self.mat(&layer.out, self.scratch.x, b.y.addr(), 1536, D)?;
-            Ok(false)
+            Ok(ReadState::None)
         }
     }
 
@@ -1801,8 +1834,8 @@ impl Pass<'_> {
         layer: &Block,
         m: &Mqa,
         write: Option<&Write>,
-        next_read: Option<ReadAddrs>,
-    ) -> Result<bool> {
+        next_read: Option<NextRead>,
+    ) -> Result<ReadState> {
         let x = self.scratch.x;
         let mq = &self.scratch.mqa;
         if self.use_tiles && self.count <= 8 {
@@ -1906,8 +1939,8 @@ impl Pass<'_> {
         m: &Mqa,
         proj_done: bool,
         write: Option<&Write>,
-        next_read: Option<ReadAddrs>,
-    ) -> Result<bool> {
+        next_read: Option<NextRead>,
+    ) -> Result<ReadState> {
         let b = self.b;
         let x = self.scratch.x;
         let mq = &self.scratch.mqa;
@@ -2105,9 +2138,30 @@ impl Pass<'_> {
         }
         if let Some(write) = write {
             self.mat_write(out, self.scratch.x, 4096, write, 0, next_read)
+        } else if let Some(NextRead::DraftNorm(nw)) = next_read
+            && self.use_tiles
+            && self.count <= 4
+        {
+            const KEYS: [&str; 4] = ["duo_dnorm1", "duo_dnorm2", "duo_dnorm3", "duo_dnorm4"];
+            self.run(
+                KEYS[self.count - 1],
+                D / 16,
+                1,
+                &[
+                    out.addr(),
+                    self.scratch.x,
+                    b.y.addr(),
+                    nw,
+                    self.scratch.x,
+                    b.streams.addr(),
+                    b.route_flag.addr(),
+                ],
+                &[4096, D, D, 0, self.count],
+            )?;
+            Ok(ReadState::Single)
         } else {
             self.mat(out, self.scratch.x, b.y.addr(), 4096, D)?;
-            Ok(false)
+            Ok(ReadState::None)
         }
     }
     // With long queues the HIP helper can spin on cross-stream waits
@@ -2327,8 +2381,8 @@ impl Pass<'_> {
         r: &Routed,
         plan: &Plan,
         write: &Write,
-        next_read: Option<ReadAddrs>,
-    ) -> Result<bool> {
+        next_read: Option<NextRead>,
+    ) -> Result<ReadState> {
         let b = self.b;
         let tasks = b.tasks.addr();
         let groups = tasks + (plan.jobs.len() * 24) as u64;
@@ -2401,20 +2455,36 @@ impl Pass<'_> {
                 // move into the cache. Both partitions must use the same
                 // summation tree even when one has very few rows.
                 if self.count <= 16 {
-                    self.run(
-                        "column_parts",
-                        48,
-                        count,
-                        &[records, scratch.raw, scratch.auxiliary],
-                        &[],
-                    )?;
-                    self.run(
-                        "column_sum",
-                        3,
-                        count,
-                        &[scratch.auxiliary, self.scratch.x, records],
-                        &[],
-                    )?;
+                    if self.use_tiles && count <= 170 {
+                        self.run(
+                            "column_parts_sum",
+                            48,
+                            count,
+                            &[
+                                records,
+                                scratch.raw,
+                                scratch.auxiliary,
+                                self.scratch.x,
+                                b.route_flag.addr(),
+                            ],
+                            &[],
+                        )?;
+                    } else {
+                        self.run(
+                            "column_parts",
+                            48,
+                            count,
+                            &[records, scratch.raw, scratch.auxiliary],
+                            &[],
+                        )?;
+                        self.run(
+                            "column_sum",
+                            3,
+                            count,
+                            &[scratch.auxiliary, self.scratch.x, records],
+                            &[],
+                        )?;
+                    }
                 } else {
                     self.run(
                         "column_down",
@@ -2497,6 +2567,7 @@ impl Pass<'_> {
     // cover the 768 rows used by the selected experts.
     fn short_route(
         &self,
+        input: u64,
         gate: &crate::model::Gate,
         bias: &Buffer,
         shrink: &Buffer,
@@ -2519,7 +2590,7 @@ impl Pass<'_> {
                 1,
                 &[
                     gate.addr(),
-                    self.scratch.x,
+                    input,
                     self.scratch.temp,
                     shrink.addr(),
                     b.latent.addr(),
@@ -2551,7 +2622,7 @@ impl Pass<'_> {
             1,
             &[
                 gate.addr(),
-                self.scratch.x,
+                input,
                 self.scratch.temp,
                 shrink.addr(),
                 b.latent.addr(),
@@ -2590,8 +2661,8 @@ impl Pass<'_> {
         &self,
         layer: &Block,
         input_ready: bool,
-        next_read: Option<ReadAddrs>,
-    ) -> Result<bool> {
+        next_read: Option<NextRead>,
+    ) -> Result<ReadState> {
         let b = self.b;
         if !input_ready {
             self.read(&layer.read)?;
@@ -2601,7 +2672,7 @@ impl Pass<'_> {
         let attn_next = if packed.is_some() {
             None
         } else if let Some(ffn) = &layer.ffn {
-            Some(ReadAddrs::of(&ffn.read))
+            Some(NextRead::Single(ReadAddrs::of(&ffn.read)))
         } else {
             next_read
         };
@@ -2652,9 +2723,9 @@ impl Pass<'_> {
                     PanelOp::FfnDown,
                     self.count,
                 )?;
-                return Ok(false);
+                return Ok(ReadState::None);
             }
-            if !attn_read_done {
+            if attn_read_done == ReadState::None {
                 self.read(&ffn.read)?;
             }
             let stripe = if ffn.routed.is_some() {
@@ -2663,7 +2734,7 @@ impl Pass<'_> {
                 self.scratch.dense_rows
             };
             let fuse_dense = ffn.routed.is_none() && self.use_tiles && self.count <= 4;
-            let mut dense_read_done = false;
+            let mut dense_read_done = ReadState::None;
             for start in (0..self.count).step_by(stripe) {
                 let rows = stripe.min(self.count - start);
                 let offset = (4 * D * start) as u64;
@@ -2712,9 +2783,9 @@ impl Pass<'_> {
         &self,
         layer: &mut Block,
         traffic: &mut Traffic,
-        read_done: bool,
-        next_read: Option<ReadAddrs>,
-    ) -> Result<bool> {
+        read_done: ReadState,
+        next_read: Option<NextRead>,
+    ) -> Result<ReadState> {
         let b = self.b;
         let mut staged = None;
         let mut input_ready = false;
@@ -2740,13 +2811,14 @@ impl Pass<'_> {
                 input_ready = true;
                 b.y.addr()
             } else {
-                if !read_done {
+                if read_done == ReadState::None {
                     self.read(&r.read)?;
                 }
                 self.scratch.x
             };
             if self.count <= 8 && self.use_tiles {
                 self.short_route(
+                    shortcut,
                     &r.gate,
                     &r.bias,
                     &r.shrink,
@@ -2839,7 +2911,7 @@ impl Pass<'_> {
         // host reads a private copy of the input and writes a separate
         // mapping. Submit the GPU ranks while the CPU works, then join
         // before merge_host reads the mapping and combine uses all ranks.
-        let mut next_ready = false;
+        let mut next_ready = ReadState::None;
         let overlap = if self.selective_inputs()
             && let Some(plan) = &staged
             && !plan.host.is_empty()
@@ -2858,7 +2930,8 @@ impl Pass<'_> {
             true
         } else {
             let attn_in_ready = input_ready
-                || (layer.ffn.as_ref().and_then(|f| f.routed.as_ref()).is_none() && read_done);
+                || (layer.ffn.as_ref().and_then(|f| f.routed.as_ref()).is_none()
+                    && read_done != ReadState::None);
             next_ready = self.attention_and_shared(layer, attn_in_ready, next_read)?;
             false
         };

@@ -76,7 +76,7 @@ KERNEL void merge_host(Args a){
 
 // A wave handles one or two tokens for the same expert. Reuse its
 // unpacked weights and keep independent accumulators per token.
-template<bool Up,int Rows,int Steps,int Tokens>
+template<bool Up,int Rows,int Steps,int Tokens,bool FuseCombine=false>
 DEVICE void expert_rows(Args a,u32 pos,u32 stripe){
     constexpr u32 width=Up?768:4096;
     constexpr u32 height=Up?4096:768;
@@ -134,11 +134,46 @@ DEVICE void expert_rows(Args a,u32 pos,u32 stripe){
             if(!lane)a.at(2)[offset+r]=Up?square_relu(v):v;
         }
     }
+    if constexpr(FuseCombine){
+        constexpr u32 total_wgs=(height/(8*Rows))*10u;
+        const u32 tok=pos/10u;
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE,"agent");
+        sync();
+        SHARED u32 is_last;
+        if(tid()==0){
+            u32 old=__scoped_atomic_fetch_add(a.at<u32>(6)+tok,1u,__ATOMIC_ACQ_REL,__MEMORY_SCOPE_DEVICE);
+            is_last=(old+1u==total_wgs)?1u:0u;
+        }
+        sync();
+        if(!is_last)return;
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE,"agent");
+        if(tid()==0)__scoped_atomic_store_n(a.at<u32>(6)+tok,0u,__ATOMIC_RELEASE,__MEMORY_SCOPE_DEVICE);
+        float v[3], sum=0.f;
+        #pragma unroll
+        for(int k=0;k<3;k++){
+            u32 i=tid()+256u*k;
+            float y=0.f;
+            #pragma unroll
+            for(int p=0;p<10;p++){
+                u32 rank=tok*10u+p;
+                y=fma(a.at(2)[rank*LATENT+i],a.at(3)[rank],y);
+            }
+            sum=fma(y,y,sum); v[k]=y;
+        }
+        float inv=invsqrt(sum_group(sum)/LATENT+1e-5f);
+        #pragma unroll
+        for(int k=0;k<3;k++){
+            u32 i=tid()+256u*k;
+            a.at(5)[tok*LATENT+i]=v[k]*inv*a.at(4)[i];
+        }
+    }
 }
 // Two outputs per wave keep small cold dispatches balanced across CUs;
 // four outputs per wave amortize input loads for larger expert batches.
 KERNEL WG256 void single_up(Args a){expert_rows<true,2,3,1>(a,gy(),gx());}
 KERNEL WG256 void single_up4(Args a){expert_rows<true,4,3,1>(a,gy(),gx());}
+// Fused draft down projection + last-WG rank-ordered combine.
+KERNEL WG256 void fast_down4_combine(Args a){expert_rows<false,4,4,1,true>(a,gy(),gx());}
 
 // The paired jobs occupy the prefix of this dispatch. Each remaining
 // group reads a single record after those pairs.

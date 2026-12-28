@@ -1,6 +1,6 @@
 //! Candidate generation only. The draft's predictions never bypass the target
 //! model or the requesting lane's own sampler and control-token mask.
-use super::{Engine, Input, MAX_PROPOSALS, MAX_SEQUENCES, Pass, Tables};
+use super::{Engine, Input, MAX_PROPOSALS, MAX_SEQUENCES, NextRead, Pass, ReadState, Tables};
 use crate::{
     model::{D, Draft, Model, VOCAB},
     residency::PAIR,
@@ -259,12 +259,31 @@ impl Pass<'_> {
                 &[],
             )?;
         }
-        self.mat(&head.eh, self.scratch.temp, b.streams.addr(), 2 * D, D)?;
-        self.norm(&head.attn, 0, 0)?;
+        if self.use_tiles && self.count <= 4 {
+            const KEYS: [&str; 4] = ["duo_dnorm1", "duo_dnorm2", "duo_dnorm3", "duo_dnorm4"];
+            self.run(
+                KEYS[self.count - 1],
+                D / 16,
+                1,
+                &[
+                    head.eh.addr(),
+                    self.scratch.temp,
+                    b.streams.addr(),
+                    head.attn.addr(),
+                    self.scratch.x,
+                    b.streams.addr(),
+                    b.route_flag.addr(),
+                ],
+                &[2 * D, D, D, 0, self.count],
+            )?;
+        } else {
+            self.mat(&head.eh, self.scratch.temp, b.streams.addr(), 2 * D, D)?;
+            self.norm(&head.attn, 0, 0)?;
+        }
         self.keys(&head.k, &head.v, &head.indexer)
     }
 
-    /// Draft step projection: fuse head.q (and optional indexer.proj) with
+    /// Draft step projection: fuse head.q (and indexer.proj) with
     /// k, v, and idx_k in mqa_proj1..8 when short tiled dispatch is active.
     pub(super) fn draft_keys_fused(
         &self,
@@ -293,8 +312,27 @@ impl Pass<'_> {
             ],
             &[repeat as usize],
         )?;
-        self.mat(&head.eh, self.scratch.temp, b.streams.addr(), 2 * D, D)?;
-        self.norm(&head.attn, 0, 0)?;
+        if self.count <= 4 {
+            const KEYS: [&str; 4] = ["duo_dnorm1", "duo_dnorm2", "duo_dnorm3", "duo_dnorm4"];
+            self.run(
+                KEYS[self.count - 1],
+                D / 16,
+                1,
+                &[
+                    head.eh.addr(),
+                    self.scratch.temp,
+                    b.streams.addr(),
+                    head.attn.addr(),
+                    self.scratch.x,
+                    b.streams.addr(),
+                    b.route_flag.addr(),
+                ],
+                &[2 * D, D, D, 0, self.count],
+            )?;
+        } else {
+            self.mat(&head.eh, self.scratch.temp, b.streams.addr(), 2 * D, D)?;
+            self.norm(&head.attn, 0, 0)?;
+        }
         let m = &head.indexer;
         let x = self.scratch.x;
         let mq = &self.scratch.mqa;
@@ -308,7 +346,8 @@ impl Pass<'_> {
             "mqa_proj7",
             "mqa_proj8",
         ];
-        let with_proj = self.time > 2048 && m.proj.size() != D * 4 * 4;
+        let proj_f32 = m.proj.size() == D * 4 * 4;
+        let with_proj = self.time > 2048 && (!proj_f32 || self.count <= 4);
         let groups = if self.count <= 4 {
             if with_proj { 593 } else { 592 }
         } else if with_proj {
@@ -333,7 +372,13 @@ impl Pass<'_> {
                 mq.idx,
                 mq.proj,
             ],
-            &[if with_proj { 4 } else { 0 }, 0, 0, 0, self.count],
+            &[
+                if with_proj { 4 } else { 0 },
+                usize::from(with_proj && proj_f32),
+                0,
+                0,
+                self.count,
+            ],
         )?;
         self.run(
             "append_kv_norm",
@@ -371,10 +416,19 @@ impl Pass<'_> {
                 false
             }
         };
-        self.attend(&head.out, &head.indexer, proj_done, None, None)?;
-        self.norm(&head.shortcut, 0, 0)?;
+        let shortcut_normed = self.attend(
+            &head.out,
+            &head.indexer,
+            proj_done,
+            None,
+            Some(NextRead::DraftNorm(head.shortcut.addr())),
+        )?;
+        if shortcut_normed == ReadState::None {
+            self.norm(&head.shortcut, 0, 0)?;
+        }
         if self.use_tiles && n <= 8 {
             self.short_route(
+                x,
                 &head.gate,
                 &head.bias,
                 &head.shrink,
@@ -404,20 +458,41 @@ impl Pass<'_> {
         }
         let tasks = b.tasks.addr();
         let weights = tasks + (n * 10 * 24) as u64;
-        self.run(
-            "draft_tasks",
-            n,
-            1,
-            &[
-                self.scratch.experts.raw,
-                head.up.addr(),
-                head.down.addr(),
-                tasks,
-                weights,
-            ],
-            &[PAIR / 2],
-        )?;
-        self.norm(&head.ffn, y, 0)?;
+        if self.use_tiles {
+            self.run(
+                "draft_norm_tasks",
+                n,
+                1,
+                &[
+                    b.streams.addr(),
+                    y,
+                    0,
+                    head.ffn.addr(),
+                    x,
+                    self.scratch.experts.raw,
+                    head.up.addr(),
+                    head.down.addr(),
+                    tasks,
+                    weights,
+                ],
+                &[PAIR / 2],
+            )?;
+        } else {
+            self.run(
+                "draft_tasks",
+                n,
+                1,
+                &[
+                    self.scratch.experts.raw,
+                    head.up.addr(),
+                    head.down.addr(),
+                    tasks,
+                    weights,
+                ],
+                &[PAIR / 2],
+            )?;
+            self.norm(&head.ffn, y, 0)?;
+        }
         self.proj(&head.shared_up, x, self.scratch.temp, [D, 4096, 4096], true)?;
         self.mat(&head.shared_down, self.scratch.temp, y, 4096, D)?;
         self.run(
@@ -431,22 +506,64 @@ impl Pass<'_> {
             &[tasks, b.latent.addr(), self.scratch.experts.raw],
             &[],
         )?;
-        self.run(
-            "fast_down",
-            96,
-            n * 10,
-            &[tasks, self.scratch.experts.raw, self.scratch.x],
-            &[],
-        )?;
-        self.run(
-            "combine",
-            n,
-            1,
-            &[self.scratch.x, weights, head.norm.addr(), b.latent.addr()],
-            &[],
-        )?;
-        self.mat(&head.expand, b.latent.addr(), self.scratch.x, 768, D)?;
-        self.norm(&head.head, y, self.scratch.x)?;
+        if self.use_tiles && n <= 1024 {
+            self.run(
+                "fast_down4_combine",
+                24,
+                n * 10,
+                &[
+                    tasks,
+                    self.scratch.experts.raw,
+                    self.scratch.x,
+                    weights,
+                    head.norm.addr(),
+                    b.latent.addr(),
+                    b.route_flag.addr(),
+                ],
+                &[],
+            )?;
+        } else {
+            self.run(
+                "fast_down",
+                96,
+                n * 10,
+                &[tasks, self.scratch.experts.raw, self.scratch.x],
+                &[],
+            )?;
+            self.run(
+                "combine",
+                n,
+                1,
+                &[self.scratch.x, weights, head.norm.addr(), b.latent.addr()],
+                &[],
+            )?;
+        }
+        if self.use_tiles && n <= 4 {
+            const KEYS: [&str; 4] = [
+                "duo_dnorm_add1",
+                "duo_dnorm_add2",
+                "duo_dnorm_add3",
+                "duo_dnorm_add4",
+            ];
+            self.run(
+                KEYS[n - 1],
+                D / 16,
+                1,
+                &[
+                    head.expand.addr(),
+                    b.latent.addr(),
+                    b.streams.addr(),
+                    head.head.addr(),
+                    self.scratch.x,
+                    y,
+                    b.route_flag.addr(),
+                ],
+                &[768, D, D, 0, n],
+            )?;
+        } else {
+            self.mat(&head.expand, b.latent.addr(), self.scratch.x, 768, D)?;
+            self.norm(&head.head, y, self.scratch.x)?;
+        }
         self.tick("projection")?;
         let vocabulary = b.draft_vocab;
         self.project_head(model, x, n, vocabulary)?;
@@ -455,25 +572,42 @@ impl Pass<'_> {
         // Up to 256 tiles per lane. Each stores the winning score,
         // token ID and normalized mass in three words of scratch.
         debug_assert!(self.scratch.experts.capacity * 4096 * 4 >= 256 * n * 12);
-        self.run(
-            "draft_max",
-            tiles,
-            n,
-            &[b.logits.addr(), self.scratch.experts.raw],
-            &[vocabulary],
-        )?;
-        self.run(
-            "draft_next",
-            n,
-            1,
-            &[
-                self.scratch.experts.raw,
-                self.tables.ids,
-                b.predictions.addr(),
-                self.tables.seq,
-            ],
-            &[step * n, tiles],
-        )?;
+        if self.use_tiles && n <= 1024 {
+            self.run(
+                "draft_max_next",
+                tiles,
+                n,
+                &[
+                    b.logits.addr(),
+                    self.scratch.experts.raw,
+                    self.tables.ids,
+                    b.predictions.addr(),
+                    self.tables.seq,
+                    b.route_flag.addr(),
+                ],
+                &[vocabulary, step * n, tiles],
+            )?;
+        } else {
+            self.run(
+                "draft_max",
+                tiles,
+                n,
+                &[b.logits.addr(), self.scratch.experts.raw],
+                &[vocabulary],
+            )?;
+            self.run(
+                "draft_next",
+                n,
+                1,
+                &[
+                    self.scratch.experts.raw,
+                    self.tables.ids,
+                    b.predictions.addr(),
+                    self.tables.seq,
+                ],
+                &[step * n, tiles],
+            )?;
+        }
         self.tick("argmax")
     }
 }
