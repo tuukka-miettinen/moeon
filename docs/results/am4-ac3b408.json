@@ -1,0 +1,330 @@
+{
+  "configuration": {
+    "version": "0.0.1",
+    "commit": "ac3b408",
+    "model": "Uncensored MXFP4_MOE",
+    "gpu": "Radeon RX 7900 XTX 24 GiB",
+    "cpu": "Ryzen 7 5700X",
+    "memory": "96 GiB DDR4-3200",
+    "rocm": "7.1",
+    "cpu_target": "Rust default",
+    "context": 65536,
+    "slots": 8,
+    "batch": 16384,
+    "hot": 174,
+    "cache_mib": 512,
+    "cpu_workers": 6,
+    "cpu_share": 62,
+    "decode_cpu_share": "auto",
+    "prefill_cpu_rows": 384,
+    "decode_cache": true,
+    "sparse_experts": true,
+    "mtp": "Q8_0",
+    "draft_vocab": 65536,
+    "expert_profile": "local",
+    "quiet": false,
+    "adaptive": true,
+    "tool_draft": true,
+    "blocking_sync": true,
+    "cpu_pacing": true,
+    "junction_c": 84,
+    "bulk_cpu_workers": 8,
+    "long_prefill_cpu_rows": 384,
+    "busy_cache": true,
+    "cpu_thresholds": {
+      "target_c": 85.0,
+      "resume_below_c": 84.0,
+      "stop_c": 90.0
+    },
+    "supervisor_stop_c": {
+      "cpu": 88,
+      "gpu": 89
+    }
+  },
+  "protocol": {
+    "tool": "tools/replay.py",
+    "tool_commit": "07a0bc9",
+    "cases": [
+      "clients"
+    ],
+    "clients": 8,
+    "run": 70639210,
+    "max_tokens_per_request": 128,
+    "pause_s": 0,
+    "temperature": 0,
+    "require_cold": true,
+    "repeat_input": false,
+    "timing": "Back-to-back groups of eight distinct prompts with a fresh run ID per burst. Wall time includes prompts, decoding, cooling, client setup, stats and completion of the last burst. Model load and shutdown are excluded.",
+    "sampling": "Intervals end at the completed burst closest to each minute. Sensor summaries use the external trace about every 0.1 s during the timed run. Supervisor peaks include load and shutdown and use the more frequent guard readings."
+  },
+  "measurements": [
+    {
+      "duration_s": 120,
+      "totals": {
+        "bursts": 34,
+        "requests": 272,
+        "generated": 33464,
+        "fresh_input_tokens": 8398,
+        "cached_input_tokens": 0,
+        "finish_counts": {
+          "length": 259,
+          "stop": 13
+        },
+        "wall_s": 122.76761,
+        "combined_tps": 272.58005,
+        "thermal_pause_s": 0.0,
+        "thermal_pause_pct": 0.0,
+        "combined_tps_excluding_pauses": 272.58005,
+        "time_between_bursts_and_client_overhead_s": 0.05514,
+        "process_cpu_s": 615.08847,
+        "expert_bytes": 1980651601920,
+        "median_burst_tps": 272.70575,
+        "median_last_start_ms": 298.38118,
+        "p95_last_start_ms": 310.00055
+      },
+      "traffic": {
+        "routed": 11731160,
+        "resident": 9470499,
+        "pairs_copied": 592595,
+        "cpu_jobs": 776350,
+        "promotions": 501495
+      },
+      "temperature_samples": {
+        "samples": 1181,
+        "cpu_c": {
+          "median": 68.25,
+          "p95": 72.25,
+          "maximum": 72.875
+        },
+        "gpu_junction_c": {
+          "median": 75.0,
+          "p95": 77.0,
+          "maximum": 79.0
+        },
+        "gpu_memory_c": {
+          "median": 72.0,
+          "p95": 76.0,
+          "maximum": 78.0
+        },
+        "gpu_fan_rpm": {
+          "median": 1462.0,
+          "p95": 1501.0,
+          "maximum": 1508.0
+        },
+        "cpu_samples_at_or_above_85_c": 0,
+        "cpu_samples_at_or_above_75_c": 0,
+        "gpu_samples_at_or_above_84_c": 0
+      },
+      "supervisor_peaks": {
+        "cpu_c": 72.875,
+        "gpu_junction_c": 79.0,
+        "gpu_edge_c": 56.0,
+        "gpu_memory_c": 78.0,
+        "gpu_fan_rpm": 1508,
+        "device_vram_mib": 24550,
+        "swap_growth_mib": 0,
+        "min_available_mib": 40129
+      },
+      "intervals": [
+        {
+          "end_s": 58.34608,
+          "bursts": 16,
+          "generated": 16072,
+          "combined_tps": 275.45978,
+          "thermal_pause_s": 0.0,
+          "peak_cpu_c": 68.0,
+          "peak_gpu_junction_c": 78.0,
+          "median_gpu_fan_rpm": 1276.0
+        },
+        {
+          "end_s": 122.76761,
+          "bursts": 18,
+          "generated": 17392,
+          "combined_tps": 269.9719,
+          "thermal_pause_s": 0.0,
+          "peak_cpu_c": 72.875,
+          "peak_gpu_junction_c": 79.0,
+          "median_gpu_fan_rpm": 1466.0
+        }
+      ],
+      "startup": {
+        "cpu_c": 38.25,
+        "gpu_junction_c": 44.0,
+        "before_first_request_cpu_c": 53.375,
+        "before_first_request_gpu_junction_c": 45.0
+      },
+      "comparison": {
+        "reference": "1a92b98",
+        "matched_responses": 272,
+        "compared_responses": 272,
+        "reference_elapsed_same_bursts_s": 159.95052
+      }
+    },
+    {
+      "duration_s": 180,
+      "totals": {
+        "bursts": 50,
+        "requests": 400,
+        "generated": 49224,
+        "fresh_input_tokens": 12350,
+        "cached_input_tokens": 0,
+        "finish_counts": {
+          "length": 381,
+          "stop": 19
+        },
+        "wall_s": 180.62198,
+        "combined_tps": 272.52497,
+        "thermal_pause_s": 0.05132,
+        "thermal_pause_pct": 0.02841,
+        "combined_tps_excluding_pauses": 272.60242,
+        "time_between_bursts_and_client_overhead_s": 0.07958,
+        "process_cpu_s": 903.96588,
+        "expert_bytes": 2913106526208,
+        "median_burst_tps": 272.76941,
+        "median_last_start_ms": 298.88296,
+        "p95_last_start_ms": 303.20946
+      },
+      "traffic": {
+        "routed": 17254440,
+        "resident": 13925352,
+        "pairs_copied": 871578,
+        "cpu_jobs": 1141890,
+        "promotions": 736808
+      },
+      "temperature_samples": {
+        "samples": 1739,
+        "cpu_c": {
+          "median": 73.625,
+          "p95": 77.125,
+          "maximum": 77.375
+        },
+        "gpu_junction_c": {
+          "median": 78.0,
+          "p95": 80.0,
+          "maximum": 83.0
+        },
+        "gpu_memory_c": {
+          "median": 78.0,
+          "p95": 80.0,
+          "maximum": 82.0
+        },
+        "gpu_fan_rpm": {
+          "median": 1340.0,
+          "p95": 1498.0,
+          "maximum": 1516.0
+        },
+        "cpu_samples_at_or_above_85_c": 0,
+        "cpu_samples_at_or_above_75_c": 787,
+        "gpu_samples_at_or_above_84_c": 0
+      },
+      "supervisor_peaks": {
+        "cpu_c": 77.5,
+        "gpu_junction_c": 84.0,
+        "gpu_edge_c": 59.0,
+        "gpu_memory_c": 82.0,
+        "gpu_fan_rpm": 1516,
+        "device_vram_mib": 24550,
+        "swap_growth_mib": 0,
+        "min_available_mib": 39829
+      },
+      "intervals": [
+        {
+          "end_s": 58.35016,
+          "bursts": 16,
+          "generated": 16072,
+          "combined_tps": 275.44056,
+          "thermal_pause_s": 0.05132,
+          "peak_cpu_c": 72.875,
+          "peak_gpu_junction_c": 81.0,
+          "median_gpu_fan_rpm": 1468.0
+        },
+        {
+          "end_s": 119.2417,
+          "bursts": 17,
+          "generated": 16472,
+          "combined_tps": 270.51376,
+          "thermal_pause_s": 0.0,
+          "peak_cpu_c": 75.875,
+          "peak_gpu_junction_c": 81.0,
+          "median_gpu_fan_rpm": 1359.5
+        },
+        {
+          "end_s": 180.62198,
+          "bursts": 17,
+          "generated": 16680,
+          "combined_tps": 271.74851,
+          "thermal_pause_s": 0.0,
+          "peak_cpu_c": 77.375,
+          "peak_gpu_junction_c": 83.0,
+          "median_gpu_fan_rpm": 1338.0
+        }
+      ],
+      "startup": {
+        "cpu_c": 45.375,
+        "gpu_junction_c": 52.0,
+        "before_first_request_cpu_c": 59.375,
+        "before_first_request_gpu_junction_c": 51.0
+      },
+      "comparison": {
+        "reference": "1a92b98",
+        "matched_responses": 400,
+        "compared_responses": 400,
+        "reference_elapsed_same_bursts_s": 282.91679
+      },
+      "motherboard_fans": {
+        "chip": "NCT6798",
+        "channel_order": [
+          "fan1",
+          "fan2",
+          "fan3"
+        ],
+        "sample_period_s_approx": 1.1,
+        "under_load_samples": 164,
+        "source": "temp8_input",
+        "description": "The board did not expose physical header labels. The active channels use the same control temperature. RPM and raw PWM readings are medians. The three fan alarm flags stayed clear.",
+        "during_model_load": {
+          "cpu_tctl_c": 53.625,
+          "control_sensor_c": 44.0,
+          "rpm": [
+            649,
+            612,
+            867
+          ],
+          "pwm": [
+            153,
+            51,
+            71
+          ]
+        },
+        "first_30_s": {
+          "cpu_tctl_c": 69.625,
+          "control_sensor_c": 58.0,
+          "rpm": [
+            623,
+            618,
+            867
+          ],
+          "pwm": [
+            153,
+            51,
+            71
+          ]
+        },
+        "last_30_s": {
+          "cpu_tctl_c": 76.9375,
+          "control_sensor_c": 65.5,
+          "rpm": [
+            620.0,
+            758.0,
+            950.5
+          ],
+          "pwm": [
+            153.0,
+            63.0,
+            80.0
+          ]
+        }
+      }
+    }
+  ]
+}

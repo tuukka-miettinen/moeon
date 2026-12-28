@@ -77,6 +77,21 @@ The AM4 launcher selected six workers for small jobs and eight for groups of 24 
 
 All six solo responses and 24 concurrent responses matched. The first burst took 4.77 s including 930 ms of cooling with the AM4 profile, compared with 4.09 s including 285 ms before. The next two bursts reached 250.7 and 248.1 tok/s. Lower CPU time in the controlled replay did not yield a clear throughput win under sustained load. Both runs peaked at 86 °C junction and 69.5 °C CPU with no swap growth. The AM4 run started at 51 °C junction and 54.8 °C CPU.
 
+## Short cooling checks on ac3b408
+
+The [AM4 profile](#am4-profile) now pauses at 85 °C CPU and resumes below 84 °C. We repeated the start of the [earlier ten-minute workload](#ten-minutes-with-eight-clients-on-1a92b98) on two fresh servers with the same model, draft, expert profile and 84 °C GPU junction target. The [measurements](results/am4-ac3b408.json) include prompts, cooling and completion of the final eight-client burst. Both runs restored zero cached tokens and had zero swap growth.
+
+| Time limit | Requests | Output tokens | Wall time | Combined tok/s | Cooling | Peak CPU | Peak GPU junction |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 min | 272 | 33,464 | 122.77 s | 272.6 | 0 ms | 72.9 °C | 79 °C |
+| 3 min | 400 | 49,224 | 180.62 s | 272.5 | 51 ms | 77.5 °C | 84 °C |
+
+All responses matched the corresponding hashes, token counts and finish reasons from `1a92b98`. The two runs began serving at 53.4 °C and 59.4 °C CPU respectively. Neither reached the CPU pause threshold. The CPU was still warming at the end of the longer run, so these checks do not establish ten-minute throughput.
+
+We also sampled the motherboard's NCT6798 fan controller throughout the three-minute test. Comparing the first and last 30 seconds, median CPU Tctl rose from 69.6 to 76.9 °C. The [temperature input selected by the fan controller](https://docs.kernel.org/hwmon/nct6775.html) rose from 58.0 to 65.5 °C. Median fan speeds changed from 623 to 620 RPM on channel 1, 618 to 758 on channel 2 and 867 to 951 on channel 3. Linux did not label the physical headers. All three channels reported rotation throughout. The test left the fan curves unchanged.
+
+To reproduce either run, use a fresh server and the [timed replay](#repeatable-http-measurements) with `--duration-s 120` or `--duration-s 180` and run ID `70639210`.
+
 ## HTTP and agent results on 1a92b98
 
 The [AM4 run with a 75 °C CPU target](results/am4-1a92b98.json) repeated the [previous HTTP suite](#http-and-agent-results-on-8906ec9) on the same host. We kept the model, draft, expert histogram, 16,384-token batch limit, `--hot 174`, 84 °C junction target, fan curve and power cap. We set the CPU resume threshold to 73 °C and the engine stop to 85 °C. An external supervisor covered the entire test, including model loading and shutdown. Its cutoffs were 78 °C CPU and 89 °C on any GPU sensor.
@@ -766,7 +781,7 @@ Run `MOEON_QUIET=1 moeon serve nemochonk --batch 2048 --cache-mib 512`. This spa
 
 Quiet mode asks [HIP to yield during waits](https://rocm.docs.amd.com/projects/HIP/en/docs-7.1.0/reference/hip_runtime_api/modules/device_management.html) and sleeps between checks on long prefill dispatches. On Linux systems with `k10temp`, it also reads the CPU temperature and pauses at 67 °C until that reading falls below 66 °C. These are pacing points. Readings can overshoot between samples. Time spent cooling counts toward latency and can easily outweigh a kernel improvement. Historical measurements before CPU pacing used GPU feedback alone.
 
-`/stats` reads current temperatures and fan RPM even between requests. The `sensors` array tracks the GPU. The separate `cpu_sensor` field is null when CPU monitoring is unavailable. Peaks include the worker's samples. Read failures are reported in `sensor_error`.
+`/stats` reads current temperatures and GPU fan speed even between requests. The `sensors` array, `fan_rpm` and `peak_fan_rpm` describe the GPU. The separate `cpu_sensor` field reports CPU temperature and is null when CPU monitoring is unavailable. For CPU fan speed, check the motherboard’s CPU fan reading. Peaks include the worker's samples. Read failures are reported in `sensor_error`.
 
 In a separate quiet trial with 64 generated tokens the 4,096-token prompt took 5.129 s to first token and generated at 22.7 tok/s. The subsequent two-client `python3 tools/agents.py --clients 2 --rows 32 --marker phase1` run took 3.83 s wall time. Both clients called the right tool, used its result and reused 114 tokens each. The combined run peaked at 53 °C edge, 68 °C junction, 68 °C memory and 829 RPM. These observations depend on the machine, ambient temperature and fan curve.
 

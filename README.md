@@ -93,7 +93,9 @@ We ran [three rounds over HTTP](docs/performance.md#http-and-agent-results-on-1a
 | 4,096 tokens | 4,781 tok/s | 884 ms | 139.6 tok/s |
 | 16,360 tokens | 4,854 tok/s | 3.398 s | 136.5 tok/s |
 
-Eight clients reached a median **288.4 tok/s** in three bursts with four seconds between them. The CPU peaked at 67 °C during that suite. On a separate [ten-minute run](docs/performance.md#ten-minutes-with-eight-clients-on-1a92b98) with different prompts and no breaks, eight clients averaged **138.6 tok/s**. Both rates include prompt processing and cooling. These results use the earlier [CPU settings](docs/performance.md#narrowing-the-cpu-cooling-gap).
+Eight clients reached a median **288.4 tok/s** in three bursts with four seconds between them. The CPU peaked at 67 °C during that suite. On a separate [ten-minute run](docs/performance.md#ten-minutes-with-eight-clients-on-1a92b98) with different prompts and no breaks, eight clients averaged **138.6 tok/s**. Both rates include prompt processing and cooling.
+
+With the current 85 °C CPU target, eight clients averaged **272.5 tok/s** in a [three-minute replay](docs/performance.md#short-cooling-checks-on-ac3b408) without breaks. The CPU peaked at 77.5 °C. Ten-minute performance with this target remains unmeasured.
 
 [Earlier Pyroclast runs](docs/performance.md#comparing-the-previous-engine) on this host reached 4,381 tok/s at 4K prefill, 4,961 tok/s at 16K and 282.7 tok/s across eight clients. They were faster on single-stream generation. The engines used different settings and generated different replies.
 
