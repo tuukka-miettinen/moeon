@@ -8,7 +8,7 @@ use std::cell::UnsafeCell;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::{
     Arc, Condvar, Mutex,
-    atomic::{AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 use std::thread::JoinHandle;
 
@@ -465,29 +465,50 @@ impl Workers {
             return Ok(());
         }
 
-        // Few expert groups (e.g. 1-4 jobs in single-stream decode): split each
-        // projection across all cores with fine-grained 64-row / 128-row tiles.
+        // Few expert groups (e.g. 1-4 jobs in single-stream decode): fuse UP,
+        // per-chunk L1-hot mask extraction, and DOWN into a single pool.run()
+        // so helpers never sleep/wake between UP and DOWN. Each group releases
+        // its DOWN stripes as soon as its final UP chunk finishes.
         self.mid.resize(jobs.len() * EXPANDED, 0.);
         self.masks.resize(jobs.len(), [0u32; columns::BLOCKS]);
         const UP: usize = 64;
         const CHUNKS: usize = EXPANDED / UP;
+        const STRIPES: usize = LATENT / columns::STRIPE;
         let up_tasks = groups.len() * CHUNKS;
         let mid_ptr = self.mid.as_mut_ptr() as usize;
-        let cursor = AtomicUsize::new(0);
+        let masks_ptr = self.masks.as_mut_ptr() as usize;
+        let up_cursor = AtomicUsize::new(0);
+        debug_assert!(groups.len() <= 48 && jobs.len() <= 192);
+        let group_rem: [AtomicUsize; 48] = std::array::from_fn(|_| AtomicUsize::new(CHUNKS));
+        let stripe_cursor: [AtomicUsize; 192] = std::array::from_fn(|_| AtomicUsize::new(0));
+        let job_ready: [AtomicBool; 192] = std::array::from_fn(|_| AtomicBool::new(false));
+        let aborted = AtomicBool::new(false);
+        struct AbortGuard<'a>(&'a AtomicBool, bool);
+        impl Drop for AbortGuard<'_> {
+            fn drop(&mut self) {
+                if !self.1 {
+                    self.0.store(true, Ordering::Release);
+                }
+            }
+        }
         self.pool.run(|_| {
+            let mut guard = AbortGuard(&aborted, false);
+            // Phase 1: claim UP chunks, compute their 2 mask words while L1-hot.
             loop {
-                let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                let idx = up_cursor.fetch_add(1, Ordering::Relaxed);
                 if idx >= up_tasks {
                     break;
                 }
-                let (start, len) = groups[idx / CHUNKS];
+                let g = idx / CHUNKS;
+                let (start, len) = groups[g];
                 let chunk = idx % CHUNKS;
                 let batch = &jobs[start..start + len];
                 let off = (chunk * UP) * (PLANE / EXPANDED);
                 let src = &w[batch[0].expert][off..off + UP * (PLANE / EXPANDED)];
                 let inp = |i: usize| &inputs[batch[i].output / SELECT][..];
                 if len == 1 {
-                    // SAFETY: disjoint UP slice inside job `start`.
+                    // SAFETY: disjoint UP slice inside job `start` and disjoint
+                    // 2-word mask slice `[chunk*2 .. chunk*2+2]`.
                     let dst = unsafe {
                         std::slice::from_raw_parts_mut(
                             (mid_ptr as *mut f32).add(start * EXPANDED + chunk * UP),
@@ -495,6 +516,12 @@ impl Workers {
                         )
                     };
                     product::<LATENT, true, 1>(src, [inp(0)], dst);
+                    let m = columns::compute_mask_pair(dst);
+                    unsafe {
+                        let slot = &mut (*(masks_ptr as *mut [u32; columns::BLOCKS]).add(start));
+                        slot[chunk * 2] = m[0];
+                        slot[chunk * 2 + 1] = m[1];
+                    }
                 } else {
                     let mut tmp = [0f32; 4 * UP];
                     let dst = &mut tmp[..len * UP];
@@ -505,54 +532,77 @@ impl Workers {
                         _ => unreachable!(),
                     }
                     for k in 0..len {
-                        // SAFETY: disjoint UP slice inside job `start + k`.
+                        let slice = &dst[k * UP..(k + 1) * UP];
+                        let m = columns::compute_mask_pair(slice);
+                        // SAFETY: disjoint UP slice and disjoint 2-word mask slice
+                        // inside job `start + k`.
                         unsafe {
                             std::ptr::copy_nonoverlapping(
-                                dst.as_ptr().add(k * UP),
+                                slice.as_ptr(),
                                 (mid_ptr as *mut f32).add((start + k) * EXPANDED + chunk * UP),
                                 UP,
+                            );
+                            let slot =
+                                &mut (*(masks_ptr as *mut [u32; columns::BLOCKS]).add(start + k));
+                            slot[chunk * 2] = m[0];
+                            slot[chunk * 2 + 1] = m[1];
+                        }
+                    }
+                }
+                if group_rem[g].fetch_sub(1, Ordering::AcqRel) == 1 {
+                    for k in 0..len {
+                        job_ready[start + k].store(true, Ordering::Release);
+                    }
+                }
+            }
+            // Phase 2: claim DOWN stripes for any job whose UP chunks completed.
+            // Exit immediately once every job is ready and all its stripes are claimed.
+            loop {
+                let mut all_claimed = true;
+                let mut did_work = false;
+                for j in 0..jobs.len() {
+                    if !job_ready[j].load(Ordering::Acquire) {
+                        all_claimed = false;
+                        continue;
+                    }
+                    loop {
+                        let stripe = stripe_cursor[j].fetch_add(1, Ordering::Relaxed);
+                        if stripe >= STRIPES {
+                            break;
+                        }
+                        did_work = true;
+                        // SAFETY: job `j` published all UP outputs and masks via
+                        // `job_ready[j]` Release/Acquire; each `(j, stripe)` owns
+                        // a disjoint STRIPE slice in `output`.
+                        unsafe {
+                            let mid_j = std::slice::from_raw_parts(
+                                (mid_ptr as *const f32).add(j * EXPANDED),
+                                EXPANDED,
+                            );
+                            let mask_j = &*(masks_ptr as *const [u32; columns::BLOCKS]).add(j);
+                            let y = std::slice::from_raw_parts_mut(
+                                (out_ptr as *mut f32).add((j * STRIPES + stripe) * columns::STRIPE),
+                                columns::STRIPE,
+                            );
+                            columns::apply_stripe(
+                                weights,
+                                jobs[j].expert,
+                                stripe,
+                                mid_j,
+                                mask_j,
+                                y,
                             );
                         }
                     }
                 }
-            }
-        });
-        // Compute masks for the few jobs (<= threads - 1) without heap allocation.
-        for (j, slot) in self.masks[..jobs.len()].iter_mut().enumerate() {
-            let act: &[f32; EXPANDED] = self.mid[j * EXPANDED..(j + 1) * EXPANDED]
-                .try_into()
-                .unwrap();
-            *slot = columns::compute_mask(act);
-        }
-        let stripes_per_job = LATENT / columns::STRIPE;
-        let down_tasks = jobs.len() * stripes_per_job;
-        let mid_ref: &[f32] = &self.mid;
-        let masks_ref: &[[u32; columns::BLOCKS]] = &self.masks[..jobs.len()];
-        let cursor = AtomicUsize::new(0);
-        self.pool.run(|_| {
-            loop {
-                let i = cursor.fetch_add(1, Ordering::Relaxed);
-                if i >= down_tasks {
+                if all_claimed || aborted.load(Ordering::Acquire) {
                     break;
                 }
-                let j = i / stripes_per_job;
-                let stripe = i % stripes_per_job;
-                // SAFETY: disjoint STRIPE slice per i.
-                let y = unsafe {
-                    std::slice::from_raw_parts_mut(
-                        (out_ptr as *mut f32).add(i * columns::STRIPE),
-                        columns::STRIPE,
-                    )
-                };
-                columns::apply_stripe(
-                    weights,
-                    jobs[j].expert,
-                    stripe,
-                    &mid_ref[j * EXPANDED..(j + 1) * EXPANDED],
-                    &masks_ref[j],
-                    y,
-                );
+                if !did_work {
+                    std::hint::spin_loop();
+                }
             }
+            guard.1 = true;
         });
         Ok(())
     }
@@ -604,8 +654,17 @@ unsafe fn rows<const WIDTH: usize, const UP: bool, const N: usize>(
         // weights across inputs leaves fewer registers for each input.
         let unroll = if N == 1 { 4 } else { 2 };
         assert!(WIDTH.is_multiple_of(32 * unroll));
+        let stride = WIDTH / 32 * 17;
         for row in 0..pitch {
-            let ptr = w.as_ptr().add(row * (WIDTH / 32 * 17));
+            let ptr = w.as_ptr().add(row * stride);
+            if row + 2 < pitch {
+                let ahead = ptr.add(2 * stride);
+                let mut off = 0usize;
+                while off < stride {
+                    _mm_prefetch::<_MM_HINT_T0>(ahead.add(off).cast());
+                    off += 64;
+                }
+            }
             let mut acc = [[_mm256_setzero_ps(); 2]; N];
             for group in 0..WIDTH / (32 * unroll) {
                 for offset in 0..unroll {

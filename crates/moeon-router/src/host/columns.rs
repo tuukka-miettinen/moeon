@@ -29,6 +29,15 @@ pub(super) fn compute_mask(x: &[f32; EXPANDED]) -> [u32; BLOCKS] {
     unsafe { indices(x) }
 }
 
+/// Compute exact-zero masks for a 64-element UP chunk (2 blocks of 32 floats)
+/// while the chunk is still hot in L1 cache.
+#[inline]
+pub(super) fn compute_mask_pair(chunk: &[f32]) -> [u32; 2] {
+    debug_assert_eq!(chunk.len(), 64);
+    // SAFETY: callers check AVX2 support in Workers::new.
+    unsafe { [mask32(chunk.as_ptr()), mask32(chunk.as_ptr().add(32))] }
+}
+
 #[inline]
 pub(super) fn apply_stripe(
     weights: &[u8],
@@ -47,20 +56,22 @@ pub(super) fn apply_stripe(
 }
 
 #[target_feature(enable = "avx2")]
-unsafe fn indices(x: &[f32; EXPANDED]) -> [u32; BLOCKS] {
+unsafe fn mask32(ptr: *const f32) -> u32 {
     // All four comparisons include unordered values, just like != 0.0.
     // Either sign of zero can be skipped.
     let zero = _mm256_setzero_ps();
-    std::array::from_fn(|b| {
-        let mut mask = 0u32;
-        for i in 0..4 {
-            // SAFETY: the last vector covers positions 4088..4096.
-            let v = unsafe { _mm256_loadu_ps(x.as_ptr().add(b * 32 + i * 8)) };
-            let bits = _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_NEQ_UQ>(v, zero));
-            mask |= (bits as u32) << (i * 8);
-        }
-        mask
-    })
+    let mut mask = 0u32;
+    for i in 0..4 {
+        let v = unsafe { _mm256_loadu_ps(ptr.add(i * 8)) };
+        let bits = _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_NEQ_UQ>(v, zero));
+        mask |= (bits as u32) << (i * 8);
+    }
+    mask
+}
+
+#[target_feature(enable = "avx2")]
+unsafe fn indices(x: &[f32; EXPANDED]) -> [u32; BLOCKS] {
+    std::array::from_fn(|b| unsafe { mask32(x.as_ptr().add(b * 32)) })
 }
 #[target_feature(enable = "avx2,fma,f16c")]
 unsafe fn cols<const R: usize, const N: usize>(
@@ -98,16 +109,20 @@ unsafe fn cols<const R: usize, const N: usize>(
                         continue;
                     }
                     let src = w.as_ptr().add(b * R * 17);
-                    // One 64-byte line contains a column for the entire stripe.
+                    // One 64-byte line contains a column for the entire stripe,
+                    // while the 128 scale bytes span two 64-byte cache lines.
                     // Issue hints once, on the first group of output rows.
                     if sub == 0 && b + LEAD < BLOCKS {
                         let data = src.add(LEAD * R * 17);
-                        let mut active = masks[b + LEAD];
-                        _mm_prefetch::<_MM_HINT_T0>(data.add(sub).cast());
-                        while active != 0 {
-                            let j = active.trailing_zeros() as usize;
-                            active &= active - 1;
-                            _mm_prefetch::<_MM_HINT_T0>(data.add(R + j * R / 2 + sub / 2).cast());
+                        let mut active = *masks.get_unchecked(b + LEAD);
+                        if active != 0 {
+                            _mm_prefetch::<_MM_HINT_T0>(data.cast());
+                            _mm_prefetch::<_MM_HINT_T0>(data.add(64).cast());
+                            while active != 0 {
+                                let j = active.trailing_zeros() as usize;
+                                active &= active - 1;
+                                _mm_prefetch::<_MM_HINT_T0>(data.add(R + j * (R / 2)).cast());
+                            }
                         }
                     }
                     let mut lanes = [_mm256_setzero_ps(); N];
