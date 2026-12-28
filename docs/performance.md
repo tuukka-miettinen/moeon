@@ -835,6 +835,14 @@ python3 tools/replay.py --cases short code clients --clients 2 --tokens 32 --run
 python3 tools/replay.py --rounds 3 --run 60614814 --tokens 128 --require-cold > replay.json
 ```
 
+To measure ten minutes of continuous demand, run the following command on a fresh server. Each burst starts eight requests together and waits for every stream to finish. The next burst starts without a deliberate pause.
+
+```sh
+python3 tools/replay.py --duration-s 600 --clients 8 --tokens 128 --run 70639210 --require-cold > sustained.json
+```
+
+`--duration-s` selects only the `clients` case. It stops submitting bursts at the deadline and lets the last one finish. The `sustained.combined_tps` field divides actual generated tokens by the full elapsed time, including prompt processing, cooling, synchronization and stats requests. The median of the individual bursts can differ from this rate.
+
 This client uses Python's standard library. The synthetic prompts match the *lengths* of the earlier development tests. Their content differs. It checks token counts against the NemoChonk tokenizer and records the SHA-256 digest of each streamed response without saving the text. Digest comparisons require the same prompt, reasoning effort and output limit. The benchmark never runs generated code.
 
 Each measurement includes a `usage` object with the worker limits, CPU row budgets and expert slot counts at the end of the run. The client subtracts idle server readings before and after the entire request or burst to report process CPU seconds and expert bytes transferred. These totals include prompt processing and generation across all lanes. CPU time also includes server work such as tokenization and HTTP handling. Run against an otherwise idle server. A missing or decreasing counter produces `null` for that measurement and its case median.

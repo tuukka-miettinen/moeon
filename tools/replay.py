@@ -138,7 +138,7 @@ def usage(before, after):
         a, b = before.get(key), after.get(key)
         result[key] = b - a if a is not None and b is not None and b >= a else None
     for key in ("cpu_workers", "bulk_cpu_workers", "prefill_cpu_rows", "long_prefill_cpu_rows",
-                "busy_cache", "vram_experts", "workspace_experts"):
+                "busy_cache", "vram_experts", "workspace_experts", "cpu_pacing"):
         result[key] = after.get(key)
     return result
 
@@ -201,11 +201,48 @@ def summarize(rows, cases):
     return result
 
 
+def run_series(args, pool):
+    """Time complete bursts, including synchronization and stats between them."""
+    rows = []
+    start = time.monotonic()
+    i = 0
+    while args.rounds is None or i < args.rounds:
+        run = args.run if args.repeat_input else args.run + i
+        if run > 99_999_999:
+            raise ValueError("run ID exceeded eight digits. Pick a smaller starting ID.")
+        for case in args.cases:
+            if rows and args.pause:
+                time.sleep(args.pause)
+            result = replay(args, pool, case, run)
+            if args.require_cold and any(r["cached"] for r in result["requests"]):
+                raise ValueError(f"{case} reused a prefix. Pick a new run ID or start a fresh server.")
+            rows.append(result)
+        i += 1
+        if args.duration_s is not None:
+            elapsed = time.monotonic() - start
+            rows[-1]["wall_end_s"] = elapsed
+            if elapsed >= args.duration_s:
+                break
+    return rows
+
+
+def sustained(rows):
+    seconds = rows[-1]["wall_end_s"]
+    requests = [r for batch in rows for r in batch["requests"]]
+    tokens = sum(r["generated"] for r in requests)
+    return dict(bursts=len(rows), requests=len(requests), generated=tokens,
+                wall_s=seconds, combined_tps=tokens/seconds,
+                thermal_pause_s=sum(r["thermal_pause_s"] for r in rows))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", default="http://127.0.0.1:8080")
-    parser.add_argument("--cases", choices=CASES, nargs="+", default=CASES)
-    parser.add_argument("--rounds", type=int, default=1)
+    parser.add_argument("--cases", choices=CASES, nargs="+")
+    length = parser.add_mutually_exclusive_group()
+    length.add_argument("--rounds", type=int)
+    length.add_argument("--duration-s", type=int,
+                        help="run back-to-back client bursts for this many seconds, finishing the last burst")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--require-cold", action="store_true",
                       help="fail if any request restores a cached prefix")
@@ -216,29 +253,36 @@ def main():
     parser.add_argument("--run", type=int, default=secrets.randbelow(90_000_000))
     parser.add_argument("--mtp-depth", type=int, choices=range(5))
     parser.add_argument("--no-lookup", action="store_true")
-    parser.add_argument("--pause", type=float, default=1)
+    parser.add_argument("--pause", type=float)
     args = parser.parse_args()
-    if not (1 <= args.rounds <= 100 and 0 <= args.run <= 99_999_900 and
+    if args.duration_s is not None:
+        if args.duration_s <= 0 or args.cases not in (None, ["clients"]) or args.pause:
+            parser.error("--duration-s needs positive seconds, only the clients case and zero pause")
+        args.cases, args.pause = ["clients"], 0
+    else:
+        args.cases = args.cases or CASES
+        args.rounds = 1 if args.rounds is None else args.rounds
+        args.pause = 1 if args.pause is None else args.pause
+        if not 1 <= args.rounds <= 100:
+            parser.error("rounds must be between 1 and 100")
+    if not (0 <= args.run <= 99_999_900 and
             1 <= args.tokens <= 8192 and math.isfinite(args.pause) and args.pause >= 0):
-        parser.error("check rounds, run, token limit and pause duration")
+        parser.error("check run, token limit and pause duration")
     health = get(args.base, "/health")
     if health.get("engine") != "moeon":
         parser.error("expected a moeon endpoint")
     opts = vars(args).copy()
     opts.pop("base")
-    rows = []
     with concurrent.futures.ThreadPoolExecutor(args.clients) as pool:
-        for i in range(args.rounds):
-            for case in args.cases:
-                if rows:
-                    time.sleep(args.pause)
-                run = args.run if args.repeat_input else args.run + i
-                result = replay(args, pool, case, run)
-                if args.require_cold and any(r["cached"] for r in result["requests"]):
-                    parser.error(f"{case} reused a prefix. Pick a new run ID or start a fresh server.")
-                rows.append(result)
-    json.dump(dict(engine=health, options=opts, medians=summarize(rows, args.cases),
-                   measurements=rows), sys.stdout, indent=2, allow_nan=False)
+        try:
+            rows = run_series(args, pool)
+        except ValueError as exc:
+            parser.error(str(exc))
+    report = dict(engine=health, options=opts, medians=summarize(rows, args.cases),
+                  measurements=rows)
+    if args.duration_s is not None:
+        report["sustained"] = sustained(rows)
+    json.dump(report, sys.stdout, indent=2, allow_nan=False)
     print()
 
 
