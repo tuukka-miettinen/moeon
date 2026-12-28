@@ -94,6 +94,24 @@ The host starts this overlap at 1,024 rows. Below that point the cost of startin
 
 We also compared the release build with `a3be64c` using 143 permanent slots per routed layer on average to leave room for multiple checkpoints. The 11 cases included 1,024, 2,048, 2,049, 4,095, 4,096 and 4,097 rows, packed conversations and continuations from both the original and restored states. The CPU job and transfer counts matched. All 17,301,504 logits and 168 draft IDs were identical.
 
+### HTTP and agent results on 5c3044b
+
+We repeated [the full AM4 run](#http-and-agent-results-on-28a77f7) with [overlapped prefill](results/am4-overlap.json) and the same model, prompts, launch settings and four-second gaps. All 26 sequential output hashes and 24 concurrent hashes matched. The GPU junction and CPU started at 54 °C and 45.6 °C, compared with 55 °C and 52.4 °C previously. The following three-round medians include cooling. The [historical Pyroclast figures](#comparing-the-previous-engine) come from two saved runs with different server settings and replies.
+
+| Measurement | Previous AM4 | Overlapped AM4 | Earlier Pyroclast |
+| --- | ---: | ---: | ---: |
+| 4K prefill, tok/s | 4,229 | 4,576 | 4,381 |
+| 4K first token | 0.997 s | 0.922 s | 0.963 s |
+| 4K generation, tok/s | 136.6 | 136.4 | 157.4 |
+| 16K prefill, tok/s | 4,464 | 4,501 | 4,961 |
+| 16K first token | 3.694 s | 3.662 s | 3.327 s |
+| 16K generation, tok/s | 133.8 | 133.3 | 155.5 |
+| Eight clients combined, tok/s | 280.5 | 281.6 | 282.7 |
+
+The 4K requests reached the first token in 922, 925 and 917 ms. Prefill rose 8.2% over the previous AM4 run. The GPU-only 16K prompt and short decode steps are outside the changed path. Eight clients reached 264.2, 305.1 and 281.6 tok/s after the short checks, with no cooling pauses in the bursts. The 44-token prompt reached the first token in 198 ms and generated 141.2 tok/s. The code prompt returned one token in 552 ms.
+
+All 12 correctness checks, 126 workflow turns, 18 file rewrites and live Pi and Hermes tool calls passed. One, two and four agents took 1.22, 1.98 and 2.80 s respectively for six turns per agent. Peak junction and CPU temperatures were 85 °C and 68.25 °C, with 0 MiB of swap growth.
+
 ## HTTP and agent results on 28a77f7
 
 The [AM4 launcher](#am4-profile) ran the [full three-round protocol](#http-and-agent-results-on-3f54b1e) with the Uncensored MXFP4_MOE model, a local expert profile, Q8_0 MTP, a 65,536-token context, eight slots, a 512 MiB prefix cache and `MOEON_JUNCTION_C=84`. This [run on the Ryzen 7 5700X](results/am4-mxfp4.json) used a batch limit of 16,384 and `--hot 174`. GPU junction started at 55 °C and the CPU at 52.4 °C. Peaks during the complete suite were 85 °C and 69.5 °C with no swap growth.
@@ -112,7 +130,7 @@ Medians include cooling. All timed prompts started with zero cached tokens. [Pyr
 
 The short prompt reached its first token in 197 ms and generated 140.5 tok/s. The code prompt returned a single token in 555 ms. All 12 instruction, reasoning and tool checks passed. The following eight-client bursts reached 245.8, 280.5 and 280.7 tok/s including prefill, with 277 ms median cooling. In the [shorter protocol](#first-am4-profile-comparison) the same server build went straight from long prompts into the bursts and reached a median 248.1 tok/s. Workload order and thermal history matter.
 
-The [workflow](../tools/workflow.py) completed 126 of 126 turns. Each client had six turns. One, two and four clients took a median 1.23, 1.98 and 2.81 s respectively across three rounds. All 18 [whole-file rewrites](../tools/edits.py) matched exactly. Live Pi and Hermes each read a local file through a tool and returned its verification phrase. The server handled 201 requests in total.
+The [workflow](../tools/workflow.py) completed 126 of 126 turns. Each client had six turns. One, two and four clients took a median 1.23, 1.98 and 2.81 s respectively across three rounds. All 18 [whole-file rewrites](../tools/edits.py) matched exactly. Pi read a local file through a tool and Hermes called a test ticket lookup. Both returned the expected verification phrase. The server handled 201 requests in total.
 
 ## Keeping attention scores in registers
 
