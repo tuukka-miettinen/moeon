@@ -2,18 +2,20 @@
 mod draft;
 mod host;
 mod scratch;
+mod tables;
 mod trace;
 use crate::{
     gguf::Weights,
     model::*,
     residency::{PAIR, Plan, Staging, Traffic},
-    state::{MAX_CONTEXT, MAX_SEQUENCES, PAGE, STATE_BYTES, State},
+    state::{MAX_CONTEXT, MAX_SEQUENCES, STATE_BYTES, State},
     token::Tokenizer,
 };
 use anyhow::{Context, Result, ensure};
 use moeon_hip::{Buffer, Device, Fence, Host, Launch, Stream};
 use scratch::Scratch;
 use std::{path::Path, sync::Arc};
+use tables::Tables;
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -159,12 +161,8 @@ struct Work {
     undo: Option<Buffer>,
     census: Option<Buffer>,
     trace: Option<std::cell::RefCell<trace::Trace>>,
-    ids: Buffer,
-    guesses: Buffer,
-    seq: Buffer,
-    pages: Buffer,
-    rows: Buffer,
-    logit_rows: Buffer,
+    tables: Buffer,
+    predictions: Host,
     streams: Buffer,
     arena: Buffer,
     y: Buffer,
@@ -220,12 +218,12 @@ impl Work {
             } else {
                 None
             },
-            ids: rows(1)?,
-            guesses: d.allocate(8 * MAX_SEQUENCES * MAX_PROPOSALS)?,
-            seq: d.allocate(32 * MAX_SEQUENCES)?,
-            pages: d.allocate(8 * MAX_SEQUENCES * c.context.div_ceil(PAGE))?,
-            rows: rows(2)?,
-            logit_rows: d.allocate(4 * (MAX_SEQUENCES + MAX_PROPOSALS))?,
+            tables: d.allocate(Tables::capacity(c))?,
+            // Target and draft run serially. Both return small predictions
+            // through this mapping after synchronizing the compute stream.
+            predictions: d.mapped(
+                (66 * 4 * (MAX_SEQUENCES + MAX_PROPOSALS)).max(8 * MAX_SEQUENCES * MAX_PROPOSALS),
+            )?,
             workspace: Workspace::new(streams.addr(), c),
             streams,
             arena: d.allocate(Scratch::bytes(c.batch, c.context))?,
@@ -908,7 +906,7 @@ impl Engine {
             );
             let s = &mut item.state;
             s.prepare(d, n, c.context, self.model.draft.is_some())?;
-            let table = b.pages.addr() + (pages.len() * 8) as u64;
+            let table = b.tables.addr() + (pages.len() * 8) as u64;
             pages.extend(s.page_ids());
             seq.push([
                 s.memory.addr(),
@@ -935,6 +933,7 @@ impl Engine {
             }
         }
         let count = inputs.len();
+        let (tables, data) = Tables::pack(b.tables.addr(), &pages, &seq, &rows, &inputs, &last);
         if hook.is_some() && !self.can_interleave()? {
             hook = None;
         }
@@ -955,14 +954,11 @@ impl Engine {
             }
             let d = &self.dev;
             let b = &self.buf;
-            b.ids.write(0, &inputs)?;
-            b.rows.write(0, &rows)?;
-            b.seq.write(0, &seq)?;
-            b.pages.write(0, &pages)?;
-            if !last.is_empty() {
-                b.logit_rows.write(0, &last)?;
-            }
+            // A nested pass uses the same allocation. Restore our own
+            // page pointers and row descriptors after each interruption.
+            b.tables.write(0, &data)?;
             let pass = Pass {
+                tables,
                 d,
                 b,
                 scratch: b.scratch(count),
@@ -983,7 +979,7 @@ impl Engine {
                     "embed",
                     12,
                     count,
-                    &[self.model.embed.addr(), b.ids.addr(), b.streams.addr()],
+                    &[self.model.embed.addr(), pass.tables.ids, b.streams.addr()],
                     &[],
                 )?;
                 pass.tick("embed")?;
@@ -1014,7 +1010,7 @@ impl Engine {
                     "gather_hidden",
                     12,
                     last.len(),
-                    &[pass.scratch.x, b.logit_rows.addr(), b.y.addr()],
+                    &[pass.scratch.x, pass.tables.logit_rows, b.y.addr()],
                     &[],
                 )?;
                 pass.project_head(&self.model, b.y.addr(), last.len(), VOCAB)?;
@@ -1032,7 +1028,7 @@ impl Engine {
                     "compact_scores",
                     last.len(),
                     1,
-                    &[b.logits.addr(), pass.scratch.temp, b.tasks.addr()],
+                    &[b.logits.addr(), pass.scratch.temp, b.predictions.addr()],
                     &[],
                 )?;
             }
@@ -1046,9 +1042,13 @@ impl Engine {
             pass.host_mark("output_wait", end);
             let mut predictions = vec![];
             if compact {
-                let mut rows = vec![0f32; 66 * last.len()];
-                b.tasks.read(0, &mut rows)?;
-                for row in rows.as_chunks::<66>().0 {
+                // SAFETY: compact_scores wrote all 66 words per requested
+                // row and the stream has completed. The mapping holds up to
+                // MAX_SEQUENCES + MAX_PROPOSALS rows. No draft can overlap.
+                let rows = unsafe {
+                    std::slice::from_raw_parts(b.predictions.cpu().cast::<[f32; 66]>(), last.len())
+                };
+                for row in rows {
                     ensure!(
                         row.iter().all(|v| v.is_finite())
                             && row[64] >= crate::token::TEXT as f32
@@ -1116,6 +1116,7 @@ enum PanelOp {
 }
 
 struct Pass<'a> {
+    tables: Tables,
     d: &'a Device,
     b: &'a Work,
     scratch: Scratch,
@@ -1433,7 +1434,7 @@ impl Pass<'_> {
                 17,
                 self.seq,
                 &[
-                    b.seq.addr(),
+                    self.tables.seq,
                     scratch.raw,
                     g.conv.addr(),
                     scratch.filtered,
@@ -1483,8 +1484,8 @@ impl Pass<'_> {
                     groups,
                     n,
                     &[
-                        b.seq.addr(),
-                        b.rows.addr() + (8 * start) as u64,
+                        self.tables.seq,
+                        self.tables.rows + (8 * start) as u64,
                         scratch.raw,
                         g.conv.addr(),
                         scratch.filtered,
@@ -1496,7 +1497,7 @@ impl Pass<'_> {
                     66,
                     self.seq,
                     &[
-                        b.seq.addr(),
+                        self.tables.seq,
                         scratch.raw,
                         b.undo.as_ref().map_or(0, Buffer::addr),
                     ],
@@ -1593,7 +1594,7 @@ impl Pass<'_> {
             groups,
             self.seq,
             &[
-                b.seq.addr(),
+                self.tables.seq,
                 scratch.filtered,
                 b.alpha.addr() + (4 * 24 * start) as u64,
                 b.beta.addr() + (4 * 72 * start) as u64,
@@ -1607,7 +1608,6 @@ impl Pass<'_> {
     }
 
     fn sparse(&self, layer: &Block, m: &Mqa) -> Result<()> {
-        let b = self.b;
         let x = self.scratch.x;
         let mq = &self.scratch.mqa;
         if self.use_tiles && self.count <= 8 {
@@ -1652,7 +1652,7 @@ impl Pass<'_> {
                 "append_kv",
                 self.count,
                 1,
-                &[b.seq.addr(), b.rows.addr(), mq.k, mq.v, mq.idx],
+                &[self.tables.seq, self.tables.rows, mq.k, mq.v, mq.idx],
                 &[m.index],
             )?;
             return self.attend(&layer.out, m, with_proj);
@@ -1662,7 +1662,6 @@ impl Pass<'_> {
         self.attend(&layer.out, m, false)
     }
     fn keys(&self, k: &Buffer, v: &Buffer, m: &Mqa) -> Result<()> {
-        let b = self.b;
         let x = self.scratch.x;
         let mq = &self.scratch.mqa;
         if self.use_tiles && self.count <= 8 {
@@ -1693,7 +1692,7 @@ impl Pass<'_> {
             "append_kv",
             self.count,
             1,
-            &[b.seq.addr(), b.rows.addr(), mq.k, mq.v, mq.idx],
+            &[self.tables.seq, self.tables.rows, mq.k, mq.v, mq.idx],
             &[m.index],
         )?;
         Ok(())
@@ -1735,7 +1734,7 @@ impl Pass<'_> {
                     "index_pack",
                     self.time.div_ceil(8),
                     1,
-                    &[b.seq.addr(), mq.query, x, keys],
+                    &[self.tables.seq, mq.query, x, keys],
                     &[m.index, self.count, self.time],
                 )?;
             }
@@ -1750,7 +1749,7 @@ impl Pass<'_> {
             for start in (0..self.count).step_by(stripe) {
                 let n = stripe.min(self.count - start);
                 let offset = |width: usize| (4 * width * start) as u64;
-                let rows = b.rows.addr() + offset(2);
+                let rows = self.tables.rows + offset(2);
                 if let Some(keys) = packed {
                     let history = self.time - self.count + start;
                     self.run(
@@ -1774,7 +1773,7 @@ impl Pass<'_> {
                         grid,
                         if many { n.div_ceil(12) } else { n },
                         &[
-                            b.seq.addr(),
+                            self.tables.seq,
                             rows,
                             mq.query + offset(512),
                             mq.proj + offset(4),
@@ -1798,7 +1797,7 @@ impl Pass<'_> {
                     },
                     n,
                     1,
-                    &[b.seq.addr(), rows, mq.scores, b.y.addr() + offset(2048)],
+                    &[self.tables.seq, rows, mq.scores, b.y.addr() + offset(2048)],
                     &[self.time],
                 )?;
             }
@@ -1812,22 +1811,22 @@ impl Pass<'_> {
             for start in (0..self.count).step_by(stripe) {
                 let n = stripe.min(self.count - start);
                 let offset = |width: usize| (4 * start * width) as u64;
-                let rows = b.rows.addr() + offset(2);
+                let rows = self.tables.rows + offset(2);
                 let q = mq.q + offset(4096);
                 let top = b.y.addr() + offset(2048);
                 self.run(
                     "mqa_logits",
                     self.time.min(2048).div_ceil(128),
                     n,
-                    &[b.seq.addr(), rows, q, z, top],
+                    &[self.tables.seq, rows, q, z, top],
                     &[m.index],
                 )?;
-                self.run("mqa_prob", 16, n, &[b.seq.addr(), rows, z], &[])?;
+                self.run("mqa_prob", 16, n, &[self.tables.seq, rows, z], &[])?;
                 self.run(
                     "mqa_sum4",
                     n,
                     1,
-                    &[b.seq.addr(), rows, z, x + offset(4096), top],
+                    &[self.tables.seq, rows, z, x + offset(4096), top],
                     &[m.index],
                 )?;
             }
@@ -1849,8 +1848,8 @@ impl Pass<'_> {
                 groups * parts,
                 self.count,
                 &[
-                    b.seq.addr(),
-                    b.rows.addr(),
+                    self.tables.seq,
+                    self.tables.rows,
                     mq.q,
                     b.partials.addr(),
                     b.y.addr(),
@@ -1862,8 +1861,8 @@ impl Pass<'_> {
                 16,
                 self.count,
                 &[
-                    b.seq.addr(),
-                    b.rows.addr(),
+                    self.tables.seq,
+                    self.tables.rows,
                     b.partials.addr(),
                     self.scratch.x,
                 ],
@@ -1875,8 +1874,8 @@ impl Pass<'_> {
                 16,
                 self.count,
                 &[
-                    b.seq.addr(),
-                    b.rows.addr(),
+                    self.tables.seq,
+                    self.tables.rows,
                     mq.q,
                     self.scratch.x,
                     b.y.addr(),

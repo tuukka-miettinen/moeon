@@ -77,6 +77,25 @@ The AM4 launcher selected six workers for small jobs and eight for groups of 24 
 
 All six solo responses and 24 concurrent responses matched. The first burst took 4.77 s including 930 ms of cooling with the AM4 profile, compared with 4.09 s including 285 ms before. The next two bursts reached 250.7 and 248.1 tok/s. Lower CPU time in the controlled replay did not yield a clear throughput win under sustained load. Both runs peaked at 86 °C junction and 69.5 °C CPU with no swap growth. The AM4 run started at 51 °C junction and 54.8 °C CPU.
 
+## Batching small transfers during generation
+
+The [target and draft](../crates/moeon-core/src/engine/tables.rs) each upload the active page addresses, sequence descriptors, row indices and token IDs together. The target includes the indices of rows that need logits. This replaces four or five small HIP copies per pass with one. If another request interrupts a prompt, the engine keeps the original bytes and restores the tables before resuming the next layer.
+
+The GPU writes greedy results and draft predictions directly to the same 4,224-byte host mapping at different times. The inference thread waits for the compute stream before reading the completed rows. Sampling paths that need the full vocabulary still receive all 262,144 logits.
+
+We replayed the [same 404 tokens](#timing-the-same-404-token-continuation) after a 4,096-token prompt on the 5700X and 7900 XTX. We restored the local expert profile and cooled the machine between runs. The AM4 pool used six workers for small groups and eight for larger groups with `--hot 166` and a 16,384-row batch limit. Each variant ran twice in opposite orders. No run paused for cooling during generation.
+
+| Transfer method | Target ms/step | Draft ms/step | Generated tok/s |
+| --- | ---: | ---: | ---: |
+| Separate copies | 13.76 | 1.42 | 137.9 |
+| Combined upload | 13.69 | 1.38 | 138.9 |
+| Combined upload and mapped draft output | 13.73 | 1.33 | 139.0 |
+| Combined upload and both mapped outputs | 13.70 | 1.32 | 139.3 |
+
+All eight runs returned identical bytes for the prompt logits and 34,386 greedy score fields. Each replay ran 12,847 CPU expert jobs and transferred 5,767 expert pairs. Draft prefixes matched 211 of 328 proposed tokens against the fixed continuation. The combined improvement was about 1%. The small difference between mapping one and both outputs is within the spread of the repeated measurements.
+
+With the combined transfers in the release build, the GPU-only comparison matched 13,107,200 logits and 132 draft IDs. The mixed AM4 comparison matched 16,777,216 logits, 168 draft IDs and all expert traffic counts. [Verification](../examples/verify.rs) fills all 16 target rows and, with MTP loaded, all 64 draft entries. [The workspace check](../examples/workspace.rs) also exercises nested calls that overwrite the suspended prompt's tables at both batch limits.
+
 ## Expert placement with six to eight clients
 
 With `MOEON_BUSY_CACHE=1`, [the cache](../crates/moeon-core/src/residency.rs) gives recent routes more weight in batches with at least six active sessions. The setting requires sparse experts and CPU workers. GPU-only requests and stable placement skip this policy. Its effect on which weights stay in VRAM can persist into later requests. Check `busy_cache` in `/stats`, the model benchmark or the HTTP replay's `usage` object.

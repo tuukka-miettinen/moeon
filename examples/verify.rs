@@ -2,9 +2,9 @@
 //! including a page crossing and the 2048-position sparse attention switch.
 use anyhow::{Result, ensure};
 use moeon_core::{
-    engine::{Engine, Input},
-    state::State,
-    token::BOS,
+    engine::{Engine, Input, MAX_PROPOSALS, Scores},
+    state::{MAX_SEQUENCES, State},
+    token::{BOS, TEXT},
 };
 
 fn run(engine: &mut Engine, state: &mut State, ids: &[u32]) -> Result<Vec<f32>> {
@@ -29,6 +29,67 @@ fn compare(a: &[f32], b: &[f32], step: usize) -> Result<()> {
     );
     Ok(())
 }
+
+// Fill both result layouts in turn. Use a pending token per lane for
+// the draft and one extra target row per lane for verification.
+fn full_batch(engine: &mut Engine, prefix: &State, ids: &[u32]) -> Result<()> {
+    let mut dense = vec![];
+    let mut proposals = vec![];
+    for compact in [false, true] {
+        let mut states = (0..MAX_SEQUENCES)
+            .map(|_| engine.snapshot(prefix))
+            .collect::<Result<Vec<_>>>()?;
+        let mut lanes = states
+            .iter_mut()
+            .enumerate()
+            .map(|(i, state)| Input {
+                state,
+                ids: &ids[i..=i],
+                predict: true,
+            })
+            .collect::<Vec<_>>();
+        if engine.has_draft() {
+            let draft = engine.propose(&mut lanes, MAX_PROPOSALS)?;
+            ensure!(draft.len() == lanes.len() && draft.iter().all(|v| v.len() == MAX_PROPOSALS));
+            if compact {
+                ensure!(draft == proposals, "full draft batch changed");
+            } else {
+                proposals = draft;
+            }
+        }
+        for (i, lane) in lanes.iter_mut().enumerate() {
+            lane.ids = &ids[i..i + 2];
+        }
+        let rows = engine
+            .verify_scores(&mut lanes, compact)?
+            .into_iter()
+            .flat_map(|trial| trial.logits)
+            .collect::<Vec<_>>();
+        ensure!(rows.len() == MAX_SEQUENCES + MAX_PROPOSALS);
+        if !compact {
+            dense = rows;
+            continue;
+        }
+        for (score, full) in rows.iter().zip(&dense) {
+            let Scores::Greedy(scores) = score else {
+                anyhow::bail!("missing reduced row")
+            };
+            let full = full.all().unwrap();
+            let mut best = TEXT as usize;
+            for i in best + 1..full.len() {
+                if full[i] > full[best] {
+                    best = i;
+                }
+            }
+            ensure!(
+                scores[..64] == full[..64] && scores[64] == best as f32 && scores[65] == full[best],
+                "reduced scores changed in a full batch"
+            );
+        }
+    }
+    println!("full verification batch matched dense scores");
+    Ok(())
+}
 fn main() -> Result<()> {
     let mut engine = Engine::open(std::env::var("MOEON_MODEL")?.as_ref(), Default::default())?;
     let mut ids = vec![BOS];
@@ -40,6 +101,7 @@ fn main() -> Result<()> {
     let mut right = engine.state()?;
     run(&mut engine, &mut left, &ids[..254])?;
     run(&mut engine, &mut right, &ids[..2046])?;
+    full_batch(&mut engine, &left, &ids[51..])?;
     let mut refs = [vec![], vec![]];
     let mut guesses = [vec![], vec![]];
     let mut follow = [vec![], vec![]];

@@ -1,6 +1,6 @@
 //! Candidate generation only. The draft's predictions never bypass the target
 //! model or the requesting lane's own sampler and control-token mask.
-use super::{Engine, Input, MAX_PROPOSALS, MAX_SEQUENCES, Pass};
+use super::{Engine, Input, MAX_PROPOSALS, MAX_SEQUENCES, Pass, Tables};
 use crate::{
     model::{D, Draft, Model, VOCAB},
     residency::PAIR,
@@ -132,7 +132,7 @@ impl Engine {
             time = time.max(s.seen);
             seq.push([
                 s.memory.addr(),
-                b.pages.addr() + (pages.len() * 8) as u64,
+                b.tables.addr() + (pages.len() * 8) as u64,
                 (1 << 32) | i as u64,
                 s.seen as u64,
             ]);
@@ -140,15 +140,14 @@ impl Engine {
             rows.push([i as u32, 0u32]);
             ids.push(lane.ids[0]);
         }
-        b.ids.write(0, &ids)?;
-        b.rows.write(0, &rows)?;
-        b.seq.write(0, &seq)?;
-        b.pages.write(0, &pages)?;
+        let (tables, data) = Tables::pack(b.tables.addr(), &pages, &seq, &rows, &ids, &[]);
+        b.tables.write(0, &data)?;
         let mut guesses = vec![[0u32; 2]; n * depth];
         let mut joint = 1.0;
         for step in 0..depth {
             self.monitor.poll(d)?;
             let pass = Pass {
+                tables,
                 d,
                 b,
                 scratch: b.scratch(n),
@@ -162,9 +161,18 @@ impl Engine {
             pass.tick("draft_pace")?;
             pass.draft_keys(&self.model, head, false, step > 0)?;
             pass.predict(&self.model, head, step)?;
+            if !adaptive && step + 1 < depth {
+                continue;
+            }
+            d.sync()?;
+            let done = n * (step + 1);
+            // SAFETY: draft_next wrote both words for each completed
+            // step on the synchronized stream. Copy only those entries
+            // before a later step or target pass reuses the mapping.
+            let completed =
+                unsafe { std::slice::from_raw_parts(b.predictions.cpu().cast::<[u32; 2]>(), done) };
+            guesses[..done].copy_from_slice(completed);
             if adaptive {
-                d.sync()?;
-                b.guesses.read(step * 8, &mut guesses[step..=step])?;
                 let chance = f32::from_bits(guesses[step][1]);
                 ensure!((0.0..=1.0).contains(&chance), "invalid draft confidence");
                 joint *= chance;
@@ -172,11 +180,6 @@ impl Engine {
                     continue;
                 };
                 guesses.truncate(keep);
-            } else if step + 1 < depth {
-                continue;
-            } else {
-                d.sync()?;
-                b.guesses.read(0, &mut guesses)?;
             }
             if b.trace.is_some() {
                 pass.report("draft")?;
@@ -225,9 +228,9 @@ impl Pass<'_> {
             2,
             self.count,
             &[
-                b.rows.addr(),
-                b.seq.addr(),
-                b.ids.addr(),
+                self.tables.rows,
+                self.tables.seq,
+                self.tables.ids,
                 model.embed.addr(),
                 self.scratch.x,
                 head.en.addr(),
@@ -242,8 +245,8 @@ impl Pass<'_> {
                 12,
                 self.count,
                 &[
-                    b.rows.addr(),
-                    b.seq.addr(),
+                    self.tables.rows,
+                    self.tables.seq,
                     self.scratch.x,
                     b.undo.as_ref().map_or(0, Buffer::addr),
                 ],
@@ -354,9 +357,9 @@ impl Pass<'_> {
             1,
             &[
                 self.scratch.experts.raw,
-                b.ids.addr(),
-                b.guesses.addr(),
-                b.seq.addr(),
+                self.tables.ids,
+                b.predictions.addr(),
+                self.tables.seq,
             ],
             &[step * n, tiles],
         )?;
