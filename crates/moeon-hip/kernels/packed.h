@@ -61,7 +61,7 @@ KERNEL WG256 void pack8(Args a){packed_q8<8>(a);}
 
 // Read an activation stripe once for several output rows. Each
 // accumulator keeps the same lane mapping and operation order as pack8.
-template<int Batch,int Steps,int Rows=2,int Spacing=8,bool WriteStreams=false>
+template<int Batch,int Steps,int Rows=2,int Spacing=8,bool WriteStreams=false,bool ReadNext=false>
 DEVICE void q8_rows(Args a, u32 row=gx()*(8*Rows)+wave_id()){
     const u32 width=a.n[0],stride=a.n[2];
     const u32 first=gy()*Batch, lane=tid()&31, q=(lane&7)*4;
@@ -130,6 +130,56 @@ DEVICE void q8_rows(Args a, u32 row=gx()*(8*Rows)+wave_id()){
                 }
             }
         }
+        if constexpr(ReadNext){
+            constexpr u32 total_wgs=HIDDEN/(8*Rows);
+            __builtin_amdgcn_fence(__ATOMIC_RELEASE,"agent");
+            sync();
+            SHARED u32 is_last;
+            if(tid()==0){
+                u32 old=__scoped_atomic_fetch_add(a.at<u32>(9),1u,__ATOMIC_ACQ_REL,__MEMORY_SCOPE_DEVICE);
+                is_last=(old+1u==total_wgs)?1u:0u;
+            }
+            sync();
+            if(!is_last)return;
+            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE,"agent");
+            if(tid()==0)__scoped_atomic_store_n(a.at<u32>(9),0u,__ATOMIC_RELEASE,__MEMORY_SCOPE_DEVICE);
+            const auto rw=a.at(6), rn=a.at(7);
+            const float w0=rw[0], w1=rw[1], w2=rw[2];
+            SHARED float parts[Batch][8];
+            const u32 w=wave_id(), t0=tid();
+            float rnv[12];
+            #pragma unroll
+            for(int k=0;k<12;k++)rnv[k]=rn[k*256+t0];
+            float v[Batch][12];
+            float sums[Batch]={};
+            #pragma unroll
+            for(u32 tok=0;tok<Batch;tok++){
+                const auto sx=a.at(2)+3*HIDDEN*tok;
+                #pragma unroll
+                for(int k=0;k<12;k++){
+                    u32 idx=k*256+t0;
+                    float h=fma(sx[2*HIDDEN+idx],w2,fma(sx[HIDDEN+idx],w1,sx[idx]*w0));
+                    v[tok][k]=h;
+                    sums[tok]=fma(h,h,sums[tok]);
+                }
+            }
+            #pragma unroll
+            for(u32 tok=0;tok<Batch;tok++){
+                float psum=reduce32(sums[tok]);
+                if(!lane)parts[tok][w]=psum;
+            }
+            sync();
+            #pragma unroll
+            for(u32 tok=0;tok<Batch;tok++){
+                float total=reduce32(lane<8?parts[tok][lane]:0.f);
+                float inv=invsqrt(total/HIDDEN+1e-5f);
+                auto dst=a.at(8)+tok*HIDDEN;
+                #pragma unroll
+                for(int k=0;k<12;k++){
+                    dst[k*256+t0]=v[tok][k]*inv*rnv[k];
+                }
+            }
+        }
     }else{
         #pragma unroll
         for(int r=0;r<Rows;r++){
@@ -144,9 +194,9 @@ DEVICE void q8_rows(Args a, u32 row=gx()*(8*Rows)+wave_id()){
 }
 // The dispatcher supplies whole pairs of eight rows. Only the last
 // group of the eight-token path can have fewer inputs than its width.
-template<int Batch,bool WriteStreams=false> DEVICE void paired_q8(Args a){
-    if(Batch<=4 && !(a.n[0]%512))q8_rows<Batch,4,2,8,WriteStreams>(a);
-    else q8_rows<Batch,2,2,8,WriteStreams>(a);
+template<int Batch,bool WriteStreams=false,bool ReadNext=false> DEVICE void paired_q8(Args a){
+    if(Batch<=4 && !(a.n[0]%512))q8_rows<Batch,4,2,8,WriteStreams,ReadNext>(a);
+    else q8_rows<Batch,2,2,8,WriteStreams,ReadNext>(a);
 }
 KERNEL WG256 void duo1(Args a){paired_q8<1>(a);}
 KERNEL WG256 void duo2(Args a){paired_q8<2>(a);}
@@ -162,6 +212,11 @@ KERNEL WG256 void duo_write1(Args a){paired_q8<1,true>(a);}
 KERNEL WG256 void duo_write2(Args a){paired_q8<2,true>(a);}
 KERNEL WG256 void duo_write3(Args a){paired_q8<3,true>(a);}
 KERNEL WG256 void duo_write4(Args a){paired_q8<4,true>(a);}
+// Fused Q8 projection + residual stream update + last-WG read_streams for next sublayer.
+KERNEL WG256 void duo_wr1(Args a){paired_q8<1,true,true>(a);}
+KERNEL WG256 void duo_wr2(Args a){paired_q8<2,true,true>(a);}
+KERNEL WG256 void duo_wr3(Args a){paired_q8<3,true,true>(a);}
+KERNEL WG256 void duo_wr4(Args a){paired_q8<4,true,true>(a);}
 
 // Single-row-per-wave Q8 decode for tall matrices (height >= 4096, width % 1024 == 0 or % 768 == 0).
 KERNEL WG256 void q8_r1_1(Args a){q8_rows<1,8,1,1>(a,gx()*8+wave_id());}

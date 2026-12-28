@@ -35,6 +35,30 @@ KERNEL void append_kv(Args a){
     if(i<128)dst[512+i]=(f16)a.at(4)[t*128+i];
 }
 
+// Fused center_index (128-wide LayerNorm) + append_kv. Keeps the exact
+// FP32 rounding and 256-thread sum_group order of center<128> + append_kv.
+KERNEL WG256 void append_kv_norm(Args a){
+    #pragma clang fp contract(off)
+    u32 i=tid(), t=gx();
+    const float GLOBAL* idx=a.at(4)+t*128;
+    float x=i<128?idx[i]+0.f:0.f;
+    float mean=sum_group(x)*(1.f/128.f);
+    sync();
+    float d=i<128?x-mean:0.f;
+    float ss=i<128?fma(d,d,0.f):0.f;
+    float inv=invsqrt(fma(sum_group(ss),1.f/128.f,1e-6f));
+    Row r=a.at<Row>(1)[t];
+    Sequence s=a.at<Sequence>(0)[r.sequence];
+    auto dst=position(s,a.n[0],s.history+r.offset);
+    dst[i]=(f16)a.at(2)[t*256+i];
+    dst[256+i]=(f16)a.at(3)[t*256+i];
+    if(i<128){
+        float y=fma(d*inv,a.at(5)[i],a.at(6)[i]);
+        asm volatile("" : "+v"(y));
+        dst[512+i]=(f16)y;
+    }
+}
+
 DEVICE float max_wave(float x){
     x=__builtin_fmaxf(x,partner<16>(x));
     x=__builtin_fmaxf(x,partner<8>(x));

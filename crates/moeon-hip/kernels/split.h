@@ -73,17 +73,31 @@ template<int Heads,int Step> DEVICE void joint_heads(Args a){
     n=n-begin<PART?n-begin:PART;
     auto top=history>2048?a.at<u32>(4)+t*2048+begin:nullptr;
     auto q=a.at(2)+(16*t+h)*256;
+    float qv[Heads<=2?Heads:1][8];
+    if constexpr(Heads<=2){
+        #pragma unroll
+        for(int u=0;u<Heads;u++){
+            #pragma unroll
+            for(int k=0;k<8;k++)qv[u][k]=q[u*256+k*32+lane];
+        }
+    }
     float largest[Heads],high[Heads],mass[Heads],y[Heads]={};
     #pragma unroll
     for(int u=0;u<Heads;++u)largest[u]=-__builtin_inff();
-    for(u32 j=tid()/32;j<n;j+=8){
+    for(u32 j=wave_id();j<n;j+=8){
         auto src=position(s,a.n[0],top?top[j]:j+begin);
+        f16 ks[8];
+        #pragma unroll
+        for(int k=0;k<8;k++)ks[k]=src[k*32+lane];
         float dot[Heads]={};
         #pragma unroll
-        for(int i=lane;i<256;i+=32){
-            float key=(float)src[i];
+        for(int k=0;k<8;k++){
+            float key=(float)ks[k];
             #pragma unroll
-            for(int u=0;u<Heads;u++)dot[u]=fma(q[u*256+i],key,dot[u]);
+            for(int u=0;u<Heads;u++){
+                float qval=Heads<=2?qv[Heads<=2?u:0][k]:q[u*256+k*32+lane];
+                dot[u]=fma(qval,key,dot[u]);
+            }
         }
         #pragma unroll
         for(int u=0;u<Heads;u++){
@@ -98,7 +112,7 @@ template<int Heads,int Step> DEVICE void joint_heads(Args a){
     #pragma unroll
     for(int u=0;u<Heads;u++){
         float peak=max_wave(largest[u]);
-        if(!lane)peaks[u][tid()/32]=peak;
+        if(!lane)peaks[u][wave_id()]=peak;
     }
     sync();
     #pragma unroll
@@ -110,7 +124,7 @@ template<int Heads,int Step> DEVICE void joint_heads(Args a){
             scores[u][tid()]=v;
         }
         float weight=reduce32(v);
-        if(!lane)sums[u][tid()/32]=weight;
+        if(!lane)sums[u][wave_id()]=weight;
     }
     sync();
     #pragma unroll
@@ -118,13 +132,14 @@ template<int Heads,int Step> DEVICE void joint_heads(Args a){
     // Group independent value loads before the dependent FP32 sums.
     u32 pos=0;
     for(;pos+Step<=n;pos+=Step){
-        float v[Step];
+        f16 v[Step];
         #pragma unroll
-        for(int j=0;j<Step;j++)v[j]=(float)global_ptr<f16>(values[pos+j])[tid()];
+        for(int j=0;j<Step;j++)v[j]=global_ptr<f16>(values[pos+j])[tid()];
         #pragma unroll
         for(int j=0;j<Step;j++){
+            float fv=(float)v[j];
             #pragma unroll
-            for(int u=0;u<Heads;u++)y[u]=fma(scores[u][pos+j],v[j],y[u]);
+            for(int u=0;u<Heads;u++)y[u]=fma(scores[u][pos+j],fv,y[u]);
         }
     }
     for(;pos<n;pos++){

@@ -184,7 +184,7 @@ template<int Parts> DEVICE float dot_lanes(f4* state,const f4* input){
 
 // Read the next inputs together, then visit the rows in temporal
 // order. Only the valid tail can write state, checkpoints or outputs.
-template<int Parts,int Window> DEVICE void recurrence_rows(Args a){
+template<int Parts,int Window,bool FuseNorm=false> DEVICE void recurrence_rows(Args a){
     constexpr int Lanes=32/Parts;
     Sequence seq=a.at<Sequence>(0)[gy()];
     // Only the long kernel can receive a stripe of a prompt.
@@ -248,10 +248,35 @@ template<int Parts,int Window> DEVICE void recurrence_rows(Args a){
     }
     #pragma unroll
     for(int z=0;z<Parts;z++)memory[z*Lanes]=state[z];
+    if constexpr(FuseNorm){
+        constexpr u32 wgs_per_head=64/(8*Parts);
+        const u32 slot=gy()*24+(u32)h;
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE,"agent");
+        sync();
+        SHARED u32 is_last;
+        if(tid()==0){
+            u32 old=__scoped_atomic_fetch_add(a.at<u32>(8)+slot,1u,__ATOMIC_ACQ_REL,__MEMORY_SCOPE_DEVICE);
+            is_last=(old+1u==wgs_per_head)?1u:0u;
+        }
+        sync();
+        if(!is_last)return;
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE,"agent");
+        if(tid()==0)__scoped_atomic_store_n(a.at<u32>(8)+slot,0u,__ATOMIC_RELEASE,__MEMORY_SCOPE_DEVICE);
+        const u32 w=wave_id(), l=tid()&31, ni=(u32)h*64+l;
+        const float w0=a.at(7)[ni], w1=a.at(7)[ni+32];
+        for(u32 k=w;k<span.count;k+=8){
+            float GLOBAL* p=a.at(5)+(span.start+k)*VALUES+ni;
+            float u=p[0], v=p[32];
+            float inv=invsqrt(reduce32(fma(u,u,v*v))*(1.f/64.f)+1e-5f);
+            p[0]=u*inv*w0;
+            p[32]=v*inv*w1;
+        }
+    }
 }
 
 KERNEL WG256 void delta_pair(Args a){recurrence_rows<1,2>(a);}
 KERNEL WG256 void delta_short(Args a){recurrence_rows<2,2>(a);}
+KERNEL WG256 void delta_short_norm(Args a){recurrence_rows<2,2,true>(a);}
 // A three-step window holds 192 projection floats per lane. Limit
 // the workgroup to its actual launch size to avoid register spills.
 KERNEL __attribute__((amdgpu_flat_work_group_size(256,256)))

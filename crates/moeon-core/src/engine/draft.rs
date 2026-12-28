@@ -336,17 +336,18 @@ impl Pass<'_> {
             &[if with_proj { 4 } else { 0 }, 0, 0, 0, self.count],
         )?;
         self.run(
-            "center_index",
+            "append_kv_norm",
             self.count,
             1,
-            &[mq.idx, m.kn.addr(), m.kb.addr(), mq.idx],
-            &[],
-        )?;
-        self.run(
-            "append_kv",
-            self.count,
-            1,
-            &[self.tables.seq, self.tables.rows, mq.k, mq.v, mq.idx],
+            &[
+                self.tables.seq,
+                self.tables.rows,
+                mq.k,
+                mq.v,
+                mq.idx,
+                m.kn.addr(),
+                m.kb.addr(),
+            ],
             &[m.index],
         )?;
         Ok(Some(with_proj))
@@ -370,7 +371,7 @@ impl Pass<'_> {
                 false
             }
         };
-        self.attend(&head.out, &head.indexer, proj_done, None)?;
+        self.attend(&head.out, &head.indexer, proj_done, None, None)?;
         self.norm(&head.shortcut, 0, 0)?;
         if self.use_tiles && n <= 8 {
             self.short_route(
