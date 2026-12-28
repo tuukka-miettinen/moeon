@@ -124,32 +124,41 @@ KERNEL void pack_gate(Args a){
     dst[group*HIDDEN+col]=v;
 }
 
-// Each wave computes four experts for sixteen tokens. The last wave
-// may read the first group again for tokens it won't store.
-KERNEL void gate4x16(Args a){
-    const u32 group=gx()*8+tid()/32,lane=tid()%32,first=gy()*16,n=a.n[0];
-    float sum[4][16]={};
+// Each wave consumes two groups of four experts and three groups of
+// four tokens. Keep the same per-lane accumulation and XOR reduction.
+KERNEL __attribute__((amdgpu_flat_work_group_size(256,256)))
+void gate8x12(Args a){
+    const u32 base=(gx()*8+tid()/32)*8,lane=tid()%32,first=gy()*12,n=a.n[0];
+    float sum[8][12]={};
     #pragma unroll 1
-    for(u32 k=lane;k<HIDDEN;k+=32){
-        f4 x[4];
+    for(u32 at=lane;at<HIDDEN;at+=128){
         #pragma unroll
-        for(u32 t=0;t<4;t++){
-            const u32 i=first+t*4<n?first+t*4:first;
-            x[t]=a.at<f4>(1)[i/4*HIDDEN+k];
-        }
-        const f4 w=a.at<f4>(0)[group*HIDDEN+k];
-        #pragma unroll
-        for(int r=0;r<4;r++){
+        for(int p=0;p<4;p++){
+            u32 k=at+p*32;
+            f4 x[3],w[2];
             #pragma unroll
-            for(int t=0;t<16;t++)sum[r][t]=fma(w[r],x[t/4][t%4],sum[r][t]);
+            for(int t=0;t<3;t++){
+                // For missing groups, reuse a valid tile and skip the store.
+                const u32 i=first+t*4<n?first+t*4:first;
+                x[t]=a.at<f4>(1)[i/4*HIDDEN+k];
+            }
+            #pragma unroll
+            for(int j=0;j<2;j++)w[j]=a.at<f4>(0)[(base/4+j)*HIDDEN+k];
+            #pragma unroll
+            for(int i=0;i<96;i++){
+                int t=i/8,r=i%8;
+                sum[r][t]=fma(w[r/4][r%4],x[t/4][t%4],sum[r][t]);
+            }
         }
     }
     #pragma unroll
-    for(int r=0;r<4;r++){
+    for(int g=0;g<2;g++){
         #pragma unroll
-        for(int t=0;t<16;t++){
-            float v=reduce32(sum[r][t]);
-            if(!lane&&first+t<n)a.at(2)[(first+t)*512+4*group+r]=v;
+        for(int t=0;t<12;t++){
+            f4 v;
+            #pragma unroll
+            for(int j=0;j<4;j++)v[j]=reduce32(sum[4*g+j][t]);
+            if(!lane&&first+t<n)a.at<f4>(2)[(first+t)*128+base/4+g]=v;
         }
     }
 }

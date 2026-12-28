@@ -13,7 +13,8 @@ fn main() -> Result<()> {
     let mut seed = 1234567u32;
     let weight = d.upload(w.checked("blk.3.ffn_gate_inp.weight", Kind::F32, &[3072, 512])?)?;
     for m in [
-        1usize, 2, 3, 4, 8, 12, 16, 17, 64, 128, 255, 256, 257, 271, 1058, 2048, 4096, 16360,
+        1usize, 2, 3, 4, 8, 11, 12, 13, 16, 17, 64, 128, 255, 256, 257, 263, 264, 265, 271, 1058,
+        2048, 4096, 16360,
     ] {
         let x = (0..m * 3072)
             .map(|_| {
@@ -31,7 +32,7 @@ fn main() -> Result<()> {
             ("mat32", 1usize, 1usize),
             ("gate8", 1, 8),
             ("gate4x4", 4, 4),
-            ("gate4x16", 4, 16),
+            ("gate8x12", 8, 12),
         ] {
             let dims = if name == "mat32" {
                 [3072, 512, 512, 0]
@@ -42,7 +43,7 @@ fn main() -> Result<()> {
             // four rows, including a zero-padded final activation group.
             // Include both packs in the measured time.
             let run = || unsafe {
-                let (w, x) = if name == "gate4x16" {
+                let (w, x) = if name == "gate8x12" {
                     let w = packed.addr();
                     let x = w + 512 * 3072 * 4;
                     d.run(

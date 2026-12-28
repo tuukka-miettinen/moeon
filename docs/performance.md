@@ -150,6 +150,23 @@ All 262,144 final scores per pass matched bit for bit, including against the sav
 
 In a separate experiment, a tile covering 64 input rows and 32 outputs sped up some isolated Q8 matrix projections. In the complete 16K pass, none of five variants improved active prefill time. We kept the existing tile sizes.
 
+### Scoring eight experts per wave
+
+For at least 256 prompt tokens, the [router](../crates/moeon-hip/kernels/routing.h) uses one wave to score eight experts across twelve tokens. Each lane loads two groups of four weights and three groups of four inputs per hidden column. Four consecutive iterations share the loop overhead. The FP32 accumulation order, wave reduction and tie breaking stay the same.
+
+In a profiled 16K pass, routing took 124.3 ms against 147.3 ms for the previous four-expert, sixteen-token wave. Reducing the workgroup from eight waves to four gave a similar 124.5 ms. We kept eight waves. In the same run we also tried splitting off the final partial window in the recurrent calculation and specializing checkpoint handling. This saved only 2.5 ms across all the recurrent layers and left total compute time within the spread of the controls. We kept the original recurrent kernel.
+
+We then measured the router change alone with profiling off on the [same AM4 setup](#narrow-q8-projections-during-prefill). The new router ran first and last at 4K. The previous router ran first and last at 16K. Each cell averages two runs.
+
+| Prompt tokens | Previous (ms) | New (ms) | Previous excluding cooling (ms) | New excluding cooling (ms) |
+| ---: | ---: | ---: | ---: | ---: |
+| 4,096 | 816.1 | 800.5 | 807.0 | 800.5 |
+| 16,360 | 3,161.1 | 3,132.0 | 3,151.4 | 3,127.0 |
+
+The 4K control spent an average 9.1 ms cooling, accounting for over half the 15.6 ms wall-time difference. All 262,144 final scores per pass matched the previous saved scores bit for bit. Pair copies and CPU traffic were unchanged. The GPU junction peaked at 83 °C and the CPU at 66.3 °C with no swap growth.
+
+The [router example](../examples/router.rs) compared all 13,144,064 scores against the FP32 matrix reference across 23 sizes, including one token either side of a twelve-token boundary. All bits matched. Both timed kernels had the same compiled instructions as their respective release builds.
+
 ### Two short-batch experiments on AM4
 
 We kept the existing decode kernels and cache policy after two tests on the same 404-token continuation. Each run restored the local expert profile and replayed the same 193 verification groups. Rates below exclude cooling and prompt processing.

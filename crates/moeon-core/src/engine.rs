@@ -2503,9 +2503,9 @@ impl Pass<'_> {
                         &[self.count],
                     )?;
                     self.run(
-                        "gate4x16",
-                        16,
-                        self.count.div_ceil(16),
+                        "gate8x12",
+                        8,
+                        self.count.div_ceil(12),
                         &[weights, x, self.scratch.temp],
                         &[self.count],
                     )?;

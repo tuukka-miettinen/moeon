@@ -45,6 +45,7 @@ For layout changes, compare complete GPU-only logits, draft IDs and resumed chec
 | RDNA 3 kernels | [Native HIP kernels](../crates/moeon-hip/kernels) target gfx1100 with wave32 for the RX 7900 XTX. |
 | GPU matrix instructions | [WMMA](../crates/moeon-hip/kernels/tiles.h) accelerates larger groups. Small batches use wave-level vector kernels. |
 | Narrow Q8 projections | At 1,024 prompt rows and above, [GDP and MQA projections](performance.md#narrow-q8-projections-during-prefill) reuse a weight packet across 12 tokens and each activation across three or four outputs. |
+| Expert routing | For at least 256 prompt rows the [FP32 router](performance.md#scoring-eight-experts-per-wave) scores eight experts for twelve tokens per wave. It preserves the accumulation order and the ten selected routes. |
 | Register pressure | Kernel tuning includes inspection of register allocation and scratch memory in the compiled device code. Resource use depends on the shape and compiler. |
 | Memory tiling and reuse | [Dense panels](../crates/moeon-hip/kernels/panels.h), [gathered expert inputs](performance.md#gathering-expert-inputs-once) and [shared weight reads](../crates/moeon-hip/kernels/vector.h) reduce repeated loads. |
 | Expert groups | Both [MXFP4 projections](performance.md#sharing-mxfp4-packets-across-expert-groups) reuse decoded weights for two full groups of 64 rows from the same expert. |
