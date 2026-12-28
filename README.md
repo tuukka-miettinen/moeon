@@ -80,6 +80,8 @@ moeon serve nemochonk --hot 144 --batch 2048 --cache-mib 512
 
 The draft consumes about 1.68 GiB of extra VRAM plus one extra KV layer. Reduce `--hot` for concurrent long prompts. For coding prompts try a [shorter draft search](docs/performance.md#shorter-draft-searches) with `MOEON_MTP_VOCAB=65536`. Try `MOEON_MTP_ADAPTIVE=1` to [vary draft length with confidence](docs/performance.md#letting-confidence-set-the-draft-length) during a single greedy chat. Unset `MOEON_MTP` to run with source lookup alone. Every emitted token is sampled from the original model.
 
+With both settings enabled, `MOEON_MTP_HISTORY=1` lets the draft [reuse recent tokens](docs/performance.md#recent-tokens-in-the-draft-vocabulary) from the current request. This helped some fixed coding tasks. Results on long live replies varied, so the launchers leave it off.
+
 ## Benchmarks
 
 ### Standard mode on the RX 7900 XTX

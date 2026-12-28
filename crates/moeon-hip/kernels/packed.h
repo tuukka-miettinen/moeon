@@ -155,9 +155,14 @@ KERNEL void head_pack(Args a){
     if(t<192)reinterpret_cast<Word4*>(line+192)[t]=q;
     if(t<24)reinterpret_cast<Scale4*>(line)[t]=k;
 }
-template<int Batch,int Rows,int Unroll=1> DEVICE void head(Args a){
+template<int Batch,int Rows,int Unroll=1,bool Recent=false> DEVICE void head(Args a){
     const int first=gy()*Batch,lane=tid()&31;
     const int row=gx()*(8*Rows)+tid()/32, stride=a.n[1];
+    int source=row;
+    if constexpr(Recent){
+        static_assert(Batch==1 && Rows==1);
+        if(row>=a.n[5])source=a.at<u32>(3)[row-a.n[5]];
+    }
     float acc[Rows][Batch]={};
     #pragma unroll Unroll
     for(int s=0;s<6;s++){
@@ -165,7 +170,7 @@ template<int Batch,int Rows,int Unroll=1> DEVICE void head(Args a){
         Scale4 scales[Rows];
         #pragma unroll
         for(int r=0;r<Rows;r++){
-            const auto line=a.at<u8>(0)+(row+r*8)*3264;
+            const auto line=a.at<u8>(0)+(source+r*8)*3264;
             words[r]=reinterpret_cast<const Word4*>(line+192)[s*32+lane];
             scales[r]=reinterpret_cast<const Scale4*>(line)[s*4+lane/8];
         }
@@ -202,6 +207,7 @@ template<int Batch,int Rows,int Unroll=1> DEVICE void head(Args a){
 }
 
 KERNEL void head1(Args a){head<1,1,6>(a);}
+KERNEL void head_recent(Args a){head<1,1,6,true>(a);}
 KERNEL void head2(Args a){head<2,1,6>(a);}
 KERNEL void head3(Args a){head<3,2,2>(a);}
 KERNEL void head4(Args a){head<4,2,2>(a);}

@@ -220,6 +220,45 @@ We also generated fresh replies with the same release binary at `--hot 174`. We 
 
 Across the nine requests, the default generated 4,178 tokens after the first token of each reply in 29.49 s (141.7 tok/s). AM4 generated 4,148 in 28.93 s (143.4 tok/s). Peak CPU and GPU junction temperatures were 71.6 and 88 °C for the default and 70 and 86 °C for AM4. Neither run grew swap. The mixed live results and different long replies are why both launchers still default to `1`.
 
+### Recent tokens in the draft vocabulary
+
+The [AM4 launcher](../examples/am4-xtx.sh) searches the first 65,536 tokens for the Q8_0 draft. A name or piece of code outside that range can recur in the same request. To let the draft predict it, try
+
+```sh
+MOEON_MTP_HISTORY=1 sh examples/am4-xtx.sh --port 8080
+```
+
+For one greedy stream with automatic depth, the [draft](../crates/moeon-core/src/engine/draft.rs) keeps the first 65,024 rows and fills the last 512 with the latest distinct IDs outside that prefix. It fills any gaps with the usual rows in ascending order and sorts the selection to preserve the lower ID on a tie. The GPU uses the actual winning token for the next embedding and the host prediction. The server reads only this request's prompt and generated tokens through the pending token. The target still verifies each guess over its full vocabulary.
+
+The option works with both adaptive policies and any supported shortened search size on the interleaved output path. It leaves full searches, explicit depths, sampling and simultaneous streams alone. The `mtp_history` field in `/stats` reports whether the option was requested.
+
+We replayed [ten fixed continuations](results/am4-recent.json) with the joint policy, prompt lookup and `--hot 166`. We restored the initial expert profile before each case and alternated which configuration ran first, starting with recent tokens enabled. We advanced along the recorded text and compared the target's greedy choice at all 3,015 positions. The choices matched between configurations.
+
+| Fixed text | Default | Recent tokens |
+| --- | ---: | ---: |
+| MTP proposals matching the continuation | 1,495 / 2,168 | 1,511 / 2,152 |
+| Target passes | 1,288 | 1,267 |
+| Pooled generation including cooling | 154.8 tok/s | 156.7 tok/s |
+| Rust generation | 166.2 tok/s | 174.6 tok/s |
+| 4K generation | 141.2 tok/s | 141.9 tok/s |
+| 16K generation | 136.0 tok/s | 136.2 tok/s |
+
+The Rust task accounted for seven of the 21 saved target passes. The long prompts saved two passes between them. The CPU peaked at 67.25 °C and the GPU junction at 82 °C. There were no cooling pauses or swap growth.
+
+For live generation we repeated the [HTTP suite on aa827b9](#http-and-agent-results-on-aa827b9) with recent tokens enabled. We ran the default first, then the new build on a fresh server. Both used the joint policy, `--hot 174` and the same CPU and GPU temperature limits. Medians over three rounds include cooling.
+
+| Live generation | Default | Recent tokens | Matching response hashes |
+| --- | ---: | ---: | ---: |
+| Short | 141.4 tok/s | 144.1 tok/s | 3/3 |
+| 4K | 138.8 tok/s | 141.2 tok/s | 0/3 |
+| 16K | 135.0 tok/s | 134.0 tok/s | 0/3 |
+
+Across those nine requests, the default generated 4,185 tokens after the first token of each reply in 30.13 seconds (138.9 tok/s). With recent tokens enabled it generated 4,078 in 29.26 seconds (139.4 tok/s). Changing the proposals changes the batches and can change which experts run on the CPU. Close token decisions can flip. The long replies differed and the overall rate changed little, so this option stays off by default.
+
+All 12 correctness checks, 126 workflow turns, 18 exact rewrites and the Pi and Hermes calls passed. The eight-client bursts ran later on the same servers. Although the option only acts on a single active stream, expert traffic differed during these bursts and 18 of 24 response hashes matched. The new run peaked at 71.75 °C CPU and 85 °C GPU junction with no swap growth.
+
+The [output projection check](../examples/head.rs) compares each selected row against the full Q8 projection. The [confidence check](../examples/confidence.rs) includes tied high IDs and checks the next embedding as well as the host result. On the [fixed code example](../examples/draft_vocab.rs), the 1,024-row search recovered all 46 checked full-search winners above its usual cutoff that occurred in the history.
+
 ### First AM4 profile comparison
 
 The AM4 launcher selected six workers for small jobs and eight for groups of 24 or more on the Ryzen 7 5700X. The [previous run](#eight-http-clients-with-and-without-a-loan) used eight workers throughout. We also changed [attention selection](#keeping-attention-scores-in-registers) between runs. Both used the same batch, expert budget, draft head, local expert profile and 84 °C junction target. The medians include cooling.

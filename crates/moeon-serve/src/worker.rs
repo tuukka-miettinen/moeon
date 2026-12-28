@@ -292,6 +292,7 @@ struct Queue {
     held: Vec<Value>,
     turns: usize,
     cooperative: bool,
+    mtp_history: bool,
     active: Vec<Lane>,
     pending: Vec<Job>,
     cache: History,
@@ -318,6 +319,7 @@ impl Worker {
                 held: vec![],
                 turns: 0,
                 cooperative: std::env::var("MOEON_INTERLEAVE").as_deref() != Ok("0"),
+                mtp_history: std::env::var("MOEON_MTP_HISTORY").as_deref() == Ok("1"),
                 active: vec![],
                 pending: vec![],
                 cache: History::new(cache_bytes, host_bytes),
@@ -355,7 +357,7 @@ impl Queue {
             "prefix_cache_bytes":self.cache.gpu.bytes(),"prefix_entries":self.cache.gpu.len(),
             "host_prefix_bytes":host_bytes,"host_prefix_entries":host_entries,"host_prefix_hits":self.cache.restored,"host_prefix_stores":self.cache.stored,
             "prefix_hits":self.hits,"prefix_captures":self.captures,"requests":self.admissions,"speculation":self.spec,"mtp":model.has_draft(),"mtp_vocab":model.draft_vocabulary(),
-            "mtp_adaptive":model.adaptive_draft().is_some(),"mtp_policy":model.adaptive_draft(),"traffic":model.traffic,
+            "mtp_adaptive":model.adaptive_draft().is_some(),"mtp_policy":model.adaptive_draft(),"mtp_history":self.mtp_history,"traffic":model.traffic,
             "fan_rpm":model.monitor.rpm,"peak_fan_rpm":model.monitor.peak_rpm,"sensors":model.monitor.sensors(),"cpu_sensor":model.monitor.cpu,"thermal_pause_s":model.monitor.paused.as_secs_f64(),
             "sessions":self.active.iter().map(Lane::status).chain(self.held.iter().cloned()).collect::<Vec<_>>()});
         *self.status.lock().unwrap() = s;
@@ -525,24 +527,28 @@ impl Queue {
         // Draft steps share vocabulary weights across all selected lanes.
         let depth = use_draft.iter().copied().max().unwrap_or(0);
         if depth > 0 {
-            let mut active = self
-                .active
-                .iter_mut()
-                .enumerate()
-                .filter(|(i, _)| use_draft[*i] > 0)
-                .map(|(i, lane)| Input {
+            let mut active = Vec::with_capacity(n);
+            let mut history = &[][..];
+            for (i, lane) in self.active.iter_mut().enumerate() {
+                if use_draft[i] == 0 {
+                    continue;
+                }
+                if adaptive && self.mtp_history {
+                    history = &lane.job.prompt.ids;
+                }
+                active.push(Input {
                     state: &mut lane.state,
                     ids: &inputs[i][..1],
                     predict: false,
-                })
-                .collect::<Vec<_>>();
+                });
+            }
             // Avoid writing speculative keys beyond a shorter lane's
             // remaining window even when a peer allows a deeper guess.
             let common = active
                 .iter()
                 .fold(depth, |d, l| d.min(model.config().context - l.state.len()));
             let proposed = if adaptive {
-                model.propose_adaptive(&mut active, common)?
+                model.propose_adaptive_with_history(&mut active, common, history)?
             } else {
                 model.propose(&mut active, common)?
             };

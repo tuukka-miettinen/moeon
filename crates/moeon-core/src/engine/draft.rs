@@ -16,6 +16,48 @@ pub(super) fn validate_vocab(n: usize) -> Result<()> {
     Ok(())
 }
 
+pub(super) const TAIL: usize = 512;
+
+// Keep the low-ID prefix. Fill the final rows with the most recent
+// distinct IDs outside it, then use the usual rows to fill any holes.
+// Sorted rows keep the lower token ID first on a tie.
+fn recent_tail(limit: usize, history: &[u32]) -> Result<Vec<u32>> {
+    if limit == VOCAB || history.is_empty() {
+        return Ok(vec![]);
+    }
+    let first = limit - TAIL;
+    let mut seen = [0u64; VOCAB / 64];
+    let mut ids = Vec::with_capacity(TAIL);
+    for &id in history.iter().rev() {
+        let i = id as usize;
+        if i < first {
+            continue;
+        }
+        ensure!(i < VOCAB, "history token outside vocabulary");
+        let bit = 1u64 << (i % 64);
+        if seen[i / 64] & bit == 0 {
+            seen[i / 64] |= bit;
+            ids.push(id);
+            if ids.len() == TAIL {
+                break;
+            }
+        }
+    }
+    if ids.iter().all(|&id| (id as usize) < limit) {
+        return Ok(vec![]);
+    }
+    for i in first..limit {
+        if ids.len() == TAIL {
+            break;
+        }
+        if seen[i / 64] & (1u64 << (i % 64)) == 0 {
+            ids.push(i as u32);
+        }
+    }
+    ids.sort_unstable();
+    Ok(ids)
+}
+
 /// Confidence thresholds for a single greedy stream with automatic depth.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -113,7 +155,7 @@ impl Engine {
     /// proposal steps feed their own hidden vectors and argmax back on GPU.
     /// No target KV or recurrent state advances until verification.
     pub fn propose(&mut self, lanes: &mut [Input<'_>], depth: usize) -> Result<Vec<Vec<u32>>> {
-        self.predict_prefix(lanes, depth, None)
+        self.predict_prefix(lanes, depth, None, &[])
     }
 
     /// Stop a solo proposal early when the joint probability of the draft
@@ -123,12 +165,36 @@ impl Engine {
         lanes: &mut [Input<'_>],
         depth: usize,
     ) -> Result<Vec<Vec<u32>>> {
+        self.propose_adaptive_with_history(lanes, depth, &[])
+    }
+
+    /// Let a single lane nominate recent tokens for the last 512 rows of
+    /// the interleaved draft search. A full vocabulary ignores the history.
+    /// Pass an empty slice or a suffix of this request ending with the
+    /// pending token. The target still verifies each guess.
+    pub fn propose_adaptive_with_history(
+        &mut self,
+        lanes: &mut [Input<'_>],
+        depth: usize,
+        history: &[u32],
+    ) -> Result<Vec<Vec<u32>>> {
         ensure!(
             lanes.len() == 1 && (1..=4).contains(&depth),
             "adaptive draft requires one lane and at most four steps"
         );
+        ensure!(
+            history.is_empty()
+                || (history.len() <= lanes[0].state.len() + 1
+                    && history.last() == lanes[0].ids.first()),
+            "expected request history ending with the pending token"
+        );
         let policy = self.adaptive_draft().unwrap_or(AdaptiveDraft::Joint);
-        self.predict_prefix(lanes, depth, Some(policy))
+        let tail = if self.model.interleaved {
+            recent_tail(self.draft_vocabulary(), history)?
+        } else {
+            vec![]
+        };
+        self.predict_prefix(lanes, depth, Some(policy), &tail)
     }
 
     fn predict_prefix(
@@ -136,6 +202,7 @@ impl Engine {
         lanes: &mut [Input<'_>],
         depth: usize,
         adaptive: Option<AdaptiveDraft>,
+        tail: &[u32],
     ) -> Result<Vec<Vec<u32>>> {
         let n = lanes.len();
         ensure!(
@@ -170,8 +237,10 @@ impl Engine {
             rows.push([i as u32, 0u32]);
             ids.push(lane.ids[0]);
         }
-        let (tables, data) = Tables::pack(b.tables.addr(), &pages, &seq, &rows, &ids, &[]);
+        // Only target passes use the final section for logit row indices.
+        let (tables, data) = Tables::pack(b.tables.addr(), &pages, &seq, &rows, &ids, tail);
         b.tables.write(0, &data)?;
+        let prefix = b.draft_vocab - tail.len();
         let mut guesses = vec![[0u32; 2]; n * depth];
         let mut joint = 1.0;
         for step in 0..depth {
@@ -190,7 +259,7 @@ impl Engine {
             };
             pass.tick("draft_pace")?;
             pass.draft_keys(&self.model, head, false, step > 0)?;
-            pass.predict(&self.model, head, step)?;
+            pass.predict(&self.model, head, step, prefix)?;
             if adaptive.is_none() && step + 1 < depth {
                 continue;
             }
@@ -217,7 +286,9 @@ impl Engine {
             break;
         }
         ensure!(
-            guesses.iter().all(|&[id, _]| (id as usize) < b.draft_vocab),
+            guesses
+                .iter()
+                .all(|&[id, _]| (id as usize) < prefix || tail.binary_search(&id).is_ok()),
             "invalid draft token"
         );
         Ok((0..n)
@@ -288,7 +359,7 @@ impl Pass<'_> {
         self.keys(&head.k, &head.v, &head.indexer)
     }
 
-    fn predict(&self, model: &Model, head: &Draft, step: usize) -> Result<()> {
+    fn predict(&self, model: &Model, head: &Draft, step: usize, prefix: usize) -> Result<()> {
         let b = self.b;
         let n = self.count;
         let x = self.scratch.x;
@@ -368,7 +439,23 @@ impl Pass<'_> {
         self.norm(&head.head, y, self.scratch.x)?;
         self.tick("projection")?;
         let vocabulary = b.draft_vocab;
-        self.project_head(model, x, n, vocabulary)?;
+        if prefix == vocabulary {
+            self.project_head(model, x, n, vocabulary)?;
+        } else {
+            debug_assert!(model.interleaved && n == 1 && vocabulary - prefix == TAIL);
+            self.run(
+                "head_recent",
+                vocabulary / 8,
+                1,
+                &[
+                    model.output.addr(),
+                    x,
+                    b.logits.addr(),
+                    self.tables.logit_rows,
+                ],
+                &[D, vocabulary, vocabulary, 0, 1, prefix],
+            )?;
+        }
         self.tick("vocab")?;
         let tiles = vocabulary / 1024;
         // Up to 256 tiles per lane. Each stores the winning score,
@@ -390,8 +477,9 @@ impl Pass<'_> {
                 self.tables.ids,
                 b.predictions.addr(),
                 self.tables.seq,
+                self.tables.logit_rows,
             ],
-            &[step * n, tiles],
+            &[step * n, tiles, prefix],
         )?;
         self.tick("argmax")
     }
@@ -400,6 +488,32 @@ impl Pass<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recent_tokens_only_replace_the_draft_tail() {
+        let last = VOCAB as u32 - 1;
+        let ids = recent_tail(1024, &[4, last, 1023, 512, 65000, last]).unwrap();
+        assert_eq!(ids.len(), TAIL);
+        assert!(ids.windows(2).all(|p| p[0] < p[1]));
+        assert_eq!(ids[0], 512);
+        assert_eq!(&ids[TAIL - 3..], &[1023, 65000, last]);
+        assert!(recent_tail(1024, &[0, 512, 1023]).unwrap().is_empty());
+        assert!(recent_tail(VOCAB, &[last]).unwrap().is_empty());
+        assert!(recent_tail(1024, &[]).unwrap().is_empty());
+        assert!(recent_tail(1024, &[VOCAB as u32]).is_err());
+    }
+
+    #[test]
+    fn recent_tokens_keep_the_latest_distinct_ids_without_reordering_ties() {
+        let mut history: Vec<u32> = (2048..=2048 + TAIL as u32).collect();
+        history.extend_from_slice(&[2048, 2048, 4, 0]);
+        let ids = recent_tail(1024, &history).unwrap();
+        assert_eq!(ids.len(), TAIL);
+        assert_eq!(ids[0], 2048);
+        assert_eq!(ids[1], 2050);
+        assert_eq!(ids.last(), Some(&(2048 + TAIL as u32)));
+    }
+
     #[test]
     fn confidence_limits_only_the_unverified_suffix() {
         let policy = AdaptiveDraft::Joint;

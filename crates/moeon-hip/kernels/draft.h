@@ -119,8 +119,12 @@ KERNEL void draft_next(Args a){
     float mass=sum_group(tile.mass*fast_exp(tile.best.rank-best.rank));
     if(!tid()){
         u32 p=(t+a.n[0])*2;
-        a.at<u32>(1)[t]=(u32)best.id;
-        a.at<u32>(2)[p]=(u32)best.id;
+        // A sorted tail preserves the token ID tie break. Restore the
+        // selected ID for both the next embedding and the host result.
+        u32 id=(u32)best.id;
+        if(a.p[4] && id>=a.n[2])id=a.at<u32>(4)[id-a.n[2]];
+        a.at<u32>(1)[t]=id;
+        a.at<u32>(2)[p]=id;
         a.at(2)[p+1]=1.f/mass;
         a.at<Sequence>(3)[t].history++;
     }

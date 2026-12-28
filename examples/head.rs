@@ -113,6 +113,42 @@ fn main() -> Result<()> {
                     .count();
                 ensure!(errors == 0, "{label} had {errors} errors");
             }
+            if rows == 1 {
+                // Check the minimum search size and the normal AM4 size.
+                // Exercise both contiguous rows and a strided high-ID tail.
+                let width = if n == 65536 { 1024 } else { 65536 };
+                let prefix = width - 512;
+                let tail: Vec<u32> = (0..512).map(|i| (n - 1 - 71 * (511 - i)) as u32).collect();
+                let ids = dev.upload(&tail)?;
+                // SAFETY: width is a multiple of eight. Each tail ID
+                // and each prefix row indexes an uploaded Q8 row.
+                unsafe {
+                    dev.stream.zero(y.addr(), y.size())?;
+                    dev.run(
+                        "head_recent",
+                        [(width / 8) as u32, 1, 1],
+                        256,
+                        Launch::args(
+                            &[packed.addr(), x.addr(), y.addr(), ids.addr()],
+                            &[k as u32, width as u32, width as u32, 0, 1, prefix as u32],
+                        ),
+                    )?;
+                }
+                dev.sync()?;
+                y.read(0, &mut observed)?;
+                for (i, &v) in observed[..width].iter().enumerate() {
+                    let source = if i < prefix {
+                        i
+                    } else {
+                        tail[i - prefix] as usize
+                    };
+                    ensure!(
+                        v.to_bits() == reference[source].to_bits(),
+                        "draft score {i} for token {source}"
+                    );
+                }
+                ensure!(observed[width..].iter().all(|v| v.to_bits() == 0));
+            }
             let mut sums = vec![vec![]; 2];
             for r in 0..11 {
                 for j in 0..2 {
