@@ -46,6 +46,40 @@ impl Engine {
         self.model.draft.is_some()
     }
 
+    /// Lend the inactive draft expert matrices to the target cache until
+    /// the next proposal. Target passes still build draft keys normally.
+    /// Use only between batches when many lanes have disabled drafting.
+    pub fn lend_draft_experts(&mut self) -> Result<()> {
+        if !self.buf.decode_cache || self.buf.workspace.draft_start.is_some() {
+            return Ok(());
+        }
+        let Some(head) = &self.model.draft else {
+            return Ok(());
+        };
+        let spans = [&head.up, &head.down].map(|buf| (buf.addr(), buf.size()));
+        self.detach_workspace()?;
+        let ws = &mut self.buf.workspace;
+        ws.draft_start = Some(ws.shared.len());
+        for (addr, size) in spans {
+            ws.add(addr, size, 0, 0);
+        }
+        Ok(())
+    }
+
+    pub(super) fn reclaim_draft_experts(&mut self) -> Result<()> {
+        if let Some(start) = self.buf.workspace.draft_start {
+            // Both streams and all target slot maps must be done with the
+            // old contents. Keep the loan marked until both uploads succeed
+            // so that a failed restore is retried before any prediction.
+            self.detach_workspace()?;
+            let head = self.model.draft.as_ref().context("missing draft")?;
+            head.restore_experts(|| self.monitor.poll(&self.dev))?;
+            self.buf.workspace.shared.truncate(start);
+            self.buf.workspace.draft_start = None;
+        }
+        Ok(())
+    }
+
     /// Each lane supplies exactly its next pending token. Subsequent
     /// proposal steps feed their own hidden vectors and argmax back on GPU.
     /// No target KV or recurrent state advances until verification.
@@ -73,13 +107,14 @@ impl Engine {
         depth: usize,
         adaptive: bool,
     ) -> Result<Vec<Vec<u32>>> {
-        let head = self.model.draft.as_ref().context("missing draft")?;
         let n = lanes.len();
         ensure!(
             (1..=MAX_SEQUENCES.min(self.config.batch)).contains(&n)
                 && (1..=MAX_PROPOSALS).contains(&depth),
             "invalid draft size"
         );
+        self.reclaim_draft_experts()?;
+        let head = self.model.draft.as_ref().context("missing draft")?;
         let d = &self.dev;
         let b = &self.buf;
         let mut seq = vec![];

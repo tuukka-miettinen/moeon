@@ -80,8 +80,8 @@ pub(crate) struct Model {
     pub interleaved: bool,
 }
 
-/// A single in-VRAM prediction block. It has one residual stream and
-/// shares the token embedding and vocabulary head with the target.
+/// A single prediction block. It has one residual stream and shares
+/// the token embedding and vocabulary head with the target.
 pub(crate) struct Draft {
     pub eh: Buffer,
     pub en: Buffer,
@@ -104,17 +104,20 @@ pub(crate) struct Draft {
     pub down: Buffer,
     pub shared_up: Buffer,
     pub shared_down: Buffer,
+    // Keep the validated, read-only mapping for restoring the two expert
+    // matrices. The file cache can reclaim its pages while they are idle.
+    source: Weights,
 }
 
 impl Draft {
-    pub fn load(dev: &Device, w: &Weights) -> Result<Self> {
+    pub fn load(dev: &Device, w: Weights) -> Result<Self> {
         let l = Loader {
             d: dev,
-            w,
+            w: &w,
             prefix: "blk.40.".into(),
             columns: false,
         };
-        Ok(Self {
+        let mut draft = Self {
             eh: l.q("nextn.eh_proj", D * 2, D)?,
             en: l.vector("nextn.enorm", D)?,
             hn: l.vector("nextn.hnorm", D)?,
@@ -136,7 +139,26 @@ impl Draft {
             down: l.upload("ffn_down_exps", Kind::Mx4, &[4096, 768, 512])?,
             shared_up: l.q("ffn_up_shexp", D, 4096)?,
             shared_down: l.q("ffn_down_shexp", 4096, D)?,
-        })
+            source: w,
+        };
+        draft.source.release_window();
+        Ok(draft)
+    }
+
+    pub fn restore_experts(&self, mut poll: impl FnMut() -> Result<()>) -> Result<()> {
+        const CHUNK: usize = 64 << 20;
+        for (name, buffer) in [
+            ("blk.40.ffn_up_exps.weight", &self.up),
+            ("blk.40.ffn_down_exps.weight", &self.down),
+        ] {
+            let data = self.source.data(name)?;
+            ensure!(data.len() == buffer.size(), "invalid draft expert size");
+            for (i, chunk) in data.chunks(CHUNK).enumerate() {
+                poll()?;
+                buffer.write(i * CHUNK, chunk)?;
+            }
+        }
+        Ok(())
     }
 }
 

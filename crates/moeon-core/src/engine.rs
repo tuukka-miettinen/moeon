@@ -281,6 +281,7 @@ struct Workspace {
     context: usize,
     shared: Vec<u64>,
     short: Vec<u64>,
+    draft_start: Option<usize>,
 }
 
 impl Workspace {
@@ -293,6 +294,7 @@ impl Workspace {
             context: c.context,
             shared: Vec::new(),
             short: Vec::new(),
+            draft_start: None,
         }
     }
 
@@ -411,7 +413,7 @@ impl Engine {
         let draft = if let Some(path) = std::env::var_os("MOEON_MTP") {
             let weights =
                 Weights::draft(Path::new(&path), &w).context("validating MTP checkpoint")?;
-            let result = Draft::load(&dev, &weights)?;
+            let result = Draft::load(&dev, weights)?;
             eprintln!("MTP prediction layer loaded, embedding and output matrices shared");
             Some(result)
         } else {
@@ -499,15 +501,21 @@ impl Engine {
     pub fn set_reference(&mut self, reference: bool) {
         self.use_tiles = !reference;
     }
-    /// Let decoding and small prompt batches use the ends of prefill
-    /// buffers. Returns the maximum number of extra decode slots.
-    /// Calling this between batches also clears any previous assignment.
-    pub fn set_decode_cache(&mut self, enable: bool) -> Result<usize> {
+    fn detach_workspace(&mut self) -> Result<()> {
+        self.buf.transfer.sync()?;
         self.dev.sync()?;
         for bank in self.model.banks_mut() {
             bank.clear_workspace();
         }
         self.buf.lending = Lending::None;
+        Ok(())
+    }
+    /// Let decoding and small prompt batches use the ends of prefill
+    /// buffers. Returns the number of decode slots in those buffers.
+    /// Calling this between batches also clears any previous assignment.
+    pub fn set_decode_cache(&mut self, enable: bool) -> Result<usize> {
+        self.reclaim_draft_experts()?;
+        self.detach_workspace()?;
         self.buf.decode_cache = enable && self.config.hot > 0;
         let slots = &self.buf.workspace;
         Ok(if self.buf.decode_cache {

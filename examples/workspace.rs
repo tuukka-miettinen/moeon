@@ -186,10 +186,30 @@ fn run(e: &mut Engine, ids: &[u32], slots: usize) -> Result<Vec<Vec<u32>>> {
             })
             .collect::<Vec<_>>();
         if k > 0 && e.has_draft() {
+            let start = std::time::Instant::now();
             h.scores.extend(e.propose(&mut input, 4)?);
+            if k == 1 && slots > 0 {
+                println!("first proposal after lending {:?}", start.elapsed());
+                ensure!(e.expert_slots().1 == 0, "draft loan survived a proposal");
+            }
+        }
+        let lend = matches!(k, 0 | 3);
+        if lend {
+            e.lend_draft_experts()?;
+            e.lend_draft_experts()?;
         }
         for row in e.forward(&mut input)? {
             h.scores.push(collect(&row)?);
+        }
+        let extra = if slots > 0 && lend && e.has_draft() {
+            512
+        } else {
+            0
+        };
+        ensure!(e.expert_slots().1 == slots + extra, "wrong loan size");
+        if k == 3 && slots > 0 {
+            ensure!(e.set_decode_cache(false)? == 0 && e.expert_slots().1 == 0);
+            ensure!(e.set_decode_cache(true)? == slots);
         }
     }
     Ok(h.scores)

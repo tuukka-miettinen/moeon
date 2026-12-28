@@ -4,6 +4,32 @@ moeon 0.0.1 is under development. The main question is how long a coding agent w
 
 For the eight-core AVX2 host, start with [the tuned launch](#one-launch-for-the-rx-7900-xtx-and-a-ryzen-with-avx2). Older entries preserve the settings used for each measurement.
 
+## Lending draft memory to the target
+
+The MTP block has two 816 MiB arrays of MXFP4 weights. Neither is needed to update draft keys while the target processes tokens. With `MOEON_DECODE_CACHE=1`, the server can [lend both arrays](../crates/moeon-core/src/engine/draft.rs) to the target when at least six lanes are active, none needs neural drafting and no other prompt is suspended. The loan adds up to 512 temporary expert slots. At a batch limit of 16,384, this brings capacity to 1,050 during decode and 713 through 4,096 rows.
+
+The first neural proposal after a loan waits for both streams, clears the temporary slot maps and uploads the original weights from the open draft GGUF. Keep that file unchanged while the server runs. The [workspace check](../examples/workspace.rs) includes two loans, a return on demand, a return when the cache is disabled, and continued generation. With GPU experts, all 28,049,408 logits at the 4K batch limit and 31,981,568 at 16K matched the control. All 296 proposed IDs matched in each test. The first four-step proposal for eight lanes took 72 and 73 ms respectively, including restoration. A cold file cache can add disk time.
+
+In a fixed replay, eight streams each consumed a 42-token prefix and 112 further tokens. A second burst used a different offset into the same documents. Before each pair of bursts we restored the expert profile and reserved the same space for state, leaving 4,550 permanent slots. The two control pairs together ran at 273.2 tok/s. Lending the draft only during decode gave 294.3 tok/s. Keeping those slots through short prompts gave 298.8 tok/s, with mean transfers per burst falling from 15,990 to 13,632 expert pairs. All rates include prompt processing and thermal pauses. With eight CPU workers, two of 1,792 top token choices changed in the last comparison. Mixed placement can change FP32 rounding.
+
+### Eight HTTP clients with and without a loan
+
+We started each server with the [16K settings](#http-comparison-after-recurrent-filtering), ran a short warmup and then four bursts of eight clients. Each client generated 128 tokens. The loan ran first. Both runs ended with 4,535 permanent slots.
+
+| Measurement | Before lending (`f73b8cd`) | With lending |
+| --- | ---: | ---: |
+| Temporary slots after decode | 538 | 1,050 |
+| Median throughput, tok/s | 263.9 | 295.1 |
+| Throughput range, tok/s | 259.7–267.2 | 294.3–298.2 |
+| Median time until all clients started | 323 ms | 301 ms |
+| Median of per-client p95 token gaps | 34 ms | 31 ms |
+| Median pairs copied per burst | 19,862 | 16,431 |
+| Total cooling | 34 ms | 47 ms |
+
+Twenty-five of 32 responses matched. The GPU junction and CPU started at 51 and 54.9 °C for the control and 56 and 48.1 °C with lending. Peaks were 84 and 69.0 °C, and 83 and 68.6 °C respectively. Swap use stayed flat.
+
+Workload order matters. In a separate run we first alternated three 4K and three 16K prompts. The respective medians were 4,203 and 4,496 tok/s for prefill, 0.999 and 3.666 s to the first token and 142.2 and 134.8 tok/s for generation. All six responses matched the [earlier run](#http-comparison-after-recurrent-filtering). The subsequent eight-client bursts ran at 250.3, 250.3 and 268.9 tok/s with 285, 621 and 313 ms of cooling. Fifteen of 24 concurrent responses matched. The [historical Pyroclast result](#comparing-the-previous-engine) was 282.7 tok/s on this host with different launch settings.
+
 ## Adjusting work per wave for short batches
 
 The [six GDP projections](../crates/moeon-hip/kernels/short_gdp.h) now assign one output per wave for one to three inputs, two for four to six and four for the eight-input kernel. The last kernel also covers partial groups. In a sweep over six rotating copies of the weights, two inputs took 73.6 µs against 79.1 µs and eight took 96.0 µs against 110.0 µs. The [vector expert up projection](../crates/moeon-hip/kernels/vector.h) processes two rows per wave for both single and paired jobs. Each wave unrolls all three stripes of 256 inputs.

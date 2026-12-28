@@ -688,6 +688,18 @@ impl Queue {
         } else if self.held.is_empty() && model.resident_limit() < model.config().hot {
             model.replenish(floor + (192 << 20))?;
         }
+        // Only lend across a busy batch with no neural draft requests.
+        // Keep the matrices resident near the two-lane drafting boundary.
+        let n = self.active.len();
+        if n >= 6
+            && self.held.is_empty()
+            && self
+                .active
+                .iter()
+                .all(|l| draft_limit(l.job.mtp_depth, n) == 0)
+        {
+            model.lend_draft_experts()?;
+        }
         if decode && self.speculate(model)? {
             return Ok(());
         }
