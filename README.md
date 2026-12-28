@@ -51,7 +51,13 @@ python3 tools/agents.py --clients 2
 python3 tools/workflow.py --clients 2
 ```
 
-After the smoke test, owners of a 24 GiB RX 7900 XTX and an eight-core Ryzen with AVX2, FMA, F16C and k10temp can try [the tuned launch](docs/performance.md#one-launch-for-the-rx-7900-xtx-and-a-ryzen-with-avx2). Use `sh examples/xtx-avx2.sh --port 8080` in place of the serve command above. It inherits your model settings and GPU temperature limits.
+On AM4 with a dedicated 24 GiB RX 7900 XTX, AVX2, FMA, F16C and k10temp, use the [AM4 profile](docs/performance.md#am4-profile) in place of the serve command above.
+
+```sh
+sh examples/am4-xtx.sh --port 8080
+```
+
+It uses up to six CPU workers for small jobs and eight for large groups, bounded by the available cores. It fits a 16K prompt in one batch on the test host. If VRAM is tight, try `MOEON_HOT=160 sh examples/am4-xtx.sh`. The [previous launcher](examples/xtx-avx2.sh) remains available with a 4K batch and eight fixed workers.
 
 The default context limit is 65,536 tokens per session. Set the same value in your client. [Client checks](docs/agents.md#client-and-workflow-checks) cover a real Pi file read, a real Hermes tool call and two simulated edit and retry loops.
 

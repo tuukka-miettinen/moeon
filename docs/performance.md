@@ -2,7 +2,46 @@
 
 moeon 0.0.1 is under development. The main question is how long a coding agent waits for the next usable answer. A raw matrix rate, a fixed-history replay and a generated tool call measure different things.
 
-For the eight-core AVX2 host, start with [the tuned launch](#one-launch-for-the-rx-7900-xtx-and-a-ryzen-with-avx2). Older entries preserve the settings used for each measurement.
+For AM4 and a dedicated RX 7900 XTX, start with [the AM4 profile](#am4-profile). Older entries preserve the settings used for each measurement.
+
+## AM4 profile
+
+After the [standard setup](#standard-mode-on-the-radeon-rx-7900-xtx), run the [AM4 launcher](../examples/am4-xtx.sh) from the repository root. It targets a 24 GiB card, AVX2, FMA, F16C and the Linux k10temp sensor. It uses your existing model, draft, expert profile and temperature settings.
+
+```sh
+sh examples/am4-xtx.sh --port 8080
+```
+
+The launcher sets a 16,384-token batch limit, an average of 174 permanent experts per routed layer and `MOEON_CPU_WORKERS=am4`. Other settings come from the [AVX2 launcher](#one-launch-for-the-rx-7900-xtx-and-a-ryzen-with-avx2). With the Q8_0 draft loaded, the test machine had about 0.25 GiB of VRAM left before serving. If other applications use the card, reduce `MOEON_HOT`. For example, `MOEON_HOT=160 sh examples/am4-xtx.sh` leaves about 1.2 GiB more for other allocations.
+
+The [AM4 worker setting](../crates/moeon-core/src/engine/host/am4.rs) counts distinct physical cores in the process affinity mask and respects the parallelism available to the process. It leaves placement to Linux. Without topology information it budgets two logical CPUs per core, rounding up. At most six workers handle small jobs. Large batches of sparse experts can use up to eight, with at least three groups per worker. Consecutive rows for one expert form groups of up to four. The caller counts as one worker, so a 5700X starts seven helpers and normally wakes five. Numeric settings keep a fixed pool of 1–16 workers. Zero turns CPU offload off.
+
+### Choosing the number of workers
+
+We replayed [two eight-stream bursts](#lending-draft-memory-to-the-target) with 4,550 permanent and 1,050 temporary slots during decode. Each burst used 42 prompt tokens and 112 forced tokens per stream. Two eight-worker controls bracketed the six-worker test. The totals cover one pair of bursts, averaging the controls. Both configurations copied 27,265 expert pairs. All 1,792 compact score rows matched.
+
+| Fixed pool size | Throughput including prefill | Process CPU time during decode | Cooling |
+| ---: | ---: | ---: | ---: |
+| 8 | 301.5 tok/s | 29.86 s | 32.4 ms |
+| 6 | 303.3 tok/s | 24.11 s | 4.5 ms |
+
+With one stream we replayed [404 forced tokens](#timing-the-same-404-token-continuation) twice at each worker count, starting with 4,648 permanent slots. Generation at 4K averaged 138.0 tok/s with eight workers and 138.1 with six. Active 4K prefill took 946 and 991 ms respectively. This is why the extra helpers participate in large groups. The single-chunk 16K prompt runs entirely on the GPU. All prompt logits and verification fields matched at both lengths.
+
+### First AM4 profile comparison
+
+The AM4 launcher selected six workers for small jobs and eight for groups of 24 or more on the Ryzen 7 5700X. The [previous run](#eight-http-clients-with-and-without-a-loan) used eight workers throughout. We also changed [attention selection](#keeping-attention-scores-in-registers) between runs. Both used the same batch, expert budget, draft head, local expert profile and 84 °C junction target. The medians include cooling.
+
+| Three rounds over HTTP | Eight fixed workers at `7ec0783` | AM4 profile |
+| --- | ---: | ---: |
+| 4K prefill, tok/s | 4,203 | 4,263 |
+| 4K first token | 0.999 s | 0.986 s |
+| 4K generation, tok/s | 142.2 | 141.4 |
+| 16K prefill, tok/s | 4,496 | 4,478 |
+| 16K first token | 3.666 s | 3.681 s |
+| 16K generation, tok/s | 134.8 | 134.4 |
+| Eight clients after long prompts, tok/s | 250.3 | 248.1 |
+
+All six solo responses and 24 concurrent responses matched. The first burst took 4.77 s including 930 ms of cooling with the AM4 profile, compared with 4.09 s including 285 ms before. The next two bursts reached 250.7 and 248.1 tok/s. Lower CPU time in the controlled replay did not yield a clear throughput win under sustained load. Both runs peaked at 86 °C junction and 69.5 °C CPU with no swap growth. The AM4 run started at 51 °C junction and 54.8 °C CPU.
 
 ## Keeping attention scores in registers
 

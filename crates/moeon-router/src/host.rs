@@ -65,7 +65,7 @@ struct Pool {
 }
 
 impl Pool {
-    fn new(threads: usize) -> Result<Self> {
+    fn new(threads: usize, offset: usize) -> Result<Self> {
         let shared = Arc::new(Shared {
             epoch: AtomicU64::new(0),
             done: AtomicUsize::new(0),
@@ -78,7 +78,7 @@ impl Pool {
         for id in 1..threads {
             let s = shared.clone();
             let h = std::thread::Builder::new()
-                .name(format!("moeon-expert-{id}"))
+                .name(format!("moeon-expert-{}", offset + id))
                 .spawn(move || {
                     let mut seen = 0u64;
                     loop {
@@ -172,6 +172,8 @@ impl Drop for Pool {
 
 pub struct Workers {
     pool: Pool,
+    #[cfg(target_arch = "x86_64")]
+    extra: Option<Pool>,
     mid: Vec<f32>,
     #[cfg(target_arch = "x86_64")]
     masks: Vec<[u32; columns::BLOCKS]>,
@@ -179,14 +181,38 @@ pub struct Workers {
 
 impl Workers {
     pub fn new(threads: usize) -> Result<Self> {
+        Self::with_bulk_threads(threads, threads)
+    }
+
+    /// Use up to `bulk` workers for large groups of sparse experts.
+    /// Both counts include the calling thread. Only the difference is
+    /// created as extra helpers, which sleep through short dispatches.
+    pub fn with_bulk_threads(threads: usize, bulk: usize) -> Result<Self> {
         ensure!(quant::fast_cpu(), "host offload needs AVX2, FMA and F16C");
         ensure!((1..=16).contains(&threads), "expected 1 to 16 host workers");
+        ensure!((threads..=16).contains(&bulk), "invalid bulk worker count");
         Ok(Self {
-            pool: Pool::new(threads)?,
+            pool: Pool::new(threads, 0)?,
+            #[cfg(target_arch = "x86_64")]
+            extra: (bulk > threads)
+                .then(|| Pool::new(bulk - threads + 1, threads - 1))
+                .transpose()?,
             mid: Vec::new(),
             #[cfg(target_arch = "x86_64")]
             masks: Vec::new(),
         })
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn run_groups(&self, work: impl Fn() + Sync) {
+        let main = || self.pool.run(|_| work());
+        if let Some(extra) = &self.extra {
+            // Only the caller enters the main pool. All helpers draw
+            // independent expert groups from the same atomic cursor.
+            extra.run(|id| if id == 0 { main() } else { work() });
+        } else {
+            main();
+        }
     }
 
     /// Divide a single expert among the workers even if a layer has only
@@ -357,9 +383,10 @@ impl Workers {
 
         // When there are enough expert groups (>= 3*threads) to balance load,
         // fuse up + mask + sparse down per group so 16 KiB mid stays in L1/L2.
-        if groups.len() >= 3 * self.pool.threads {
+        let threads = self.pool.threads + self.extra.as_ref().map_or(0, |p| p.handles.len());
+        if groups.len() >= 3 * threads {
             let cursor = AtomicUsize::new(0);
-            self.pool.run(|_| {
+            self.run_groups(|| {
                 let mut local_mid = [0f32; 4 * EXPANDED];
                 loop {
                     let g = cursor.fetch_add(1, Ordering::Relaxed);
@@ -587,6 +614,30 @@ mod tests {
     fn scale_lookup_covers_all_packets() {
         for (i, &v) in SCALE.iter().enumerate() {
             assert_eq!(v.to_bits(), quant::half_scale(i as u8).to_bits());
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn extra_helpers_only_join_grouped_work() {
+        if !quant::fast_cpu() {
+            return;
+        }
+        assert!(Workers::with_bulk_threads(3, 2).is_err());
+        assert!(Workers::with_bulk_threads(6, 17).is_err());
+        for (small, bulk) in [(1, 2), (3, 3), (6, 8)] {
+            let workers = Workers::with_bulk_threads(small, bulk).unwrap();
+            for _ in 0..16 {
+                let calls = AtomicUsize::new(0);
+                workers.pool.run(|_| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                });
+                assert_eq!(calls.load(Ordering::Relaxed), small);
+                workers.run_groups(|| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                });
+                assert_eq!(calls.load(Ordering::Relaxed), small + bulk);
+            }
         }
     }
 

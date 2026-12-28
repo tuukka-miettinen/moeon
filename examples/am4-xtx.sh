@@ -1,0 +1,9 @@
+#!/bin/sh
+# AM4 / DDR4 with a dedicated 24 GiB RX 7900 XTX. See docs/performance.md.
+set -eu
+
+export MOEON_CPU_WORKERS=${MOEON_CPU_WORKERS:-am4}
+export MOEON_BATCH=${MOEON_BATCH:-16384}
+export MOEON_HOT=${MOEON_HOT:-174}
+
+exec sh "$(dirname "$0")/xtx-avx2.sh" "$@"

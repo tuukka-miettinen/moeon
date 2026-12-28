@@ -1,6 +1,8 @@
 //! Transfer activations instead of complete weight pairs for selected
 //! routes. A fence after the latent projection protects the CPU reader.
 //! Only the engine thread can enqueue work or access these mappings.
+mod am4;
+
 use super::{Device, Host, Pass, Result};
 use crate::residency::{Bank, DecodeShare};
 use anyhow::{Context, ensure};
@@ -30,7 +32,22 @@ fn number(option: &str, fallback: usize) -> Result<usize> {
 }
 impl Transport {
     pub(super) fn open(d: &Device, columns: bool) -> Result<Option<Self>> {
-        let threads = number("MOEON_CPU_WORKERS", 0)?;
+        let (threads, bulk) = match std::env::var("MOEON_CPU_WORKERS").as_deref() {
+            Ok("am4") => {
+                let (small, large) = am4::workers();
+                eprintln!(
+                    "AM4 profile uses {small} CPU workers and up to {large} for grouped experts"
+                );
+                (small, large)
+            }
+            Ok(s) => {
+                let n = s
+                    .parse()
+                    .context("MOEON_CPU_WORKERS expects am4 or an integer from 0 to 16")?;
+                (n, n)
+            }
+            Err(_) => (0, 0),
+        };
         if threads == 0 {
             return Ok(None);
         }
@@ -42,7 +59,7 @@ impl Transport {
         let decode_share = DecodeShare::parse(
             &std::env::var("MOEON_DECODE_CPU_SHARE").unwrap_or_else(|_| "0".into()),
         )?;
-        let workers = RefCell::new(Workers::new(threads)?);
+        let workers = RefCell::new(Workers::with_bulk_threads(threads, bulk)?);
         // Stable placement replays a virtual cache. It must not depend
         // on the live cache or the size of this prefill budget.
         let prefill_rows = if columns && std::env::var("MOEON_CPU_STABLE").as_deref() != Ok("1") {
