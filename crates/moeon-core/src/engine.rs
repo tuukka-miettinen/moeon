@@ -242,7 +242,7 @@ impl Work {
             wave_ready: [d.fence()?, d.fence()?],
             wave_done: [d.fence()?, d.fence()?],
             quiet_wait: std::env::var("MOEON_QUIET").as_deref() == Ok("1"),
-            host: host::Transport::open(d, columns)?,
+            host: host::Transport::open(d, columns, c.batch)?,
             host_allowed: true,
             columns,
             overlap: std::env::var_os("MOEON_SERIAL_EXPERTS").is_none(),
@@ -540,6 +540,15 @@ impl Engine {
             .as_ref()
             .filter(|_| self.use_tiles)
             .map_or((0, 0), host::Transport::thread_counts)
+    }
+    /// Configured per-layer CPU row budgets for prefill batches through
+    /// 4,096 tokens and larger batches. Zero disables the row planner.
+    pub fn cpu_prefill_limits(&self) -> (usize, usize) {
+        self.buf
+            .host
+            .as_ref()
+            .filter(|_| self.use_tiles)
+            .map_or((0, 0), host::Transport::prefill_limits)
     }
     /// Run a batch using the GPU's reduction order on every expert.
     /// A nested scheduling window cannot re-enable CPU execution for a

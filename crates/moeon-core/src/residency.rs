@@ -1029,7 +1029,9 @@ mod tests {
         assert!(assigned[3] && assigned[4] && assigned[2]);
         assert_eq!(assigned.iter().filter(|&&b| b).count(), 3);
         assert!(!assigned[0] && !assigned[5]);
-        for n in [9, 16, 23, 24, 44, 63, 64, 128, 512, 1024, 2048, 4096] {
+        for n in [
+            9, 16, 23, 24, 44, 63, 64, 128, 512, 1024, 2048, 4096, 4097, 8192, 16384,
+        ] {
             for limit in [0, 1, 64, 192, 384, 512] {
                 for (i, c) in counts.iter_mut().enumerate() {
                     *c = (i % 19) as u16;

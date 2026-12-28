@@ -12,7 +12,7 @@ use moeon_router::{
 };
 use std::cell::RefCell;
 
-const MAX_ROWS: usize = 2048;
+const LEGACY_ROWS: usize = 2048;
 // The prefill budget bounds the CPU rows even if every input uses a
 // different expert. Small batches need at most 8 * 10 results.
 const MAX_JOBS: usize = moeon_router::EXPERTS;
@@ -30,13 +30,60 @@ fn input_rows(jobs: &[Job], count: usize) -> Result<Vec<u32>> {
     Ok(rows)
 }
 
+// Keep the long-prompt budget independent so older profiles can keep
+// GPU-only placement above 4K. Stable placement ignores both budgets.
+#[derive(Clone, Copy, Default)]
+struct Prefill {
+    rows: usize,
+    long_rows: usize,
+}
+
+impl Prefill {
+    fn read(columns: bool) -> Result<Self> {
+        if !columns || std::env::var("MOEON_CPU_STABLE").as_deref() == Ok("1") {
+            return Ok(Self::default());
+        }
+        let limit = |name| -> Result<usize> {
+            let n = number(name, 0)?;
+            ensure!(n <= MAX_JOBS, "{name} needs a value from 0 to {MAX_JOBS}");
+            Ok(n)
+        };
+        Ok(Self {
+            rows: limit("MOEON_PREFILL_CPU_ROWS")?,
+            long_rows: limit("MOEON_LONG_PREFILL_CPU_ROWS")?,
+        })
+    }
+
+    fn budget(self, count: usize) -> usize {
+        if count > 4096 {
+            self.long_rows
+        } else {
+            self.rows
+        }
+    }
+
+    fn capacity(self, batch: usize) -> usize {
+        if self.long_rows > 0 && batch > 4096 {
+            batch
+        } else if self.rows > 0 {
+            batch.min(4096)
+        } else {
+            batch.min(LEGACY_ROWS)
+        }
+    }
+
+    fn eligible(self, count: usize) -> bool {
+        count <= LEGACY_ROWS || self.budget(count) > 0
+    }
+}
+
 pub(super) struct Transport {
     workers: RefCell<Workers>,
     input: Host,
     output: Host,
     share: usize,
     decode_share: DecodeShare,
-    prefill_rows: usize,
+    prefill: Prefill,
 }
 fn number(option: &str, fallback: usize) -> Result<usize> {
     std::env::var(option).map_or(Ok(fallback), |v| {
@@ -48,7 +95,11 @@ impl Transport {
         self.workers.borrow().thread_counts()
     }
 
-    pub(super) fn open(d: &Device, columns: bool) -> Result<Option<Self>> {
+    pub(super) fn prefill_limits(&self) -> (usize, usize) {
+        (self.prefill.rows, self.prefill.long_rows)
+    }
+
+    pub(super) fn open(d: &Device, columns: bool, batch: usize) -> Result<Option<Self>> {
         let (threads, bulk) = match std::env::var("MOEON_CPU_WORKERS").as_deref() {
             Ok("am4") => {
                 let (small, large) = am4::workers();
@@ -77,19 +128,8 @@ impl Transport {
             &std::env::var("MOEON_DECODE_CPU_SHARE").unwrap_or_else(|_| "0".into()),
         )?;
         let workers = RefCell::new(Workers::with_bulk_threads(threads, bulk)?);
-        // Stable placement replays a virtual cache. It must not depend
-        // on the live cache or the size of this prefill budget.
-        let prefill_rows = if columns && std::env::var("MOEON_CPU_STABLE").as_deref() != Ok("1") {
-            number("MOEON_PREFILL_CPU_ROWS", 0)?
-        } else {
-            0
-        };
-        ensure!(
-            prefill_rows <= MAX_JOBS,
-            "MOEON_PREFILL_CPU_ROWS needs a value from 0 to {MAX_JOBS}"
-        );
-        let max_rows = if prefill_rows > 0 { 4096 } else { MAX_ROWS };
-        let input = d.mapped(max_rows * LATENT * 4)?;
+        let prefill = Prefill::read(columns)?;
+        let input = d.mapped(prefill.capacity(batch) * LATENT * 4)?;
         let output = d.mapped(MAX_JOBS * (LATENT + 1) * 4)?;
         // SAFETY: private allocations. Initialize all bytes before
         // forming references or exposing either mapping to device code.
@@ -103,7 +143,7 @@ impl Transport {
             output,
             share,
             decode_share,
-            prefill_rows,
+            prefill,
         }))
     }
 }
@@ -111,7 +151,10 @@ impl Transport {
 impl Pass<'_> {
     fn host(&self) -> Option<&Transport> {
         self.b.host.as_ref().filter(|h| {
-            self.b.host_allowed && self.use_tiles && self.count <= h.input.size() / (LATENT * 4)
+            self.b.host_allowed
+                && self.use_tiles
+                && h.prefill.eligible(self.count)
+                && self.count <= h.input.size() / (LATENT * 4)
         })
     }
     pub(super) fn host_share(&self) -> usize {
@@ -130,7 +173,7 @@ impl Pass<'_> {
         if self.count <= super::SHORT_ROWS {
             return 0;
         }
-        self.host().map_or(0, |h| h.prefill_rows)
+        self.host().map_or(0, |h| h.prefill.budget(self.count))
     }
     pub(super) fn host_latent(&self) -> Option<u64> {
         self.host().map(|h| h.input.addr())
@@ -251,11 +294,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn prefill_budgets_are_independent_across_the_4k_boundary() {
+        for rows in [0, 384] {
+            for long_rows in [0, 512] {
+                let p = Prefill { rows, long_rows };
+                for batch in [1, 128, 2048, 2049, 4096, 4097, 8192, 16384] {
+                    let capacity = p.capacity(batch);
+                    assert!(capacity > 0 && capacity <= batch);
+                    for n in 1..=batch {
+                        if p.eligible(n) {
+                            assert!(n <= capacity);
+                        }
+                    }
+                }
+                assert!(p.eligible(2048));
+                assert_eq!(p.eligible(2049), rows > 0);
+                assert_eq!(p.budget(4096), rows);
+                assert_eq!(p.eligible(4097), long_rows > 0);
+                assert_eq!(p.budget(16384), long_rows);
+            }
+        }
+    }
+
+    #[test]
     fn selected_inputs_have_one_writer_per_token() {
-        let jobs = [40959, 9, 0, 37, 40950, 39].map(|output| Job { expert: 0, output });
-        assert_eq!(input_rows(&jobs, 4096).unwrap(), [0, 3, 4095]);
-        assert!(input_rows(&jobs, 4095).is_err());
-        assert!(input_rows(&[jobs[0]; MAX_JOBS + 1], 4096).is_err());
-        assert!(input_rows(&[], 4096).unwrap().is_empty());
+        for count in [4096, 4097, 16384] {
+            let last = (count - 1) * SELECT;
+            let jobs = [last + 9, 9, 0, 37, last, 39].map(|output| Job { expert: 0, output });
+            assert_eq!(
+                input_rows(&jobs, count).unwrap(),
+                [0, 3, (count - 1) as u32]
+            );
+            assert!(input_rows(&jobs, count - 1).is_err());
+            assert!(input_rows(&[jobs[0]; MAX_JOBS + 1], count).is_err());
+            assert!(input_rows(&[], count).unwrap().is_empty());
+        }
     }
 }

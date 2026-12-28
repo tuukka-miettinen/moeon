@@ -16,6 +16,8 @@ The launcher sets a 16,384-token batch limit, an average of 174 permanent expert
 
 The [AM4 worker setting](../crates/moeon-core/src/engine/host/am4.rs) counts distinct physical cores in the process affinity mask and respects the parallelism available to the process. It leaves placement to Linux. Without topology information it budgets two logical CPUs per core, rounding up. At most six workers handle small jobs. Large batches of sparse experts can use up to eight, with at least three groups per worker. Consecutive rows for one expert form groups of up to four. The caller counts as one worker, so a 5700X starts seven helpers and normally wakes five. Numeric settings keep a fixed pool of 1–16 workers. Zero turns CPU offload off.
 
+The AM4 launcher also enables [CPU experts above 4K](#cpu-experts-above-4k). It sets `MOEON_LONG_PREFILL_CPU_ROWS` to the value of `MOEON_PREFILL_CPU_ROWS` (384 by default) unless you specify a separate limit. The setting applies to the number of tokens in a single packed forward pass. Individual conversations can be shorter. The binary and the AVX2 launcher default to zero for the long-prompt limit.
+
 ### Compare AM4 settings with fixed inputs
 
 Use the same model paths, draft setting and local expert profile for both runs. These commands start a fresh process for each configuration. Run them one at a time with the server stopped.
@@ -30,6 +32,7 @@ The [model replay](../crates/moeon-bench/src/turn.rs) uses full logits and prede
 | Report field | Interpretation |
 | --- | --- |
 | `cpu_workers`, `bulk_cpu_workers` | Actual worker limits, including the caller. |
+| `prefill_cpu_rows`, `long_prefill_cpu_rows` | Configured CPU row limits per routed layer for batches through 4K and above 4K. |
 | `usage.pcie` | Negotiated PCIe speed and lane count reported by Linux at the end of the phase. Unavailable readings are `null`. |
 | `usage.process_cpu_s` | Total CPU seconds across process threads for this phase on Linux. Divide by the phase's wall seconds for average core use. |
 | `usage.thermal_pause_s` | Time in deliberate cooling pauses during this phase. Throughput includes these pauses. |
@@ -37,13 +40,13 @@ The [model replay](../crates/moeon-bench/src/turn.rs) uses full logits and prede
 | `traffic.expert_bytes` | Bytes of expert pairs sent to the GPU in this phase. Other PCIe traffic is excluded. |
 | `traffic.cpu_jobs` | Rows computed on CPU. Multiple rows can share the same expert weights. |
 
-Use `prefill` and each entry of `decode` for the phase results. For live serving, `/stats` exposes the same worker limits and a cumulative `expert_bytes` counter. Subtract two readings to measure an interval.
+Use `prefill` and each entry of `decode` for the phase results. For live serving, `/stats` exposes the same worker and row limits and a cumulative `expert_bytes` counter. Subtract two readings to measure an interval.
 
 Check the link under load when comparing AM4 boards. For a test without model weights, run `cargo run --release --locked --example bandwidth` and look for the link reading after the host-to-device copies. The copy timings report measured GB/s. Linux reports signaling speed in GT/s per lane and may reduce that speed at idle.
 
 The X570 test machine reported 16.0 GT/s per lane and 16 lanes after each phase of a 4,096-token replay. The synthetic copy test on this host measured 26.1 GB/s in two-plane transfers (one expert pair) and 28.0 GB/s in 64-plane transfers. Real inference also reads weights on the CPU.
 
-With the 16,360-token prompt and 64 forced steps above, the AM4 launcher selected six and eight workers. Prefill transferred 7,977 pairs (24.83 GiB) and took 3.65 s including 66 ms of cooling. One, two and eight clients retained the same 4,740 permanent slots and 538 temporary slots. This test exercises a partial page at the end of the prompt and a new page after 24 steps. A separate 4,096-token replay restricted to CPU IDs `0-3,8-11` selected four workers for both pools and also completed all three client counts.
+In the first run with the 16,360-token prompt and 64 forced steps above, CPU assistance stopped at 4K. The AM4 launcher selected six and eight workers. Prefill transferred 7,977 pairs (24.83 GiB) and took 3.65 s including 66 ms of cooling. One, two and eight clients retained the same 4,740 permanent slots and 538 temporary slots. This test exercises a partial page at the end of the prompt and a new page after 24 steps. A separate 4,096-token replay restricted to CPU IDs `0-3,8-11` selected four workers for both pools and also completed all three client counts.
 
 We also checked `/stats` with a warmup and four standalone eight-client bursts. The counter matched the transfer sum from all five phases (206.23 GiB). The bursts reached a median 297.2 tok/s. All 32 streamed outputs matched the [earlier eight-worker run](#eight-http-clients-with-and-without-a-loan) at 295.1 tok/s. Neither run included long prompts.
 
@@ -56,7 +59,7 @@ We replayed [two eight-stream bursts](#lending-draft-memory-to-the-target) with 
 | 8 | 301.5 tok/s | 29.86 s | 32.4 ms |
 | 6 | 303.3 tok/s | 24.11 s | 4.5 ms |
 
-With one stream we replayed [404 forced tokens](#timing-the-same-404-token-continuation) twice at each worker count, starting with 4,648 permanent slots. Generation at 4K averaged 138.0 tok/s with eight workers and 138.1 with six. Active 4K prefill took 946 and 991 ms respectively. This is why the extra helpers participate in large groups. The single-chunk 16K prompt runs entirely on the GPU. All prompt logits and verification fields matched at both lengths.
+With one stream we replayed [404 forced tokens](#timing-the-same-404-token-continuation) twice at each worker count, starting with 4,648 permanent slots. Generation at 4K averaged 138.0 tok/s with eight workers and 138.1 with six. Active 4K prefill took 946 and 991 ms respectively. This is why the extra helpers participate in large groups. The single-chunk 16K prompt ran entirely on the GPU in that build. All prompt logits and verification fields matched at both lengths.
 
 ### First AM4 profile comparison
 
@@ -73,6 +76,30 @@ The AM4 launcher selected six workers for small jobs and eight for groups of 24 
 | Eight clients after long prompts, tok/s | 250.3 | 248.1 |
 
 All six solo responses and 24 concurrent responses matched. The first burst took 4.77 s including 930 ms of cooling with the AM4 profile, compared with 4.09 s including 285 ms before. The next two bursts reached 250.7 and 248.1 tok/s. Lower CPU time in the controlled replay did not yield a clear throughput win under sustained load. Both runs peaked at 86 °C junction and 69.5 °C CPU with no swap growth. The AM4 run started at 51 °C junction and 54.8 °C CPU.
+
+## CPU experts above 4K
+
+The [planner](../crates/moeon-core/src/residency.rs) can send small groups of missing experts to the CPU during a 4,097–16,384-token batch. It uses the same [row cost and group limits](#sharing-prefill-across-the-5700x-and-7900-xtx) as at 4K and [copies only selected activations](#copying-only-the-activations-needed-on-the-cpu). At a 16K batch limit the host input buffer uses 48 MiB of pinned system memory, 36 MiB more than at 4K. The GPU allocation is unchanged.
+
+Set `MOEON_LONG_PREFILL_CPU_ROWS` between 0 and 512. The limit requires CPU workers and sparse experts. Stable placement and requests that require GPU arithmetic bypass the planner. CPU and GPU reductions round differently, and small differences can change later expert choices and generated tokens. To reproduce the earlier placement above 4K, run
+
+```sh
+MOEON_LONG_PREFILL_CPU_ROWS=0 sh examples/am4-xtx.sh --port 8080
+```
+
+We used prefixes of the same 16,360-token input and restored the local expert profile before each trial. The RX 7900 XTX held 4,648 permanent expert pairs (`--hot 166`) with an 82 °C junction target. The four-core tests restricted the 5700X to CPU IDs `0-3,8-11`. Each row shows the means of two GPU-only trials and two trials with a 384-row limit, including cooling. Each pair of GPU-only runs bracketed the mixed runs.
+
+| Available cores | Input tokens | GPU-only wall time | With CPU assistance | Expert transfers before → after |
+| ---: | ---: | ---: | ---: | ---: |
+| 4 | 4,097 | 1,204 ms | 983 ms | 6,717 → 3,733 |
+| 4 | 8,192 | 1,995 ms | 1,739 ms | 7,397 → 4,613 |
+| 4 | 12,288 | 2,794 ms | 2,542 ms | 7,663 → 5,067 |
+| 4 | 16,360 | 3,736 ms | 3,562 ms | 7,950 → 5,426 |
+| 8 | 16,360 | 3,701 ms | 3,554 ms | 7,950 → 5,426 |
+
+With eight cores, the CPU ran 10,188 expert rows and saved 7.86 GiB of weight transfers. Time excluding cooling fell from 3,578 to 3,371 ms. Single trials at 448 and 512 rows took 3,354 and 3,359 ms excluding cooling. We kept the 384-row limit used at 4K. In the four-core runs all 262,144 logits matched on repetition of the same placement at each length. At 8,192 tokens, changing placement changed the top prediction.
+
+To check transfer correctness separately, we also copied every input row to the host without changing CPU placement. Across 11 cases with up to 16,384 tokens, packed conversations, restored checkpoints and continued generation, the two copy methods matched all 16,777,216 logits, 168 draft IDs and the CPU job and expert transfer counts. In a second suite with the long-prompt limit set to zero, all 17,301,504 logits, 168 draft IDs and job and transfer counts matched `aee5018`.
 
 ## Copying only the activations needed on the CPU
 
@@ -1867,7 +1894,7 @@ We also tried capturing two repeated sequences of kernels with [HIP graphs](http
 
 The old policy mostly used the CPU for experts with just one or two tokens. Longer prompts send more than two tokens to most experts, so a lot of cold weights crossed PCIe. The new policy sorts misses by group size and then by recency score. It charges one transfer plus a length-dependent cost per row against the original transfer budget. It can assign up to twelve rows per cold expert to the CPU. AVX2 workers reuse each unpacked first projection across up to four input rows and keep the original summation order. Above 2,048 input tokens they start while the GPU is running attention. A fence protects the inputs and we join the workers before merging results.
 
-`MOEON_PREFILL_CPU_ROWS` limits the total CPU rows per routed layer, from 0 (off) to 512. The policy runs on 64 to 4,096 rows when host workers and sparse projections are enabled. Smaller groups use the existing placement rules. Stable placement and GPU-only requests bypass the new policy. The budget was tuned with eight workers. Start lower on a smaller host.
+`MOEON_PREFILL_CPU_ROWS` limits the total CPU rows per routed layer, from 0 (off) to 512. This trial covered 64 to 4,096 rows with host workers and sparse projections enabled. Subsequent work extended the policy to [shorter batches](#short-additions-to-tool-conversations) and [batches above 4K](#cpu-experts-above-4k). Stable placement and GPU-only requests bypass the new policy. The budget was tuned with eight workers. Start lower on a smaller host.
 
 | Fresh tokens | Previous time in ms | Selected trial in ms | Saved |
 | ---: | ---: | ---: | ---: |
