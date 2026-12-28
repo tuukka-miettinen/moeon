@@ -77,6 +77,18 @@ The AM4 launcher selected six workers for small jobs and eight for groups of 24 
 
 All six solo responses and 24 concurrent responses matched. The first burst took 4.77 s including 930 ms of cooling with the AM4 profile, compared with 4.09 s including 285 ms before. The next two bursts reached 250.7 and 248.1 tok/s. Lower CPU time in the controlled replay did not yield a clear throughput win under sustained load. Both runs peaked at 86 °C junction and 69.5 °C CPU with no swap growth. The AM4 run started at 51 °C junction and 54.8 °C CPU.
 
+## Reading short CPU expert results directly
+
+For a batch of up to eight tokens with CPU experts, [the engine](../crates/moeon-core/src/engine/host.rs) sends the GPU one address per expert rank alongside the existing descriptors. Each address points to a result in GPU scratch space or a mapped CPU buffer. Short batches have no tile groups, so the addresses fit in the space reserved for those groups. The [GPU reduction](../crates/moeon-hip/kernels/streams.h) reads each result in the original rank order after the CPU workers finish. This saves one copy kernel per layer with CPU work. Longer batches still copy the packed CPU vectors into GPU scratch space first.
+
+On the 5700X and 7900 XTX we replayed [404 forced tokens](#timing-the-same-404-token-continuation) after a 4K prompt at `--hot 166`. Two trials of each path gave 13.69 → 13.59 ms per target step and 139.4 → 140.3 tok/s including the draft. Loading the vectors before starting the sums gave similar results. The prompt logits and all 34,386 greedy score fields matched in all six trials.
+
+The [eight-client workload](#keeping-avx2-sums-in-registers) delivered 309.0 → 311.9 tok/s including prompt processing and cooling. The total pauses were 188 and 117 ms respectively. Excluding them, the rates were 314.1 and 315.1 tok/s. All recorded scores matched across four bursts per path. Each path used 50,774 expert transfers and 69,396 CPU expert rows.
+
+For each batch size `n` from one to eight we tested every CPU job count from zero to `10 × n`. The [test](../crates/moeon-core/examples/combine.rs) shuffled the CPU destinations, left their GPU slots filled with NaNs and compared the direct reduction with the original copy and reduction. All 1,594,368 output values matched bit for bit across 368 cases. Run it on a supported GPU with `cargo run -p moeon-core --release --locked --example combine`. It needs no model weights.
+
+The real-weight test included resumed checkpoints, packed sequences and prompts up to 16,384 tokens. With mixed placement, all 16,777,216 logits, 168 draft IDs and the CPU job and transfer counts matched `d0273fe`. The independent GPU-only replay matched the saved reference across 13,107,200 logits and 132 draft IDs.
+
 ## Keeping AVX2 sums in registers
 
 The [AM4 expert loop](../crates/moeon-router/src/host.rs) accumulates even and odd MXFP4 blocks separately. In the previous single-input loop, the compiler placed both running sums on the stack and used a variable index on every block. Processing four blocks together lets the compiler keep both sums in vector registers on the 5700X. When two to four inputs share the same weights we use two blocks per iteration. The reduction order and AVX2, FMA and F16C requirements are unchanged. This applies to the up projection and the row-based down projection. Sparse down projections still skip inactive columns.

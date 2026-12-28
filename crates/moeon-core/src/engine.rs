@@ -1932,16 +1932,30 @@ impl Pass<'_> {
         let gathering = self.gather_inputs(&plan.host)?;
         self.host_mark("plan", t);
         let t = self.host_start();
-        let parts: [&[u8]; 3] = [
+        // Short batches have no tile groups. Use their descriptor space
+        // to tell combine where to read each CPU or GPU result. Only the
+        // addresses travel now, before the CPU workers start writing.
+        let mut sources = [0u64; SHORT_PICKS];
+        let addresses = if self.direct_results(&plan.host) {
+            debug_assert!(plan.groups.is_empty());
+            let dst = &mut sources[..plan.weights.len()];
+            self.result_addresses(dst, &plan.host)?;
+            bytemuck::cast_slice(dst)
+        } else {
+            &[][..]
+        };
+        let parts: [&[u8]; 4] = [
             bytemuck::cast_slice(&plan.jobs),
             bytemuck::cast_slice(&plan.groups),
             bytemuck::cast_slice(&plan.weights),
+            addresses,
         ];
         let tasks = b.tasks.addr();
         let mut size = 0;
         // SAFETY: a later shortcut cannot run until the preceding layer
         // consumed both the descriptors and the staging area. Every job
-        // uses 24 bytes plus at most one 8-byte group and one f32 weight.
+        // uses at most 24 bytes plus an 8-byte group or result address
+        // and one f32 weight.
         unsafe {
             for chunk in parts {
                 assert!(size + chunk.len() <= b.descriptors.size());
@@ -2088,12 +2102,19 @@ impl Pass<'_> {
         let tasks = b.tasks.addr();
         let groups = tasks + (plan.jobs.len() * 24) as u64;
         let weights = groups + (plan.groups.len() * 8) as u64;
-        // Combine consumes every ranked output before expand reuses x.
+        // CPU jobs have finished. The next routing fence protects the
+        // mapping until combine has read it. Ten f32 weights per input
+        // keep the address table that follows them aligned to eight bytes.
+        let (key, src) = if self.direct_results(&plan.host) {
+            ("combine_mapped", weights + (4 * plan.weights.len()) as u64)
+        } else {
+            ("combine", self.scratch.x)
+        };
         self.run(
-            "combine",
+            key,
             self.count,
             1,
-            &[self.scratch.x, weights, r.norm.addr(), b.latent.addr()],
+            &[src, weights, r.norm.addr(), b.latent.addr()],
             &[],
         )?;
         self.mat(&r.expand, b.latent.addr(), self.scratch.x, 768, D)

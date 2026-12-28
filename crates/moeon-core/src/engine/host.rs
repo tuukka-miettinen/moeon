@@ -3,7 +3,7 @@
 //! Only the engine thread can enqueue work or access these mappings.
 mod am4;
 
-use super::{Device, Host, Pass, Result};
+use super::{Device, Host, Pass, Result, SHORT_ROWS};
 use crate::residency::{Bank, DecodeShare};
 use anyhow::{Context, ensure};
 use moeon_router::{
@@ -16,6 +16,18 @@ const LEGACY_ROWS: usize = 2048;
 // The prefill budget bounds the CPU rows even if every input uses a
 // different expert. Small batches need at most 8 * 10 results.
 const MAX_JOBS: usize = moeon_router::EXPERTS;
+
+// GPU results are already in rank order. CPU results are packed in
+// job order so workers can share weight reads across several inputs.
+fn rank_addresses(dst: &mut [u64], gpu: u64, cpu: u64, jobs: &[Job]) {
+    const BYTES: u64 = size_of::<[f32; LATENT]>() as u64;
+    for (i, addr) in dst.iter_mut().enumerate() {
+        *addr = gpu + i as u64 * BYTES;
+    }
+    for (i, job) in jobs.iter().enumerate() {
+        dst[job.output] = cpu + i as u64 * BYTES;
+    }
+}
 
 fn input_rows(jobs: &[Job], count: usize) -> Result<Vec<u32>> {
     ensure!(
@@ -184,6 +196,18 @@ impl Pass<'_> {
     pub(super) fn host_latent(&self) -> Option<u64> {
         self.host().map(|h| h.input.addr())
     }
+    pub(super) fn direct_results(&self, jobs: &[Job]) -> bool {
+        self.count <= SHORT_ROWS && !jobs.is_empty()
+    }
+
+    pub(super) fn result_addresses(&self, dst: &mut [u64], jobs: &[Job]) -> Result<()> {
+        let h = self.host().context("missing CPU result buffer")?;
+        // The first MAX_JOBS words are slot indices for larger batches.
+        // calculate_host writes the packed vectors immediately after them.
+        let cpu = h.output.addr() + (MAX_JOBS * 4) as u64;
+        rank_addresses(dst, self.scratch.x, cpu, jobs);
+        Ok(())
+    }
     pub(super) fn selective_inputs(&self) -> bool {
         self.count >= 1024 && self.prefill_rows() != 0
     }
@@ -256,8 +280,10 @@ impl Pass<'_> {
                 ),
             )
         };
-        for (slot, j) in slots.iter_mut().zip(jobs) {
-            *slot = j.output as u32;
+        if !self.direct_results(jobs) {
+            for (slot, j) in slots.iter_mut().zip(jobs) {
+                *slot = j.output as u32;
+            }
         }
         let weights = bank.pairs();
         let columns = bank.columns;
@@ -283,8 +309,11 @@ impl Pass<'_> {
         if jobs.is_empty() {
             return Ok(());
         }
-        let h = self.host().context("missing CPU result buffer")?;
         self.tick("host_experts")?;
+        if self.direct_results(jobs) {
+            return Ok(());
+        }
+        let h = self.host().context("missing CPU result buffer")?;
         self.run(
             "merge_host",
             jobs.len(),
@@ -298,6 +327,23 @@ impl Pass<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_host_results_return_to_their_original_ranks() {
+        let gpu = 1u64 << 34;
+        let cpu = 1u64 << 39;
+        let mut sources = [0; SHORT_ROWS * SELECT];
+        let ranks = [SHORT_ROWS * SELECT - 1, 0, SELECT + 1, 3];
+        let jobs = ranks.map(|output| Job { expert: 7, output });
+        rank_addresses(&mut sources, gpu, cpu, &jobs);
+        for (rank, address) in sources.into_iter().enumerate() {
+            let expected = match ranks.iter().position(|&i| i == rank) {
+                Some(i) => cpu + (i * 768 * 4) as u64,
+                None => gpu + (rank * 768 * 4) as u64,
+            };
+            assert_eq!(address, expected);
+        }
+    }
 
     #[test]
     fn prefill_budgets_are_independent_across_the_4k_boundary() {

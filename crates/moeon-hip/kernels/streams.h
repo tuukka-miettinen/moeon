@@ -76,7 +76,7 @@ KERNEL void write_streams(Args a){
 }
 
 // Sum experts in rank order so a change of residency cannot reorder additions.
-KERNEL void combine(Args a){
+template<bool Mapped> DEVICE void combine_ranks(Args a){
     int t=gx();
     float v[3], sum=0;
     #pragma unroll
@@ -84,8 +84,13 @@ KERNEL void combine(Args a){
         int i=tid()+256*k;
         float y=0;
         #pragma unroll
-        for(int p=0;p<10;p++)
-            y=fma(a.at(0)[(t*10+p)*LATENT+i],a.at(1)[t*10+p],y);
+        for(int p=0;p<10;p++){
+            int rank=t*10+p;
+            const float* row;
+            if constexpr(Mapped)row=reinterpret_cast<const float*>(a.at<u64>(0)[rank]);
+            else row=a.at(0)+rank*LATENT;
+            y=fma(row[i],a.at(1)[rank],y);
+        }
         sum=fma(y,y,sum); v[k]=y;
     }
     float inv=invsqrt(sum_group(sum)/LATENT+1e-5f);
@@ -95,6 +100,8 @@ KERNEL void combine(Args a){
         a.at(3)[t*LATENT+i]=v[k]*inv*a.at(2)[i];
     }
 }
+KERNEL void combine(Args a){combine_ranks<false>(a);}
+KERNEL void combine_mapped(Args a){combine_ranks<true>(a);}
 
 KERNEL void gather_hidden(Args a){
     int i=gx()*256+tid(), t=gy();
