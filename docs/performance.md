@@ -4,6 +4,18 @@ moeon 0.0.1 is under development. The main question is how long a coding agent w
 
 For the eight-core AVX2 host, start with [the tuned launch](#one-launch-for-the-rx-7900-xtx-and-a-ryzen-with-avx2). Older entries preserve the settings used for each measurement.
 
+## Single-batch budget for 16K prompts on 6ea5baf
+
+We compared three launch budgets with the saved `6ea5baf` release binary. Each column is one fresh quick screen (one warmup, one 4,096-token prompt and one 16,360-token prompt) with the tuned launcher defaults, a Q8_0 MTP head, adaptive drafting, eight workers, 62% CPU share, 384 prefill CPU rows, a 512 MiB cache and a 65,536-token context. The rows are single observations, not three-round medians, and no eight-client burst was run for the two reduced-expert configurations. Starting GPU junction / CPU temperatures were 42 / 39.25 °C, 43 / 38.875 °C and 35 / 35.375 °C respectively.
+
+| `--batch` / `--hot` | Free VRAM at load | 4K prefill tok/s | 4K TTFT s | 4K decode tok/s | 16K prefill tok/s | 16K TTFT s | 16K decode tok/s | Request cooling s | Peak junction / CPU °C |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4,096 / 176 | 0.69 GiB | 3,890.9 | 1.0757 | 136.57 | 4,052.1 | 4.0638 | 132.54 | 0.043 | 75 / 62.75 |
+| 4,096 / 135 | 4.28 GiB | 3,716.3 | 1.1271 | 122.98 | 3,863.5 | 4.2619 | 123.09 | 0.069 | 76 / 63.5 |
+| 16,384 / 135 | 1.84 GiB | 4,027.8 | 1.0392 | 137.68 | 4,145.6 | 3.9755 | 131.31 | 0.000 | 72 / 62.125 |
+
+Raising `--batch` from 4,096 to 16,384 at the same `--hot 135` cut free VRAM by 2.44 GiB, matching the 2,484 MiB nominal increase from the workspace buffers. The single 16,384-row pass completed the 16,360-token prompt faster than four 4,096-row chunks in this round, but it only leaves 1.84 GiB free at `--hot 135`. Reaching `--hot 174` would require saving roughly another 1.6–1.7 GiB of batch-scaled scratch. The 16K workspace check matched all 28,049,408 logits and 296 proposed token IDs bit for bit. No kernel or layout change was retained from this measurement; the next step is striping GDP projections, filtering and recurrent consumption so the `raw` and `z` arenas can shrink.
+
 ## HTTP and agent results on 6ea5baf
 
 We ran the [same three rounds](#http-and-agent-results-on-3f54b1e) on `6ea5baf` with [two tiers of temporary expert storage](#keeping-experts-across-tool-replies). The [first run](results/workspace-mxfp4.json) followed a series of GPU checks. At the start of model loading, GPU junction was 47 °C and the CPU was 47.9 °C. For comparison, the previous build started at 37 °C and 36.5 °C. The [repeat after six minutes of idle time](results/workspace-mxfp4-idle.json) started at 45 °C and 40.25 °C. We kept the same cooling thresholds and four-second gaps between cases.
