@@ -63,6 +63,43 @@ DEVICE float inner4(f4 p,f4 q){
     return fma(p[0],q[0],fma(p[1],q[1],fma(p[2],q[2],p[3]*q[3])));
 }
 
+// Four adjacent channels per lane put each 128-wide query or key in
+// one wave. Keep the four taps and the normalization in FP32.
+DEVICE f4 filter_channels(const f4* coeff,f4 a0,f4 a1,f4 a2,f4 a3,int column){
+    f4 v;
+    #pragma unroll
+    for(int i=0;i<4;i++){
+        float z=fma(coeff[i][0],a0[i],0.f);
+        z=fma(coeff[i][1],a1[i],z);
+        z=fma(coeff[i][2],a2[i],z);
+        z=fma(coeff[i][3],a3[i],z);
+        v[i]=z*sigmoid(z);
+    }
+    if(column<12288/4)v*=invsqrt(reduce32(inner4(v,v))+1e-6f);
+    return v;
+}
+
+// Each stripe reads the preceding three inputs from the sequence state
+// until enough rows of this same sequence are available in the stripe.
+KERNEL void filter_norm(Args a){
+    constexpr int stride=CHANNELS/4;
+    int column=gx()*128+tid(),t=gy();
+    Row r=a.at<Row>(1)[t];
+    Sequence s=a.at<Sequence>(0)[r.sequence];
+    auto prev=reinterpret_cast<const f4*>(gdp_memory(s,a.n[0])+STATE)+column;
+    const auto raw=a.at<f4>(2)+column;
+    int local=t<(int)r.offset?t:(int)r.offset;
+    f4 coeff[4],history[3];
+    #pragma unroll
+    for(int i=0;i<4;i++)coeff[i]=a.at<f4>(3)[column*4+i];
+    #pragma unroll
+    for(int i=0;i<3;i++){
+        history[i]=local+i<3?prev[(local+i)*stride]:raw[(t+i-3)*stride];
+    }
+    a.at<f4>(4)[t*stride+column]=filter_channels(
+        coeff,history[0],history[1],history[2],raw[t*stride],column);
+}
+
 // One wave per 128-dimensional query/key vector.
 KERNEL void norm_keys(Args a){
     int vector=gx()*8+tid()/32, t=gy();

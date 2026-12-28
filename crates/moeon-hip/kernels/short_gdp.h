@@ -58,17 +58,8 @@ KERNEL void advance_filter(Args a){
     #pragma unroll
     for(int i=0;i<4;i++)coeff[i]=a.at<f4>(2)[column*4+i];
     for(u32 t=s.start;t<s.start+s.count;t++){
-        f4 a3=a.at<f4>(1)[t*stride+column], v;
-        #pragma unroll
-        for(int i=0;i<4;i++){
-            float z=fma(coeff[i][0],a0[i],0.f);
-            z=fma(coeff[i][1],a1[i],z);
-            z=fma(coeff[i][2],a2[i],z);
-            z=fma(coeff[i][3],a3[i],z);
-            v[i]=z*sigmoid(z);
-        }
-        if(column<12288/4)v*=invsqrt(reduce32(inner4(v,v))+1e-6f);
-        a.at<f4>(3)[t*stride+column]=v;
+        f4 a3=a.at<f4>(1)[t*stride+column];
+        a.at<f4>(3)[t*stride+column]=filter_channels(coeff,a0,a1,a2,a3,column);
         a0=a1;a1=a2;a2=a3;
         int slot=record_at(s,t-s.start);
         if(slot>=0){

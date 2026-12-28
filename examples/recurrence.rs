@@ -1,5 +1,5 @@
-//! Compare the outputs, final state and an interior checkpoint of the
-//! gated delta recurrence. Fixed inputs allow a bit-for-bit comparison.
+//! Compare the filter, outputs, final state and an interior checkpoint
+//! of the gated delta recurrence. Fixed inputs allow a bit-for-bit comparison.
 use anyhow::{Result, ensure};
 use moeon_core::thermal::Monitor;
 use moeon_hip::{Device, Launch};
@@ -26,6 +26,77 @@ fn main() -> Result<()> {
     let beta = sample(ROWS * 72, 0.5, 0.45)?;
     let gate = sample(ROWS * V, 0., 3.)?;
     let initial = sample(STATE, 0., 0.2)?;
+    // The first conversation started before this stripe. The next ones
+    // exercise one- and two-token tails and resetting history mid-stripe.
+    {
+        const CHANNELS: usize = 16896;
+        const MEMORY: usize = STATE + 3 * CHANNELS;
+        let coeff = sample(CHANNELS * 4, 0., 0.8)?;
+        let lengths = [7usize, 1, 2, 13];
+        let history = sample(MEMORY * lengths.len(), 0., 0.15)?;
+        let mut rows = vec![];
+        let mut seq = vec![];
+        for (i, n) in lengths.into_iter().enumerate() {
+            let offset = if i == 0 { 103u32 } else { 0 };
+            seq.push([
+                history.addr() + (i * MEMORY * 4) as u64,
+                0,
+                ((u64::from(offset) + n as u64) << 32)
+                    | (103 + rows.len() - offset as usize) as u64,
+                0,
+            ]);
+            rows.extend((0..n).map(|t| [i as u32, offset + t as u32]));
+        }
+        let n = rows.len();
+        let rows = d.upload(&rows)?;
+        let seq = d.upload(&seq)?;
+        let out = d.allocate(n * CHANNELS * 4)?;
+        let mut reference = vec![0f32; n * CHANNELS];
+        let mut observed = reference.clone();
+        let args = [
+            seq.addr(),
+            rows.addr(),
+            qkv.addr(),
+            coeff.addr(),
+            out.addr(),
+        ];
+        monitor.pace(&d, true)?;
+        // SAFETY: layer zero has a complete history for each sequence.
+        // All three grids cover full rows within the allocated buffers.
+        unsafe {
+            d.run(
+                "causal_filter",
+                [66, n as u32, 1],
+                256,
+                Launch::args(&args, &[0]),
+            )?;
+            d.run(
+                "norm_keys",
+                [12, n as u32, 1],
+                256,
+                Launch::args(&[out.addr()], &[]),
+            )?;
+            d.sync()?;
+            out.read(0, &mut reference)?;
+            d.stream.zero(out.addr(), out.size())?;
+            d.run(
+                "filter_norm",
+                [33, n as u32, 1],
+                128,
+                Launch::args(&args, &[0]),
+            )?;
+        }
+        d.sync()?;
+        out.read(0, &mut observed)?;
+        ensure!(
+            reference
+                .iter()
+                .zip(&observed)
+                .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()),
+            "packed filter mismatch"
+        );
+        println!("{} packed filter values matched", observed.len());
+    }
     let out = d.allocate(4 * ROWS * V)?;
     let state = d.allocate(4 * STATE)?;
     let saved = d.allocate(4 * STATE)?;

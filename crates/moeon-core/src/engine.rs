@@ -1118,7 +1118,7 @@ impl Pass<'_> {
         // engine workspace. Grids use the bounded batch and sequence sizes.
         unsafe {
             let threads = match key {
-                "mqa_sum4" | "index_packed" => 128,
+                "mqa_sum4" | "index_packed" | "filter_norm" => 128,
                 "routes_wave" => 32,
                 _ => 256,
             };
@@ -1439,9 +1439,14 @@ impl Pass<'_> {
             for start in (0..self.count).step_by(scratch.rows) {
                 let n = scratch.rows.min(self.count - start);
                 self.delta_projections(layer, g, start, n, packed)?;
+                let (filter, groups) = if self.use_tiles {
+                    ("filter_norm", GDP_WIDTH / (128 * 4))
+                } else {
+                    ("causal_filter", GDP_WIDTH / 256)
+                };
                 self.run(
-                    "causal_filter",
-                    66,
+                    filter,
+                    groups,
                     n,
                     &[
                         b.seq.addr(),
@@ -1463,7 +1468,9 @@ impl Pass<'_> {
                     ],
                     &[g.index, start, n],
                 )?;
-                self.run("norm_keys", 12, n, &[scratch.filtered], &[])?;
+                if !self.use_tiles {
+                    self.run("norm_keys", 12, n, &[scratch.filtered], &[])?;
+                }
                 self.advance_delta(g, start, n)?;
             }
         }

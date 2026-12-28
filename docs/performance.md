@@ -20,6 +20,12 @@ The `82a2ddc` server ran the tuned launcher with `MOEON_BATCH=16384`, `MOEON_HOT
 
 The [earlier control](#first-http-screen-at-174-experts) used a cooler start, a 4,096-row batch limit and 176 experts per layer. The [historical server](#comparing-the-previous-engine) also used different settings. The changes improved prefill in this comparison. Long-context generation was slower than the control. Output lengths at 16K were 451, 512 and 512 tokens. All six prompt hashes and all 24 concurrent hashes matched the [same-budget screen](#reserving-pages-for-the-next-step). Median cooling across an entire 16K request fell to 18 ms. The GPU junction peaked at 85 °C, the CPU at 67.6 °C, and swap use stayed flat.
 
+## Filtering and normalizing queries and keys together
+
+The [recurrent filter](../crates/moeon-hip/kernels/recurrent.h) handles four adjacent channels per lane. One wave sees a full 128-element vector, so it can normalize a query or key before writing the filtered output. Value channels keep the original activation without normalization. The filter uses the same FP32 operations as the short path. The separate filter and normalization kernels are still available in reference mode.
+
+The [recurrence example](../examples/recurrence.rs) checked all 388,608 values in a stripe of four conversations. The first started in an earlier stripe and two were only one and two tokens long. A separate 4,096-row timing took 646 µs for the fused operation and 1,265 µs for the original two launches. In the [matched full-model test](#matched-memory-and-score-check), all 13,107,200 logits and 132 draft IDs matched. On a single 16,360-token prompt, preparing the recurrent inputs across the model took 284 ms against 379 ms, and active prefill took 3.55 s against 3.64 s. The first 4,096-token replay was nearly unchanged at 1.17 s.
+
 ## Four recurrent state rows per wave
 
 For at least 512 prompt tokens per sequence on average, the [gated delta kernel](../crates/moeon-hip/kernels/recurrent.h) assigns eight lanes to a state row. Each lane holds four groups of four floats and performs the first two reductions locally in the same order as the full wave. A window of three time steps and a fixed 256-thread workgroup let the compiler keep all projected inputs in registers. On gfx1100 the long kernel used 220 vector registers per thread with no spills, compared with 192 and six spills in the previous build. Short prompts and decoding keep the two-row kernel.
