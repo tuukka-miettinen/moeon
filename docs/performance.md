@@ -18,6 +18,30 @@ The [AM4 worker setting](../crates/moeon-core/src/engine/host/am4.rs) counts dis
 
 The AM4 launcher also enables [faster cache adaptation for six to eight clients](#expert-placement-with-six-to-eight-clients) and [CPU experts above 4K](#cpu-experts-above-4k). It sets `MOEON_LONG_PREFILL_CPU_ROWS` to the value of `MOEON_PREFILL_CPU_ROWS` (384 by default) unless you specify a separate limit. The setting applies to the number of tokens in a single packed forward pass. Individual conversations can be shorter. The binary and the AVX2 launcher default to zero for both `MOEON_BUSY_CACHE` and the long-prompt limit.
 
+### Pyroclast 0.6.3 on AM4
+
+We built [upstream Pyroclast at `4342abb`](https://github.com/AlienTekOrigin/Pyroclast/tree/4342abbb6a2b88ce3113271adae40358f38be56d) without source changes for the RX 7900 XTX. It identifies itself as 0.6.3. We used the same Ryzen 7 5700X, 96 GiB DDR4-3200, 283 W cap, Uncensored MXFP4_MOE weights, Q8_0 draft and local expert histogram as the [standard moeon run](#http-and-agent-results-on-aa827b9).
+
+These are medians from [three rounds per configuration](results/am4-pyroclast-063.json). All four columns use one configuration each. The first three configurations allowed 65,536 tokens of context. We measured one stream at a time except for the eight-client bursts. Each configuration started with a fresh server. The client waited four seconds after each request or burst. The [clients](#comparing-the-previous-engine) sent identical prompts with zero cached tokens in the sequential speed tests. Generated text and output lengths differed. Generation counts tokens after the first token. The combined rate includes the prompts and all 1,024 output tokens.
+
+| Median | moeon `aa827b9` | Pyroclast, 8 slots | Pyroclast, 1 slot | Pyroclast, previous settings |
+| --- | ---: | ---: | ---: | ---: |
+| 1,058-token code prefill, tok/s | 1,957 | 2,158 | 2,094 | 2,064 |
+| 4K prefill, tok/s | 5,013 | 4,204 | 3,561 | 3,613 |
+| 16K prefill, tok/s | 5,035 | 4,516 | 4,011 | 3,917 |
+| 4K first token | 845 ms | 1,009 ms | 1,177 ms | 1,162 ms |
+| 16K first token | 3.279 s | 3.663 s | 4.111 s | 4.218 s |
+| Short generation, tok/s | 141.4 | 148.4 | 149.0 | 154.2 |
+| 4K generation, tok/s | 138.8 | 129.5 | 136.8 | 136.4 |
+| 16K generation, tok/s | 135.0 | 129.1 | 126.5 | 126.6 |
+| Eight clients combined, tok/s | 288.8 | 169.9 | — | 180.3 |
+
+The first two columns are the closest match. Both had eight slots, a 16,384-token batch limit, an 84 °C junction target and an 85 °C CPU target. The AM4 launcher configured 4,872 permanent expert slots. Pyroclast loaded 4,891 with eight chat slots and 4,957 with one. The final column used 524,288 tokens of context, eight chat slots, 4,885 resident experts and the supported subset of the [older AM4 fork's settings](#comparing-the-previous-engine). The exact flags are in the results file. The fork's earlier 157.4 tok/s at 4K came from a different build, so this comparison cannot isolate a version change.
+
+moeon paces work inside the engine, with extra headroom on long prompts. The external wrapper paused the unmodified Pyroclast process while already queued GPU work could continue. The first one-slot attempt hit the 89 °C junction cutoff during the first 16K prefill. We excluded that attempt and started cooling at 79 °C through the first token and 82 °C afterward for the last two columns. All times include cooling. Those changes make the one-slot and previous-settings results unsuitable for isolating the cost of a slot or the effect of a specific tuning flag.
+
+Across all nine individual replies, moeon generated 138.9 tok/s after the first token of each reply. Pyroclast generated 133.9, 136.5 and 136.7 tok/s in the table’s order. Both eight-slot Pyroclast runs and the moeon run passed all 12 correctness checks. The one-slot test only measured speed. The completed Pyroclast runs peaked at 85, 87 and 88 °C junction with no increase in swap use.
+
 ### Compare AM4 settings with fixed inputs
 
 Use the same model paths, draft setting and local expert profile for both runs. These commands start a fresh process for each configuration. Run them one at a time with the server stopped.

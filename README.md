@@ -99,7 +99,7 @@ Eight clients reached a median **288.8 tok/s combined** in three bursts with fou
 
 An earlier [ten-minute run](docs/performance.md#ten-minutes-with-eight-clients-on-1a92b98) at a 75 °C CPU target averaged 138.6 tok/s combined and spent 49% of the time cooling. Ten-minute performance at the current 85 °C target remains unmeasured.
 
-[Earlier Pyroclast runs](docs/performance.md#comparing-the-previous-engine) on this host reached 4,381 tok/s at 4K prefill, 4,961 tok/s at 16K and 282.7 tok/s across eight clients. They were faster on single-stream generation. The engines used different settings and generated different replies.
+[Pyroclast 0.6.3 on the same AM4 host](docs/performance.md#pyroclast-063-on-am4) reached 4,204 tok/s at 4K prefill and 4,516 tok/s at 16K with eight slots. Its single-stream generation was faster on the short prompt and slower on both long prompts. The engines generated different replies and paced cooling differently. The [earlier 0.6.21 figures](docs/performance.md#comparing-the-previous-engine) came from a locally tuned fork.
 
 Two simulated agents completed 12 turns in a median of 1.98 seconds and four completed 24 turns in 2.79 seconds. All 126 workflow turns, 18 file rewrites and the [Pi and Hermes checks](docs/agents.md#client-and-workflow-checks) passed.
 
