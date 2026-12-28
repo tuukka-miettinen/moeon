@@ -99,6 +99,26 @@ impl Runtime {
         };
         bail!("{op} failed ({rc}): {reason}")
     }
+    fn poll(
+        &self,
+        mut delay_us: u64,
+        query: impl Fn() -> Code,
+        action: &'static str,
+    ) -> Result<()> {
+        const NOT_READY: Code = 600;
+        let limit = 6 * delay_us;
+        loop {
+            let code = query();
+            match code {
+                0 => return Ok(()),
+                NOT_READY => {
+                    std::thread::sleep(std::time::Duration::from_micros(delay_us));
+                    delay_us = (delay_us * 2).min(limit);
+                }
+                _ => return self.check(code, action),
+            }
+        }
+    }
     fn info(&self, i: c_int) -> Result<Info> {
         let mut name = [0i8; 256];
         let mut pci = [0i8; 64];
@@ -409,7 +429,8 @@ impl Stream {
     }
     /// For short transfers the queue is often empty by the first check.
     pub fn rest(&self) -> Result<()> {
-        self.poll(
+        self.rt.poll(
+            100,
             || unsafe { (self.rt.hipStreamQuery)(self.handle) },
             "query stream",
         )?;
@@ -426,26 +447,7 @@ impl Stream {
         if self.block_on_checkpoint {
             return self.checkpoint.sync();
         }
-        self.poll(
-            || unsafe { (self.rt.hipEventQuery)(self.checkpoint.handle) },
-            "query fence",
-        )?;
-        self.checkpoint.sync()
-    }
-    fn poll(&self, query: impl Fn() -> Code, action: &'static str) -> Result<()> {
-        const NOT_READY: Code = 600;
-        let mut delay = 100;
-        loop {
-            let code = query();
-            match code {
-                0 => return Ok(()),
-                NOT_READY => {
-                    std::thread::sleep(std::time::Duration::from_micros(delay));
-                    delay = (delay * 2).min(600);
-                }
-                _ => return self.rt.check(code, action),
-            }
-        }
+        self.checkpoint.poll(100)
     }
     /// # Safety
     /// Keep both allocations alive and free of races until sync().
@@ -566,6 +568,19 @@ impl Fence {
             unsafe { (self.rt.hipEventSynchronize)(self.handle) },
             "wait for fence",
         )
+    }
+    /// Wait on an already recorded event without submitting a dependency
+    /// on another stream. Back off from 50 to 300 microseconds.
+    pub fn rest(&self) -> Result<()> {
+        self.poll(50)
+    }
+    fn poll(&self, delay_us: u64) -> Result<()> {
+        self.rt.poll(
+            delay_us,
+            || unsafe { (self.rt.hipEventQuery)(self.handle) },
+            "query fence",
+        )?;
+        self.sync()
     }
     pub fn wait_on(&self, on: &Stream) -> Result<()> {
         self.rt.check(

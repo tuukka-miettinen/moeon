@@ -54,7 +54,7 @@ fn main() -> Result<()> {
     let event = dev.fence()?;
     launch()?;
     dev.stream.park()?;
-    let names = ["stream", "event", "blocking"];
+    let names = ["stream", "event", "blocking", "prefill"];
     println!("wait pass cpu_ticks wall_ms mean_active_us cooling_ms peak_rpm");
     for pass in 0..names.len() {
         for offset in 0..names.len() {
@@ -72,7 +72,11 @@ fn main() -> Result<()> {
                     1 => dev.stream.park()?,
                     _ => {
                         event.record(&dev.stream)?;
-                        event.sync()?;
+                        if mode == 2 {
+                            event.sync()?;
+                        } else {
+                            event.rest()?;
+                        }
                     }
                 }
                 active += begin.elapsed().as_micros();

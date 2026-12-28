@@ -4,6 +4,23 @@ moeon 0.0.1 is under development. The main question is how long a coding agent w
 
 For the eight-core AVX2 host, start with [the tuned launch](#one-launch-for-the-rx-7900-xtx-and-a-ryzen-with-avx2). Older entries preserve the settings used for each measurement.
 
+## Sleeping through long prefill dependencies
+
+The CPU and a ROCm helper thread could both stay busy while a long GPU queue drained. Blocking events alone left the helper waiting on dependencies between the compute and transfer streams. With CPU temperature monitoring active and at least 1,024 rows, the worker now polls three kinds of events, sleeping for 50 to 300 µs between queries. It waits for routing results, for weights to arrive and for a staging slot to become safe to overwrite. Both streams can still make progress while it sleeps. All temperature limits and checks stay in place.
+
+We ran four passes at each size on one warm process with GPU experts, 160 permanent slots per layer on average, the local profile, blocking waits and CPU pacing. The new waits ran first and last. The previous waits ran in between. CPU seconds sum all threads, active seconds exclude explicit cooling, and wall time includes it. All 262,144 logits matched at each size.
+
+| Rows | Wait | CPU seconds | Active seconds | Wall seconds |
+| ---: | --- | ---: | ---: | ---: |
+| 4,096 | Previous | 1.89, 1.97 | 1.049, 1.065 | 1.16, 1.87 |
+| 4,096 | Poll events | 0.15, 0.18 | 1.056, 1.044 | 1.06, 1.07 |
+| 16,360 | Previous | 7.24, 7.32 | 3.909, 3.925 | 7.73, 8.53 |
+| 16,360 | Poll events | 0.63, 0.74 | 3.828, 3.826 | 3.94, 4.54 |
+
+These are repeated fixed prompts. Placement continued to adapt between passes. At 1,024 rows the two modes averaged 612 and 616 ms of active time respectively. Short batches keep the faster wakeup path. The large wall-time benefit above depends on how much cooling the host needs.
+
+The [fixed continuation](#timing-the-same-404-token-continuation) with eight AVX2 workers, a batch of 16,384, 170 experts per layer and the 65,536-entry adaptive draft gave the same full prompt scores and compact verification results across two replays. Average generation was 141.0 and 140.6 tokens/s respectively. The two following 16K prompts ran on the GPU. Mean active time moved from 3.92 to 3.88 s and mean wall time from 6.86 to 4.01 s. The CPU peak dropped from 70.1 to 65.8 °C and the GPU hotspot rose from 82 to 87 °C.
+
 ## Packing the FP32 router
 
 For 256 or more rows, the [router](../crates/moeon-hip/kernels/routing.h) packs four experts or four tokens at the same hidden column into a vector. Each wave computes 64 scores for four experts and sixteen tokens. The dot products keep the original column order and FP32 reduction. Moving adjacent columns into one lane would change rounding. Each token uses one wave to select the ten winners, with ties going to the lower expert ID.

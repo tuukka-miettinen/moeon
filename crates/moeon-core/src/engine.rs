@@ -1798,13 +1798,27 @@ impl Pass<'_> {
         }
         self.mat(out, self.scratch.x, b.y.addr(), 4096, D)
     }
+    // With long queues the HIP helper can spin on cross-stream waits
+    // even with blocking events. In CPU-paced prefill let the engine
+    // thread sleep on each dependency while the two queues make progress.
+    fn sleep_on_fences(&self) -> bool {
+        self.count >= 1024
+            && self
+                .monitor
+                .as_ref()
+                .is_some_and(|m| m.borrow().cpu.is_some())
+    }
     fn stage(&self, r: &mut Routed, traffic: &mut Traffic) -> Result<Plan> {
         let b = self.b;
         let before = self.profile.as_ref().map(|_| std::time::Instant::now());
         // Only the shortcut must have completed. The following attention
         // and shared FFN dispatches can run concurrently with the DMA.
         let t = self.host_start();
-        b.routed.sync()?;
+        if self.sleep_on_fences() {
+            b.routed.rest()?;
+        } else {
+            b.routed.sync()?;
+        }
         self.host_mark("route_wait", t);
         let t = self.host_start();
         // SAFETY: the routes kernel completed on this generation of the
@@ -1917,11 +1931,14 @@ impl Pass<'_> {
         if !queue_first {
             cpu()?;
         }
+        let sleep = self.sleep_on_fences();
         let mut prev_s = plan.ready_singles;
         let mut prev_g = plan.ready_groups;
         for (w, wave) in plan.waves.iter().enumerate() {
             let slot = w & 1;
-            if b.quiet_wait {
+            if sleep {
+                b.wave_ready[slot].rest()?;
+            } else if b.quiet_wait {
                 b.wave_ready[slot].sync()?;
             } else {
                 b.wave_ready[slot].wait_on(&self.d.stream)?;
@@ -1937,7 +1954,10 @@ impl Pass<'_> {
                 wave.pairs,
             )?;
             if w + 2 < plan.waves.len() {
-                if b.quiet_wait {
+                if sleep {
+                    b.wave_done[slot].record(&self.d.stream)?;
+                    b.wave_done[slot].rest()?;
+                } else if b.quiet_wait {
                     self.d.stream.park()?;
                 } else {
                     b.wave_done[slot].record(&self.d.stream)?;
