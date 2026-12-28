@@ -4,19 +4,25 @@ moeon 0.0.1 is under development. The main question is how long a coding agent w
 
 For the eight-core AVX2 host, start with [the tuned launch](#one-launch-for-the-rx-7900-xtx-and-a-ryzen-with-avx2). Older entries preserve the settings used for each measurement.
 
-## HTTP comparison through the packed index
+## HTTP comparison after recurrent filtering
 
-The `82a2ddc` server ran the tuned launcher with `MOEON_BATCH=16384`, `MOEON_HOT=174`, `MOEON_JUNCTION_C=84`, a 65,536-token context and the same expert profile. It started at 54 °C junction and 50.4 °C CPU. We alternated three uncached requests at each size after warmup and then ran three bursts of eight clients generating 128 tokens each. The medians include cooling.
+The `c6e8404` server used `MOEON_BATCH=16384`, `MOEON_HOT=174`, `MOEON_JUNCTION_C=84`, a 65,536-token context and the tuned AVX2 settings on the same RX 7900 XTX. We alternated three uncached requests at each size and then ran three bursts of eight clients generating 128 tokens each. The medians include cooling.
 
-| Measure | Earlier moeon control | Packed index build | Historical Pyroclast 0.6.21 |
-| --- | ---: | ---: | ---: |
-| 4K prefill, tok/s | 4,092 | 4,139 | 4,381 |
-| 4K first token | 1.026 s | 1.014 s | 0.963 s |
-| 4K generation, tok/s | 136.7 | 139.4 | 157.4 |
-| 16K prefill, tok/s | 4,030 | 4,280 | 4,961 |
-| 16K first token | 4.087 s | 3.849 s | 3.327 s |
-| 16K generation, tok/s | 137.7 | 132.7 | 155.5 |
-| Eight clients combined, tok/s | 244.9 | 256.4 | 282.7 |
+| Measure | Earlier moeon control | [Packed index](#http-comparison-through-the-packed-index) | After filtering | Historical Pyroclast 0.6.21 |
+| --- | ---: | ---: | ---: | ---: |
+| 4K prefill, tok/s | 4,092 | 4,139 | 4,239 | 4,381 |
+| 4K first token | 1.026 s | 1.014 s | 0.989 s | 0.963 s |
+| 4K generation, tok/s | 136.7 | 139.4 | 140.6 | 157.4 |
+| 16K prefill, tok/s | 4,030 | 4,280 | 4,461 | 4,961 |
+| 16K first token | 4.087 s | 3.849 s | 3.694 s | 3.327 s |
+| 16K generation, tok/s | 137.7 | 132.7 | 133.5 | 155.5 |
+| Eight clients combined, tok/s | 244.9 | 256.4 | 253.8 | 282.7 |
+
+The 16K prompt rates were 4,496, 4,461 and 4,447 tok/s. All six solo responses matched the [partial allocation screen](#making-room-for-conversation-history). The eight-client bursts reached 242.0, 258.5 and 253.8 tok/s. Fourteen of 24 concurrent responses matched that screen. Permanent capacity varied between runs and mixed CPU/GPU placement can change token decisions. The GPU junction and CPU started at 54 and 50.1 °C and peaked at 84 and 68.4 °C. Swap use stayed flat. The [historical comparison](#comparing-the-previous-engine) used different server settings and generated continuations.
+
+### HTTP comparison through the packed index
+
+The `82a2ddc` run used the same settings, expert profile and three-round protocol. It started at 54 °C junction and 50.4 °C CPU.
 
 The [earlier control](#first-http-screen-at-174-experts) used a cooler start, a 4,096-row batch limit and 176 experts per layer. The [historical server](#comparing-the-previous-engine) also used different settings. The changes improved prefill in this comparison. Long-context generation was slower than the control. Output lengths at 16K were 451, 512 and 512 tokens. All six prompt hashes and all 24 concurrent hashes matched the [same-budget screen](#reserving-pages-for-the-next-step). Median cooling across an entire 16K request fell to 18 ms. The GPU junction peaked at 85 °C, the CPU at 67.6 °C, and swap use stayed flat.
 
