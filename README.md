@@ -82,18 +82,18 @@ The draft consumes about 1.68 GiB of extra VRAM plus one extra KV layer. Reduce 
 
 ### Standard mode on the RX 7900 XTX
 
-We ran [three rounds over HTTP](docs/performance.md#http-and-agent-results-on-5c3044b) on a Ryzen 7 5700X with 96 GiB of DDR4-3200. The [AM4 launcher](examples/am4-xtx.sh) used the Uncensored MXFP4_MOE model, a local expert profile, a Q8_0 MTP head, a 16,384-token batch limit, `--hot 174` and an explicit `MOEON_JUNCTION_C=84`. The table shows medians including cooling. The first token can be a reasoning token.
+We ran [three rounds over HTTP](docs/performance.md#http-and-agent-results-on-5e27dd6) on a Ryzen 7 5700X with 96 GiB of DDR4-3200. The [AM4 launcher](examples/am4-xtx.sh) used the Uncensored MXFP4_MOE model, a local expert profile, a Q8_0 MTP head, a 16,384-token batch limit, `--hot 174` and an explicit `MOEON_JUNCTION_C=84`. The table shows medians including cooling. The first token can be a reasoning token.
 
 | Fresh input | Prefill | Time to first token | Generation |
 | --- | ---: | ---: | ---: |
-| 44 tokens | 251 tok/s | 198 ms | 141.2 tok/s |
-| 1,058 tokens of code | 1,924 tok/s | 552 ms | One token |
-| 4,096 tokens | 4,576 tok/s | 922 ms | 136.4 tok/s |
-| 16,360 tokens | 4,501 tok/s | 3.662 s | 133.3 tok/s |
+| 44 tokens | 248 tok/s | 201 ms | 139.1 tok/s |
+| 1,058 tokens of code | 1,945 tok/s | 546 ms | One token |
+| 4,096 tokens | 4,731 tok/s | 893 ms | 136.3 tok/s |
+| 16,360 tokens | 4,741 tok/s | 3.478 s | 132.9 tok/s |
 
-Eight clients together reached **281.6 tok/s** including prompt processing after the short correctness checks. On an earlier build, when the bursts directly followed six long requests, [the median was 248.1 tok/s](docs/performance.md#first-am4-profile-comparison). [Earlier Pyroclast runs](docs/performance.md#comparing-the-previous-engine) on this host reached 4,381 tok/s at 4K prefill and 282.7 tok/s across eight clients. They still lead on 16K prefill and single-stream generation.
+Eight clients together reached **265.0 tok/s** including prompt processing and cooling, down from [281.6 tok/s](docs/performance.md#http-and-agent-results-on-5c3044b). Excluding recorded cooling pauses, the new median was 279.7 tok/s. [Earlier Pyroclast runs](docs/performance.md#comparing-the-previous-engine) on this host reached 4,381 tok/s at 4K prefill and 282.7 tok/s across eight clients. They still lead on 16K prefill and single-stream generation.
 
-Two simulated agents completed 12 turns in a median of 1.98 seconds and four completed 24 turns in 2.80 seconds. All 126 workflow turns, 18 file rewrites and the [Pi and Hermes checks](docs/agents.md#client-and-workflow-checks) passed.
+Two simulated agents completed 12 turns in a median of 1.98 seconds and four completed 24 turns in 2.78 seconds. All 126 workflow turns, 18 file rewrites and the [Pi and Hermes checks](docs/agents.md#client-and-workflow-checks) passed.
 
 For full-file changes, [the edit benchmark](docs/performance.md#rewriting-a-file-through-a-tool) checks the exact proposed file, including whitespace. Run `python3 tools/edits.py` to compare source lookup on and off without writing files.
 

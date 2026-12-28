@@ -101,6 +101,26 @@ With eight cores, the CPU ran 10,188 expert rows and saved 7.86 GiB of weight tr
 
 To check transfer correctness separately, we also copied every input row to the host without changing CPU placement. Across 11 cases with up to 16,384 tokens, packed conversations, restored checkpoints and continued generation, the two copy methods matched all 16,777,216 logits, 168 draft IDs and the CPU job and expert transfer counts. In a second suite with the long-prompt limit set to zero, all 17,301,504 logits, 168 draft IDs and job and transfer counts matched `aee5018`.
 
+### HTTP and agent results on 5e27dd6
+
+We repeated the [previous HTTP suite](#http-and-agent-results-on-5c3044b) with [selective input transfers](#copying-only-the-activations-needed-on-the-cpu) and CPU help above 4K. The [three-round results](results/am4-long.json) used the same prompts, four-second intervals and 84 °C junction target. The junction and CPU started at 55 °C and 54.6 °C. All medians include cooling. The [earlier Pyroclast figures](#comparing-the-previous-engine) were measured separately with different server settings and replies.
+
+| Measurement | `5c3044b` | `5e27dd6` | Earlier Pyroclast |
+| --- | ---: | ---: | ---: |
+| 4K prefill, tok/s | 4,576 | 4,731 | 4,381 |
+| 4K first token | 0.922 s | 0.893 s | 0.963 s |
+| 4K generation, tok/s | 136.4 | 136.3 | 157.4 |
+| 16K prefill, tok/s | 4,501 | 4,741 | 4,961 |
+| 16K first token | 3.662 s | 3.478 s | 3.327 s |
+| 16K generation, tok/s | 133.3 | 132.9 | 155.5 |
+| Eight clients combined, tok/s | 281.6 | 265.0 | 282.7 |
+
+4K prefill rose 3.4% and 16K rose 5.3%. Eight clients reached 265.0, 269.6 and 259.6 tok/s. The bursts included 9, 316 and 283 ms of cooling respectively. Excluding recorded pauses, the median was 279.7 tok/s against 281.6 previously. The 44-token prompt reached the first token in a median 201 ms and generated 139.1 tok/s. The 1,058-token code case took 546 ms to return one token.
+
+Of 26 sequential responses, 21 matched the earlier hashes. All three 16K responses and the two 4K responses after the first 16K request changed. Long prompts affect which experts stay resident, which can also change the CPU assignments of later requests. All three long replies identified the 1,165 records and their ID range correctly. Of 24 concurrent responses, 18 matched. Generation rates cover different continuations.
+
+All 12 correctness checks, 126 workflow turns, 18 exact rewrites and live Pi and Hermes calls passed. One, two and four agents completed six turns each in median wall times of 1.23, 1.98 and 2.78 s. Across 201 requests the GPU junction reached 85 °C and the CPU reached 69.5 °C. Swap use did not grow.
+
 ## Copying only the activations needed on the CPU
 
 Each input token has 768 FP32 activations for a routed layer. Copying all 4,096 tokens across 28 layers costs 336 MiB, even when only a few tokens need CPU experts. Starting at 1,024 rows, the [host planner](../crates/moeon-core/src/engine/host.rs) can read the routing decisions while the GPU projects those activations. It sorts and deduplicates the selected token indices, then the [copy kernel](../crates/moeon-hip/kernels/vector.h) writes each row to its original position in the host buffer. The CPU waits for the copy before reading it.
