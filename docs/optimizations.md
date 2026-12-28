@@ -1,8 +1,16 @@
 # Which optimizations does moeon use?
 
-This checklist covers the Uncensored MXFP4_MOE NemoChonk path on one Radeon RX 7900 XTX. See the [HTTP benchmarks](performance.md#http-and-agent-results-on-6ea5baf) for measured speeds and [how the engine works](design.md) for the execution order. Options apply at server startup unless a request parameter is shown.
+The primary platform is AMD Socket AM4 with DDR4 and a single Radeon RX 7900 XTX. We tune the Uncensored MXFP4_MOE NemoChonk path on a Ryzen 7 5700X, 96 GiB of DDR4-3200 and an X570 board. See [how the engine works](design.md) for the execution order. Options apply at server startup unless a request parameter is shown.
 
-## Performance plan for the 24 GiB card
+## Performance plan for AM4
+
+The CPU workers and GPU transfers both read experts from system memory. A staged expert costs 3.1875 MiB over PCIe. A CPU expert reads the up projection and only the active columns of the down projection. Reusing an expert in VRAM avoids both reads. Keep track of these costs separately.
+
+1. **Measure the host.** Record physical cores available to the process, worker count, memory configuration and GPU link width and speed under load. [AM4 boards](https://www.amd.com/en/products/processors/chipsets/am4.html) span several PCIe generations. The 5700X measurements use PCIe 4.0 ×16. Treat slower links and smaller CPUs as separate benchmarks.
+2. **Tune CPU work with transfers running.** Compare AVX2 worker counts with the same prompts, starting expert placement and GPU settings. Count copied pairs, CPU rows, process CPU time, cooling and wall time. Use fixed token sequences to check score and token changes before measuring live agents.
+3. **Keep the host responsive.** Favor the smallest pool that sustains throughput across solo and concurrent requests. Check short tool replies as well as long prompts. Retain numeric overrides for different AM4 configurations. Keep instruction checks at runtime.
+
+### GPU and application measurements
 
 Measure time to first token, generation and eight-client throughput separately. The [historical comparison](performance.md#comparing-the-previous-engine) gives targets of 0.963 s at 4K, 3.327 s at 16K, about 156 generated tokens/s and 283 tokens/s across eight clients. The servers used different settings. Judge each change against a saved moeon binary on the same host.
 

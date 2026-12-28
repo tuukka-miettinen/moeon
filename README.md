@@ -2,9 +2,15 @@
 
 [Getting started](#getting-started-for-ai-agents) · [Pi and Hermes](docs/agents.md) · [How it works](docs/design.md) · [Optimizations](docs/optimizations.md) · [Benchmarks](docs/performance.md) · [MIT](LICENSE)
 
-A Rust inference engine for coding agents on one AMD GPU. The first target is [NemoChonk Nano 95B A7B](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) running on a Radeon RX 7900 XTX. The goal is to keep Pi and Hermes responsive when one agent is reading a long file and another is waiting for a tool.
+A Rust inference engine for coding agents, tuned for **AMD Socket AM4, DDR4 and one Radeon RX 7900 XTX**. The first model is [NemoChonk Nano 95B A7B](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview). The goal is to keep Pi and Hermes responsive when one agent is reading a long file and another is waiting for a tool.
 
 **0.0.1 · in development.** The full 40-block model runs locally. The real-weight smoke test checks greedy generation, packed sessions, prefix restoration and retrieval beyond 2,048 tokens. [Use Pi or Hermes](docs/agents.md) through a local Chat Completions endpoint.
+
+## Why AM4
+
+The model has 44.62 GiB of expert weights and the GPU has 24 GiB of VRAM. On our [Ryzen 7 5700X](https://www.amd.com/en/support/downloads/drivers.html/processors/ryzen/ryzen-5000-series/amd-ryzen-7-5700x.html) system, DDR4 supplies both CPU workers and PCIe transfers to the GPU. The engine keeps frequent experts in VRAM, runs some misses on AVX2 workers and transfers others while the GPU computes. For a CPU miss, skipping inactive columns saves reads from system memory.
+
+The [AM4 performance plan](docs/optimizations.md#performance-plan-for-am4) tracks prompt latency, generation speed, CPU time and cooling under sustained use. The reference machine has eight cores, 96 GiB of DDR4-3200 and an X570 board with a PCIe 4.0 ×16 GPU link. Other AM4 configurations can need different worker counts and CPU shares.
 
 ## Model support
 
