@@ -27,6 +27,12 @@ We alternated fresh 4K and 16K requests for three rounds after a warmup, then ra
 
 The 16K server loaded 4,872 permanent slots with 0.25 GiB free. After the bursts it reported 4,380 permanent and 538 temporary slots, against 4,575 and 341 in the control. These counts include empty slots. The 16K requests transferred a median 14,688 expert pairs against 19,636, including generation. Their median cooling time grew from zero to 0.744 s across the entire request. Output lengths were 451, 512 and 512 tokens against 512 in all three control runs. This screen alone gives no reason to switch the launcher default.
 
+### Reserving pages for the next step
+
+The server bounds new attention pages by the pending rows, possible proposals and two partial pages per session. It reserves the verification bank only when the engine still needs to allocate one. The margin for other allocations stays in place. A suspended pass with live checkpoints can still require a second bank.
+
+Repeating the 16,384 / 174 screen with this budget left 4,520 permanent and 538 temporary slots after the bursts. The three 16K output hashes matched the compact run above. Median transferred pairs for those requests fell from 14,688 to 14,096. The 4K answers changed with the new CPU/GPU placement. The second test also had 3.219 s of median cooling per 16K request, so the transfer count alone does not establish a latency win.
+
 ## Single-batch budget for 16K prompts on 6ea5baf
 
 We compared three launch budgets with the saved `6ea5baf` release binary. Each column is one fresh quick screen (one warmup, one 4,096-token prompt and one 16,360-token prompt) with the tuned launcher defaults, a Q8_0 MTP head, adaptive drafting, eight workers, 62% CPU share, 384 prefill CPU rows, a 512 MiB cache and a 65,536-token context. The rows are single observations, not three-round medians, and no eight-client burst was run for the two reduced-expert configurations. Starting GPU junction / CPU temperatures were 42 / 39.25 °C, 43 / 38.875 °C and 35 / 35.375 °C respectively.

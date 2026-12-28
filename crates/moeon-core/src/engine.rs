@@ -768,9 +768,20 @@ impl Engine {
         Ok(true)
     }
 
+    /// Additional VRAM needed for the next speculative or marked pass.
+    /// The record bank stays allocated across steps. A suspended pass
+    /// with live marks lends the nested scheduler a different bank.
+    pub fn verification_growth(&self) -> usize {
+        if self.buf.undo.is_some() {
+            0
+        } else {
+            STATE_BYTES * MAX_PROPOSALS
+        }
+    }
+
     fn ensure_undo(&mut self) -> Result<()> {
         if self.buf.undo.is_none() {
-            let records = self.dev.allocate(STATE_BYTES * MAX_PROPOSALS)?;
+            let records = self.dev.allocate(self.verification_growth())?;
             // SAFETY: private new buffer. Unused portions such as the
             // optional draft tail also get defined initial contents.
             unsafe {

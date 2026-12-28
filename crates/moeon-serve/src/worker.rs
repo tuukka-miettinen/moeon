@@ -9,7 +9,7 @@ use moeon_cache::{Boundary, Lookup, ToolCache, boundaries};
 use moeon_core::{
     engine::Scores,
     engine::{BetweenLayers, Engine, Input, MAX_PROPOSALS},
-    state::{STATE_BYTES, State},
+    state::{PAGE, STATE_BYTES, State},
     token::CALL,
     token::{END_RESULT, END_TOOLS, INST, Tokenizer},
 };
@@ -28,6 +28,22 @@ pub enum Packet {
     },
     Error(String),
 }
+
+// Each conversation can require a private copy of its last partial
+// page and a new partial page. A 3 MiB allowance covers all nine KV
+// layers including the optional draft. Only decode can add proposals.
+fn page_growth(batch: usize, pending: usize, lanes: usize, decode: bool) -> usize {
+    let extra = if decode { MAX_PROPOSALS } else { 0 };
+    let rows = batch.min(pending + extra);
+    (rows.div_ceil(PAGE) + 2 * lanes) * (3 << 20)
+}
+
+// The original 384 MiB reserve included one 242 MiB verification bank.
+// Keep the remaining margin even after that bank has been allocated.
+fn verification_floor(model: &Engine) -> usize {
+    (384 << 20) - MAX_PROPOSALS * STATE_BYTES + model.verification_growth()
+}
+
 // A verification batch has one pending input per decoder. With two
 // to four agents, split the remaining short rows evenly so the next
 // tool call can reuse the experts in the prefill buffers.
@@ -422,7 +438,7 @@ impl Queue {
     fn speculate(&mut self, model: &mut Engine) -> Result<bool> {
         let n = self.active.len();
         let spare = (model.config().batch - n).min(MAX_PROPOSALS);
-        if spare == 0 || model.free()? < (384 << 20) {
+        if spare == 0 || model.free()? < verification_floor(model) {
             return Ok(false);
         }
         let mut order = (0..n).collect::<Vec<_>>();
@@ -652,10 +668,17 @@ impl Queue {
         }
     }
     fn run_step(&mut self, model: &mut Engine, rx: Option<&mut mpsc::Receiver<Job>>) -> Result<()> {
-        // Even a full batch can add at most batch/256 whole pages,
-        // two partial pages per session and one verification bank.
-        let growth = (model.config().batch.div_ceil(256) + 2 * self.active.len()) * 3 * 1024 * 1024;
-        let floor = growth + (384 << 20);
+        let decode = self.active.iter().all(|l| l.first.is_some());
+        // Prompt IDs include the pending token on each decoding lane.
+        // Clipping their sum to the batch budget is conservative even
+        // when a long prompt is split off for interleaved execution.
+        let pending = self
+            .active
+            .iter()
+            .map(|lane| lane.job.prompt.ids.len() - lane.state.len())
+            .sum();
+        let growth = page_growth(model.config().batch, pending, self.active.len(), decode);
+        let floor = growth + verification_floor(model);
         if !model.reserve(floor)? {
             self.cache.gpu.clear();
             ensure!(
@@ -665,7 +688,7 @@ impl Queue {
         } else if self.held.is_empty() && model.resident_limit() < model.config().hot {
             model.replenish(floor + (192 << 20))?;
         }
-        if self.active.iter().all(|l| l.first.is_some()) && self.speculate(model)? {
+        if decode && self.speculate(model)? {
             return Ok(());
         }
         let long = |l: &Lane| l.first.is_none() && l.input_len - l.state.len() >= LONG_INPUT;
@@ -740,7 +763,7 @@ impl Queue {
             })
             .count();
         let capture = interior > 0
-            && model.reserve((384 << 20) + (MAX_PROPOSALS + interior) * STATE_BYTES)?;
+            && model.reserve((384 << 20) + model.verification_growth() + interior * STATE_BYTES)?;
         let mut cuts = Vec::with_capacity(n);
         for l in lanes.iter_mut() {
             let ids = &l.job.prompt.ids;
@@ -930,6 +953,20 @@ impl BetweenLayers for Window<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn memory_budget_tracks_pending_rows_and_possible_proposals() {
+        let page = 3 << 20;
+        assert_eq!(page_growth(16384, 16360, 1, false), 66 * page);
+        assert_eq!(page_growth(4096, 16360, 1, false), 18 * page);
+        assert_eq!(page_growth(16384, 1, 1, true), 3 * page);
+        assert_eq!(page_growth(16384, 8, 8, true), 17 * page);
+        assert_eq!(page_growth(16384, 256, 3, false), 7 * page);
+        assert_eq!(page_growth(16384, 257, 3, false), 8 * page);
+        // Pending rows on their own would fit in a single page.
+        assert_eq!(page_growth(16384, 256, 1, true), 4 * page);
+        assert_eq!(page_growth(256, 256, 1, true), 3 * page);
+    }
+
     #[test]
     fn slow_consumer_has_room_for_a_terminal_event() {
         let (slow, mut pending) = mpsc::channel(3);
