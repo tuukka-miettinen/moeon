@@ -34,6 +34,9 @@ fn main() -> Result<()> {
     )?;
     for (count, len, tied) in [
         (7usize, 2052usize, false),
+        (257, 2303, false),
+        (319, 16360, true),
+        (501, 16513, false),
         (3, 4096, false),
         (1, 16384, false),
         (3, 16381, false),
@@ -72,6 +75,8 @@ fn main() -> Result<()> {
                 .collect::<Vec<_>>(),
         )?;
         let scratch = dev.allocate(4 * count * len)?;
+        let packed_queries = dev.allocate(4 * count * 512)?;
+        let packed_keys = dev.allocate(2 * len * 128)?;
         let dst = dev.allocate(4 * 2048 * count)?;
         let mut times = std::collections::BTreeMap::<&str, Vec<u128>>::new();
 
@@ -83,6 +88,7 @@ fn main() -> Result<()> {
             ("index_two", 2, 1),
             ("index_four", 4, 1),
             ("index_pair_keys", 12, 2),
+            ("index_packed", 10, 6),
             ("index_choose", 0, 1),
             ("index_scan", 0, 1),
             ("index_banks", 0, 1),
@@ -98,9 +104,41 @@ fn main() -> Result<()> {
                     continue;
                 }
                 monitor.poll(&dev)?;
-                let grid = len.div_ceil(8 * cols).min(1024);
+                let grid = len.div_ceil(8 * cols);
                 let launch = || unsafe {
-                    if tile > 0 {
+                    if key == "index_packed" {
+                        // Include packing all visible keys and queries.
+                        // This example uses one sequence with shuffled pages.
+                        dev.run(
+                            "index_pack",
+                            [len.div_ceil(8) as u32, 1, 1],
+                            256,
+                            Launch::args(
+                                &[
+                                    seq.addr(),
+                                    data.addr(),
+                                    packed_queries.addr(),
+                                    packed_keys.addr(),
+                                ],
+                                &[0, count as u32, len as u32],
+                            ),
+                        )?;
+                        dev.run(
+                            key,
+                            [grid as u32, count.div_ceil(tile) as u32, 1],
+                            128,
+                            Launch::args(
+                                &[
+                                    packed_queries.addr(),
+                                    packed_keys.addr(),
+                                    gate.addr(),
+                                    scratch.addr(),
+                                ],
+                                &[(len - count) as u32, count as u32, len as u32],
+                            ),
+                        )
+                    } else if tile > 0 {
+                        let grid = grid.min(1024);
                         dev.run(
                             key,
                             [grid as u32, count.div_ceil(tile) as u32, 1],

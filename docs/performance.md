@@ -4,6 +4,14 @@ moeon 0.0.1 is under development. The main question is how long a coding agent w
 
 For the eight-core AVX2 host, start with [the tuned launch](#one-launch-for-the-rx-7900-xtx-and-a-ryzen-with-avx2). Older entries preserve the settings used for each measurement.
 
+## Sharing sparse attention keys across queries
+
+For one conversation with at least 256 fresh rows, the [sparse index](../crates/moeon-hip/kernels/index.h) can pack queries and keys after their projections. Each group of eight lanes processes three keys across ten queries. Each lane computes four of the original FP32 partial sums and combines them in the same order as the first two wave exchanges. The attention cache and its precision stay unchanged. Packing uses space below the live attention queries. If the history exceeds that space or a batch mixes conversations, the index keeps reading the original pages.
+
+The [index comparison](../examples/index.rs) passed all 22 shapes with shuffled pages, partial groups, ties and the 2,048-position causal boundary. For 507 queries over 16,384 keys, packing and scoring took 703 µs against 1,588 µs with paired keys. At 509 queries over 4,096 keys it took 249 µs against 511 µs.
+
+The first 16,360-row pass in the [GPU-only comparison](#matched-memory-and-score-check) spent 169 ms in sparse scoring across the model, down from 286 ms. Active prompt time was 3.73 s with all changes through the packed index. The test matched all 13,107,200 original logits and all 132 draft IDs, including continuation and checkpoint checks.
+
 ## Writing packed feed-forward activations
 
 Starting at 2,048 rows, the feed-forward up projection writes the 16-column FP16 fragments that the down projection reads. It still rounds the squared activation to FP32 before converting to FP16. This removes a full FP32 write and reread of the intermediate matrix. The two projections can process different numbers of rows per dispatch because both end stripes on 48-row tile boundaries. The [panels example](../examples/panels.rs) compares these fragments, including zero padding, against a separate activation and packing pass.

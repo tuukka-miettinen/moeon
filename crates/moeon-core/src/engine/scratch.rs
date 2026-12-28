@@ -95,6 +95,14 @@ impl Scratch {
         4 * delta.max(mqa).max(dense).max(draft).max(small).max(experts)
     }
 
+    // After normalization and projection, the space below the live
+    // attention queries can hold 512 floats per index query followed
+    // by 128 half values per key. A long history may not fit.
+    pub fn index_keys(&self, n: usize, history: usize) -> Option<u64> {
+        let keys = self.x + (4 * 512 * n) as u64;
+        (keys + (2 * 128 * history) as u64 <= self.mqa.q).then_some(keys)
+    }
+
     pub fn new(base: u64, bytes: usize, n: usize) -> Self {
         let words = bytes / 4;
         let at = |i: usize| {
@@ -194,6 +202,10 @@ mod tests {
                 }
                 let m = &s.mqa;
                 assert_eq!(next(s.x, MQA_WIDTH * n), m.q);
+                let keys = s.index_keys(n, 56 * n).unwrap();
+                assert_eq!(keys, next(s.x, 512 * n));
+                assert_eq!(next(keys, 64 * 56 * n), m.q);
+                assert!(s.index_keys(n, 56 * n + 1).is_none());
                 assert_eq!(next(m.q, MQA_WIDTH * n), m.k);
                 assert_eq!(next(m.k, 256 * n), m.v);
                 assert_eq!(next(m.v, 256 * n), m.idx);

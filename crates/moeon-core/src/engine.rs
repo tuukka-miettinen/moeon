@@ -1124,7 +1124,7 @@ impl Pass<'_> {
         // engine workspace. Grids use the bounded batch and sequence sizes.
         unsafe {
             let threads = match key {
-                "mqa_sum4" => 128,
+                "mqa_sum4" | "index_packed" => 128,
                 "routes_wave" => 32,
                 _ => 256,
             };
@@ -1150,6 +1150,7 @@ impl Pass<'_> {
                     | "staged_down"
                     | "index_scores"
                     | "index_pair_keys"
+                    | "index_packed"
             ) || ((key.starts_with("tile") || key.starts_with("panel"))
                 && n.len() == 5
                 && n[0] * n[1] * n[4] >= 48_000_000_000))
@@ -1688,6 +1689,21 @@ impl Pass<'_> {
                     self.mat(&m.proj, x, mq.proj, D, 4)?;
                 }
             }
+            // x is dead after the index projections. Pack a single
+            // conversation once, then reuse the keys in every stripe.
+            let packed = self
+                .scratch
+                .index_keys(self.count, self.time)
+                .filter(|_| self.use_tiles && self.seq == 1 && self.count >= 256);
+            if let Some(keys) = packed {
+                self.run(
+                    "index_pack",
+                    self.time.div_ceil(8),
+                    1,
+                    &[b.seq.addr(), mq.query, x, keys],
+                    &[m.index, self.count, self.time],
+                )?;
+            }
             // The normalized query in y is dead. Keep only the selected
             // positions there and stripe the scores by actual history.
             let mut stripe = mq.score_words / self.time;
@@ -1700,27 +1716,38 @@ impl Pass<'_> {
                 let n = stripe.min(self.count - start);
                 let offset = |width: usize| (4 * width * start) as u64;
                 let rows = b.rows.addr() + offset(2);
-                // Only a consecutive run from one conversation can share
-                // previous keys across queries. A stripe can start mid-page.
-                let many = self.use_tiles && self.seq == 1 && n >= 4;
-                let grid = self.time.div_ceil(if many { 16 } else { 8 }).min(1024);
-                self.run(
-                    if many {
-                        "index_pair_keys"
-                    } else {
-                        "index_scores"
-                    },
-                    grid,
-                    if many { n.div_ceil(12) } else { n },
-                    &[
-                        b.seq.addr(),
-                        rows,
-                        mq.query + offset(512),
-                        mq.proj + offset(4),
-                        mq.scores,
-                    ],
-                    &[m.index, grid, self.time, n],
-                )?;
+                if let Some(keys) = packed {
+                    let history = self.time - self.count + start;
+                    self.run(
+                        "index_packed",
+                        (history + n).div_ceil(48),
+                        n.div_ceil(10),
+                        &[x + offset(512), keys, mq.proj + offset(4), mq.scores],
+                        &[history, n, self.time],
+                    )?;
+                } else {
+                    // Only a consecutive run from one conversation can share
+                    // previous keys across queries. A stripe can start mid-page.
+                    let many = self.use_tiles && self.seq == 1 && n >= 4;
+                    let grid = self.time.div_ceil(if many { 16 } else { 8 }).min(1024);
+                    self.run(
+                        if many {
+                            "index_pair_keys"
+                        } else {
+                            "index_scores"
+                        },
+                        grid,
+                        if many { n.div_ceil(12) } else { n },
+                        &[
+                            b.seq.addr(),
+                            rows,
+                            mq.query + offset(512),
+                            mq.proj + offset(4),
+                            mq.scores,
+                        ],
+                        &[m.index, grid, self.time, n],
+                    )?;
+                }
                 self.run(
                     if !self.use_tiles {
                         "index_choose"

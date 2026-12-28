@@ -268,3 +268,83 @@ template<int Rows, int Keys> DEVICE void key_block(Args a){
     }
 }
 KERNEL void index_pair_keys(Args a){key_block<12,2>(a);}
+
+// Pack the same four components that each lane of index_scores
+// accumulates in order. Queries remain FP32 and keys remain FP16.
+// The caller supplies one conversation and all its visible keys.
+using h4=f16 __attribute__((ext_vector_type(4)));
+KERNEL void index_pack(Args a){
+    const u32 c=tid()%32,t=gx()*8+tid()/32;
+    if(t<a.n[1]){
+        const auto src=a.at(1)+t*512;
+        #pragma unroll
+        for(u32 h=0;h<4;h++){
+            f4 v;
+            #pragma unroll
+            for(int i=0;i<4;i++)v[i]=src[h*128+i*32+c];
+            a.at<f4>(2)[t*128+h*32+c]=v;
+        }
+    }
+    if(t<a.n[2]){
+        auto src=position(a.at<Sequence>(0)[0],a.n[0],t)+512;
+        h4 v;
+        #pragma unroll
+        for(int i=0;i<4;i++)v[i]=src[i*32+c];
+        a.at<h4>(3)[t*32+c]=v;
+    }
+}
+
+// Each group of eight lanes reuses three keys across ten queries.
+// a.n[0] includes any rows preceding this stripe in the same prompt.
+KERNEL void index_packed(Args a){
+    constexpr int Rows=10, Keys=3, Threads=128;
+    const u32 first=gy()*Rows, lane=tid()%8;
+    const u32 start=a.n[0]+first+1;
+    const u32 count=a.n[1]-first<Rows?a.n[1]-first:Rows;
+    const u32 limit=start+count-1;
+    const u32 j=((gx()*Threads+tid())/8)*Keys;
+    if(limit<=2048||j>=limit)return;
+    f4 keys[Keys][4];
+    #pragma unroll
+    for(int p=0;p<Keys;p++){
+        #pragma unroll
+        for(int g=0;g<4;g++){
+            auto v=a.at<h4>(1)[(j+p<limit?j+p:j)*32+g*8+lane];
+            keys[p][g]=__builtin_convertvector(v,f4);
+        }
+    }
+    #pragma unroll
+    for(int r=0;r<Rows;r++){
+        if(r<count && start+r>2048 && j<start+r){
+            u32 t=first+r;
+            auto gate=a.at(2)+t*4;
+            float values[Keys]={};
+            #pragma unroll
+            for(int h=0;h<4;h++){
+                f4 v[4];
+                #pragma unroll
+                for(int g=0;g<4;g++)v[g]=a.at<f4>(0)[t*128+h*32+g*8+lane];
+                #pragma unroll
+                for(int p=0;p<Keys;p++){
+                    float dot[4]={};
+                    #pragma unroll
+                    for(int k=0;k<4;k++){
+                        #pragma unroll
+                        for(int g=0;g<4;g++)dot[g]=fma(v[g][k],keys[p][g][k],dot[g]);
+                    }
+                    // Match the XOR-16 and XOR-8 steps locally, then
+                    // finish the same tree within each eight-lane group.
+                    float z=(dot[0]+dot[2])+(dot[1]+dot[3]);
+                    z+=partner<4>(z);
+                    z+=partner<2>(z);
+                    z+=partner<1>(z);
+                    values[p]=fma(__builtin_fmaxf(z,0.f),gate[h],values[p]);
+                }
+            }
+            if(!lane) {
+                #pragma unroll
+                for(int p=0;p<Keys;p++)if(j+p<start+r)a.at<u32>(3)[t*a.n[2]+j+p]=ordered(values[p]);
+            }
+        }
+    }
+}
