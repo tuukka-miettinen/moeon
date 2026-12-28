@@ -1,8 +1,8 @@
 // Eight MQA layers share a page table per conversation. Pages contain
 // 256 positions per layer, each with a key, a value and an index key.
-DEVICE f16* position(Sequence s,int layer,u32 time){
-    auto pages=reinterpret_cast<const u64*>(s.pages);
-    auto base=reinterpret_cast<f16*>(pages[time/PAGE]);
+DEVICE f16 GLOBAL* position(Sequence s,int layer,u32 time){
+    auto pages=global_ptr<const u64>(s.pages);
+    auto base=global_ptr<f16>(pages[time/PAGE]);
     return base+KV*(layer*PAGE+time%PAGE);
 }
 

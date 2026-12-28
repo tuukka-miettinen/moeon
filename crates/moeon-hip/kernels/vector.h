@@ -13,7 +13,7 @@ DEVICE f4 unpack_levels(u32 code){
 
 // The 768-wide up projection has exactly three iterations. Read four
 // packets per lane at a time for the 4096-wide down projection.
-template<int Steps> DEVICE float mx_packed_row(const u8* w,const float* x,int width){
+template<int Steps> DEVICE float mx_packed_row(const u8 GLOBAL* w,const float GLOBAL* x,int width){
     const int lane=tid()&31,q=(lane&3)*4;
     float total=0;
     for(int start=lane>>2;start<width/32;start+=8*Steps){
@@ -23,8 +23,8 @@ template<int Steps> DEVICE float mx_packed_row(const u8* w,const float* x,int wi
             const auto packet=w+17*b;
             u32 code=load4(packet+1+q);
             f4 lo=unpack_levels(code),hi=unpack_levels(code>>4);
-            f4 xx=*reinterpret_cast<const f4*>(x+b*32+q);
-            f4 yy=*reinterpret_cast<const f4*>(x+b*32+q+16);
+            f4 xx=*reinterpret_cast<const f4 GLOBAL*>(x+b*32+q);
+            f4 yy=*reinterpret_cast<const f4 GLOBAL*>(x+b*32+q+16);
             float a=0,bv=0;
             #pragma unroll
             for(int i=0;i<4;i++){
@@ -38,18 +38,18 @@ template<int Steps> DEVICE float mx_packed_row(const u8* w,const float* x,int wi
 }
 template<bool Up> DEVICE void fast_experts(Args a,int pos=gy()){
     auto job=a.at<Task>(0)[pos];
-    int r=gx()*8+tid()/32;
+    int r=gx()*8+wave_id();
     constexpr int width=Up?768:4096;
-    auto w=reinterpret_cast<const u8*>(Up?job.up:job.down);
+    auto w=global_ptr<const u8>(Up?job.up:job.down);
     auto x=a.at(1)+(Up?job.input:pos)*width;
     float v=mx_packed_row<Up?3:4>(w+r*(width/32*17),x,width);
     if(!(tid()&31))a.at(2)[(Up?pos:job.output)*(Up?4096:768)+r]=Up?square_relu(v):v;
 }
-KERNEL void fast_up(Args a){fast_experts<true>(a);}
-KERNEL void fast_down(Args a){fast_experts<false>(a);}
-KERNEL void pack3(Args a){packed_q8<3>(a);}
-KERNEL void pack5(Args a){packed_q8<5>(a);}
-KERNEL void pack6(Args a){packed_q8<6>(a);}
+KERNEL WG256 void fast_up(Args a){fast_experts<true>(a);}
+KERNEL WG256 void fast_down(Args a){fast_experts<false>(a);}
+KERNEL WG256 void pack3(Args a){packed_q8<3>(a);}
+KERNEL WG256 void pack5(Args a){packed_q8<5>(a);}
+KERNEL WG256 void pack6(Args a){packed_q8<6>(a);}
 
 // Descriptor data precedes each layer. The compute stream can read it
 // directly from the mapped CPU buffer while SDMA moves expert weights.
@@ -85,8 +85,8 @@ DEVICE void expert_rows(Args a,int pos,int stripe){
     constexpr int height=Up?4096:768;
     constexpr int blocks=width/32;
     const auto jobs=a.at<Task>(0)+pos;
-    const auto w=reinterpret_cast<const u8*>(Up?jobs[0].up:jobs[0].down);
-    const int first=(stripe*8+tid()/32)*Rows;
+    const auto w=global_ptr<const u8>(Up?jobs[0].up:jobs[0].down);
+    const int first=(stripe*8+wave_id())*Rows;
     const int lane=tid()&31,q=(lane&3)*4;
     float total[Rows][Tokens]={};
     for(int base=lane>>2;base<blocks;base+=8*Steps){
@@ -97,8 +97,8 @@ DEVICE void expert_rows(Args a,int pos,int stripe){
             #pragma unroll
             for(int t=0;t<Tokens;t++){
                 auto x=a.at(1)+(Up?jobs[t].input:pos+t)*width+b*32+q;
-                xx[t]=*reinterpret_cast<const f4*>(x);
-                yy[t]=*reinterpret_cast<const f4*>(x+16);
+                xx[t]=*reinterpret_cast<const f4 GLOBAL*>(x);
+                yy[t]=*reinterpret_cast<const f4 GLOBAL*>(x+16);
             }
             #pragma unroll
             for(int r=0;r<Rows;r++){
@@ -131,18 +131,18 @@ DEVICE void expert_rows(Args a,int pos,int stripe){
 }
 // Two outputs per wave allow all three 256-element stripes to stay in
 // flight, including when two tokens share the weights.
-KERNEL void single_up(Args a){expert_rows<true,2,3,1>(a,gy(),gx());}
+KERNEL WG256 void single_up(Args a){expert_rows<true,2,3,1>(a,gy(),gx());}
 
 // The paired jobs occupy the prefix of this dispatch. Each remaining
 // group reads a single record after those pairs.
-KERNEL void paired_up(Args a){
+KERNEL WG256 void paired_up(Args a){
     const int pairs=a.n[0];
     if(gy()<pairs)expert_rows<true,2,3,2>(a,gy()*2,gx());
     else expert_rows<true,2,3,1>(a,gy()+pairs,gx());
 }
 // Each pair takes 48 blocks, each single takes 96. Skip the unused
 // half row of blocks for an odd number of pairs.
-KERNEL void paired_down(Args a){
+KERNEL WG256 void paired_down(Args a){
     const int pairs=a.n[0];
     const int heads=(pairs+1)/2;
     if(gy()<heads){

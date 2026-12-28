@@ -381,7 +381,7 @@ KERNEL void index_pack(Args a){
 
 // Each group of eight lanes reuses three keys across ten queries.
 // a.n[0] includes any rows preceding this stripe in the same prompt.
-KERNEL void index_packed(Args a){
+KERNEL WG128 void index_packed(Args a){
     constexpr int Rows=10, Keys=3, Threads=128;
     const u32 first=gy()*Rows, lane=tid()%8;
     const u32 start=a.n[0]+first+1;

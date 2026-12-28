@@ -166,7 +166,7 @@ void gate8x12(Args a){
 // Small batches use both projections of the same pre-attention streams.
 // Share a launch while preserving every FMA and reduction.
 template<int Batch,int GateBatch> DEVICE void twin(Args a){
-    u32 wave=gx()*8+tid()/32, lane=tid()&31;
+    u32 wave=gx()*8+wave_id(), lane=tid()&31;
     constexpr u32 gates=(Batch+GateBatch-1)/GateBatch*512;
     if(wave>=gates){
         a.p[0]=a.p[3];a.p[2]=a.p[4];
@@ -193,14 +193,14 @@ template<int Batch,int GateBatch> DEVICE void twin(Args a){
        if(!lane && first+p<Batch)a.at(2)[(first+p)*512+row]=s;
     }
 }
-KERNEL void twin1(Args a){twin<1,1>(a);}
-KERNEL void twin2(Args a){twin<2,1>(a);}
-KERNEL void twin3(Args a){twin<3,3>(a);}
-KERNEL void twin4(Args a){twin<4,4>(a);}
-KERNEL void twin5(Args a){twin<5,5>(a);}
-KERNEL void twin6(Args a){twin<6,6>(a);}
-KERNEL void twin7(Args a){twin<7,4>(a);}
-KERNEL void twin8(Args a){twin<8,4>(a);}
+KERNEL WG256 void twin1(Args a){twin<1,1>(a);}
+KERNEL WG256 void twin2(Args a){twin<2,1>(a);}
+KERNEL WG256 void twin3(Args a){twin<3,3>(a);}
+KERNEL WG256 void twin4(Args a){twin<4,4>(a);}
+KERNEL WG256 void twin5(Args a){twin<5,5>(a);}
+KERNEL WG256 void twin6(Args a){twin<6,6>(a);}
+KERNEL WG256 void twin7(Args a){twin<7,4>(a);}
+KERNEL WG256 void twin8(Args a){twin<8,4>(a);}
 
 // Let one wave select the experts for a token.
 // Each lane owns 16 consecutive IDs. The lowest winning lane and its
@@ -256,8 +256,8 @@ DEVICE void wave_routes(Args a){
     if(lane<10)a.at<Selected>(2)[10*t+lane]={out,take*(3.16f/total)};
 }
 
-KERNEL void routes_wave(Args a){wave_routes(a);}
-KERNEL void route_input_wave(Args a){
+KERNEL WG32 void routes_wave(Args a){wave_routes(a);}
+KERNEL WG256 void route_input_wave(Args a){
     if(gx()<a.n[0]){
         wave_routes(a);
     }else if(tid()<192){

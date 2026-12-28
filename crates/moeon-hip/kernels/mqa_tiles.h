@@ -18,7 +18,7 @@ template<bool Packed,int Unroll> DEVICE void attention_scores(Args a){
     u32 n=history<WINDOW?history:WINDOW;
     u32 base=(8*gx()+tid()/32)*Tiles*16;
     if(base>=n)return;
-    const f16* keys[Tiles];
+    const f16 GLOBAL* keys[Tiles];
     #pragma unroll
     for(int s=0;s<Tiles;s++){
         // All lanes need valid keys for WMMA, even on a partial tile.
@@ -35,7 +35,7 @@ template<bool Packed,int Unroll> DEVICE void attention_scores(Args a){
         else query=afragment(a.at(2)+(16*t+u)*256+col);
         #pragma unroll
         for(int s=0;s<Tiles;s++){
-            h16 k=*reinterpret_cast<const h16*>(keys[s]+col);
+            h16 k=*reinterpret_cast<const h16 GLOBAL*>(keys[s]+col);
             acc[s]=product(query,k,acc[s]);
         }
     }
@@ -79,7 +79,7 @@ KERNEL void mqa_prob(Args a){
     #pragma unroll
     for(int i=0;i<8;i++){
         u32 j=tid()+256*i;
-        if(j<n+15)reinterpret_cast<f16*>(scores)[j]=(f16)(v[i]/mass);
+        if(j<n+15)reinterpret_cast<f16 GLOBAL*>(scores)[j]=(f16)(v[i]/mass);
     }
 }
 
@@ -96,15 +96,15 @@ KERNEL void mqa_sum(Args a){
         values[j]=reinterpret_cast<u64>(position(seq,a.n[0],i)+256);
     }
     sync();
-    const auto weights=reinterpret_cast<const h16*>(a.at(2)+(16*t+u)*WINDOW);
-    int column=32*(tid()/32)+2*u;
+    const auto weights=reinterpret_cast<const h16 GLOBAL*>(a.at(2)+(16*t+u)*WINDOW);
+    int column=32*wave_id()+2*u;
     acc8 even={},odd={};
     using HalfPair=f16 __attribute__((ext_vector_type(2)));
     for(u32 j=0;j<n;j+=16){
         h16 x=weights[j/16],v0,v1;
         #pragma unroll
         for(int r=0;r<16;r++){
-            HalfPair pair=*reinterpret_cast<const HalfPair*>(reinterpret_cast<const f16*>(values[j+r])+column);
+            HalfPair pair=*reinterpret_cast<const HalfPair GLOBAL*>(global_ptr<const f16>(values[j+r])+column);
             v0[r]=pair[0];v1[r]=pair[1];
         }
         even=product(x,v0,even);
@@ -134,8 +134,8 @@ KERNEL void mqa_sum4(Args a){
         values[j]=reinterpret_cast<u64>(position(seq,a.n[0],i)+256);
     }
     sync();
-    const auto weights=reinterpret_cast<const h16*>(a.at(2)+(16*t+u)*WINDOW);
-    const int column=((tid()/32)*16+u)*V;
+    const auto weights=reinterpret_cast<const h16 GLOBAL*>(a.at(2)+(16*t+u)*WINDOW);
+    const int column=(wave_id()*16+u)*V;
     acc8 acc[V]={};
     using Vec=u32 __attribute__((ext_vector_type(V/2)));
     using Word8=u32 __attribute__((ext_vector_type(8)));
@@ -145,10 +145,10 @@ KERNEL void mqa_sum4(Args a){
         Word8 val[V];
         #pragma unroll
         for(int r=0;r<8;r++){
-            const auto ptr=reinterpret_cast<const f16*>(values[j+2*r]);
-            const auto ptr2=reinterpret_cast<const f16*>(values[j+2*r+1]);
-            Vec y=*reinterpret_cast<const Vec*>(ptr+column);
-            Vec z=*reinterpret_cast<const Vec*>(ptr2+column);
+            const auto ptr=global_ptr<const f16>(values[j+2*r]);
+            const auto ptr2=global_ptr<const f16>(values[j+2*r+1]);
+            Vec y=*reinterpret_cast<const Vec GLOBAL*>(ptr+column);
+            Vec z=*reinterpret_cast<const Vec GLOBAL*>(ptr2+column);
             #pragma unroll
             for(int i=0;i<V;i++)val[i][r]=__builtin_amdgcn_perm(z[i/2],y[i/2],i%2?0x07060302u:0x05040100u);
         }

@@ -4,7 +4,7 @@ DEVICE u32 mx_high(u32 q){
     u32 v=__builtin_amdgcn_perm(0x4a484644u,0x42403c00u,q&0x07070707u);
     return v|((q&0x08080808u)<<4);
 }
-DEVICE h16 mx_fragment(const u8* packet,int half){
+DEVICE h16 mx_fragment(const u8 GLOBAL* packet,int half){
     using words=u32 __attribute__((ext_vector_type(4)));
     words q,d;
     __builtin_memcpy(&q,packet+1,16);
@@ -24,7 +24,7 @@ template<bool Up,int TN> DEVICE void expert_tile(Args a){
     constexpr int height=Up?4096:768;
     if(out>=height)return;
     const auto tasks=a.at<Task>(0)+group.first;
-    auto w=reinterpret_cast<const u8*>(Up?tasks[0].up:tasks[0].down);
+    auto w=global_ptr<const u8>(Up?tasks[0].up:tasks[0].down);
     int src=u<group.count?u:0;
     auto x=a.at(1)+(Up?tasks[src].input:group.first+src-a.n[0])*width;
     acc8 acc[TN]={};
@@ -64,13 +64,13 @@ DEVICE void expert_panel(Args a,Group group,int first=0){
     constexpr int width=Up?768:4096;
     constexpr int height=Up?4096:768;
     const int lane=tid()&31, u=lane%16;
-    const int out=16*TN*(gx()*Waves+tid()/32);
+    const int out=16*TN*(gx()*Waves+wave_id());
     if(out>=height)return;
     const auto tasks=a.at<Task>(0)+group.first;
-    const auto w=reinterpret_cast<const u8*>(Up?tasks[0].up:tasks[0].down);
+    const auto w=global_ptr<const u8>(Up?tasks[0].up:tasks[0].down);
     const int base=group.first-a.n[0];
-    const float* x[TM];
-    const h16* packed[TM];
+    const float GLOBAL* x[TM];
+    const h16 GLOBAL* packed[TM];
     #pragma unroll
     for(int i=0;i<TM;i++){
         int src=u+16*i+first;
@@ -197,8 +197,8 @@ template<bool Up> DEVICE bool paired_groups(Args a,Group& group){
 // 64-row panels separate so the down projection can read them as usual.
 DEVICE void paired_panel_up(Args a,Group left){
     const int base=left.first-a.n[0], lane=tid()%32, u=lane%16;
-    const auto w=reinterpret_cast<const u8*>(a.at<Task>(0)[left.first].up);
-    const int tile=(gy()&1)*128+gx()*4+tid()/32;
+    const auto w=global_ptr<const u8>(a.at<Task>(0)[left.first].up);
+    const int tile=(gy()&1)*128+gx()*4+wave_id();
     const auto x=a.at<h16>(1)+base*48+u;
     acc8 acc[8]={};
     #pragma unroll 1

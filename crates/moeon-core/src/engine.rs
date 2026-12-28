@@ -162,6 +162,7 @@ struct Work {
     census: Option<Buffer>,
     trace: Option<std::cell::RefCell<trace::Trace>>,
     tables: Buffer,
+    tables_host: Host,
     predictions: Host,
     streams: Buffer,
     arena: Buffer,
@@ -219,6 +220,7 @@ impl Work {
                 None
             },
             tables: d.allocate(Tables::capacity(c))?,
+            tables_host: d.mapped(Tables::capacity(c))?,
             // Target and draft run serially. Both return small predictions
             // through this mapping after synchronizing the compute stream.
             predictions: d.mapped(
@@ -963,7 +965,13 @@ impl Engine {
             let b = &self.buf;
             // A nested pass uses the same allocation. Restore our own
             // page pointers and row descriptors after each interruption.
-            b.tables.write(0, &data)?;
+            // SAFETY: previous pass or between_layers synced d.stream before
+            // reusing tables_host, and data.len() <= Tables::capacity(c).
+            unsafe {
+                std::ptr::copy_nonoverlapping(data.as_ptr(), b.tables_host.cpu(), data.len());
+                d.stream
+                    .copy(b.tables.addr(), b.tables_host.addr(), data.len())?;
+            }
             let pass = Pass {
                 tables,
                 d,

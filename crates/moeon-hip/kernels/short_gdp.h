@@ -25,18 +25,18 @@ template<int Batch> DEVICE void project_gdp(Args a){
     constexpr int Steps=Batch<=2?6:(Batch<=4?4:2);
     q8_rows<Batch,Steps,Rows,1>(a,row);
 }
-KERNEL void gdp1(Args a){project_gdp<1>(a);}
-KERNEL void gdp2(Args a){project_gdp<2>(a);}
-KERNEL void gdp3(Args a){project_gdp<3>(a);}
-KERNEL void gdp4(Args a){project_gdp<4>(a);}
-KERNEL void gdp5(Args a){project_gdp<5>(a);}
-KERNEL void gdp6(Args a){project_gdp<6>(a);}
-KERNEL void gdp8(Args a){project_gdp<8>(a);}
+KERNEL WG256 void gdp1(Args a){project_gdp<1>(a);}
+KERNEL WG256 void gdp2(Args a){project_gdp<2>(a);}
+KERNEL WG256 void gdp3(Args a){project_gdp<3>(a);}
+KERNEL WG256 void gdp4(Args a){project_gdp<4>(a);}
+KERNEL WG256 void gdp5(Args a){project_gdp<5>(a);}
+KERNEL WG256 void gdp6(Args a){project_gdp<6>(a);}
+KERNEL WG256 void gdp8(Args a){project_gdp<8>(a);}
 
 // With few rows each thread can keep the three prior filter inputs in
 // registers. Q/K normalization uses the same reduction order as the long
 // path. Spare waves compute the time constants and update strengths.
-KERNEL void advance_filter(Args a){
+KERNEL WG256 void advance_filter(Args a){
     u32 column=gx()*256+tid();
     Sequence s=a.at<Sequence>(0)[gy()];
     if(column>=CHANNELS/4){
@@ -52,7 +52,7 @@ KERNEL void advance_filter(Args a){
         return;
     }
     constexpr int stride=CHANNELS/4;
-    auto prev=reinterpret_cast<f4*>(gdp_memory(s,a.n[0])+STATE)+column;
+    auto prev=reinterpret_cast<f4 GLOBAL*>(gdp_memory(s,a.n[0])+STATE)+column;
     f4 a0=prev[0],a1=prev[stride],a2=prev[2*stride];
     f4 coeff[4];
     #pragma unroll
@@ -64,7 +64,7 @@ KERNEL void advance_filter(Args a){
         int slot=record_at(s,t-s.start);
         if(slot>=0){
             auto record=a.at(8)+slot*RECORD+a.n[0]*MEMORY+STATE;
-            auto p=reinterpret_cast<f4*>(record)+column;
+            auto p=reinterpret_cast<f4 GLOBAL*>(record)+column;
             p[0]=a0;p[stride]=a1;p[2*stride]=a2;
         }
     }

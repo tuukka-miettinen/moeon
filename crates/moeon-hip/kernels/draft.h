@@ -11,13 +11,13 @@ KERNEL void draft_pair(Args a){
         for(int k=0;k<12;k++){
             int j=i+k*256;
             auto p=src+(j/32)*34;
-            float v=(float)*reinterpret_cast<const f16*>(p)*(signed char)p[2+(j%32)];
+            float v=(float)*reinterpret_cast<const f16 GLOBAL*>(p)*(signed char)p[2+(j%32)];
             sum=fma(v,v,sum);
             buf[k]=v;
         }
     }else{
         auto s=a.at<Sequence>(1)[r.sequence];
-        const float* src=a.n[0]?a.at(4)+t*HIDDEN:
+        const float GLOBAL* src=a.n[0]?a.at(4)+t*HIDDEN:
             (r.offset?a.at(4)+(t-1)*HIDDEN:gdp_memory(s,32));
         #pragma unroll
         for(int k=0;k<12;k++){

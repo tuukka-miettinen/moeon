@@ -5,7 +5,7 @@ using vec16=float __attribute__((ext_vector_type(16)));
 using acc8=float __attribute__((ext_vector_type(8)));
 using bytes16=u8 __attribute__((ext_vector_type(16)));
 
-DEVICE h16 qfragment(const u8* p, int side){
+DEVICE h16 qfragment(const u8 GLOBAL* p, int side){
     bytes16 q;
     __builtin_memcpy(&q,p+2+side*16,16);
     // Materialize each signed byte exactly in f16 with a biased mantissa.
@@ -14,9 +14,9 @@ DEVICE h16 qfragment(const u8* p, int side){
     auto pairs=__builtin_shufflevector(lo,hi,0,16,1,17,2,18,3,19,4,20,5,21,6,22,7,23,
                                         8,24,9,25,10,26,11,27,12,28,13,29,14,30,15,31);
     h16 x=__builtin_bit_cast(h16,pairs);
-    return (x-(f16)1152)*(*reinterpret_cast<const f16*>(p));
+    return (x-(f16)1152)*(*reinterpret_cast<const f16 GLOBAL*>(p));
 }
-DEVICE h16 afragment(const float* x){
+DEVICE h16 afragment(const float GLOBAL* x){
     // Projection widths are multiples of 32. The intermediate in a
     // wave-matrix multiply uses half inputs and FP32 accumulation.
     vec16 v;

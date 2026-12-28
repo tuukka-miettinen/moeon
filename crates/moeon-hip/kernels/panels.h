@@ -20,12 +20,12 @@ template<bool Quantized> DEVICE void panels(Args a){
     const auto out=a.at<h16>(1)+(r/16)*width+32*packet+r%16;
     out[0]=x;out[16]=y;
 }
-KERNEL void panel_w(Args a){panels<true>(a);}
-KERNEL void panel_x(Args a){panels<false>(a);}
+KERNEL WG256 void panel_w(Args a){panels<true>(a);}
+KERNEL WG256 void panel_x(Args a){panels<false>(a);}
 
 template<int TM,int TN,int WX=4,bool Pack=false> DEVICE void product_panels(Args a){
     constexpr int WY=8/WX;
-    int lane=tid()&31, u=lane%16, wave=tid()/32;
+    int lane=tid()&31, u=lane%16, wave=wave_id();
     int mt=(gy()*WY+wave/WX)*TM, nt=(gx()*WX+wave%WX)*TN;
     int width=a.n[0],height=a.n[1],stride=a.n[2],rows=a.n[4];
     if(16*nt>=height||16*mt>=rows)return;
@@ -69,10 +69,10 @@ template<int TM,int TN,int WX=4,bool Pack=false> DEVICE void product_panels(Args
     }
 }
 
-KERNEL void panel22(Args a){product_panels<2,2>(a);}
-KERNEL void panel33(Args a){product_panels<3,3>(a);}
+KERNEL WG256 void panel22(Args a){product_panels<2,2>(a);}
+KERNEL WG256 void panel33(Args a){product_panels<3,3>(a);}
 
 // Stack all eight waves along the input-token axis. They read the same
 // 64 weight rows and write disjoint 48 by 64 output tiles.
-KERNEL void panel34(Args a){product_panels<3,4,1>(a);}
-KERNEL void panel_up34(Args a){product_panels<3,4,1,true>(a);}
+KERNEL WG256 void panel34(Args a){product_panels<3,4,1>(a);}
+KERNEL WG256 void panel_up34(Args a){product_panels<3,4,1,true>(a);}

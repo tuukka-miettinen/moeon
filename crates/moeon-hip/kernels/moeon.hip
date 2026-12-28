@@ -5,18 +5,26 @@ using u16 = unsigned short;
 using u32 = unsigned int;
 using u64 = unsigned long long;
 using f16 = _Float16;
-struct Args {
-    u64 p[12];
-    u32 n[12];
-    template<typename T=float> __attribute__((device,always_inline)) T* at(int i) const {
-        return reinterpret_cast<T*>(p[i]);
-    }
-};
-static_assert(sizeof(Args)==144);
 #define DEVICE __attribute__((device,always_inline)) inline
 #define KERNEL extern "C" __attribute__((global))
 #define SHARED __attribute__((shared))
+#define GLOBAL __attribute__((address_space(1)))
+#define WG256 __attribute__((amdgpu_flat_work_group_size(256,256)))
+#define WG128 __attribute__((amdgpu_flat_work_group_size(128,128)))
+#define WG32 __attribute__((amdgpu_flat_work_group_size(32,32)))
+template<typename T=float> DEVICE T GLOBAL* global_ptr(u64 addr){
+    return reinterpret_cast<T GLOBAL*>(addr);
+}
+struct Args {
+    u64 p[12];
+    u32 n[12];
+    template<typename T=float> __attribute__((device,always_inline)) T GLOBAL* at(int i) const {
+        return reinterpret_cast<T GLOBAL*>(p[i]);
+    }
+};
+static_assert(sizeof(Args)==144);
 DEVICE unsigned tid() {return __builtin_amdgcn_workitem_id_x();}
+DEVICE unsigned wave_id() {return __builtin_amdgcn_readfirstlane(tid()>>5);}
 DEVICE unsigned gx() {return __builtin_amdgcn_workgroup_id_x();}
 DEVICE unsigned gy() {return __builtin_amdgcn_workgroup_id_y();}
 DEVICE unsigned gz() {return __builtin_amdgcn_workgroup_id_z();}

@@ -141,7 +141,13 @@ impl Engine {
             ids.push(lane.ids[0]);
         }
         let (tables, data) = Tables::pack(b.tables.addr(), &pages, &seq, &rows, &ids, &[]);
-        b.tables.write(0, &data)?;
+        // SAFETY: previous target or draft pass synced d.stream before
+        // reusing tables_host, and data.len() <= Tables::capacity(c).
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), b.tables_host.cpu(), data.len());
+            d.stream
+                .copy(b.tables.addr(), b.tables_host.addr(), data.len())?;
+        }
         let mut guesses = vec![[0u32; 2]; n * depth];
         let mut joint = 1.0;
         for step in 0..depth {

@@ -33,7 +33,7 @@ KERNEL void attend_part(Args a){
     }
     float mass=sum_group(v);
     float y=0;
-    for(u32 i=0;i<n;i++)y=fma(scores[i],(float)reinterpret_cast<f16*>(values[i])[tid()],y);
+    for(u32 i=0;i<n;i++)y=fma(scores[i],(float)global_ptr<f16>(values[i])[tid()],y);
     float* dest=a.at(3)+((t*16+h)*16+part)*REDUCTION;
     dest[tid()]=y;
     if(!tid()){dest[256]=high;dest[257]=mass;}
@@ -120,7 +120,7 @@ template<int Heads,int Step> DEVICE void joint_heads(Args a){
     for(;pos+Step<=n;pos+=Step){
         float v[Step];
         #pragma unroll
-        for(int j=0;j<Step;j++)v[j]=(float)reinterpret_cast<f16*>(values[pos+j])[tid()];
+        for(int j=0;j<Step;j++)v[j]=(float)global_ptr<f16>(values[pos+j])[tid()];
         #pragma unroll
         for(int j=0;j<Step;j++){
             #pragma unroll
@@ -128,7 +128,7 @@ template<int Heads,int Step> DEVICE void joint_heads(Args a){
         }
     }
     for(;pos<n;pos++){
-        float v=(float)reinterpret_cast<f16*>(values[pos])[tid()];
+        float v=(float)global_ptr<f16>(values[pos])[tid()];
         #pragma unroll
         for(int u=0;u<Heads;u++)y[u]=fma(scores[u][pos],v,y[u]);
     }
@@ -139,6 +139,6 @@ template<int Heads,int Step> DEVICE void joint_heads(Args a){
         if(!tid()){dest[256]=high[u];dest[257]=mass[u];}
     }
 }
-KERNEL void attend_one(Args a){joint_heads<1,16>(a);}
-KERNEL void attend_two(Args a){joint_heads<2,16>(a);}
-KERNEL void attend_four(Args a){joint_heads<4,8>(a);}
+KERNEL WG256 void attend_one(Args a){joint_heads<1,16>(a);}
+KERNEL WG256 void attend_two(Args a){joint_heads<2,16>(a);}
+KERNEL WG256 void attend_four(Args a){joint_heads<4,8>(a);}

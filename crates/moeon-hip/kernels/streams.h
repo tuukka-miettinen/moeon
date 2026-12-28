@@ -33,7 +33,7 @@ KERNEL void embed(Args a){
     int i=gx()*256+tid(), t=gy();
     u32 id=a.at<u32>(1)[t];
     auto packet=a.at<u8>(0)+(id*96+(i/32))*34;
-    float x=(float)*reinterpret_cast<f16*>(packet)*(signed char)packet[2+(i%32)];
+    float x=(float)*reinterpret_cast<f16 GLOBAL*>(packet)*(signed char)packet[2+(i%32)];
     float* dest=a.at(2)+t*3*HIDDEN+i;
     #pragma unroll
     for(int j=0;j<3;j++)dest[j*HIDDEN]=x;
@@ -147,8 +147,8 @@ template<bool Mapped> DEVICE void combine_ranks(Args a){
         #pragma unroll
         for(int p=0;p<10;p++){
             int rank=t*10+p;
-            const float* row;
-            if constexpr(Mapped)row=reinterpret_cast<const float*>(a.at<u64>(0)[rank]);
+            const float GLOBAL* row;
+            if constexpr(Mapped)row=global_ptr<const float>(a.at<u64>(0)[rank]);
             else row=a.at(0)+rank*LATENT;
             y=fma(row[i],a.at(1)[rank],y);
         }
@@ -161,8 +161,8 @@ template<bool Mapped> DEVICE void combine_ranks(Args a){
         a.at(3)[t*LATENT+i]=v[k]*inv*a.at(2)[i];
     }
 }
-KERNEL void combine(Args a){combine_ranks<false>(a);}
-KERNEL void combine_mapped(Args a){combine_ranks<true>(a);}
+KERNEL WG256 void combine(Args a){combine_ranks<false>(a);}
+KERNEL WG256 void combine_mapped(Args a){combine_ranks<true>(a);}
 
 KERNEL void gather_hidden(Args a){
     int i=gx()*256+tid(), t=gy();

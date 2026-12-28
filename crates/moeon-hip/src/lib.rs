@@ -208,6 +208,7 @@ pub struct Device {
     rt: Rc<Runtime>,
     module: Handle,
     kernels: RefCell<HashMap<&'static str, Handle>>,
+    fast_kernels: RefCell<[(usize, Handle); 256]>,
     pub info: Info,
     pub stream: Stream,
 }
@@ -288,6 +289,7 @@ impl Device {
             rt,
             module,
             kernels: Default::default(),
+            fast_kernels: RefCell::new([(0, ptr::null_mut()); 256]),
             stream,
             info,
         })
@@ -357,19 +359,38 @@ impl Device {
         threads: u32,
         mut a: Launch,
     ) -> Result<()> {
-        let mut kernels = self.kernels.borrow_mut();
-        let k = match kernels.get(key) {
-            Some(&f) => f,
-            None => {
-                let mut f = ptr::null_mut();
-                let name = CString::new(key)?;
-                self.rt.check(
-                    unsafe { (self.rt.hipModuleGetFunction)(&mut f, self.module, name.as_ptr()) },
-                    key,
-                )?;
-                kernels.insert(key, f);
-                f
+        let ptr_key = key.as_ptr() as usize;
+        let slot = (ptr_key >> 2).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56;
+        let cached = {
+            let cache = self.fast_kernels.borrow();
+            let entry = cache[slot];
+            if entry.0 == ptr_key {
+                entry.1
+            } else {
+                ptr::null_mut()
             }
+        };
+        let k = if !cached.is_null() {
+            cached
+        } else {
+            let mut kernels = self.kernels.borrow_mut();
+            let f = match kernels.get(key) {
+                Some(&f) => f,
+                None => {
+                    let mut f = ptr::null_mut();
+                    let name = CString::new(key)?;
+                    self.rt.check(
+                        unsafe {
+                            (self.rt.hipModuleGetFunction)(&mut f, self.module, name.as_ptr())
+                        },
+                        key,
+                    )?;
+                    kernels.insert(key, f);
+                    f
+                }
+            };
+            self.fast_kernels.borrow_mut()[slot] = (ptr_key, f);
+            f
         };
         let mut args = [(&mut a as *mut Launch).cast()];
         self.rt.check(

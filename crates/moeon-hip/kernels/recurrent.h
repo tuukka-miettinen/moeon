@@ -1,7 +1,7 @@
 // GDP attention. Each sequence owns a [24,64,128] state and the last
 // three raw projection rows. Channels are contiguous within each row.
-DEVICE float* gdp_memory(Sequence s,int layer){
-    return reinterpret_cast<float*>(s.state)+layer*MEMORY;
+DEVICE float GLOBAL* gdp_memory(Sequence s,int layer){
+    return global_ptr<float>(s.state)+layer*MEMORY;
 }
 // A packed sequence can begin before this stripe, end inside it, or
 // miss it entirely. Offsets into checkpoint records stay sequence-local.
@@ -81,12 +81,12 @@ DEVICE f4 filter_channels(const f4* coeff,f4 a0,f4 a1,f4 a2,f4 a3,int column){
 
 // Each stripe reads the preceding three inputs from the sequence state
 // until enough rows of this same sequence are available in the stripe.
-KERNEL void filter_norm(Args a){
+KERNEL WG128 void filter_norm(Args a){
     constexpr int stride=CHANNELS/4;
     int column=gx()*128+tid(),t=gy();
     Row r=a.at<Row>(1)[t];
     Sequence s=a.at<Sequence>(0)[r.sequence];
-    auto prev=reinterpret_cast<const f4*>(gdp_memory(s,a.n[0])+STATE)+column;
+    auto prev=reinterpret_cast<const f4 GLOBAL*>(gdp_memory(s,a.n[0])+STATE)+column;
     const auto raw=a.at<f4>(2)+column;
     int local=t<(int)r.offset?t:(int)r.offset;
     f4 coeff[4],history[3];
@@ -101,9 +101,9 @@ KERNEL void filter_norm(Args a){
 }
 
 // One wave per 128-dimensional query/key vector.
-KERNEL void norm_keys(Args a){
-    int vector=gx()*8+tid()/32, t=gy();
-    auto p=reinterpret_cast<f4*>(a.at(0)+t*CHANNELS+vector*128)+(tid()&31);
+KERNEL WG256 void norm_keys(Args a){
+    int vector=gx()*8+wave_id(), t=gy();
+    auto p=reinterpret_cast<f4 GLOBAL*>(a.at(0)+t*CHANNELS+vector*128)+(tid()&31);
     f4 v=*p;
     *p=v*invsqrt(reduce32(inner4(v,v))+1e-6f);
 }
@@ -124,12 +124,12 @@ KERNEL void delta_state(Args a){
     Sequence seq=a.at<Sequence>(0)[gy()];
     GdpSpan span=gdp_span(seq,a);
     if(!span.count)return;
-    int i=gx()*8+tid()/32, h=i/64, lane=tid()&31;
-    auto memory=reinterpret_cast<f4*>(gdp_memory(seq,a.n[0]))+i*32+lane;
+    int i=gx()*8+wave_id(), h=i/64, lane=tid()&31;
+    auto memory=reinterpret_cast<f4 GLOBAL*>(gdp_memory(seq,a.n[0]))+i*32+lane;
     f4 row=*memory;
     for(u32 t=span.start;t<span.start+span.count;t++){
-        const float* qkv=a.at(1)+t*CHANNELS;
-        auto proj=reinterpret_cast<const f4*>(qkv+128*h)+lane;
+        const float GLOBAL* qkv=a.at(1)+t*CHANNELS;
+        auto proj=reinterpret_cast<const f4 GLOBAL*>(qkv+128*h)+lane;
         row*=a.at(2)[24*t+h];
         #pragma unroll
         for(int j=0;j<3;j++){
@@ -142,7 +142,7 @@ KERNEL void delta_state(Args a){
         int slot=record_at(seq,span.offset+t-span.start);
         if(slot>=0){
             auto checkpoint=a.at(6)+slot*RECORD+a.n[0]*MEMORY;
-            reinterpret_cast<f4*>(checkpoint)[i*32+lane]=row;
+            reinterpret_cast<f4 GLOBAL*>(checkpoint)[i*32+lane]=row;
         }
         float y=reduce32(inner4(row,*proj))*0.08838834765f;
         if(!lane){
@@ -194,7 +194,7 @@ template<int Parts,int Window> DEVICE void recurrence_rows(Args a){
         if(!span.count)return;
     }
     int i=(gx()*256+tid())/Lanes, h=i/64, lane=tid()%Lanes;
-    auto memory=reinterpret_cast<f4*>(gdp_memory(seq,a.n[0]))+i*32+lane;
+    auto memory=reinterpret_cast<f4 GLOBAL*>(gdp_memory(seq,a.n[0]))+i*32+lane;
     f4 state[Parts];
     #pragma unroll
     for(int z=0;z<Parts;z++)state[z]=memory[z*Lanes];
@@ -205,8 +205,8 @@ template<int Parts,int Window> DEVICE void recurrence_rows(Args a){
         #pragma unroll
         for(int p=0;p<Window;p++){
             u32 t=span.start+(at+p<span.count?at+p:at);
-            const float* qkv=a.at(1)+t*CHANNELS;
-            auto proj=reinterpret_cast<const f4*>(qkv+128*h)+lane;
+            const float GLOBAL* qkv=a.at(1)+t*CHANNELS;
+            auto proj=reinterpret_cast<const f4 GLOBAL*>(qkv+128*h)+lane;
             decay[p]=a.at(2)[24*t+h];
             gate[p]=a.at(4)[VALUES*t+i];
             #pragma unroll
@@ -234,7 +234,7 @@ template<int Parts,int Window> DEVICE void recurrence_rows(Args a){
                 }
                 int slot=record_at(seq,span.offset+at+p);
                 if(slot>=0){
-                    auto checkpoint=reinterpret_cast<f4*>(a.at(6)+slot*RECORD+a.n[0]*MEMORY)+i*32+lane;
+                    auto checkpoint=reinterpret_cast<f4 GLOBAL*>(a.at(6)+slot*RECORD+a.n[0]*MEMORY)+i*32+lane;
                     #pragma unroll
                     for(int z=0;z<Parts;z++)checkpoint[z*Lanes]=state[z];
                 }
@@ -250,8 +250,8 @@ template<int Parts,int Window> DEVICE void recurrence_rows(Args a){
     for(int z=0;z<Parts;z++)memory[z*Lanes]=state[z];
 }
 
-KERNEL void delta_pair(Args a){recurrence_rows<1,2>(a);}
-KERNEL void delta_short(Args a){recurrence_rows<2,2>(a);}
+KERNEL WG256 void delta_pair(Args a){recurrence_rows<1,2>(a);}
+KERNEL WG256 void delta_short(Args a){recurrence_rows<2,2>(a);}
 // A three-step window holds 192 projection floats per lane. Limit
 // the workgroup to its actual launch size to avoid register spills.
 KERNEL __attribute__((amdgpu_flat_work_group_size(256,256)))

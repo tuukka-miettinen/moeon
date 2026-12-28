@@ -6,11 +6,11 @@
 // The direct path keeps large batches within the original memory budget.
 template<int Parts,int Step> DEVICE void stripe_sum(Args a){
     constexpr int Ahead=8;
-    const int lane=tid()&31,wave=tid()>>5, stripe=gx()/Parts, part=gx()%Parts;
+    const int lane=tid()&31,wave=wave_id(), stripe=gx()/Parts, part=gx()%Parts;
     const auto job=a.at<Task>(0)[gy()];
     const int block0=128*stripe;
-    const auto weights=reinterpret_cast<const u8*>(job.down)+block0*128*17;
-    const float* values=a.at(1)+gy()*4096;
+    const auto weights=global_ptr<const u8>(job.down)+block0*128*17;
+    const float GLOBAL* values=a.at(1)+gy()*4096;
     const int row0=16*(lane/4)+2*(lane&3);
     f4 sum={};
     for(int group=0;group<16/Parts;group+=Step){
@@ -21,8 +21,8 @@ template<int Parts,int Step> DEVICE void stripe_sum(Args a){
         const float mine=values[i*32+lane];
         u32 bits=__builtin_amdgcn_ballot_w32(mine!=0.f);
         f4 partial={};
-        const auto s0=*reinterpret_cast<const u16*>(w+row0);
-        const auto s1=*reinterpret_cast<const u16*>(w+row0+8);
+        const auto s0=*reinterpret_cast<const u16 GLOBAL*>(w+row0);
+        const auto s1=*reinterpret_cast<const u16 GLOBAL*>(w+row0+8);
         // Keep several independent cache line reads in flight. Lane
         // indices are uniform within a wave. A sentinel at bit 31
         // makes ctz defined for an empty mask, including a partial
@@ -33,7 +33,7 @@ template<int Parts,int Step> DEVICE void stripe_sum(Args a){
             #pragma unroll
             for(int j=0;j<Ahead;j++){
                 indices[j]=__builtin_ctz(bits | 0x80000000u);
-                const auto p=reinterpret_cast<const u16*>(w+128+indices[j]*64)+lane;
+                const auto p=reinterpret_cast<const u16 GLOBAL*>(w+128+indices[j]*64)+lane;
                 codes[j]=bits?*p:0;
                 bits&=bits-1;
             }
@@ -72,16 +72,16 @@ template<int Parts> DEVICE void stripe_reduce(Args a){
     for(int j=0;j<Parts;j++)result+=data[768*j];
     a.at(1)[a.at<Task>(2)[gy()].output*768+idx]=result;
 }
-KERNEL void column_down(Args a){stripe_sum<1,2>(a);}
-KERNEL void column_parts(Args a){stripe_sum<8,2>(a);}
-KERNEL void column_sum(Args a){stripe_reduce<8>(a);}
+KERNEL WG256 void column_down(Args a){stripe_sum<1,2>(a);}
+KERNEL WG256 void column_parts(Args a){stripe_sum<8,2>(a);}
+KERNEL WG256 void column_sum(Args a){stripe_reduce<8>(a);}
 
 // Four waves share 128 output rows, or 64 when processing two panels.
 // One lane per row loads a word from each of four consecutive columns.
 // Transpose the bytes for a single aligned load at the WMMA input.
-template<int Rows> DEVICE Word4 load_columns(const u8* cols){
+template<int Rows> DEVICE Word4 load_columns(const u8 GLOBAL* cols){
     if(Rows<128 && tid()>=Rows)return {};
-    const auto src=reinterpret_cast<const u32*>(cols+128)+64*(tid()/(Rows/8))+tid()%(Rows/8);
+    const auto src=reinterpret_cast<const u32 GLOBAL*>(cols+128)+64*(tid()/(Rows/8))+tid()%(Rows/8);
     return Word4{src[0],src[16],src[32],src[48]};
 }
 template<int Rows> DEVICE void turn(Word4 words,u32* tile){
@@ -118,12 +118,12 @@ template<int TM> DEVICE void column_group(Args a,Group group){
     const int first=(gy()&1)*(128-Rows);
     constexpr int blocks=width/32, bytes=128*17;
     const int lane=tid()&31, u=lane%16;
-    const int out=first+gx()*128+16*TN*(tid()/32);
+    const int out=first+gx()*128+16*TN*wave_id();
     SHARED __attribute__((aligned(16))) u32 buf[2][4*Rows];
     const auto tasks=a.at<Task>(0)+group.first;
-    const auto w=reinterpret_cast<const u8*>(tasks[0].down)+gx()*blocks*bytes;
+    const auto w=global_ptr<const u8>(tasks[0].down)+gx()*blocks*bytes;
     const int base=group.first-a.n[0];
-    const h16* packed[TM];
+    const h16 GLOBAL* packed[TM];
     #pragma unroll
     for(int i=0;i<TM;i++){
         int src=u+16*(i%4);
