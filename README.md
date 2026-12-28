@@ -84,22 +84,22 @@ The draft consumes about 1.68 GiB of extra VRAM plus one extra KV layer. Reduce 
 
 ### Standard mode on the RX 7900 XTX
 
-We ran [three rounds over HTTP](docs/performance.md#http-and-agent-results-on-1a92b98) on a Ryzen 7 5700X with 96 GiB of DDR4-3200. The [AM4 launcher](examples/am4-xtx.sh) used the Uncensored MXFP4_MOE model, a local expert profile, a Q8_0 MTP head, a 16,384-token batch limit, `--hot 174` and an explicit `MOEON_JUNCTION_C=84`. The measured build used a CPU pause threshold of 75 °C and a resume threshold of 73 °C. The table shows medians including cooling. The first token can be a reasoning token.
+We ran [three rounds over HTTP](docs/performance.md#http-and-agent-results-on-aa827b9) on a Ryzen 7 5700X with 96 GiB of DDR4-3200. The [AM4 launcher](examples/am4-xtx.sh) used the Uncensored MXFP4_MOE model, a local expert profile, a Q8_0 MTP head, a 16,384-token batch limit, `--hot 174` and an explicit `MOEON_JUNCTION_C=84`. The CPU pauses at 85 °C and resumes below 84 °C. The table shows medians including cooling. The first token can be a reasoning token.
 
 | Fresh input | Prefill | Time to first token | Generation |
 | --- | ---: | ---: | ---: |
-| 44 tokens | 250 tok/s | 199 ms | 144.7 tok/s |
-| 1,058 tokens of code | 1,950 tok/s | 545 ms | One token |
-| 4,096 tokens | 4,781 tok/s | 884 ms | 139.6 tok/s |
-| 16,360 tokens | 4,854 tok/s | 3.398 s | 136.5 tok/s |
+| 44 tokens | 251 tok/s | 198 ms | 141.4 tok/s |
+| 1,058 tokens of code | 1,957 tok/s | 543 ms | One token |
+| 4,096 tokens | 5,013 tok/s | 845 ms | 138.8 tok/s |
+| 16,360 tokens | 5,035 tok/s | 3.279 s | 135.0 tok/s |
 
-Eight clients reached a median **288.4 tok/s** in three bursts with four seconds between them. The CPU peaked at 67 °C during that suite. On a separate [ten-minute run](docs/performance.md#ten-minutes-with-eight-clients-on-1a92b98) with different prompts and no breaks, eight clients averaged **138.6 tok/s**. Both rates include prompt processing and cooling.
+Eight clients reached a median **288.8 tok/s combined** in three bursts with four seconds between them. The CPU peaked at 72.25 °C during that suite. In a separate [three-minute replay](docs/performance.md#short-cooling-checks-on-ac3b408) without breaks, eight clients averaged **272.5 tok/s combined** and the CPU peaked at 77.5 °C. Both rates include prompt processing and cooling.
 
-With the current 85 °C CPU target, eight clients averaged **272.5 tok/s** in a [three-minute replay](docs/performance.md#short-cooling-checks-on-ac3b408) without breaks. The CPU peaked at 77.5 °C. Ten-minute performance with this target remains unmeasured.
+An earlier [ten-minute run](docs/performance.md#ten-minutes-with-eight-clients-on-1a92b98) at a 75 °C CPU target averaged 138.6 tok/s combined and spent 49% of the time cooling. Ten-minute performance at the current 85 °C target remains unmeasured.
 
 [Earlier Pyroclast runs](docs/performance.md#comparing-the-previous-engine) on this host reached 4,381 tok/s at 4K prefill, 4,961 tok/s at 16K and 282.7 tok/s across eight clients. They were faster on single-stream generation. The engines used different settings and generated different replies.
 
-Two simulated agents completed 12 turns in a median of 1.96 seconds and four completed 24 turns in 2.78 seconds. All 126 workflow turns, 18 file rewrites and the [Pi and Hermes checks](docs/agents.md#client-and-workflow-checks) passed.
+Two simulated agents completed 12 turns in a median of 1.98 seconds and four completed 24 turns in 2.79 seconds. All 126 workflow turns, 18 file rewrites and the [Pi and Hermes checks](docs/agents.md#client-and-workflow-checks) passed.
 
 For full-file changes, [the edit benchmark](docs/performance.md#rewriting-a-file-through-a-tool) checks the exact proposed file, including whitespace. Run `python3 tools/edits.py` to compare source lookup on and off without writing files.
 

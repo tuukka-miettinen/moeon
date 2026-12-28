@@ -236,6 +236,28 @@ The AM4 launcher selected six workers for small jobs and eight for groups of 24 
 
 All six solo responses and 24 concurrent responses matched. The first burst took 4.77 s including 930 ms of cooling with the AM4 profile, compared with 4.09 s including 285 ms before. The next two bursts reached 250.7 and 248.1 tok/s. Lower CPU time in the controlled replay did not yield a clear throughput win under sustained load. Both runs peaked at 86 °C junction and 69.5 °C CPU with no swap growth. The AM4 run started at 51 °C junction and 54.8 °C CPU.
 
+## HTTP and agent results on aa827b9
+
+The [AM4 results](results/am4-aa827b9.json) cover 201 requests on the 5700X and 7900 XTX. We repeated the [previous HTTP suite](#http-and-agent-results-on-1a92b98) with the same model, expert profile, Q8_0 draft, joint confidence thresholds, 16,384-token batch limit, `--hot 174` and 84 °C GPU junction target. The CPU now pauses at 85 °C and resumes below 84 °C. A separate supervisor stops the test at 88 °C CPU or 89 °C on any GPU sensor.
+
+The table gives medians over three rounds including cooling. [Earlier Pyroclast runs](#comparing-the-previous-engine) used different settings and generated different text.
+
+| Measurement | `1a92b98` | `aa827b9` | Earlier Pyroclast |
+| --- | ---: | ---: | ---: |
+| 4K prefill, tok/s | 4,781 | 5,013 | 4,381 |
+| 4K first token | 0.884 s | 0.845 s | 0.963 s |
+| 4K generation, tok/s | 139.6 | 138.8 | 157.4 |
+| 16K prefill, tok/s | 4,854 | 5,035 | 4,961 |
+| 16K first token | 3.398 s | 3.279 s | 3.327 s |
+| 16K generation, tok/s | 136.5 | 135.0 | 155.5 |
+| Eight clients combined, tok/s | 288.4 | 288.8 | 282.7 |
+
+Prefill improved by 4.8% at 4K and 3.7% at 16K. Generation fell by 0.8 and 1.5 tok/s respectively. Neither moeon build reached its CPU pause threshold. The newer run started with a warmer GPU junction (56 °C versus 44 °C). All 26 sequential and 24 concurrent response hashes matched `1a92b98`.
+
+Eight clients generated 128 tokens each in three bursts with four seconds between bursts. Combined rates were 288.8, 299.4 and 287.7 tok/s, including prompts and 0.013 s of total cooling. The last stream started in a median 301 ms. The median of the 24 streams’ 95th-percentile update gaps was 33 ms. The engine copied 50,945 expert pairs and processed 68,461 CPU expert rows, the same totals as before.
+
+All 12 correctness checks, 126 workflow turns, 18 exact rewrites and live Pi and Hermes calls passed. The one-, two- and four-agent medians were 1.21, 1.98 and 2.79 s. The CPU peaked at 72.25 °C, the GPU junction at 86 °C and the GPU fan at 1,002 RPM. Swap usage did not grow.
+
 ## Short cooling checks on ac3b408
 
 The [AM4 profile](#am4-profile) now pauses at 85 °C CPU and resumes below 84 °C. We repeated the start of the [earlier ten-minute workload](#ten-minutes-with-eight-clients-on-1a92b98) on two fresh servers with the same model, draft, expert profile and 84 °C GPU junction target. The [measurements](results/am4-ac3b408.json) include prompts, cooling and completion of the final eight-client burst. Both runs restored zero cached tokens and had zero swap growth.
