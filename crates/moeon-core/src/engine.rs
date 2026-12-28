@@ -186,7 +186,7 @@ struct Work {
     host_allowed: bool,
     transfer: Stream,
     cold: Staging,
-    released_slabs: Vec<Vec<(usize, usize)>>,
+    released_slabs: Vec<(usize, usize)>,
     workspace: Workspace,
     decode_cache: bool,
     lending: Lending,
@@ -428,12 +428,8 @@ impl Engine {
         model.draft = draft;
         if let Some(hist) = &profile_hist {
             let tables = hist.as_chunks::<512>().0;
-            let banks = model
-                .blocks
-                .iter_mut()
-                .filter_map(|b| b.ffn.as_mut()?.routed.as_mut());
-            for (r, counts) in banks.zip(tables) {
-                r.bank.prime(&dev, counts)?;
+            for (bank, counts) in model.banks_mut().zip(tables) {
+                bank.prime(&dev, counts)?;
             }
             let min_l = per_layer.iter().copied().min().unwrap_or(0);
             let max_l = per_layer.iter().copied().max().unwrap_or(0);
@@ -442,10 +438,8 @@ impl Engine {
             );
         }
         if buf.host.is_some() && std::env::var("MOEON_CPU_STABLE").as_deref() == Ok("1") {
-            for b in &mut model.blocks {
-                if let Some(r) = b.ffn.as_mut().and_then(|f| f.routed.as_mut()) {
-                    r.bank.track_session();
-                }
+            for bank in model.banks_mut() {
+                bank.track_session();
             }
         }
         dev.sync()?;
@@ -510,13 +504,8 @@ impl Engine {
     /// Calling this between batches also clears any previous assignment.
     pub fn set_decode_cache(&mut self, enable: bool) -> Result<usize> {
         self.dev.sync()?;
-        for routed in self
-            .model
-            .blocks
-            .iter_mut()
-            .filter_map(|b| b.ffn.as_mut()?.routed.as_mut())
-        {
-            routed.bank.clear_workspace();
+        for bank in self.model.banks_mut() {
+            bank.clear_workspace();
         }
         self.buf.lending = Lending::None;
         self.buf.decode_cache = enable && self.config.hot > 0;
@@ -572,65 +561,76 @@ impl Engine {
     pub fn resident_limit(&self) -> usize {
         self.expert_slots().0 / 28
     }
-    /// Return a slab from each nonempty expert bank to the
-    /// context allocator. All experts retain a full, immutable host copy.
-    /// The caller sets its current free-memory requirement in bytes.
+    /// Lend the context allocator only the slabs it needs. Keep cycling
+    /// through the banks across requests so a series of small loans does
+    /// not empty one layer first. A full host copy always remains available.
     pub fn reserve(&mut self, bytes: usize) -> Result<bool> {
         if self.free()? >= bytes {
             return Ok(true);
         }
         self.dev.sync()?;
+        let mut banks: Vec<_> = self.model.banks_mut().collect();
+        let loans = &mut self.buf.released_slabs;
+        let mut next = loans.last().map_or(0, |&(idx, _)| idx + 1);
         loop {
-            let mut round = Vec::with_capacity(28);
-            for (idx, r) in self
-                .model
-                .blocks
-                .iter_mut()
-                .filter_map(|b| b.ffn.as_mut()?.routed.as_mut())
-                .enumerate()
-            {
-                if let Some(slab) = r.bank.release() {
-                    round.push((idx, slab.size()));
-                    drop(slab);
-                }
-            }
-            if round.is_empty() {
-                break;
-            }
-            self.buf.released_slabs.push(round);
-            if self.free()? >= bytes {
+            let mut shortfall = bytes.saturating_sub(self.dev.free()?);
+            if shortfall == 0 {
                 return Ok(true);
             }
+            let before = loans.len();
+            for _ in 0..banks.len() {
+                let idx = next % banks.len();
+                next = idx + 1;
+                if let Some(slab) = banks[idx].release() {
+                    let size = slab.size();
+                    loans.push((idx, size));
+                    shortfall = shortfall.saturating_sub(size);
+                    if shortfall == 0 {
+                        break;
+                    }
+                }
+            }
+            if loans.len() == before {
+                return Ok(false);
+            }
+            // Recheck actual availability after a partial or full round.
+            // Driver accounting can differ from the requested slab sizes.
         }
-        Ok(false)
     }
 
-    /// Restore one round of released slabs when extra context memory has
-    /// become available again. New slots fill from future route requests.
+    /// Restore at most one round in reverse release order, including
+    /// partial slabs. New slots fill from future route requests.
     pub fn replenish(&mut self, reserve: usize) -> Result<()> {
-        let Some(round) = self.buf.released_slabs.last() else {
+        let loans = &mut self.buf.released_slabs;
+        let Some(&(_, size)) = loans.last() else {
             return Ok(());
         };
-        let need: usize = round.iter().map(|&(_, b)| b).sum();
-        if self.dev.free()? < reserve.saturating_add(need) {
+        // The driver can round a slab up to a 2 MiB boundary. Avoid
+        // allocating and immediately returning it on every decode step.
+        let fits = |free: usize, size: usize| {
+            free.saturating_sub(reserve) >= size.next_multiple_of(2 << 20)
+        };
+        let mut free = self.dev.free()?;
+        if !fits(free, size) {
             return Ok(());
         }
-        let mut slabs = Vec::with_capacity(round.len());
-        for &(idx, bytes) in round {
-            let Ok(slab) = self.dev.allocate(bytes) else {
-                return Ok(());
+        let mut banks: Vec<_> = self.model.banks_mut().collect();
+        for _ in 0..banks.len() {
+            let Some(&(idx, size)) = loans.last() else {
+                break;
             };
-            slabs.push((idx, slab));
-        }
-        self.buf.released_slabs.pop();
-        let mut banks: Vec<_> = self
-            .model
-            .blocks
-            .iter_mut()
-            .filter_map(|b| b.ffn.as_mut()?.routed.as_mut())
-            .collect();
-        for (idx, slab) in slabs {
-            banks[idx].bank.restore(slab);
+            if !fits(free, size) {
+                break;
+            }
+            let Ok(slab) = self.dev.allocate(size) else {
+                break;
+            };
+            free = self.dev.free()?;
+            if free < reserve {
+                break;
+            }
+            banks[idx].restore(slab);
+            loans.pop();
         }
         Ok(())
     }
@@ -853,10 +853,8 @@ impl Engine {
         let b = &self.buf;
         let c = &self.config;
         if b.host.is_some() && batch.iter().all(|i| i.state.seen == 0) {
-            for block in &mut self.model.blocks {
-                if let Some(r) = block.ffn.as_mut().and_then(|f| f.routed.as_mut()) {
-                    r.bank.begin_session();
-                }
+            for bank in self.model.banks_mut() {
+                bank.begin_session();
             }
         }
         let trace_start = b
@@ -917,11 +915,7 @@ impl Engine {
                 let ws = &self.buf.workspace;
                 let next_lending = ws.lending(self.buf.streams.addr(), count);
                 if self.buf.lending != next_lending {
-                    let banks = self
-                        .model
-                        .blocks
-                        .iter_mut()
-                        .filter_map(|b| Some(&mut b.ffn.as_mut()?.routed.as_mut()?.bank));
+                    let banks = self.model.banks_mut();
                     let (shared, short) = ws.slots(next_lending);
                     crate::residency::share_workspace(banks, shared, short);
                     self.buf.lending = next_lending;

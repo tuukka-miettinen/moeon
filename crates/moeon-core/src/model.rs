@@ -273,6 +273,13 @@ impl Loader<'_> {
     }
 }
 impl Model {
+    /// Permanent slabs and workspace loans use the same bank order.
+    pub fn banks_mut(&mut self) -> impl Iterator<Item = &mut Bank> {
+        self.blocks
+            .iter_mut()
+            .filter_map(|b| Some(&mut b.ffn.as_mut()?.routed.as_mut()?.bank))
+    }
+
     pub fn load(
         d: &Device,
         w: &mut Weights,
