@@ -31,6 +31,10 @@ fn number(option: &str, fallback: usize) -> Result<usize> {
     })
 }
 impl Transport {
+    pub(super) fn thread_counts(&self) -> (usize, usize) {
+        self.workers.borrow().thread_counts()
+    }
+
     pub(super) fn open(d: &Device, columns: bool) -> Result<Option<Self>> {
         let (threads, bulk) = match std::env::var("MOEON_CPU_WORKERS").as_deref() {
             Ok("am4") => {

@@ -16,6 +16,32 @@ The launcher sets a 16,384-token batch limit, an average of 174 permanent expert
 
 The [AM4 worker setting](../crates/moeon-core/src/engine/host/am4.rs) counts distinct physical cores in the process affinity mask and respects the parallelism available to the process. It leaves placement to Linux. Without topology information it budgets two logical CPUs per core, rounding up. At most six workers handle small jobs. Large batches of sparse experts can use up to eight, with at least three groups per worker. Consecutive rows for one expert form groups of up to four. The caller counts as one worker, so a 5700X starts seven helpers and normally wakes five. Numeric settings keep a fixed pool of 1–16 workers. Zero turns CPU offload off.
 
+### Compare AM4 settings with fixed inputs
+
+Use the same model paths, draft setting and local expert profile for both runs. These commands start a fresh process for each configuration. Run them one at a time with the server stopped.
+
+```sh
+sh examples/am4-xtx.sh bench --prompt 16360 --steps 64 --clients 1,2,8 > am4.json
+MOEON_CPU_WORKERS=6 sh examples/am4-xtx.sh bench --prompt 16360 --steps 64 --clients 1,2,8 > six.json
+```
+
+The [model replay](../crates/moeon-bench/src/turn.rs) uses full logits and predetermined continuations. It shares the completed prompt pages across clients, reserves space for the largest client count plus a 160 MiB driver margin and reuses the expert cache between client counts. Keep their order fixed. HTTP requests also exercise scheduling, drafting, sampling and streaming.
+
+| Report field | Interpretation |
+| --- | --- |
+| `cpu_workers`, `bulk_cpu_workers` | Actual worker limits, including the caller. |
+| `usage.process_cpu_s` | Total CPU seconds across process threads for this phase on Linux. Divide by the phase's wall seconds for average core use. |
+| `usage.thermal_pause_s` | Time in deliberate cooling pauses during this phase. Throughput includes these pauses. |
+| `usage.vram_experts`, `usage.workspace_experts` | Permanent and temporary expert slots at the end of the phase. |
+| `traffic.expert_bytes` | Bytes of expert pairs sent to the GPU in this phase. Other PCIe traffic is excluded. |
+| `traffic.cpu_jobs` | Rows computed on CPU. Multiple rows can share the same expert weights. |
+
+Use `prefill` and each entry of `decode` for the phase results. For live serving, `/stats` exposes the same worker limits and a cumulative `expert_bytes` counter. Subtract two readings to measure an interval.
+
+With the 16,360-token prompt and 64 forced steps above, the AM4 launcher selected six and eight workers. Prefill transferred 7,977 pairs (24.83 GiB) and took 3.65 s including 66 ms of cooling. One, two and eight clients retained the same 4,740 permanent slots and 538 temporary slots. This test exercises a partial page at the end of the prompt and a new page after 24 steps. A separate 4,096-token replay restricted to CPU IDs `0-3,8-11` selected four workers for both pools and also completed all three client counts.
+
+We also checked `/stats` with a warmup and four standalone eight-client bursts. The counter matched the transfer sum from all five phases (206.23 GiB). The bursts reached a median 297.2 tok/s. All 32 streamed outputs matched the [earlier eight-worker run](#eight-http-clients-with-and-without-a-loan) at 295.1 tok/s. Neither run included long prompts.
+
 ### Choosing the number of workers
 
 We replayed [two eight-stream bursts](#lending-draft-memory-to-the-target) with 4,550 permanent and 1,050 temporary slots during decode. Each burst used 42 prompt tokens and 112 forced tokens per stream. Two eight-worker controls bracketed the six-worker test. The totals cover one pair of bursts, averaging the controls. Both configurations copied 27,265 expert pairs. All 1,792 compact score rows matched.
@@ -42,6 +68,26 @@ The AM4 launcher selected six workers for small jobs and eight for groups of 24 
 | Eight clients after long prompts, tok/s | 250.3 | 248.1 |
 
 All six solo responses and 24 concurrent responses matched. The first burst took 4.77 s including 930 ms of cooling with the AM4 profile, compared with 4.09 s including 285 ms before. The next two bursts reached 250.7 and 248.1 tok/s. Lower CPU time in the controlled replay did not yield a clear throughput win under sustained load. Both runs peaked at 86 °C junction and 69.5 °C CPU with no swap growth. The AM4 run started at 51 °C junction and 54.8 °C CPU.
+
+## HTTP and agent results on 28a77f7
+
+The [AM4 launcher](#am4-profile) ran the [full three-round protocol](#http-and-agent-results-on-3f54b1e) with the Uncensored MXFP4_MOE model, a local expert profile, Q8_0 MTP, a 65,536-token context, eight slots, a 512 MiB prefix cache and `MOEON_JUNCTION_C=84`. This [run on the Ryzen 7 5700X](results/am4-mxfp4.json) used a batch limit of 16,384 and `--hot 174`. GPU junction started at 55 °C and the CPU at 52.4 °C. Peaks during the complete suite were 85 °C and 69.5 °C with no swap growth.
+
+Medians include cooling. All timed prompts started with zero cached tokens. [Pyroclast 0.6.21](#comparing-the-previous-engine) used different settings and generated different continuations on this host. Its column uses the earlier saved runs.
+
+| Measurement | moeon AM4 | Earlier Pyroclast |
+| --- | ---: | ---: |
+| 4K prefill, tok/s | 4,229 | 4,381 |
+| 4K first token | 0.997 s | 0.963 s |
+| 4K generation, tok/s | 136.6 | 157.4 |
+| 16K prefill, tok/s | 4,464 | 4,961 |
+| 16K first token | 3.694 s | 3.327 s |
+| 16K generation, tok/s | 133.8 | 155.5 |
+| Eight clients combined, tok/s | 280.5 | 282.7 |
+
+The short prompt reached its first token in 197 ms and generated 140.5 tok/s. The code prompt returned a single token in 555 ms. All 12 instruction, reasoning and tool checks passed. The following eight-client bursts reached 245.8, 280.5 and 280.7 tok/s including prefill, with 277 ms median cooling. In the [shorter protocol](#first-am4-profile-comparison) the same server build went straight from long prompts into the bursts and reached a median 248.1 tok/s. Workload order and thermal history matter.
+
+The [workflow](../tools/workflow.py) completed 126 of 126 turns. Each client had six turns. One, two and four clients took a median 1.23, 1.98 and 2.81 s respectively across three rounds. All 18 [whole-file rewrites](../tools/edits.py) matched exactly. Live Pi and Hermes each read a local file through a tool and returned its verification phrase. The server handled 201 requests in total.
 
 ## Keeping attention scores in registers
 

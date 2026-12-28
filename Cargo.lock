@@ -474,6 +474,7 @@ name = "moeon-bench"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "libc",
  "moeon-core",
  "moeon-hip",
  "serde_json",

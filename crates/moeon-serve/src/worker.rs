@@ -349,7 +349,10 @@ impl Queue {
         let n = self.active.len() + self.held.len();
         let (host_entries, host_bytes) = self.cache.ram_usage();
         let (permanent, borrowed) = model.expert_slots();
+        let (small, bulk) = model.cpu_workers();
         let s = json!({"active":n,"queued":self.pending.len(),"running":n,
+            "cpu_workers":small,"bulk_cpu_workers":bulk,
+            "expert_bytes":model.traffic.expert_bytes(),
             "resident_limit":permanent / 28,"vram_experts":permanent,"workspace_experts":borrowed,
             "interleaved_steps":self.turns,"suspended":self.held.len(),
             "decoding":self.active.iter().filter(|l|l.first.is_some()).count(),

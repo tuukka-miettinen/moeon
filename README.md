@@ -24,7 +24,7 @@ The [AM4 performance plan](docs/optimizations.md#performance-plan-for-am4) track
 1. Check for Linux x86-64, a Radeon RX 7900 XTX visible to HIP, and access to `/dev/kfd` and the render node. Check for other GPU jobs. Leave running services alone unless your operator explicitly asks you to stop one.
 2. Use Rust 1.90 or later with Cargo, Clang and LLD with AMDGPU support, and a working HIP runtime. Development uses Clang/LLD 21 and ROCm 7.1. Set `MOEON_CLANG`, `MOEON_LLD` and `MOEON_HIP` to the compiler, linker and libamdhip64 shared library paths if auto-detection fails.
 3. Set `MOEON_MODEL` to a directory containing just the two GGUF shards of **NemoChonk Nano 95B A7B Preview Uncensored MXFP4_MOE**. Keep draft models in another directory. Check that the operator has these weights and has reviewed their license. Keep weights and prompts outside Git.
-4. Build and verify the host before running a benchmark.
+4. Build and verify the host before running a benchmark. The final command starts the [AM4 profile](docs/performance.md#am4-profile) for a dedicated 24 GiB RX 7900 XTX, AVX2, FMA, F16C and k10temp. For other setups use `moeon serve nemochonk --port 8080` with your own limits.
 
 ```sh
 git clone https://github.com/tuukka-miettinen/moeon.git
@@ -37,7 +37,7 @@ moeon devices --check
 RAYON_NUM_THREADS=8 moeon bench nemochonk --layer 3 --iterations 20
 cargo run --release --locked --example smoke -- --long
 moeon bench nemochonk --prompt 512 --steps 64 --clients 1,2,8
-moeon serve nemochonk --port 8080
+sh examples/am4-xtx.sh --port 8080
 ```
 
 After the server loads, run these checks from a second shell.
@@ -51,13 +51,9 @@ python3 tools/agents.py --clients 2
 python3 tools/workflow.py --clients 2
 ```
 
-On AM4 with a dedicated 24 GiB RX 7900 XTX, AVX2, FMA, F16C and k10temp, use the [AM4 profile](docs/performance.md#am4-profile) in place of the serve command above.
+The [AM4 launcher](examples/am4-xtx.sh) uses up to six CPU workers for small jobs and eight for large groups, bounded by the available cores. It fits a 16K prompt in one batch on the test host. If VRAM is tight, try `MOEON_HOT=160 sh examples/am4-xtx.sh`. The [previous launcher](examples/xtx-avx2.sh) remains available with a 4K batch and eight fixed workers.
 
-```sh
-sh examples/am4-xtx.sh --port 8080
-```
-
-It uses up to six CPU workers for small jobs and eight for large groups, bounded by the available cores. It fits a 16K prompt in one batch on the test host. If VRAM is tight, try `MOEON_HOT=160 sh examples/am4-xtx.sh`. The [previous launcher](examples/xtx-avx2.sh) remains available with a 4K batch and eight fixed workers.
+With the server stopped, run `sh examples/am4-xtx.sh bench --prompt 16360 --steps 64 --clients 1,2,8` to [compare worker settings](docs/performance.md#compare-am4-settings-with-fixed-inputs). The JSON report includes CPU time, cooling and expert transfer bytes for prefill and each client count.
 
 The default context limit is 65,536 tokens per session. Set the same value in your client. [Client checks](docs/agents.md#client-and-workflow-checks) cover a real Pi file read, a real Hermes tool call and two simulated edit and retry loops.
 
@@ -84,19 +80,18 @@ The draft consumes about 1.68 GiB of extra VRAM plus one extra KV layer. Reduce 
 
 ### Standard mode on the RX 7900 XTX
 
-On a Ryzen 7 5700X with 96 GiB DDR4-3200, we measured the Uncensored MXFP4_MOE model [after GPU checks and again after idle](docs/performance.md#http-and-agent-results-on-6ea5baf). Both runs used the [tuned launcher](examples/xtx-avx2.sh) with a local expert profile, a Q8_0 MTP head, a 4,096-token batch limit, `--hot 176` and an explicit `MOEON_JUNCTION_C=84`. Each figure is the median of three rounds with cooling pauses included.
+We ran [three rounds over HTTP](docs/performance.md#http-and-agent-results-on-28a77f7) on a Ryzen 7 5700X with 96 GiB of DDR4-3200. The [AM4 launcher](examples/am4-xtx.sh) used the Uncensored MXFP4_MOE model, a local expert profile, a Q8_0 MTP head, a 16,384-token batch limit, `--hot 174` and an explicit `MOEON_JUNCTION_C=84`. The table shows medians including cooling. The first token can be a reasoning token.
 
-The table gives time to first token and generation speed for fresh prompts. The code test generated one token. The eight-client rate includes prompt processing.
+| Fresh input | Prefill | Time to first token | Generation |
+| --- | ---: | ---: | ---: |
+| 44 tokens | 253 tok/s | 197 ms | 140.5 tok/s |
+| 1,058 tokens of code | 1,913 tok/s | 555 ms | One token |
+| 4,096 tokens | 4,229 tok/s | 997 ms | 136.6 tok/s |
+| 16,360 tokens | 4,464 tok/s | 3.694 s | 133.8 tok/s |
 
-| Workload | After GPU checks | After idle |
-| --- | ---: | ---: |
-| 44 fresh tokens | 193 ms · 136.8 tok/s | 193 ms · 138.0 tok/s |
-| 1,058 tokens of code | 571 ms | 573 ms |
-| 4,096 fresh tokens | 1.035 s · 133.9 tok/s | 1.026 s · 133.8 tok/s |
-| 16,360 fresh tokens | 5.720 s · 121.6 tok/s | 4.280 s · 136.7 tok/s |
-| Eight clients combined | 202.1 tok/s | 233.4 tok/s |
+Eight clients together reached **280.5 tok/s** including prompt processing after the short correctness checks. When the bursts directly followed six long requests, [the median was 248.1 tok/s](docs/performance.md#first-am4-profile-comparison). Earlier Pyroclast runs on this host reached 282.7 tok/s and still lead on long prompts.
 
-Two simulated agents completed 12 turns in a median of 2.04 seconds and four completed 24 turns in 3.18 seconds. Both groups reused 82% of their prompt tokens. The [Pi and Hermes checks](docs/agents.md#client-and-workflow-checks) also passed. Time to first token can include reasoning. Results depend on the workload and cooling conditions. [Earlier Pyroclast measurements](docs/performance.md#comparing-the-previous-engine) remain faster on the long prompts and eight-client test.
+Two simulated agents completed 12 turns in a median of 1.98 seconds and four completed 24 turns in 2.81 seconds. All 126 workflow turns, 18 file rewrites and the [Pi and Hermes checks](docs/agents.md#client-and-workflow-checks) passed.
 
 For full-file changes, [the edit benchmark](docs/performance.md#rewriting-a-file-through-a-tool) checks the exact proposed file, including whitespace. Run `python3 tools/edits.py` to compare source lookup on and off without writing files.
 

@@ -203,6 +203,16 @@ impl Workers {
         })
     }
 
+    /// Configured worker counts for ordinary and grouped dispatches.
+    pub fn thread_counts(&self) -> (usize, usize) {
+        let small = self.pool.threads;
+        #[cfg(target_arch = "x86_64")]
+        let extra = self.extra.as_ref().map_or(0, |p| p.handles.len());
+        #[cfg(not(target_arch = "x86_64"))]
+        let extra = 0;
+        (small, small + extra)
+    }
+
     #[cfg(target_arch = "x86_64")]
     fn run_groups(&self, work: impl Fn() + Sync) {
         let main = || self.pool.run(|_| work());
@@ -383,7 +393,7 @@ impl Workers {
 
         // When there are enough expert groups (>= 3*threads) to balance load,
         // fuse up + mask + sparse down per group so 16 KiB mid stays in L1/L2.
-        let threads = self.pool.threads + self.extra.as_ref().map_or(0, |p| p.handles.len());
+        let (_, threads) = self.thread_counts();
         if groups.len() >= 3 * threads {
             let cursor = AtomicUsize::new(0);
             self.run_groups(|| {
@@ -627,6 +637,7 @@ mod tests {
         assert!(Workers::with_bulk_threads(6, 17).is_err());
         for (small, bulk) in [(1, 2), (3, 3), (6, 8)] {
             let workers = Workers::with_bulk_threads(small, bulk).unwrap();
+            assert_eq!(workers.thread_counts(), (small, bulk));
             for _ in 0..16 {
                 let calls = AtomicUsize::new(0);
                 workers.pool.run(|_| {

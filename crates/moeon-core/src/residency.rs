@@ -39,6 +39,14 @@ pub struct Traffic {
     pub promotions: u64,
 }
 
+impl Traffic {
+    /// Full expert pairs copied from host memory, excluding activations
+    /// and the host's own reads for CPU jobs.
+    pub fn expert_bytes(self) -> u64 {
+        self.pairs_copied * PAIR as u64
+    }
+}
+
 #[derive(Clone)]
 struct Policy {
     slot: [usize; EXPERTS],

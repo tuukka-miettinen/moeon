@@ -530,6 +530,14 @@ impl Engine {
     pub fn has_cpu_workers(&self) -> bool {
         self.buf.host.is_some() && self.use_tiles
     }
+    /// Worker limits including the caller, or zeroes for GPU-only execution.
+    pub fn cpu_workers(&self) -> (usize, usize) {
+        self.buf
+            .host
+            .as_ref()
+            .filter(|_| self.use_tiles)
+            .map_or((0, 0), host::Transport::thread_counts)
+    }
     /// Run a batch using the GPU's reduction order on every expert.
     /// A nested scheduling window cannot re-enable CPU execution for a
     /// suspended request when the window returns.

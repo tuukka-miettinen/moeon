@@ -1,6 +1,6 @@
 //! Coarse stream timestamps. Never insert a per-kernel synchronization.
 //! Use only for diagnosis, since recording events adds some launch cost.
-use super::{Fence, PAIR, Pass, Result, Traffic};
+use super::{Fence, Pass, Result, Traffic};
 use std::{
     collections::BTreeMap,
     time::{Duration, Instant},
@@ -54,7 +54,7 @@ impl Pass<'_> {
             "cpu_jobs": after.cpu_jobs - initial.cpu_jobs,
             "promotions": after.promotions - initial.promotions,
             "pairs_copied": copies,
-            "expert_bytes": copies * PAIR as u64,
+            "expert_bytes": after.expert_bytes() - initial.expert_bytes(),
         });
         eprintln!("host target {} {metrics}", self.count);
     }

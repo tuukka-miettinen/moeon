@@ -15,6 +15,12 @@ export MOEON_TOOL_DRAFT=${MOEON_TOOL_DRAFT:-1}
 export MOEON_BLOCKING_SYNC=${MOEON_BLOCKING_SYNC:-1}
 export MOEON_CPU_PACING=${MOEON_CPU_PACING:-1}
 
+if [ "${1:-}" = bench ]; then
+    shift
+    exec "${MOEON_BIN:-target/release/moeon}" bench nemochonk \
+        --batch "${MOEON_BATCH:-4096}" --hot "${MOEON_HOT:-176}" "$@"
+fi
+
 exec "${MOEON_BIN:-target/release/moeon}" serve nemochonk \
     --batch "${MOEON_BATCH:-4096}" --hot "${MOEON_HOT:-176}" \
     --cache-mib "${MOEON_CACHE_MIB:-512}" "$@"
