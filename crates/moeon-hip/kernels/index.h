@@ -85,9 +85,9 @@ KERNEL void index_choose(Args a){
     }
 }
 
-// Prefix of all lanes strictly preceding this one. Eight 32-lane
-// subgroups exchange a single word each. The caller synchronizes the
-// block before reusing the array of subgroup totals.
+// Exclusive prefix for the first 256 threads. All waves participate in
+// the barrier and need a word in sums. Only the first eight contribute
+// to the result. Synchronize before reusing sums.
 DEVICE u32 earlier(u32 input,u32* sums){
     u32 lane=tid()%32, wave=tid()/32, value=input;
     #pragma unroll
@@ -181,6 +181,91 @@ KERNEL void index_scan(Args a){choose_parallel<1>(a);}
 KERNEL void index_banks(Args a){choose_parallel<8>(a);}
 KERNEL void index_bank8(Args a){choose_parallel<8,8>(a);}
 KERNEL void index_bank32(Args a){choose_parallel<8,32>(a);}
+
+// Keep one query in registers for all four radix passes and emission.
+// Split each reference lane's strided walk into four consecutive pieces.
+// The score stride can be larger than the live range of this stripe.
+template<int Items> DEVICE void choose_cached(Args a){
+    static_assert(Items<=64);
+    SHARED u32 count[8][256], prefix, remaining, sums[32], offset[256];
+    const u32 t=gx(), col=tid()%256, part=tid()/256;
+    Row r=a.at<Row>(1)[t];
+    Sequence s=a.at<Sequence>(0)[r.sequence];
+    const u32 n=s.history+r.offset+1;
+    if(n<=2048)return;
+    const auto keys=a.at<u32>(2)+t*a.n[0];
+    auto dst=a.at<u32>(3)+2048*t;
+    const u32 first=col+256*part*Items;
+    u32 v[Items];
+    #pragma unroll
+    for(int i=0;i<Items;i++){
+        u32 j=first+256*i;
+        v[i]=j<n?keys[j]:0;
+    }
+    if(!tid()){prefix=0;remaining=2048;}
+    u32 mask=0;
+    #pragma unroll 1
+    for(int shift=24;shift>=0;shift-=8){
+        count[part][col]=count[part+4][col]=0;
+        sync();
+        u32 seek=prefix, need=remaining;
+        #pragma unroll
+        for(int i=0;i<Items;i++){
+            if((v[i]&mask)==seek && first+256*i<n)
+                __atomic_fetch_add(count[(tid()/32)%8]+((v[i]>>shift)&255),1u,__ATOMIC_RELAXED);
+        }
+        sync();
+        u32 bin=255-col,total=0;
+        if(!part){
+            #pragma unroll
+            for(int bank=0;bank<8;bank++)total+=count[bank][bin];
+        }
+        u32 higher=earlier(total,sums);
+        if(higher<need && higher+total>=need){
+            prefix=seek|(bin<<shift);
+            remaining=need-higher;
+        }
+        mask|=255u<<shift;
+        sync();
+    }
+    // At most 2,047 keys beat the threshold. An exclusive prefix for
+    // any live key has at most 65,535 ties, even on an all-equal row.
+    u32 threshold=prefix,counts=0;
+    #pragma unroll
+    for(int i=0;i<Items;i++){
+        counts+=(v[i]>threshold)+((v[i]==threshold && first+256*i<n)<<16);
+    }
+    count[part][col]=counts;
+    sync();
+    u32 total=0,local=0;
+    #pragma unroll
+    for(int i=0;i<4;i++){
+        u32 c=count[i][col];
+        total+=c;
+        if(i<part)local+=c;
+    }
+    u32 previous=earlier(total,sums);
+    if(!part)offset[col]=previous;
+    sync();
+    u32 before=offset[col]+local;
+    u32 base=before&65535, tie=2048-remaining+(before>>16);
+    #pragma unroll
+    for(int i=0;i<Items;i++){
+        u32 j=first+256*i;
+        if(v[i]>threshold)dst[base++]=j;
+        else if(v[i]==threshold && tie<2048 && j<n)dst[tie++]=j;
+    }
+}
+KERNEL __attribute__((amdgpu_flat_work_group_size(1024,1024)))
+void index_cached4(Args a){choose_cached<4>(a);}
+KERNEL __attribute__((amdgpu_flat_work_group_size(1024,1024)))
+void index_cached8(Args a){choose_cached<8>(a);}
+KERNEL __attribute__((amdgpu_flat_work_group_size(1024,1024)))
+void index_cached18(Args a){choose_cached<18>(a);}
+KERNEL __attribute__((amdgpu_flat_work_group_size(1024,1024)))
+void index_cached32(Args a){choose_cached<32>(a);}
+KERNEL __attribute__((amdgpu_flat_work_group_size(1024,1024)))
+void index_cached64(Args a){choose_cached<64>(a);}
 
 // Adjacent queries in one sequence read the same historical index
 // keys. Keep the four heads and the original FP32 accumulation order.

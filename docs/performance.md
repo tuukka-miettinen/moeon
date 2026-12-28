@@ -4,6 +4,22 @@ moeon 0.0.1 is under development. The main question is how long a coding agent w
 
 For the eight-core AVX2 host, start with [the tuned launch](#one-launch-for-the-rx-7900-xtx-and-a-ryzen-with-avx2). Older entries preserve the settings used for each measurement.
 
+## Keeping attention scores in registers
+
+The [sparse index selector](../crates/moeon-hip/kernels/index.h) finds the 2,048 highest scores by comparing one byte at a time. For up to 65,536 keys, a 1,024-thread workgroup can keep the scores in registers through all four passes. Each of the original 256 lanes splits its positions into four consecutive pieces. The final scan counts both higher scores and ties in the original order. Longer rows use the streaming selector. For more than 64 queries, we keep the streaming path through 8,192 keys and above 32,768.
+
+The [index test](../examples/index.rs) matched all 31 cases, including 65,536 equal scores and a row one key beyond the largest cached size. Times below include the launch and synchronization amortized across five calls for small batches and a single call for 507 queries.
+
+| Queries × visible positions | Previous selector | Cached selector |
+| --- | ---: | ---: |
+| 3 × 4,096 | 14.9 µs | 10.6 µs |
+| 1 × 16,384 | 19.6 µs | 13.3 µs |
+| 3 × 16,730 | 20.9 µs | 13.9 µs |
+| 507 × 16,384 | 174.8 µs | 110.7 µs |
+| 1 × 65,536 | 48.5 µs | 32.0 µs |
+
+With 509 queries over 4,096 keys the streaming path took 66.7 µs and the cached path took 75.4 µs. The [full GPU replay](#matched-memory-and-score-check) matched all 13,107,200 logits and 132 proposed tokens. Active time for the first 16,360-token prompt was 3.547 s against 3.554 s in the previous run. Cooling differed between runs, so this single observation gives little evidence about wall time.
+
 ## Lending draft memory to the target
 
 The MTP block has two 816 MiB arrays of MXFP4 weights. Neither is needed to update draft keys while the target processes tokens. With `MOEON_DECODE_CACHE=1`, the server can [lend both arrays](../crates/moeon-core/src/engine/draft.rs) to the target when at least six lanes are active, none needs neural drafting and no other prompt is suspended. The loan adds up to 512 temporary expert slots. At a batch limit of 16,384, this brings capacity to 1,050 during decode and 713 through 4,096 rows.

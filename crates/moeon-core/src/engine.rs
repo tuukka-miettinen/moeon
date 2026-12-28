@@ -1128,6 +1128,7 @@ impl Pass<'_> {
             let threads = match key {
                 "mqa_sum4" | "index_packed" | "filter_norm" => 128,
                 "routes_wave" => 32,
+                k if k.starts_with("index_cached") => 1024,
                 _ => 256,
             };
             self.d.run(
@@ -1758,13 +1759,18 @@ impl Pass<'_> {
                         &[m.index, grid, self.time, n],
                     )?;
                 }
+                // In one sequence, an early stripe can use a smaller
+                // selector. Keep the original stride between score rows.
+                let visible = if self.seq == 1 {
+                    self.time - self.count + start + n
+                } else {
+                    self.time
+                };
                 self.run(
-                    if !self.use_tiles {
-                        "index_choose"
-                    } else if self.time >= 65536 && n <= 64 {
-                        "index_bank32"
+                    if self.use_tiles {
+                        index_selector(n, visible)
                     } else {
-                        "index_bank8"
+                        "index_choose"
                     },
                     n,
                     1,
@@ -2417,9 +2423,44 @@ fn all_finite(row: &[f32]) -> bool {
         < f32::INFINITY.to_bits()
 }
 
+// A cached workgroup holds 1,024 scores per item. At high query counts
+// the smaller streaming workgroup wins on short rows.
+fn index_selector(queries: usize, visible: usize) -> &'static str {
+    match visible {
+        ..=8192 if queries > 64 => "index_bank8",
+        0..=4096 => "index_cached4",
+        4097..=8192 => "index_cached8",
+        8193..=18432 => "index_cached18",
+        18433..=32768 => "index_cached32",
+        32769..=65536 if queries <= 64 => "index_cached64",
+        _ if queries <= 64 => "index_bank32",
+        _ => "index_bank8",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_index_covers_the_last_visible_key() {
+        for queries in [1, 16, 64, 65, 4096] {
+            for items in [4, 8, 18, 32, 64] {
+                for visible in [1024 * items - 1, 1024 * items, 1024 * items + 1] {
+                    let name = index_selector(queries, visible);
+                    if let Some(size) = name.strip_prefix("index_cached") {
+                        let capacity = size.parse::<usize>().unwrap() * 1024;
+                        assert!(visible <= capacity && capacity <= 65536);
+                    } else if queries <= 64 {
+                        assert_eq!(name, "index_bank32");
+                        assert!(visible > 65536);
+                    } else {
+                        assert_eq!(name, "index_bank8");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn workspace_slots_never_cross_a_live_buffer_boundary() {

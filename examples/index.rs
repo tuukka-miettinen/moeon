@@ -38,9 +38,18 @@ fn main() -> Result<()> {
         (319, 16360, true),
         (501, 16513, false),
         (3, 4096, false),
+        (3, 4168, false),
+        (8, 8192, false),
+        (2, 8193, true),
         (1, 16384, false),
         (3, 16381, false),
+        (3, 16730, false),
+        (2, 18432, false),
+        (3, 18433, true),
+        (3, 32769, false),
         (1, 65536, false),
+        (3, 65536, true),
+        (2, 65537, false),
         (8, 131071, false),
         (1, LEN, false),
         (3, LEN, true),
@@ -83,7 +92,7 @@ fn main() -> Result<()> {
         let mut reference = vec![];
         let mut chosen = vec![];
         let iterations = if count <= 16 { 5 } else { 1 };
-        let variants = [
+        let mut variants = vec![
             ("index_scores", 1, 1),
             ("index_two", 2, 1),
             ("index_four", 4, 1),
@@ -95,6 +104,18 @@ fn main() -> Result<()> {
             ("index_bank8", 0, 1),
             ("index_bank32", 0, 1),
         ];
+        if let Some((_, name)) = [
+            (4096, "index_cached4"),
+            (8192, "index_cached8"),
+            (18432, "index_cached18"),
+            (32768, "index_cached32"),
+            (65536, "index_cached64"),
+        ]
+        .into_iter()
+        .find(|&(capacity, _)| len <= capacity)
+        {
+            variants.push((name, 0, 1));
+        }
         // Establish bitwise agreement before timing. Vary launch order
         // so no variant is always first after a cooling pause.
         for round in 0..=11 {
@@ -158,7 +179,11 @@ fn main() -> Result<()> {
                         dev.run(
                             key,
                             [count as u32, 1, 1],
-                            256,
+                            if key.starts_with("index_cached") {
+                                1024
+                            } else {
+                                256
+                            },
                             Launch::args(
                                 &[seq.addr(), rows.addr(), scratch.addr(), dst.addr()],
                                 &[len as u32],
