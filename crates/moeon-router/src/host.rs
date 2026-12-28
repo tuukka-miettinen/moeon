@@ -598,28 +598,37 @@ unsafe fn rows<const WIDTH: usize, const UP: bool, const N: usize>(
     unsafe {
         let table = _mm_loadu_si128(MX.as_ptr().cast());
         let pitch = out.len() / N;
+        // The 5700X benefits from keeping the two alternating sums in
+        // registers. Process an even number of blocks together so their
+        // accumulator indices are constant after unrolling. Reusing the
+        // weights across inputs leaves fewer registers for each input.
+        let unroll = if N == 1 { 4 } else { 2 };
+        assert!(WIDTH.is_multiple_of(32 * unroll));
         for row in 0..pitch {
             let ptr = w.as_ptr().add(row * (WIDTH / 32 * 17));
             let mut acc = [[_mm256_setzero_ps(); 2]; N];
-            for block in 0..WIDTH / 32 {
-                let p = ptr.add(17 * block);
-                let q = _mm_loadu_si128(p.add(1).cast());
-                let lo = _mm_shuffle_epi8(table, _mm_and_si128(q, mask));
-                let hi = _mm_shuffle_epi8(table, _mm_and_si128(_mm_srli_epi16::<4>(q), mask));
-                let levels = [
-                    _mm256_cvtph_ps(_mm_unpacklo_epi8(zero, lo)),
-                    _mm256_cvtph_ps(_mm_unpackhi_epi8(zero, lo)),
-                    _mm256_cvtph_ps(_mm_unpacklo_epi8(zero, hi)),
-                    _mm256_cvtph_ps(_mm_unpackhi_epi8(zero, hi)),
-                ];
-                let scale = _mm256_set1_ps(SCALE[*p as usize]);
-                for (&v, acc) in x.iter().zip(&mut acc) {
-                    let vals = v.as_ptr().add(32 * block);
-                    let mut dot = _mm256_mul_ps(levels[0], _mm256_loadu_ps(vals));
-                    for (i, &v) in levels.iter().enumerate().skip(1) {
-                        dot = _mm256_fmadd_ps(v, _mm256_loadu_ps(vals.add(8 * i)), dot);
+            for group in 0..WIDTH / (32 * unroll) {
+                for offset in 0..unroll {
+                    let block = group * unroll + offset;
+                    let p = ptr.add(17 * block);
+                    let q = _mm_loadu_si128(p.add(1).cast());
+                    let lo = _mm_shuffle_epi8(table, _mm_and_si128(q, mask));
+                    let hi = _mm_shuffle_epi8(table, _mm_and_si128(_mm_srli_epi16::<4>(q), mask));
+                    let levels = [
+                        _mm256_cvtph_ps(_mm_unpacklo_epi8(zero, lo)),
+                        _mm256_cvtph_ps(_mm_unpackhi_epi8(zero, lo)),
+                        _mm256_cvtph_ps(_mm_unpacklo_epi8(zero, hi)),
+                        _mm256_cvtph_ps(_mm_unpackhi_epi8(zero, hi)),
+                    ];
+                    let scale = _mm256_set1_ps(SCALE[*p as usize]);
+                    for (&v, acc) in x.iter().zip(&mut acc) {
+                        let vals = v.as_ptr().add(32 * block);
+                        let mut dot = _mm256_mul_ps(levels[0], _mm256_loadu_ps(vals));
+                        for (i, &v) in levels.iter().enumerate().skip(1) {
+                            dot = _mm256_fmadd_ps(v, _mm256_loadu_ps(vals.add(8 * i)), dot);
+                        }
+                        acc[block % 2] = _mm256_fmadd_ps(dot, scale, acc[block % 2]);
                     }
-                    acc[block % 2] = _mm256_fmadd_ps(dot, scale, acc[block % 2]);
                 }
             }
             for (j, acc) in acc.iter().enumerate() {
@@ -681,6 +690,45 @@ mod tests {
         }));
         assert!(result.is_err());
         assert_eq!(completed.load(Ordering::Relaxed), 4);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_rows_cover_every_block_at_each_group_size() {
+        if !quant::fast_cpu() {
+            return;
+        }
+        // Small binary fractions make the scalar reference exact even
+        // though its reduction order differs from the AVX2 kernel.
+        fn check<const WIDTH: usize, const UP: bool, const N: usize>() {
+            let mut weights = vec![0u8; 3 * WIDTH / 32 * 17];
+            for (i, packet) in weights.as_chunks_mut::<17>().0.iter_mut().enumerate() {
+                packet[0] = 116 + (i % 5) as u8;
+                for (j, w) in packet[1..].iter_mut().enumerate() {
+                    *w = (i * 43 + j * 17 + 3) as u8;
+                }
+            }
+            let inputs: [Vec<f32>; N] = std::array::from_fn(|r| {
+                (0..WIDTH)
+                    .map(|i| (((i * (r + 3) + 15 * r) % 31) as f32 - 15.) / 64.)
+                    .collect()
+            });
+            let mut out = vec![f32::NAN; 3 * N];
+            product::<WIDTH, UP, N>(&weights, inputs.each_ref().map(Vec::as_slice), &mut out);
+            for (x, group) in inputs.iter().zip(out.as_chunks::<3>().0) {
+                assert!(group.iter().any(|&v| v != 0.));
+                for (row, &got) in weights.chunks_exact(WIDTH / 32 * 17).zip(group) {
+                    let y = quant::scalar(row, x);
+                    assert_eq!(got, if UP { activate(y) } else { y });
+                }
+            }
+        }
+        check::<LATENT, true, 1>();
+        check::<LATENT, true, 2>();
+        check::<LATENT, true, 3>();
+        check::<LATENT, true, 4>();
+        check::<EXPANDED, false, 1>();
+        check::<EXPANDED, false, 2>();
     }
 
     #[cfg(target_arch = "x86_64")]

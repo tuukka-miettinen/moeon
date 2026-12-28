@@ -1,8 +1,9 @@
 //! CPU-only throughput of cold MXFP4 jobs with one or two tokens.
+//! Set MOEON_SPARSE_EXPERTS=1 for packed columns and about 16% active rows.
 use anyhow::Result;
 use moeon_router::{
-    LATENT, PLANE, SELECT,
-    host::{Job, Workers},
+    EXPANDED, LATENT, PLANE, SELECT,
+    host::{Job, Workers, pack_columns},
 };
 use std::hint::black_box;
 use std::time::{Duration, Instant};
@@ -13,6 +14,7 @@ fn main() -> Result<()> {
         .map(|s| s.parse::<usize>())
         .transpose()?
         .unwrap_or(4);
+    let columns = std::env::var("MOEON_SPARSE_EXPERTS").as_deref() == Ok("1");
     let mut pool = Workers::new(threads)?;
     let len = 48;
     let mut w = vec![0x75u8; len * 2 * PLANE];
@@ -22,9 +24,33 @@ fn main() -> Result<()> {
         block[0] = 114 + (seed % 5) as u8;
         block[1..5].copy_from_slice(&seed.to_ne_bytes());
     }
-    let input: Vec<_> = (0..4 * LATENT)
+    let mut input: Vec<_> = (0..4 * LATENT)
         .map(|i| (i % 29) as f32 / 64. - 0.25)
         .collect();
+    if columns {
+        // With nonnegative inputs, choosing the sign of a whole up row
+        // gives a known, scattered pattern of exact zeros after activation.
+        // Keep the exponent and both nibble magnitudes intact.
+        input.iter_mut().for_each(|x| *x = x.abs());
+        let mut packed = vec![0u8; PLANE];
+        let mut active = 0;
+        for pair in w.as_chunks_mut::<{ 2 * PLANE }>().0 {
+            let (up, down) = pair.split_at_mut(PLANE);
+            for row in up.as_chunks_mut::<{ PLANE / EXPANDED }>().0 {
+                let keep = row[4] < 41;
+                active += usize::from(keep);
+                let sign = if keep { 0 } else { 0x88 };
+                for block in row.as_chunks_mut::<17>().0 {
+                    for b in &mut block[1..] {
+                        *b = (*b & 0x77) | sign;
+                    }
+                }
+            }
+            pack_columns(down, &mut packed)?;
+            down.copy_from_slice(&packed);
+        }
+        println!("packed columns, {active}/{} active rows", len * EXPANDED);
+    }
     for count in [1, 2, 4, 8, 12, 16, 24] {
         let mut jobs = (0..count)
             .map(|i| Job {
@@ -41,18 +67,18 @@ fn main() -> Result<()> {
                 for (i, p) in jobs.iter_mut().enumerate() {
                     p.expert = i + j * count;
                 }
-                pool.execute(&w, &input, &jobs, &mut y)?;
+                pool.execute_with_columns(&w, columns, &input, &jobs, &mut y)?;
                 black_box(&y);
             }
             times.push(before.elapsed().as_secs_f64() * 1e6 / 48.);
             std::thread::sleep(Duration::from_millis(6));
         }
         times.sort_by(|x, y| x.total_cmp(y));
-        println!(
-            "{threads} workers, {count} jobs, {:.2} us/expert, {:.2} GB/s",
-            times[2],
-            2. * PLANE as f64 / 1000. / times[2]
-        );
+        print!("{threads} workers, {count} jobs, {:.2} us/expert", times[2]);
+        if !columns {
+            print!(", {:.2} GB/s", 2. * PLANE as f64 / 1000. / times[2]);
+        }
+        println!();
     }
     // Same 24 weights, same two inputs per expert. The control orders
     // jobs by token so only the grouped run can share a weight decode.
@@ -81,7 +107,7 @@ fn main() -> Result<()> {
             for j in &mut jobs {
                 j.expert += range;
             }
-            pool.execute(&w, &input, &jobs, &mut y)?;
+            pool.execute_with_columns(&w, columns, &input, &jobs, &mut y)?;
             black_box(&y);
         }
         times[pairs as usize].push(start.elapsed().as_secs_f64() * 1e6 / 96.);

@@ -77,6 +77,40 @@ The AM4 launcher selected six workers for small jobs and eight for groups of 24 
 
 All six solo responses and 24 concurrent responses matched. The first burst took 4.77 s including 930 ms of cooling with the AM4 profile, compared with 4.09 s including 285 ms before. The next two bursts reached 250.7 and 248.1 tok/s. Lower CPU time in the controlled replay did not yield a clear throughput win under sustained load. Both runs peaked at 86 °C junction and 69.5 °C CPU with no swap growth. The AM4 run started at 51 °C junction and 54.8 °C CPU.
 
+## Keeping AVX2 sums in registers
+
+The [AM4 expert loop](../crates/moeon-router/src/host.rs) accumulates even and odd MXFP4 blocks separately. In the previous single-input loop, the compiler placed both running sums on the stack and used a variable index on every block. Processing four blocks together lets the compiler keep both sums in vector registers on the 5700X. When two to four inputs share the same weights we use two blocks per iteration. The reduction order and AVX2, FMA and F16C requirements are unchanged. This applies to the up projection and the row-based down projection. Sparse down projections still skip inactive columns.
+
+Run the [CPU benchmark](../crates/moeon-router/examples/host.rs) with the number of workers to test. The first command uses the original dense workload. The second packs the down projections by column and gives about 16% of the up rows positive activations. It reports time per expert without estimating bandwidth from skipped weights. Both runs compare the output bits for separate and grouped pairs.
+
+```sh
+MOEON_SPARSE_EXPERTS=0 cargo run -p moeon-router --release --locked --example host -- 6
+MOEON_SPARSE_EXPERTS=1 cargo run -p moeon-router --release --locked --example host -- 6
+```
+
+We linked the same benchmark to the old and new router libraries with the release profile's ThinLTO and four code generation units. With six workers on the 5700X, these are medians of five runs per version in alternating order. The sparse fixture activated 31,792 of 196,608 rows. Times are microseconds per token per expert.
+
+| Jobs per submission | Dense before | Dense after | Sparse before | Sparse after |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 100.32 | 92.31 | 84.69 | 80.72 |
+| 4 | 89.42 | 84.28 | 77.09 | 73.25 |
+| 8 | 88.12 | 82.71 | 75.94 | 71.20 |
+| 24 | 86.36 | 83.73 | 72.97 | 68.65 |
+| 24 grouped pairs | 53.50 | 49.75 | 50.25 | 48.40 |
+
+Build settings matter here. A diagnostic linked without ThinLTO emitted a different loop and lost most of the single-input gain. With ThinLTO, the benchmark and server produced matching instruction sequences for all six row functions after normalizing addresses. This held for both versions.
+
+In the full AM4 engine, the effect on throughput was small. We alternated the two loops with the same weights and a fresh expert profile before each trial. The [404-token continuation](#timing-the-same-404-token-continuation) ran three times per loop with `--hot 166`. For eight clients we used `--hot 174` and two trials per loop, each with two bursts of 42 prompt tokens and 112 forced continuations per lane. All recorded scores matched bit for bit within each workload.
+
+| Workload | Process CPU ms per generated token, before → after | Wall tok/s, before → after |
+| --- | ---: | ---: |
+| Single client after 4K | 25.25 → 24.82 | 139.2 → 139.5 |
+| Eight clients | 12.61 → 12.53 | 310.5 → 309.4 |
+
+CPU time covers generation across all process threads. Eight-client throughput includes prompt processing and cooling. The eight-client trials paused for a total of 116 ms before and 172 ms after the change. Excluding those pauses the rates were 313.6 and 314.1 tok/s. The clearer gain was lower CPU use on a single stream.
+
+We also restricted the 5700X to four cores and their siblings (`0-3,8-11`) and repeated the eight-client workload. The AM4 profile selected four workers. With the usual 56% CPU share for short busy batches, the two runs averaged 270.5 tok/s including cooling and 304.4 tok/s excluding it. Single runs at 42%, 48%, 54% and 58% reached 290.6, 299.1, 305.1 and 301.6 tok/s excluding cooling. At 42% the engine transferred 31,470 pairs across the two bursts, up from 25,387. The alternative shares changed two to five winning text tokens out of 1,792. We kept the 56% default. A restricted 5700X still has its original memory system and caches.
+
 ## Batching small transfers during generation
 
 The [target and draft](../crates/moeon-core/src/engine/tables.rs) each upload the active page addresses, sequence descriptors, row indices and token IDs together. The target includes the indices of rows that need logits. This replaces four or five small HIP copies per pass with one. If another request interrupts a prompt, the engine keeps the original bytes and restores the tables before resuming the next layer.
