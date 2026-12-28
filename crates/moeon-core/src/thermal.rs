@@ -54,8 +54,8 @@ impl CpuPacing {
                 .parse::<f32>()
                 .context("MOEON_CPU_TARGET_C needs a temperature in Celsius")?;
             ensure!(
-                (60.0..=80.0).contains(&c),
-                "MOEON_CPU_TARGET_C needs a value from 60 to 80"
+                (60.0..=85.0).contains(&c),
+                "MOEON_CPU_TARGET_C needs a value from 60 to 85"
             );
             (c, c - 1.)
         } else {
@@ -65,7 +65,7 @@ impl CpuPacing {
         Ok(Self {
             target_c,
             resume_below_c,
-            stop_c: 85.,
+            stop_c: 90.,
         })
     }
 
@@ -375,13 +375,13 @@ mod tests {
 
     #[test]
     fn cpu_target_is_bounded_and_cannot_change_the_stop() {
-        for value in ["59.9", "80.1", "85", "NaN", "inf", "-1", "bad", ""] {
+        for value in ["59.9", "85.1", "88", "90", "NaN", "inf", "-1", "bad", ""] {
             assert!(CpuPacing::new(false, Some(value)).is_err());
         }
-        for value in [None, Some("60"), Some("72.5"), Some("75"), Some("80")] {
+        for value in [None, Some("60"), Some("72.5"), Some("75"), Some("85")] {
             let pacing = CpuPacing::new(false, value).unwrap();
-            assert!(pacing.check(84.999).is_ok());
-            for c in [0., -1., 85., 85.001, f32::NAN] {
+            assert!(pacing.check(89.999).is_ok());
+            for c in [0., -1., 90., 90.001, f32::NAN] {
                 assert!(pacing.check(c).is_err());
             }
         }
@@ -390,10 +390,11 @@ mod tests {
     #[test]
     fn cpu_pause_and_resume_use_separate_boundaries() {
         for (quiet, target, pause, resume) in [
+            (false, Some("85"), 85., 84.),
             (false, Some("75"), 75., 74.),
             (false, Some("72.5"), 72.5, 71.5),
             (false, None, 69.5, 69.),
-            (true, Some("75"), 67., 66.),
+            (true, Some("85"), 67., 66.),
         ] {
             let mut m = monitor(quiet, target);
             assert!(m.cpu_pacing().is_none());
@@ -412,14 +413,14 @@ mod tests {
 
     #[test]
     fn a_cooling_pause_requires_both_cpu_and_gpu_to_cool() {
-        let mut m = monitor(false, Some("75"));
+        let mut m = monitor(false, Some("85"));
         m.junction_c = 84.;
         m.rpm = 750;
-        m.cpu = Some(sensor("cpu", 75.));
+        m.cpu = Some(sensor("cpu", 85.));
         assert!(m.should_pause(false, 0.));
-        m.cpu = Some(sensor("cpu", 74.));
+        m.cpu = Some(sensor("cpu", 84.));
         assert!(m.should_pause(false, 1.));
-        m.cpu = Some(sensor("cpu", 73.875));
+        m.cpu = Some(sensor("cpu", 83.875));
         m.sensors[0].current_c = 83.;
         assert!(m.should_pause(false, 1.));
         m.sensors[0].current_c = 82.;
