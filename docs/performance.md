@@ -122,6 +122,10 @@ Each interval ends at the completed burst closest to the minute boundary. Throug
 
 The supervisor saw a peak CPU temperature of 75 °C, a peak GPU junction temperature of 86 °C and zero swap growth. The GPU fan ran at a median 746 RPM and peaked at 1,547 RPM. We measured fan speed only. No sound level or CPU fan tachometer reading was available.
 
+### Narrowing the CPU cooling gap
+
+After the timed run we raised the resume threshold from 73 to 74 °C, keeping the pause at 75 °C. Both versions of the [temperature monitor](../crates/moeon-core/src/thermal.rs) evaluated the same 5,895 recorded samples using the short-batch thresholds. They agreed on every decision to start a pause. At 3,143 samples the CPU was at least 73 °C and below 74 °C, and the GPU met its resume conditions. In those samples the new setting would allow a paused engine to resume earlier. The readings include times when the engine was already running, and resuming changes subsequent temperatures. This replay checks the thresholds only. Sustained throughput with the narrower gap remains unmeasured.
+
 ## HTTP and agent results on 8906ec9
 
 The [three-round run](results/am4-8906ec9.json) used the same 5700X, 7900 XTX, Q8_0 MTP, local expert profile, 16,384-token batch limit, `--hot 174`, 84 °C junction target and four-second gaps as the [previous AM4 run](#http-and-agent-results-on-5e27dd6). The new run started at 52 °C junction and 55.25 °C CPU. It includes the [cache update for busy sessions](#expert-placement-with-six-to-eight-clients), smaller transfers, AVX2 changes and [four-wave projection](#four-waves-for-column-packed-experts). Medians include cooling. The [Pyroclast 0.6.21 results](#comparing-the-previous-engine) came from earlier runs on the same host with different settings and generated text.
@@ -1677,7 +1681,7 @@ The first HTTP run completed the 26 sequential requests, all 12 sanity checks wi
 
 ### CPU pacing with the standard GPU settings
 
-Set `MOEON_CPU_PACING=1` to require the Linux AMD k10temp sensor alongside the GPU sensors. Both launchers enable this option. The [AM4 launcher](#am4-profile) sets `MOEON_CPU_TARGET_C=75` by default. Standard mode accepts targets from 60 to 80 °C. The engine pauses at the configured target and sets the resume threshold 2 °C lower. With a target of 75 °C it stays paused at 73 °C and resumes below 73 °C once the GPU has also cooled.
+Set `MOEON_CPU_PACING=1` to require the Linux AMD k10temp sensor alongside the GPU sensors. Both launchers enable this option. The [AM4 launcher](#am4-profile) sets `MOEON_CPU_TARGET_C=75` by default. Standard mode accepts targets from 60 to 80 °C. The engine pauses at the configured target and sets the resume threshold 1 °C lower. With a target of 75 °C it stays paused at 74 °C and resumes below 74 °C once the GPU has also cooled.
 
 Without an explicit target, the AVX2 launcher and direct invocations with CPU pacing keep the original 69.5 °C pause and 69 °C resume thresholds. [Quiet mode](#quiet-operation) keeps its own 67 °C and 66 °C thresholds. When a CPU sensor is active, a reading of 85 °C or higher stops inference independently of the pacing target. The `cpu_pacing` field in `/stats` and the benchmark report shows `target_c`, `resume_below_c` and `stop_c`. It is null without a CPU sensor.
 

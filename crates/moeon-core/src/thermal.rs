@@ -57,7 +57,7 @@ impl CpuPacing {
                 (60.0..=80.0).contains(&c),
                 "MOEON_CPU_TARGET_C needs a value from 60 to 80"
             );
-            (c, c - 2.)
+            (c, c - 1.)
         } else {
             // Preserve the original pacing for launchers without a target.
             (69.5, 69.)
@@ -390,8 +390,8 @@ mod tests {
     #[test]
     fn cpu_pause_and_resume_use_separate_boundaries() {
         for (quiet, target, pause, resume) in [
-            (false, Some("75"), 75., 73.),
-            (false, Some("72.5"), 72.5, 70.5),
+            (false, Some("75"), 75., 74.),
+            (false, Some("72.5"), 72.5, 71.5),
             (false, None, 69.5, 69.),
             (true, Some("75"), 67., 66.),
         ] {
@@ -408,6 +408,22 @@ mod tests {
                 assert!(!m.should_pause(large, 1.));
             }
         }
+    }
+
+    #[test]
+    fn a_cooling_pause_requires_both_cpu_and_gpu_to_cool() {
+        let mut m = monitor(false, Some("75"));
+        m.junction_c = 84.;
+        m.rpm = 750;
+        m.cpu = Some(sensor("cpu", 75.));
+        assert!(m.should_pause(false, 0.));
+        m.cpu = Some(sensor("cpu", 74.));
+        assert!(m.should_pause(false, 1.));
+        m.cpu = Some(sensor("cpu", 73.875));
+        m.sensors[0].current_c = 83.;
+        assert!(m.should_pause(false, 1.));
+        m.sensors[0].current_c = 82.;
+        assert!(!m.should_pause(false, 1.));
     }
 
     #[test]
@@ -444,7 +460,6 @@ mod tests {
         assert!(!m.should_pause(false, 0.));
         m.sensors[0].current_c = 85.;
         assert!(m.should_pause(false, 0.));
-        m.sensors[0].current_c = 60.;
         m = monitor(true, None);
         for rpm in [800, 850, 950, 1050, 1150] {
             let prev = m.cooling_ratio(false);

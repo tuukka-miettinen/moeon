@@ -53,7 +53,7 @@ python3 tools/workflow.py --clients 2
 
 The [AM4 launcher](examples/am4-xtx.sh) uses up to six CPU workers for small jobs and eight for large groups, bounded by the available cores. It fits a 16K prompt in one batch on the test host. If VRAM is tight, try `MOEON_HOT=160 sh examples/am4-xtx.sh`. The [previous launcher](examples/xtx-avx2.sh) remains available with a 4K batch and eight fixed workers.
 
-The AM4 launcher enables [CPU pacing](docs/performance.md#cpu-pacing-with-the-standard-gpu-settings). It pauses at 75 °C and resumes below 73 °C once the GPU has cooled. To change the target, run `MOEON_CPU_TARGET_C=72 sh examples/am4-xtx.sh`. A CPU reading of 85 °C stops inference when CPU monitoring is active.
+The AM4 launcher enables [CPU pacing](docs/performance.md#cpu-pacing-with-the-standard-gpu-settings). It pauses at 75 °C and resumes below 74 °C once the GPU has cooled. To change the target, run `MOEON_CPU_TARGET_C=72 sh examples/am4-xtx.sh`. A CPU reading of 85 °C stops inference when CPU monitoring is active.
 
 The AM4 profile shares [long prompts](docs/performance.md#cpu-experts-above-4k) between the CPU and GPU and adapts the expert cache faster with [six to eight clients](docs/performance.md#expert-placement-with-six-to-eight-clients). CPU and GPU arithmetic differs slightly, so replies can change. Set `MOEON_LONG_PREFILL_CPU_ROWS=0` to keep batches above 4,096 tokens on the GPU or `MOEON_BUSY_CACHE=0` to keep the previous cache policy.
 
@@ -84,7 +84,7 @@ The draft consumes about 1.68 GiB of extra VRAM plus one extra KV layer. Reduce 
 
 ### Standard mode on the RX 7900 XTX
 
-We ran [three rounds over HTTP](docs/performance.md#http-and-agent-results-on-1a92b98) on a Ryzen 7 5700X with 96 GiB of DDR4-3200. The [AM4 launcher](examples/am4-xtx.sh) used the Uncensored MXFP4_MOE model, a local expert profile, a Q8_0 MTP head, a 16,384-token batch limit, `--hot 174`, the 75 °C CPU target and an explicit `MOEON_JUNCTION_C=84`. The table shows medians including cooling. The first token can be a reasoning token.
+We ran [three rounds over HTTP](docs/performance.md#http-and-agent-results-on-1a92b98) on a Ryzen 7 5700X with 96 GiB of DDR4-3200. The [AM4 launcher](examples/am4-xtx.sh) used the Uncensored MXFP4_MOE model, a local expert profile, a Q8_0 MTP head, a 16,384-token batch limit, `--hot 174` and an explicit `MOEON_JUNCTION_C=84`. The measured build used a CPU pause threshold of 75 °C and a resume threshold of 73 °C. The table shows medians including cooling. The first token can be a reasoning token.
 
 | Fresh input | Prefill | Time to first token | Generation |
 | --- | ---: | ---: | ---: |
@@ -93,7 +93,7 @@ We ran [three rounds over HTTP](docs/performance.md#http-and-agent-results-on-1a
 | 4,096 tokens | 4,781 tok/s | 884 ms | 139.6 tok/s |
 | 16,360 tokens | 4,854 tok/s | 3.398 s | 136.5 tok/s |
 
-Eight clients reached a median **288.4 tok/s** in three bursts with four seconds between them. The CPU peaked at 67 °C during that suite. On a separate [ten-minute run](docs/performance.md#ten-minutes-with-eight-clients-on-1a92b98) with different prompts and no breaks, eight clients averaged **138.6 tok/s**. Both rates include prompt processing and cooling.
+Eight clients reached a median **288.4 tok/s** in three bursts with four seconds between them. The CPU peaked at 67 °C during that suite. On a separate [ten-minute run](docs/performance.md#ten-minutes-with-eight-clients-on-1a92b98) with different prompts and no breaks, eight clients averaged **138.6 tok/s**. Both rates include prompt processing and cooling. These measurements predate the [change to a 74 °C resume threshold](docs/performance.md#narrowing-the-cpu-cooling-gap).
 
 [Earlier Pyroclast runs](docs/performance.md#comparing-the-previous-engine) on this host reached 4,381 tok/s at 4K prefill, 4,961 tok/s at 16K and 282.7 tok/s across eight clients. They were faster on single-stream generation. The engines used different settings and generated different replies.
 
