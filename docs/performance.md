@@ -89,6 +89,26 @@ We timed both paths in one instrumented build on the AM4 host with NemoChonk MXF
 
 We ran the previous kernels first and last at 4K and reversed the order at 16K. All 262,144 final scores matched bit for bit at each length. Expert copies and CPU rows also matched. Peak GPU junction was 82 °C and peak CPU temperature was 65.1 °C. Swap usage stayed flat. The [tiles example](../examples/tiles.rs) checks every output against the scalar reference at 1,024, 1,032 and 1,033 tokens, including the unused tail of the last tile.
 
+### Sharing residual reads during prefill
+
+When a batch has at least 2,048 rows and uses the feed-forward panels, two [stream kernels](../crates/moeon-hip/kernels/streams.h) reduce memory traffic within a layer.
+
+* The router and attention normalize different combinations of the same three residual streams. `read_pair` reads each value once and keeps two independent FP32 sums. The router uses the attention output buffer until its shrink projection finishes.
+* `write_ffn_panel` updates all three streams in FP32 and normalizes the new values while they are still in registers. It stores half-precision fragments directly in the layout consumed by the feed-forward projection, including the zero padding needed for a partial tile.
+
+We compared these kernels against the separate passes on `e1be41b` with profiling off, using the [same AM4 settings and warmup](#narrow-q8-projections-during-prefill). Each result averages two runs. We ran the shared reads first and last at 4K, then reversed the order at 16K.
+
+| Prompt tokens | Separate (ms) | Shared (ms) | Separate excluding cooling (ms) | Shared excluding cooling (ms) |
+| ---: | ---: | ---: | ---: | ---: |
+| 4,096 | 840.0 | 826.7 | 840.0 | 826.7 |
+| 16,360 | 3,369.0 | 3,327.3 | 3,335.4 | 3,278.7 |
+
+All 262,144 final scores, expert transfers and CPU row counts matched at each length. The GPU junction peaked at 85 °C and the CPU at 66.1 °C with no swap growth. The [streams example](../examples/streams.rs) also checks both normalized inputs, the updated residuals and every bit of the packed input at 2,048, 2,064 and 2,065 rows.
+
+Separate release checks matched the saved GPU-only and mixed CPU/GPU references across 29,884,416 logits and 300 draft proposals. With a 16,384-row batch limit the [workspace test](../examples/workspace.rs) matched all 196 evaluations with and without 538 temporary slots, including interrupted prompts and eight simultaneous sessions.
+
+Reading the next layer's inputs while writing the current layer's results took 3,301.6 ms of active compute at 16K, compared with 3,301.5 ms for the simpler approach in the same profiling run. Keeping the work inside a single layer lets an interrupted prompt resume with just its residuals. On the fixed 404-token decode, variants that combined short stream operations took 13.65–13.73 ms per target pass against 13.60 ms for the control. Short batches keep the separate passes.
+
 ### Two short-batch experiments on AM4
 
 We kept the existing decode kernels and cache policy after two tests on the same 404-token continuation. Each run restored the local expert profile and replayed the same 193 verification groups. Rates below exclude cooling and prompt processing.

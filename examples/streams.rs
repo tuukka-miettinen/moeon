@@ -1,0 +1,139 @@
+//! Check the two prefill stream kernels against the separate FP32 passes.
+use anyhow::{Result, ensure};
+use moeon_core::{
+    gguf::{Kind, Weights},
+    thermal::Monitor,
+};
+use moeon_hip::{Buffer, Device, Launch};
+
+const D: usize = 3072;
+
+fn compare(name: &str, a: &Buffer, b: &Buffer) -> Result<()> {
+    ensure!(a.size() == b.size() && a.size().is_multiple_of(4));
+    let mut left = vec![0u32; 1 << 18];
+    let mut right = vec![0u32; left.len()];
+    for offset in (0..a.size()).step_by(4 * left.len()) {
+        let n = left.len().min((a.size() - offset) / 4);
+        a.read(offset, &mut left[..n])?;
+        b.read(offset, &mut right[..n])?;
+        if let Some(i) = left[..n].iter().zip(&right).position(|(x, y)| x != y) {
+            anyhow::bail!("{name} differs at byte {}", offset + 4 * i);
+        }
+    }
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let w = Weights::open(std::env::var("MOEON_MODEL")?.as_ref())?;
+    let d = Device::open()?;
+    let mut monitor = Monitor::new(&d.info.pci)?;
+    let tensor = |key: &str, kind, shape: &[usize]| {
+        d.upload(w.checked(&format!("blk.3.{key}.weight"), kind, shape)?)
+    };
+    let read = |key: &str, norm: &str| -> Result<_> {
+        Ok((
+            tensor(&format!("hc_{key}_read"), Kind::F32, &[3])?,
+            tensor(norm, Kind::F32, &[D])?,
+        ))
+    };
+    let (rc, rn) = read("moe", "ffn_pre_exp_norm")?;
+    let (ac, an) = read("attn", "attn_norm")?;
+    let (fc, fnorm) = read("ffn", "ffn_norm")?;
+    let mix = tensor("hc_attn_mix", Kind::F16, &[3, 3])?;
+    let write = tensor("hc_attn_write", Kind::F32, &[3])?;
+    let mut seed = 37u32;
+    let mut value = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed as i32 as f32) * 4.656613e-10
+    };
+    // Dispatch cutoff, full 48-row tile and one live row in the last tile.
+    for rows in [2048usize, 2064, 2065] {
+        let padded = rows.next_multiple_of(48);
+        let data: Vec<f32> = (0..3 * rows * D).map(|_| value()).collect();
+        let x = d.upload(&data)?;
+        let y = d.upload(&data)?;
+        let update = d.upload(&(0..rows * D).map(|_| value()).collect::<Vec<_>>())?;
+        let mut run = |key, gx: usize, gy: usize, p: &[u64], n: &[u32]| {
+            monitor.poll(&d)?;
+            // SAFETY: each tensor has the width and row capacity of its
+            // kernel, including the final padding of both half panels.
+            unsafe { d.run(key, [gx as u32, gy as u32, 1], 256, Launch::args(p, n)) }
+        };
+        let reference = d.allocate(rows * D * 4)?;
+        let route = d.allocate(reference.size())?;
+        let attention = d.allocate(reference.size())?;
+        run(
+            "read_pair",
+            rows,
+            1,
+            &[
+                y.addr(),
+                rc.addr(),
+                rn.addr(),
+                route.addr(),
+                ac.addr(),
+                an.addr(),
+                attention.addr(),
+            ],
+            &[],
+        )?;
+        for (c, norm, result, name) in [
+            (&rc, &rn, &route, "shortcut"),
+            (&ac, &an, &attention, "attention"),
+        ] {
+            run(
+                "read_streams",
+                rows,
+                1,
+                &[x.addr(), c.addr(), norm.addr(), reference.addr()],
+                &[],
+            )?;
+            d.sync()?;
+            compare(name, &reference, result)?;
+        }
+        let expected = d.allocate(padded * D * 2)?;
+        // A missing padding store must fail even if the allocator returns zeros.
+        let actual = d.upload(&vec![u16::MAX; padded * D])?;
+        run(
+            "write_streams",
+            12,
+            rows,
+            &[x.addr(), mix.addr(), write.addr(), update.addr(), 0],
+            &[],
+        )?;
+        run(
+            "read_streams",
+            rows,
+            1,
+            &[x.addr(), fc.addr(), fnorm.addr(), reference.addr()],
+            &[],
+        )?;
+        run(
+            "panel_x",
+            D / 1024,
+            padded / 8,
+            &[reference.addr(), expected.addr()],
+            &[D as u32, rows as u32],
+        )?;
+        run(
+            "write_ffn_panel",
+            padded,
+            1,
+            &[
+                y.addr(),
+                mix.addr(),
+                write.addr(),
+                update.addr(),
+                fc.addr(),
+                fnorm.addr(),
+                actual.addr(),
+            ],
+            &[rows as u32],
+        )?;
+        d.sync()?;
+        compare("residuals", &x, &y)?;
+        compare("FFN input", &expected, &actual)?;
+        println!("{rows} rows, both reads, residuals and {padded} packed rows match bit for bit");
+    }
+    Ok(())
+}

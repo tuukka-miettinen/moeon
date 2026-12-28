@@ -1118,8 +1118,10 @@ impl Engine {
     }
 }
 
-// Both FFN projections use the same row tile, so the up pass can
-// produce the half fragments consumed directly by the down pass.
+// Both FFN projections consume half fragments. The attention update
+// produces the up input, and the up pass produces the down input.
+const FFN_TILE_ROWS: usize = 48;
+
 #[derive(Clone, Copy)]
 enum PanelOp {
     Projection { activate: bool },
@@ -1219,8 +1221,8 @@ impl Pass<'_> {
             && height.is_multiple_of(64)
             && n * height >= 8 * 1024 * 1024;
         let (key, cols, rows, align) = match op {
-            PanelOp::FfnUp => ("panel_up34", 64, 384, 48),
-            PanelOp::FfnDown => ("panel34", 64, 384, 48),
+            PanelOp::FfnUp => ("panel_up34", 64, 384, FFN_TILE_ROWS),
+            PanelOp::FfnDown => ("panel34", 64, 384, FFN_TILE_ROWS),
             PanelOp::Projection { .. } if vertical => ("panel34", 64, 384, 48),
             PanelOp::Projection { .. } => ("panel22", 128, 64, 32),
         };
@@ -1246,7 +1248,7 @@ impl Pass<'_> {
         )?;
         for start in (0..n).step_by(cap) {
             let count = cap.min(n - start);
-            let input = if matches!(op, PanelOp::FfnDown) {
+            let input = if matches!(op, PanelOp::FfnUp | PanelOp::FfnDown) {
                 x + (2 * start * width) as u64
             } else {
                 self.run(
@@ -2327,22 +2329,49 @@ impl Pass<'_> {
             )
         }
     }
-    fn attention_and_shared(&self, layer: &Block) -> Result<()> {
+    fn ffn_panels(&self) -> bool {
+        self.use_tiles && self.count >= 2048 && self.b.panels.is_some()
+    }
+
+    fn attention_and_shared(&self, layer: &Block, input_ready: bool) -> Result<()> {
         let b = self.b;
-        self.read(&layer.read)?;
+        if !input_ready {
+            self.read(&layer.read)?;
+        }
         match &layer.attention {
             Attention::Delta(g) => self.delta(layer, g)?,
             Attention::Sparse(m) => self.sparse(layer, m)?,
         }
-        self.write(&layer.write, 0)?;
+        let packed = layer.ffn.as_ref().filter(|_| self.ffn_panels());
+        if let Some(ffn) = packed {
+            // The padded FP16 fragments fit in the FP32 attention input.
+            let rows = self.count.next_multiple_of(FFN_TILE_ROWS);
+            debug_assert!(2 * rows * D <= 4 * self.count * D);
+            self.run(
+                "write_ffn_panel",
+                rows,
+                1,
+                &[
+                    b.streams.addr(),
+                    layer.write.mix.addr(),
+                    layer.write.coeff.addr(),
+                    b.y.addr(),
+                    ffn.read.coeff.addr(),
+                    ffn.read.norm.addr(),
+                    self.scratch.x,
+                ],
+                &[self.count],
+            )?;
+        } else {
+            self.write(&layer.write, 0)?;
+        }
         self.tick(match &layer.attention {
             Attention::Delta(_) => "GDP",
             Attention::Sparse(_) => "MQA",
         })?;
         if let Some(ffn) = &layer.ffn {
-            self.read(&ffn.read)?;
             let height = if ffn.routed.is_some() { 4096 } else { 12288 };
-            if self.use_tiles && self.count >= 2048 && self.b.panels.is_some() {
+            if packed.is_some() {
                 self.panels(
                     &ffn.up,
                     self.scratch.x,
@@ -2360,6 +2389,7 @@ impl Pass<'_> {
                     self.count,
                 );
             }
+            self.read(&ffn.read)?;
             let stripe = if ffn.routed.is_some() {
                 self.count
             } else {
@@ -2399,9 +2429,32 @@ impl Pass<'_> {
     fn layer(&self, layer: &mut Block, traffic: &mut Traffic) -> Result<()> {
         let b = self.b;
         let mut staged = None;
+        let mut input_ready = false;
         if let Some(r) = layer.ffn.as_mut().and_then(|f| f.routed.as_mut()) {
-            // The routed shortcut reads pre-attention streams.
-            self.read(&r.read)?;
+            // Both inputs use the pre-attention residuals. The shortcut
+            // can borrow y until the shrink projection consumes it.
+            let shortcut = if self.ffn_panels() {
+                self.run(
+                    "read_pair",
+                    self.count,
+                    1,
+                    &[
+                        b.streams.addr(),
+                        r.read.coeff.addr(),
+                        r.read.norm.addr(),
+                        b.y.addr(),
+                        layer.read.coeff.addr(),
+                        layer.read.norm.addr(),
+                        self.scratch.x,
+                    ],
+                    &[],
+                )?;
+                input_ready = true;
+                b.y.addr()
+            } else {
+                self.read(&r.read)?;
+                self.scratch.x
+            };
             if self.count <= 8 && self.use_tiles {
                 self.short_route(
                     &r.gate,
@@ -2413,7 +2466,7 @@ impl Pass<'_> {
                 b.routed.record(&self.d.stream)?;
                 self.tick("routing")?;
             } else {
-                let gate = [r.gate.addr(), self.scratch.x, self.scratch.temp];
+                let gate = [r.gate.addr(), shortcut, self.scratch.temp];
                 if self.count >= 256 && self.use_tiles {
                     // Store the transposed weights and inputs just after
                     // the logits. The shrink projection still needs x.
@@ -2456,7 +2509,7 @@ impl Pass<'_> {
                     b.routed.record(&self.d.stream)?;
                 }
                 self.tick("routing")?;
-                self.mat(&r.shrink, self.scratch.x, b.latent.addr(), D, 768)?;
+                self.mat(&r.shrink, shortcut, b.latent.addr(), D, 768)?;
                 if copy_all {
                     self.save_inputs()?;
                     b.routed.record(&self.d.stream)?;
@@ -2479,7 +2532,7 @@ impl Pass<'_> {
                 &r.bank,
                 &plan.host,
                 Some(|| {
-                    self.attention_and_shared(layer)?;
+                    self.attention_and_shared(layer, input_ready)?;
                     self.tick("shared_ffn")?;
                     self.dispatch_experts(plan, None)
                 }),
@@ -2487,7 +2540,7 @@ impl Pass<'_> {
             self.merge_host(&plan.host)?;
             true
         } else {
-            self.attention_and_shared(layer)?;
+            self.attention_and_shared(layer, input_ready)?;
             false
         };
         if let Some(ffn) = &mut layer.ffn {
