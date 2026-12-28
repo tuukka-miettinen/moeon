@@ -76,44 +76,46 @@ KERNEL void column_down(Args a){stripe_sum<1,2>(a);}
 KERNEL void column_parts(Args a){stripe_sum<8,2>(a);}
 KERNEL void column_sum(Args a){stripe_reduce<8>(a);}
 
-
-// 128-output stripe. Four byte loads per lane become four columns
-// in shared memory. The +16 in Pitch shifts the bank for every group
-// of four features. A row is obtained as two sets of four words.
-template<int Pitch> DEVICE void turn(const u8* cols, u32* data,int t){
-    int k=t/16;
-    int j=t%16;
-    auto input=reinterpret_cast<const u32*>(cols+128)+64*k+j;
-    u32 a=input[0],b=input[16],c=input[32],d=input[48];
-    auto ab0=__builtin_amdgcn_perm(b,a,0x05010400);
-    auto ab1=__builtin_amdgcn_perm(b,a,0x07030602);
-    auto cd0=__builtin_amdgcn_perm(d,c,0x05010400);
-    auto cd1=__builtin_amdgcn_perm(d,c,0x07030602);
-    auto dst=data+Pitch*k+j;
-    dst[0]=__builtin_amdgcn_perm(cd0,ab0,0x05040100);
-    dst[16]=__builtin_amdgcn_perm(cd0,ab0,0x07060302);
-    dst[32]=__builtin_amdgcn_perm(cd1,ab1,0x05040100);
-    dst[48]=__builtin_amdgcn_perm(cd1,ab1,0x07060302);
+// Four waves share a stripe of 128 output rows. Each lane loads one
+// word from each of four consecutive columns, then transposes the bytes
+// so a WMMA input can read four adjacent words in one aligned load.
+DEVICE Word4 load_columns(const u8* cols){
+    const auto src=reinterpret_cast<const u32*>(cols+128)+64*(tid()/16)+tid()%16;
+    return Word4{src[0],src[16],src[32],src[48]};
 }
-template<int Pitch> DEVICE h16 unturn(const u32* tile,int row, f16 scale,int side){
+DEVICE void turn(Word4 words,u32* tile){
+    int k=tid()/16, j=tid()%16;
+    auto ab0=__builtin_amdgcn_perm(words[1],words[0],0x05010400);
+    auto ab1=__builtin_amdgcn_perm(words[1],words[0],0x07030602);
+    auto cd0=__builtin_amdgcn_perm(words[3],words[2],0x05010400);
+    auto cd1=__builtin_amdgcn_perm(words[3],words[2],0x07030602);
+    // Two 16-channel halves, each with four words per row pair.
+    // The four writes below supply one word to four adjacent pairs.
+    auto dst=tile+256*(k/4)+16*j+k%4;
+    dst[0]=__builtin_amdgcn_perm(cd0,ab0,0x05040100);
+    dst[4]=__builtin_amdgcn_perm(cd0,ab0,0x07060302);
+    dst[8]=__builtin_amdgcn_perm(cd1,ab1,0x05040100);
+    dst[12]=__builtin_amdgcn_perm(cd1,ab1,0x07060302);
+}
+DEVICE h16 unturn(const u32* tile,int row, f16 scale,int side){
     int pair=row/16*8+row%8;
-    const auto src=tile+(pair%4)*16+pair/4+Pitch*4*side;
+    Word4 src=*reinterpret_cast<const Word4*>(tile+4*pair+256*side);
     Word4 d;
     #pragma unroll
-    for(int i=0;i<4;i++)d[i]=mx_high(src[i*Pitch]>>((row&8)>>1));
+    for(int i=0;i<4;i++)d[i]=mx_high(src[i]>>((row&8)>>1));
     bytes16 hi=__builtin_bit_cast(bytes16,d),lo={};
     auto pairs=__builtin_shufflevector(lo,hi,0,16,1,17,2,18,3,19,4,20,5,21,6,22,7,23,
                                         8,24,9,25,10,26,11,27,12,28,13,29,14,30,15,31);
     return __builtin_bit_cast(h16,pairs)*scale;
 }
-template<int TM,int TN,int Pitch,int Step> DEVICE void column_group(Args a,Group group){
-    constexpr int width=4096;
-    constexpr int height=768;
+template<int TM> DEVICE void column_group(Args a,Group group){
+    constexpr int width=4096, height=768, TN=2;
+    constexpr int blocks=width/32, bytes=128*17;
     const int lane=tid()&31, u=lane%16;
-    const int out=16*TN*(gx()*8+tid()/32);
-    SHARED u32 buf[Step*TN*Pitch*8];
+    const int out=16*TN*(gx()*4+tid()/32);
+    SHARED __attribute__((aligned(16))) u32 buf[2][512];
     const auto tasks=a.at<Task>(0)+group.first;
-    const auto w=reinterpret_cast<const u8*>(tasks[0].down);
+    const auto w=reinterpret_cast<const u8*>(tasks[0].down)+gx()*blocks*bytes;
     const int base=group.first-a.n[0];
     const h16* packed[TM];
     #pragma unroll
@@ -123,43 +125,34 @@ template<int TM,int TN,int Pitch,int Step> DEVICE void column_group(Args a,Group
         packed[i]=a.at<h16>(1)+base*(width/16)+src;
     }
     acc8 acc[TM][TN]={};
+    Word4 next=load_columns(w);
     #pragma unroll 1
-    for(int begin=0;begin<width;begin+=32*Step){
+    for(int block=0;block<blocks;block++){
+        // Alternating tiles let us write while other waves finish
+        // reading the previous tile. One barrier publishes all 128
+        // lanes and protects the tile that will be reused next.
+        auto tile=buf[block&1];
+        turn(next,tile);
         sync();
+        // Wrap the unused final prefetch inside this stripe.
+        next=load_columns(w+((block+1)%blocks)*bytes);
+        h16 v[TM][2];
         #pragma unroll
-        for(int batch=0;batch<Step*TN;batch+=2){
-            const int g=batch+tid()/128;
-            if(g<Step*TN){
-                const int stripe=(gx()*TN+g%TN);
-                const auto cols=w+2176*(stripe*128+begin/32+g/TN);
-                turn<Pitch>(cols,buf+g*Pitch*8,tid()%128);
+        for(int i=0;i<TM;i++){
+            #pragma unroll
+            for(int side=0;side<2;side++){
+                v[i][side]=packed[i][(2*block+side)*group.count];
             }
         }
-        sync();
         #pragma unroll
-        for(int iter=0;iter<Step;iter++){
-            int k=begin+32*iter;
-            h16 v[TM][2];
+        for(int j=0;j<TN;j++){
+            const int local=(out+16*j+u)%128;
+            f16 scale=(f16)mxscale(w[block*bytes+local]);
+            h16 lo=unturn(tile,local,scale,0),hi=unturn(tile,local,scale,1);
             #pragma unroll
             for(int i=0;i<TM;i++){
-                #pragma unroll
-                for(int side=0;side<2;side++){
-                    v[i][side]=packed[i][(k/16+side)*group.count];
-                }
-            }
-            #pragma unroll
-            for(int j=0;j<TN;j++){
-                int r=out+16*j+u;
-                const int local=(r%128);
-                const int stripe=r/128;
-                const auto tile=buf+(iter*TN+stripe%TN)*Pitch*8;
-                f16 scale=(f16)mxscale(w[(stripe*128+k/32)*2176+local]);
-                h16 lo=unturn<Pitch>(tile,local,scale,0),hi=unturn<Pitch>(tile,local,scale,1);
-                #pragma unroll
-                for(int i=0;i<TM;i++){
-                    acc[i][j]=product(v[i][0],lo,acc[i][j]);
-                    acc[i][j]=product(v[i][1],hi,acc[i][j]);
-                }
+                acc[i][j]=product(v[i][0],lo,acc[i][j]);
+                acc[i][j]=product(v[i][1],hi,acc[i][j]);
             }
         }
     }
@@ -179,9 +172,11 @@ template<int TM,int TN,int Pitch,int Step> DEVICE void column_group(Args a,Group
         }
     }
 }
-KERNEL void column_prefill(Args a){
+KERNEL __attribute__((amdgpu_flat_work_group_size(128,128)))
+void column_prefill(Args a){
     auto group=a.at<Group>(3)[gy()];
-    if(group.count>32)column_group<4,2,80,1>(a,group);
-    else if(group.count>16)column_group<2,2,80,1>(a,group);
-    else column_group<1,2,80,1>(a,group);
+    if(group.count>48)column_group<4>(a,group);
+    else if(group.count>32)column_group<3>(a,group);
+    else if(group.count>16)column_group<2>(a,group);
+    else column_group<1>(a,group);
 }

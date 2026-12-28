@@ -77,6 +77,29 @@ The AM4 launcher selected six workers for small jobs and eight for groups of 24 
 
 All six solo responses and 24 concurrent responses matched. The first burst took 4.77 s including 930 ms of cooling with the AM4 profile, compared with 4.09 s including 285 ms before. The next two bursts reached 250.7 and 248.1 tok/s. Lower CPU time in the controlled replay did not yield a clear throughput win under sustained load. Both runs peaked at 86 °C junction and 69.5 °C CPU with no swap growth. The AM4 run started at 51 °C junction and 54.8 °C CPU.
 
+## Four waves for column-packed experts
+
+The AVX2 workers and Radeon read the same [column layout](#sharing-sparse-expert-weights-between-the-cpu-and-gpu) for the MXFP4 down projection. In a prompt, the [GPU kernel](../crates/moeon-hip/kernels/columns.h) now uses four waves for 128 outputs at a time. Previously eight waves covered 256 outputs. Six workgroups still produce all 768 outputs for each token. Alternating between two tiles in shared memory lets each group transpose the next weights with a single barrier per 32 input channels. A group of 33–48 tokens uses three 16-token tiles, saving the fourth tile's matrix operations. The order of the products is unchanged.
+
+We compared both kernels in one instrumented engine with the AM4 workers, `--hot 166` and an 82 °C junction target. For each prompt we tested the original, the new kernel and a variant that reads the exponents early, then repeated in reverse order. We restored the same expert histogram before each trial. The means include two runs per variant. Active prefill excludes the engine's cooling pauses. The down projection column counts only time in the grouped GPU kernel.
+
+| Prompt | Kernel | Down projection | Active prefill | Wall time | Process CPU time |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 4,096 | Eight waves | 110.5 ms | 848.4 ms | 1,010.7 ms | 3.49 s |
+| 4,096 | Four waves | 101.4 ms | 831.4 ms | 960.0 ms | 3.39 s |
+| 4,096 | Four waves, early exponents | 101.7 ms | 835.2 ms | 946.3 ms | 3.39 s |
+| 16,360 | Eight waves | 434.5 ms | 3,346.4 ms | 3,586.6 ms | 3.99 s |
+| 16,360 | Four waves | 400.8 ms | 3,314.5 ms | 3,544.5 ms | 3.89 s |
+| 16,360 | Four waves, early exponents | 401.6 ms | 3,321.1 ms | 3,556.0 ms | 3.89 s |
+
+We kept the simpler four-wave implementation. Active prefill fell 2.0% at 4K and 1.0% at 16K. Cooling varied between runs and accounted for about 34 ms of the 51 ms wall-time difference at 4K. Reading the exponents early had the best 4K wall time but took longer during active work at both sizes.
+
+All 262,144 logits matched bit for bit within each prompt size. Every 4K pass copied 3,723 expert pairs and used 10,063 CPU expert rows. At 16K the counts were 4,733 and 9,574. The MXFP4 weights on the CPU, their transfer format and the short decode kernels are unchanged.
+
+The compiled `column_prefill` instructions in the release binary matched the timed kernel byte for byte. On gfx1100 the compiler used 194 vector registers per thread, up from 149, with no reported spills. The [real-weight comparison](../crates/moeon-core/examples/columns.rs) against the original row layout now covers every group size from 1 to 64. All 2,080 output rows matched bit for bit. Run it with `cargo run -p moeon-core --release --locked --example columns` after setting `MOEON_MODEL`.
+
+We repeated the [checkpoint comparisons](#reading-short-cpu-expert-results-directly) with the release build. All 13,107,200 GPU-only logits and 16,777,216 mixed CPU/GPU logits matched the previous references exactly. All 300 draft IDs and the mixed prefill traffic counts matched too.
+
 ## Reading short CPU expert results directly
 
 For a batch of up to eight tokens with CPU experts, [the engine](../crates/moeon-core/src/engine/host.rs) sends the GPU one address per expert rank alongside the existing descriptors. Each address points to a result in GPU scratch space or a mapped CPU buffer. Short batches have no tile groups, so the addresses fit in the space reserved for those groups. The [GPU reduction](../crates/moeon-hip/kernels/streams.h) reads each result in the original rank order after the CPU workers finish. This saves one copy kernel per layer with CPU work. Longer batches still copy the packed CPU vectors into GPU scratch space first.

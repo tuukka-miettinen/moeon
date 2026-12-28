@@ -40,7 +40,7 @@ fn main() -> Result<()> {
     let weights = Weights::open(std::env::var("MOEON_MODEL")?.as_ref())?;
     let dev = Device::open()?;
     let mut monitor = Monitor::new(&dev.info.pci)?;
-    let widths = [1usize, 2, 7, 15, 16, 17, 28, 32, 33, 49, 63, 64];
+    let widths: [usize; 64] = std::array::from_fn(|i| i + 1);
     let n: usize = widths.iter().sum();
     let raw = &weights.data("blk.3.ffn_down_exps.weight")?[..PLANE * widths.len()];
     let rows = dev.upload(raw)?;
@@ -183,7 +183,10 @@ fn main() -> Result<()> {
         .map(|&v| half::f16::from_f32(v).to_bits())
         .collect();
     x.write(0, &halves)?;
-    for (id, key) in ["staged_down", "column_prefill"].into_iter().enumerate() {
+    for (id, (key, grid, threads)) in [("staged_down", 3, 256), ("column_prefill", 6, 128)]
+        .into_iter()
+        .enumerate()
+    {
         monitor.pace(&dev, true)?;
         let base = descriptors.addr() + (id * (n + OFFSET) * 24) as u64;
         // SAFETY: all groups fit in the activation buffer and exactly
@@ -192,8 +195,8 @@ fn main() -> Result<()> {
             dev.stream.zero(dst.addr(), dst.size())?;
             dev.run(
                 key,
-                [3, widths.len() as u32, 1],
-                256,
+                [grid, widths.len() as u32, 1],
+                threads,
                 Launch::args(
                     &[base, x.addr(), dst.addr(), groups.addr()],
                     &[OFFSET as u32],

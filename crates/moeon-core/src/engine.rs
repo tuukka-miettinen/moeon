@@ -1151,7 +1151,7 @@ impl Pass<'_> {
         // engine workspace. Grids use the bounded batch and sequence sizes.
         unsafe {
             let threads = match key {
-                "mqa_sum4" | "index_packed" | "filter_norm" => 128,
+                "mqa_sum4" | "index_packed" | "filter_norm" | "column_prefill" => 128,
                 "routes_wave" => 32,
                 k if k.starts_with("index_cached") => 1024,
                 _ => 256,
@@ -2230,7 +2230,7 @@ impl Pass<'_> {
             )?;
             self.run(
                 if b.columns { "column_prefill" } else { down },
-                if b.columns { 3 } else { grid / 16 * 3 },
+                if b.columns { 6 } else { grid / 16 * 3 },
                 stripe.len(),
                 &[tasks, scratch.raw, self.scratch.x, table],
                 &[base],
