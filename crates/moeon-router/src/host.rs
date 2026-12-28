@@ -5,6 +5,7 @@
 use super::{EXPANDED, LATENT, PLANE, SELECT, activate, quant};
 use anyhow::{Result, ensure};
 use std::cell::UnsafeCell;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::{
     Arc, Condvar, Mutex,
     atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -53,8 +54,8 @@ struct Shared {
     mu: Mutex<()>,
     cv: Condvar,
 }
-// SAFETY: `task` is only written by the single owning `Pool::run` caller
-// before releasing `gen` and cleared only after all helpers increment `done`.
+// SAFETY: the unique owner publishes `task` before advancing `epoch`.
+// The closure is Sync and stays alive until every helper increments `done`.
 unsafe impl Sync for Shared {}
 unsafe impl Send for Shared {}
 
@@ -74,9 +75,14 @@ impl Pool {
             mu: Mutex::new(()),
             cv: Condvar::new(),
         });
-        let mut handles = Vec::with_capacity(threads.saturating_sub(1));
+        // Join any helpers already started if spawning a later one fails.
+        let mut pool = Self {
+            threads,
+            shared,
+            handles: Vec::with_capacity(threads.saturating_sub(1)),
+        };
         for id in 1..threads {
-            let s = shared.clone();
+            let s = pool.shared.clone();
             let h = std::thread::Builder::new()
                 .name(format!("moeon-expert-{}", offset + id))
                 .spawn(move || {
@@ -95,9 +101,11 @@ impl Pool {
                         }
                         if g == seen {
                             let mut guard = s.mu.lock().unwrap();
-                            s.sleeping.fetch_add(1, Ordering::Release);
+                            // Pair this announcement and recheck with the
+                            // owner's epoch increment and sleeper check.
+                            s.sleeping.fetch_add(1, Ordering::SeqCst);
                             loop {
-                                g = s.epoch.load(Ordering::Acquire);
+                                g = s.epoch.load(Ordering::SeqCst);
                                 if g != seen {
                                     break;
                                 }
@@ -116,40 +124,54 @@ impl Pool {
                         s.done.fetch_add(1, Ordering::Release);
                     }
                 })?;
-            handles.push(h);
+            pool.handles.push(h);
         }
-        Ok(Self {
-            threads,
-            shared,
-            handles,
-        })
+        Ok(pool)
     }
 
-    fn run<F: Fn(usize) + Sync>(&self, f: F) {
+    fn run<F: Fn(usize) + Sync>(&mut self, f: F) {
+        self.run_with(&f, || f(0));
+    }
+
+    fn run_with(&mut self, helper: impl Fn(usize) + Sync, caller: impl FnOnce()) {
         let helpers = self.handles.len();
         if helpers == 0 {
-            f(0);
+            caller();
             return;
         }
-        let erased: &(dyn Fn(usize) + Sync) = &f;
-        // SAFETY: we erase lifetime strictly for the duration of this call and
-        // wait until every helper finishes before returning or dropping `f`.
+        // Neither the caller nor a helper may unwind past the completion
+        // barrier while other workers can still access borrowed data.
+        let failures = Mutex::new(Vec::new());
+        let dispatch = |id| {
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| helper(id))) {
+                failures.lock().unwrap().push(payload);
+            }
+        };
+        let erased: &(dyn Fn(usize) + Sync) = &dispatch;
+        // SAFETY: exclusive access prevents concurrent dispatches. All
+        // paths wait for every helper before dropping the borrowed closure.
         let ptr: *const (dyn Fn(usize) + Sync) = unsafe { std::mem::transmute(erased) };
         unsafe {
             *self.shared.task.get() = Some(ptr);
         }
         self.shared.done.store(0, Ordering::Relaxed);
-        self.shared.epoch.fetch_add(1, Ordering::Release);
-        if self.shared.sleeping.load(Ordering::Acquire) > 0 {
+        self.shared.epoch.fetch_add(1, Ordering::SeqCst);
+        if self.shared.sleeping.load(Ordering::SeqCst) > 0 {
             let _guard = self.shared.mu.lock().unwrap();
             self.shared.cv.notify_all();
         }
-        f(0);
+        let result = catch_unwind(AssertUnwindSafe(caller));
         while self.shared.done.load(Ordering::Acquire) < helpers {
             std::hint::spin_loop();
         }
         unsafe {
             *self.shared.task.get() = None;
+        }
+        if let Some(payload) = result
+            .err()
+            .or_else(|| failures.into_inner().unwrap().pop())
+        {
+            resume_unwind(payload);
         }
     }
 }
@@ -214,14 +236,13 @@ impl Workers {
     }
 
     #[cfg(target_arch = "x86_64")]
-    fn run_groups(&self, work: impl Fn() + Sync) {
-        let main = || self.pool.run(|_| work());
-        if let Some(extra) = &self.extra {
+    fn run_groups(&mut self, work: impl Fn() + Sync) {
+        if let Some(extra) = &mut self.extra {
             // Only the caller enters the main pool. All helpers draw
             // independent expert groups from the same atomic cursor.
-            extra.run(|id| if id == 0 { main() } else { work() });
+            extra.run_with(|_| work(), || self.pool.run(|_| work()));
         } else {
-            main();
+            self.pool.run(|_| work());
         }
     }
 
@@ -619,6 +640,49 @@ unsafe fn rows<const WIDTH: usize, const UP: bool, const N: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn caller_and_helper_failures_wait_for_all_borrowers() {
+        let mut pool = Pool::new(4, 0).unwrap();
+        for fail in 0..4 {
+            let finished = AtomicUsize::new(0);
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                pool.run(|id| {
+                    if id == fail {
+                        std::panic::panic_any(id);
+                    }
+                    std::thread::yield_now();
+                    finished.fetch_or(1 << id, Ordering::Relaxed);
+                });
+            }));
+            assert_eq!(result.unwrap_err().downcast_ref::<usize>(), Some(&fail));
+            assert_eq!(finished.load(Ordering::Relaxed), 0b1111 ^ (1 << fail));
+        }
+        pool.run(|_| {});
+    }
+
+    #[test]
+    fn both_pools_finish_before_a_nested_panic_escapes() {
+        let mut small = Pool::new(3, 0).unwrap();
+        let mut extra = Pool::new(3, 2).unwrap();
+        let completed = AtomicUsize::new(0);
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            extra.run_with(
+                |_| {
+                    completed.fetch_add(1, Ordering::Relaxed);
+                },
+                || {
+                    small.run(|id| {
+                        assert_ne!(id, 1);
+                        completed.fetch_add(1, Ordering::Relaxed);
+                    })
+                },
+            );
+        }));
+        assert!(result.is_err());
+        assert_eq!(completed.load(Ordering::Relaxed), 4);
+    }
+
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn scale_lookup_covers_all_packets() {
@@ -636,7 +700,7 @@ mod tests {
         assert!(Workers::with_bulk_threads(3, 2).is_err());
         assert!(Workers::with_bulk_threads(6, 17).is_err());
         for (small, bulk) in [(1, 2), (3, 3), (6, 8)] {
-            let workers = Workers::with_bulk_threads(small, bulk).unwrap();
+            let mut workers = Workers::with_bulk_threads(small, bulk).unwrap();
             assert_eq!(workers.thread_counts(), (small, bulk));
             for _ in 0..16 {
                 let calls = AtomicUsize::new(0);
