@@ -133,6 +133,23 @@ We compared the down kernel from `99c1a1b` with the paired version. Both used th
 
 The 4K difference was smaller than the spread between repeats. At 16K both paired passes finished faster, saving 28.7 ms on average after subtracting cooling. Every final score, transfer count and CPU row count matched. The GPU junction peaked at 83 °C and the CPU at 66.3 °C with no swap growth. The [column test](../crates/moeon-core/examples/columns.rs) matched all 2,528 output rows across 71 groups, including different experts side by side and an unpaired final group. The mixed CPU/GPU release run matched all 16,777,216 reference logits, 168 draft proposals and expert traffic.
 
+### Packing attention queries during prefill
+
+The [attention kernels](../crates/moeon-hip/kernels/mqa_tiles.h) convert each query to half precision once and lay out its 16 heads together for matrix instructions. Each wave reuses those values for two 16-key tiles. The packed queries temporarily occupy half of the output stripe. The value sum overwrites them after softmax, so the change needs no additional VRAM.
+
+The [dispatcher](../crates/moeon-core/src/engine.rs) keeps the original path when the stripe length times the maximum attention window is below 32,768. With no earlier history, packing and scoring 128 queries took 18.6 µs against 14.9 µs originally. At 192 queries it took 24.9 µs against 32.6 µs. With 2,048 earlier positions even a 17-query stripe benefited, taking 17.6 µs against 24.2 µs.
+
+We timed both paths in one build with profiling off on the [same AM4 setup](#narrow-q8-projections-during-prefill). The original path ran first and last at 4K. The packed path ran first and last at 16K. No cooling pauses occurred inside the timed passes.
+
+| Prompt tokens | Original runs (ms) | Packed runs (ms) | Mean time saved |
+| ---: | ---: | ---: | ---: |
+| 4,096 | 811.5, 810.3 | 804.1, 800.8 | 8.5 ms (1.1%) |
+| 16,360 | 3,202.7, 3,192.1 | 3,138.7, 3,140.0 | 58.1 ms (1.8%) |
+
+All 262,144 final scores per pass matched bit for bit, including against the saved runs from before the expert changes. Transfer and CPU row counts stayed the same. Peak temperatures were 83 °C at the GPU junction and 65.9 °C on the CPU, with no swap growth. The [attention check](../examples/attention.rs) compared all scores before softmax, including final tile padding, and every output against the previous matrix path across eight shapes. Separate mixed CPU/GPU and GPU-only release runs matched all 29,884,416 reference logits, 300 draft proposals and recorded expert traffic.
+
+In a separate experiment, a tile covering 64 input rows and 32 outputs sped up some isolated Q8 matrix projections. In the complete 16K pass, none of five variants improved active prefill time. We kept the existing tile sizes.
+
 ### Two short-batch experiments on AM4
 
 We kept the existing decode kernels and cache policy after two tests on the same 404-token continuation. Each run restored the local expert profile and replayed the same 193 verification groups. Rates below exclude cooling and prompt processing.

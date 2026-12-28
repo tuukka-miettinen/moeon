@@ -1849,11 +1849,21 @@ impl Pass<'_> {
                 let rows = self.tables.rows + offset(2);
                 let q = mq.q + offset(4096);
                 let top = b.y.addr() + offset(2048);
+                let dest = x + offset(4096);
+                let window = self.time.min(2048);
+                // The index has finished using x. Store the packed queries
+                // in the first half of this stripe's output until mqa_sum4.
+                let (kernel, query, keys) = if n * window >= 32 * 1024 {
+                    self.run("pack_queries", n, 1, &[q, dest], &[])?;
+                    ("mqa_packed", dest, 256)
+                } else {
+                    ("mqa_logits", q, 128)
+                };
                 self.run(
-                    "mqa_logits",
-                    self.time.min(2048).div_ceil(128),
+                    kernel,
+                    window.div_ceil(keys),
                     n,
-                    &[self.tables.seq, rows, q, z, top],
+                    &[self.tables.seq, rows, query, z, top],
                     &[m.index],
                 )?;
                 self.run("mqa_prob", 16, n, &[self.tables.seq, rows, z], &[])?;
@@ -1861,7 +1871,7 @@ impl Pass<'_> {
                     "mqa_sum4",
                     n,
                     1,
-                    &[self.tables.seq, rows, z, x + offset(4096), top],
+                    &[self.tables.seq, rows, z, dest, top],
                     &[m.index],
                 )?;
             }

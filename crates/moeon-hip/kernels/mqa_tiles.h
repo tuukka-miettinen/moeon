@@ -1,33 +1,58 @@
 // A 16-head query is one WMMA tile. Share each key/value row across
 // all heads. The score buffer borrows unused expert scratch in this phase.
 constexpr u32 WINDOW=2048;
-KERNEL void mqa_logits(Args a){
+
+// Keep the 16 heads for each contraction step adjacent. Convert once
+// per query instead of repeating the same conversion for every key tile.
+KERNEL void pack_queries(Args a){
+    u32 t=gx(), col=tid()%16, head=tid()/16;
+    a.at<h16>(1)[256*t+16*col+head]=afragment(a.at(0)+(16*t+head)*256+16*col);
+}
+
+template<bool Packed,int Unroll> DEVICE void attention_scores(Args a){
+    constexpr int Tiles=Packed?2:1;
     u32 t=gy(), lane=tid()&31, u=lane%16;
     Row row=a.at<Row>(1)[t];
     Sequence seq=a.at<Sequence>(0)[row.sequence];
     u32 history=seq.history+row.offset+1;
     u32 n=history<WINDOW?history:WINDOW;
-    u32 base=128*gx()+16*(tid()/32);
+    u32 base=(8*gx()+tid()/32)*Tiles*16;
     if(base>=n)return;
-    u32 j=base+u;
-    u32 i=j<n?j:base;
-    if(history>WINDOW)i=a.at<u32>(4)[t*WINDOW+i];
-    auto k=position(seq,a.n[0],i);
-    auto q=a.at(2)+(16*t+u)*256;
-    acc8 acc={};
+    const f16* keys[Tiles];
     #pragma unroll
+    for(int s=0;s<Tiles;s++){
+        // All lanes need valid keys for WMMA, even on a partial tile.
+        u32 first=base+16*s, j=first+u;
+        u32 i=j<n?j:(first<n?first:base);
+        if(history>WINDOW)i=a.at<u32>(4)[t*WINDOW+i];
+        keys[s]=position(seq,a.n[0],i);
+    }
+    acc8 acc[Tiles]={};
+    #pragma unroll Unroll
     for(int col=0;col<256;col+=16){
-        h16 keys=*reinterpret_cast<const h16*>(k+col);
-        acc=product(afragment(q+col),keys,acc);
+        h16 query;
+        if constexpr(Packed)query=a.at<h16>(2)[256*t+col+u];
+        else query=afragment(a.at(2)+(16*t+u)*256+col);
+        #pragma unroll
+        for(int s=0;s<Tiles;s++){
+            h16 k=*reinterpret_cast<const h16*>(keys[s]+col);
+            acc[s]=product(query,k,acc[s]);
+        }
     }
     #pragma unroll
-    for(int r=0;r<8;r++){
-        u32 h=2*r+lane/16;
-        // A WMMA requires all lanes even when only one key is valid.
-        // Store the entire tile and mask its tail in the softmax pass.
-        a.at(3)[(t*16+h)*WINDOW+j]=acc[r]*0.0625f;
+    for(int s=0;s<Tiles;s++){
+        u32 first=base+16*s;
+        if(first>=n)break;
+        // The softmax pass masks the tail of the last written tile.
+        #pragma unroll
+        for(int r=0;r<8;r++){
+            u32 h=2*r+lane/16;
+            a.at(3)[(t*16+h)*WINDOW+first+u]=acc[s][r]*0.0625f;
+        }
     }
 }
+KERNEL void mqa_logits(Args a){attention_scores<false,16>(a);}
+KERNEL void mqa_packed(Args a){attention_scores<true,4>(a);}
 
 KERNEL void mqa_prob(Args a){
     u32 t=gy(), h=gx();
