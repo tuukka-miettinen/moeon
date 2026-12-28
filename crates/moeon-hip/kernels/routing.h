@@ -106,6 +106,54 @@ template<int R,int T> DEVICE void gate_block(Args a){
 }
 KERNEL void gate4x4(Args a){gate_block<4,4>(a);}
 
+// Pack the same hidden column from four different rows. Consecutive
+// columns stay in consecutive lanes, preserving the FP32 dot products.
+// The first 128 groups pack all 512 experts, then come the token rows.
+KERNEL void pack_gate(Args a){
+    const u32 g=gy(), col=gx()*256+tid();
+    const bool weight=g<128;
+    const u32 group=weight?g:g-128;
+    const auto src=weight?a.at(0):a.at(1);
+    auto dst=weight?a.at<f4>(2):a.at<f4>(3);
+    f4 v;
+    #pragma unroll
+    for(u32 j=0;j<4;j++){
+        const u32 row=4*group+j;
+        v[j]=weight||row<a.n[0]?src[row*HIDDEN+col]:0.f;
+    }
+    dst[group*HIDDEN+col]=v;
+}
+
+// Each wave computes four experts for sixteen tokens. The last wave
+// may read the first group again for tokens it won't store.
+KERNEL void gate4x16(Args a){
+    const u32 group=gx()*8+tid()/32,lane=tid()%32,first=gy()*16,n=a.n[0];
+    float sum[4][16]={};
+    #pragma unroll 1
+    for(u32 k=lane;k<HIDDEN;k+=32){
+        f4 x[4];
+        #pragma unroll
+        for(u32 t=0;t<4;t++){
+            const u32 i=first+t*4<n?first+t*4:first;
+            x[t]=a.at<f4>(1)[i/4*HIDDEN+k];
+        }
+        const f4 w=a.at<f4>(0)[group*HIDDEN+k];
+        #pragma unroll
+        for(int r=0;r<4;r++){
+            #pragma unroll
+            for(int t=0;t<16;t++)sum[r][t]=fma(w[r],x[t/4][t%4],sum[r][t]);
+        }
+    }
+    #pragma unroll
+    for(int r=0;r<4;r++){
+        #pragma unroll
+        for(int t=0;t<16;t++){
+            float v=reduce32(sum[r][t]);
+            if(!lane&&first+t<n)a.at(2)[(first+t)*512+4*group+r]=v;
+        }
+    }
+}
+
 // Small batches use both projections of the same pre-attention streams.
 // Share a launch while preserving every FMA and reduction.
 template<int Batch,int GateBatch> DEVICE void twin(Args a){
@@ -145,7 +193,7 @@ KERNEL void twin6(Args a){twin<6,6>(a);}
 KERNEL void twin7(Args a){twin<7,4>(a);}
 KERNEL void twin8(Args a){twin<8,4>(a);}
 
-// For up to eight rows, let one wave select the experts for a token.
+// Let one wave select the experts for a token.
 // Each lane owns 16 consecutive IDs. The lowest winning lane and its
 // lowest matching column resolve exact ties in ascending ID order.
 // Only ranks include the router bias. Normalize the original sigmoids.
@@ -156,7 +204,7 @@ DEVICE float highest_route(float value){
     value=__builtin_fmaxf(value,partner<2>(value));
     return __builtin_fmaxf(value,partner<1>(value));
 }
-DEVICE void short_routes(Args a){
+DEVICE void wave_routes(Args a){
     const u32 lane=tid(), t=gx();
     if(lane>=32)return;
     const auto logits=a.at(0)+512*t,bias=a.at(1);
@@ -199,10 +247,10 @@ DEVICE void short_routes(Args a){
     if(lane<10)a.at<Selected>(2)[10*t+lane]={out,take*(3.16f/total)};
 }
 
-KERNEL void routes_wave(Args a){short_routes(a);}
+KERNEL void routes_wave(Args a){wave_routes(a);}
 KERNEL void route_input_wave(Args a){
     if(gx()<a.n[0]){
-        short_routes(a);
+        wave_routes(a);
     }else if(tid()<192){
         int i=(gx()-a.n[0])*192+tid();
         a.at<f4>(4)[i]=a.at<f4>(3)[i];

@@ -4,6 +4,14 @@ moeon 0.0.1 is under development. The main question is how long a coding agent w
 
 For the eight-core AVX2 host, start with [the tuned launch](#one-launch-for-the-rx-7900-xtx-and-a-ryzen-with-avx2). Older entries preserve the settings used for each measurement.
 
+## Packing the FP32 router
+
+For 256 or more rows, the [router](../crates/moeon-hip/kernels/routing.h) packs four experts or four tokens at the same hidden column into a vector. Each wave computes 64 scores for four experts and sixteen tokens. The dot products keep the original column order and FP32 reduction. Moving adjacent columns into one lane would change rounding. Each token uses one wave to select the ten winners, with ties going to the lower expert ID.
+
+The [router example](../examples/router.rs) includes both packing steps in its timings and compares every score with the scalar projection. It passed 18 sizes from one to 16,360 rows, including 255, 256, 257 and 271. The [short routing check](../examples/short_routing.rs) also covers deliberately tied scores. At 64 rows the packed projection took 50.5 µs against 32.6 µs for the 4 × 4 path. At 256 rows it took 88.6 µs against 122.5 µs.
+
+With the [matched memory and score check](#matched-memory-and-score-check), routing across 28 layers went from 58.6 to 37.5 ms at 4,096 rows and from 230.4 to 141.3 ms at 16,360. The second packed 16,360-row pass took 142.7 ms against 232.4 ms. These are stream timestamps for routing alone. All 13,107,200 logits and 132 draft IDs matched the original engine.
+
 ## Sharing scratch space across a 16K prompt
 
 The [scratch layout](../crates/moeon-core/src/engine/scratch.rs) keeps all 16,360 tokens in a single routing pass. Each recurrent layer packs the activations once, then projects and filters a stripe of rows at a time. At each boundary the three previous raw rows and recurrent matrix stay with the conversation. Checkpoints use the original sequence offsets. The results occupy only half the width of the inputs, so writing them behind the next unread row is safe.

@@ -1114,7 +1114,11 @@ impl Pass<'_> {
         // SAFETY: this module supplies addresses from typed tensors and the
         // engine workspace. Grids use the bounded batch and sequence sizes.
         unsafe {
-            let threads = if key == "mqa_sum4" { 128 } else { 256 };
+            let threads = match key {
+                "mqa_sum4" => 128,
+                "routes_wave" => 32,
+                _ => 256,
+            };
             self.d.run(
                 key,
                 [x as u32, y as u32, 1],
@@ -2214,7 +2218,26 @@ impl Pass<'_> {
                 self.tick("routing")?;
             } else {
                 let gate = [r.gate.addr(), self.scratch.x, self.scratch.temp];
-                if self.count >= 8 && self.use_tiles {
+                if self.count >= 256 && self.use_tiles {
+                    // Store the transposed weights and inputs just after
+                    // the logits. The shrink projection still needs x.
+                    let weights = self.scratch.temp + (4 * 512 * self.count) as u64;
+                    let x = weights + (4 * 512 * D) as u64;
+                    self.run(
+                        "pack_gate",
+                        D / 256,
+                        128 + self.count.div_ceil(4),
+                        &[gate[0], gate[1], weights, x],
+                        &[self.count],
+                    )?;
+                    self.run(
+                        "gate4x16",
+                        16,
+                        self.count.div_ceil(16),
+                        &[weights, x, self.scratch.temp],
+                        &[self.count],
+                    )?;
+                } else if self.count >= 8 && self.use_tiles {
                     self.run("gate4x4", 16, self.count.div_ceil(4), &gate, &[self.count])?;
                 } else if self.count >= 8 {
                     self.run("gate8", 64, self.count.div_ceil(8), &gate, &[self.count])?;
@@ -2222,7 +2245,11 @@ impl Pass<'_> {
                     self.run("mat32", 64, self.count, &gate, &[D, 512, 512, 0])?;
                 }
                 self.run(
-                    "routes",
+                    if self.use_tiles {
+                        "routes_wave"
+                    } else {
+                        "routes"
+                    },
                     self.count,
                     1,
                     &[self.scratch.temp, r.bias.addr(), b.routes.addr()],

@@ -2,7 +2,7 @@
 //!
 //! | Phase | Simultaneously live in this allocation | Separate y rows |
 //! | --- | --- | --- |
-//! | Route | x, router | unused |
+//! | Route | x, router scores and packed router inputs | unused |
 //! | GDP | x, one stripe of raw, filtered and gate | packed input |
 //! | MQA | x, q, KV or index query, projection, score stripe | normalized query, then top positions |
 //! | Shared FFN | x, up projection | down projection |
@@ -181,6 +181,10 @@ mod tests {
                 assert_eq!(next(g.filtered, g.rows * GDP_WIDTH), g.gate);
                 assert!(next(g.gate, g.rows * GATE) <= end);
                 assert!(next(s.temp, 2 * D * n) <= end);
+                if n >= 256 {
+                    let router = 512 * n + D * (512 + n.next_multiple_of(4));
+                    assert!(next(s.temp, router) <= end);
+                }
                 assert!(next(s.temp, DENSE * s.dense_rows) <= end);
                 assert!(next(s.temp, 4096 * n) <= end);
                 let m = &s.mqa;

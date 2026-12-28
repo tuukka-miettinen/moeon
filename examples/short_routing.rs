@@ -214,7 +214,7 @@ fn main() -> Result<()> {
                     d.run(
                         key,
                         [n, 1, 1],
-                        256,
+                        if key == "routes_wave" { 32 } else { 256 },
                         Launch::args(&[equal.addr(), zero.addr(), routes.addr()], &[]),
                     )?;
                 }

@@ -12,7 +12,9 @@ fn main() -> Result<()> {
     let (a, b) = (d.timestamp()?, d.timestamp()?);
     let mut seed = 1234567u32;
     let weight = d.upload(w.checked("blk.3.ffn_gate_inp.weight", Kind::F32, &[3072, 512])?)?;
-    for m in [1usize, 2, 3, 4, 8, 12, 16, 17, 64, 256, 1058, 2048] {
+    for m in [
+        1usize, 2, 3, 4, 8, 12, 16, 17, 64, 128, 255, 256, 257, 271, 1058, 2048, 4096, 16360,
+    ] {
         let x = (0..m * 3072)
             .map(|_| {
                 seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -21,6 +23,7 @@ fn main() -> Result<()> {
             .collect::<Vec<_>>();
         let input = d.upload(&x)?;
         let dest = d.allocate(m * 512 * 4)?;
+        let packed = d.allocate((512 + m.next_multiple_of(4)) * 3072 * 4)?;
         let mut reference = vec![0f32; 512 * m];
         let mut res = vec![0f32; 512 * m];
         let mut report = vec![];
@@ -28,18 +31,35 @@ fn main() -> Result<()> {
             ("mat32", 1usize, 1usize),
             ("gate8", 1, 8),
             ("gate4x4", 4, 4),
+            ("gate4x16", 4, 16),
         ] {
             let dims = if name == "mat32" {
                 [3072, 512, 512, 0]
             } else {
                 [m as u32, 0, 0, 0]
             };
+            // SAFETY: the two packed matrices cover complete groups of
+            // four rows, including a zero-padded final activation group.
+            // Include both packs in the measured time.
             let run = || unsafe {
+                let (w, x) = if name == "gate4x16" {
+                    let w = packed.addr();
+                    let x = w + 512 * 3072 * 4;
+                    d.run(
+                        "pack_gate",
+                        [12, 128 + m.div_ceil(4) as u32, 1],
+                        256,
+                        Launch::args(&[weight.addr(), input.addr(), w, x], &[m as u32]),
+                    )?;
+                    (w, x)
+                } else {
+                    (weight.addr(), input.addr())
+                };
                 d.run(
                     name,
                     [(64 / r) as u32, m.div_ceil(t) as u32, 1],
                     256,
-                    Launch::args(&[weight.addr(), input.addr(), dest.addr()], &dims),
+                    Launch::args(&[w, x, dest.addr()], &dims),
                 )
             };
             mon.pace(&d, true)?;
