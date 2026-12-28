@@ -64,6 +64,9 @@ fn main() -> Result<()> {
             transfer.sync()
         })?;
     }
+    if let Some((speed, width)) = dev.info.pcie_link() {
+        println!("PCIe link after copies  {speed} ×{width}");
+    }
     let kernel = |name, x, y, p: &[u64], n: &[u32]| unsafe {
         dev.run(name, [x, y, 1], 256, Launch::args(p, n))
     };

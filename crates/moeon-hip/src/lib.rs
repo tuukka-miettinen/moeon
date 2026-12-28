@@ -153,6 +153,17 @@ pub struct Info {
     pub pci: String,
     pub bytes: usize,
 }
+impl Info {
+    /// Linux reports the currently negotiated link. Power management
+    /// can reduce its speed while the GPU is idle.
+    pub fn pcie_link(&self) -> Option<(String, u32)> {
+        let device = std::path::Path::new("/sys/bus/pci/devices").join(&self.pci);
+        let speed = std::fs::read_to_string(device.join("current_link_speed")).ok()?;
+        let width = std::fs::read_to_string(device.join("current_link_width")).ok()?;
+        Some((speed.trim().to_owned(), width.trim().parse().ok()?))
+    }
+}
+
 impl fmt::Display for Info {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(

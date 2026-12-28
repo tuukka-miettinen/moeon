@@ -527,6 +527,9 @@ impl Engine {
     pub fn config(&self) -> &Config {
         &self.config
     }
+    pub fn device_info(&self) -> &moeon_hip::Info {
+        &self.dev.info
+    }
     pub fn has_cpu_workers(&self) -> bool {
         self.buf.host.is_some() && self.use_tiles
     }

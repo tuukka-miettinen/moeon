@@ -30,6 +30,7 @@ The [model replay](../crates/moeon-bench/src/turn.rs) uses full logits and prede
 | Report field | Interpretation |
 | --- | --- |
 | `cpu_workers`, `bulk_cpu_workers` | Actual worker limits, including the caller. |
+| `usage.pcie` | Negotiated PCIe speed and lane count reported by Linux at the end of the phase. Unavailable readings are `null`. |
 | `usage.process_cpu_s` | Total CPU seconds across process threads for this phase on Linux. Divide by the phase's wall seconds for average core use. |
 | `usage.thermal_pause_s` | Time in deliberate cooling pauses during this phase. Throughput includes these pauses. |
 | `usage.vram_experts`, `usage.workspace_experts` | Permanent and temporary expert slots at the end of the phase. |
@@ -37,6 +38,10 @@ The [model replay](../crates/moeon-bench/src/turn.rs) uses full logits and prede
 | `traffic.cpu_jobs` | Rows computed on CPU. Multiple rows can share the same expert weights. |
 
 Use `prefill` and each entry of `decode` for the phase results. For live serving, `/stats` exposes the same worker limits and a cumulative `expert_bytes` counter. Subtract two readings to measure an interval.
+
+Check the link under load when comparing AM4 boards. For a test without model weights, run `cargo run --release --locked --example bandwidth` and look for the link reading after the host-to-device copies. The copy timings report measured GB/s. Linux reports signaling speed in GT/s per lane and may reduce that speed at idle.
+
+The X570 test machine reported 16.0 GT/s per lane and 16 lanes after each phase of a 4,096-token replay. The synthetic copy test on this host measured 26.1 GB/s in two-plane transfers (one expert pair) and 28.0 GB/s in 64-plane transfers. Real inference also reads weights on the CPU.
 
 With the 16,360-token prompt and 64 forced steps above, the AM4 launcher selected six and eight workers. Prefill transferred 7,977 pairs (24.83 GiB) and took 3.65 s including 66 ms of cooling. One, two and eight clients retained the same 4,740 permanent slots and 538 temporary slots. This test exercises a partial page at the end of the prompt and a new page after 24 steps. A separate 4,096-token replay restricted to CPU IDs `0-3,8-11` selected four workers for both pools and also completed all three client counts.
 

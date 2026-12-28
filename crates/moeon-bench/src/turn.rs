@@ -101,10 +101,14 @@ impl Phase {
         let cpu = self.cpu.zip(process_seconds()).map(|(a, b)| b - a);
         let paused = (e.monitor.paused - self.paused).as_secs_f64();
         let (permanent, workspace) = e.expert_slots();
+        let link = e
+            .device_info()
+            .pcie_link()
+            .map(|(speed, width)| json!({"speed":speed, "width":width}));
         (
             wall,
             json!({
-                "process_cpu_s":cpu, "thermal_pause_s":paused,
+                "pcie":link, "process_cpu_s":cpu, "thermal_pause_s":paused,
                 "vram_experts":permanent, "workspace_experts":workspace
             }),
         )
@@ -236,7 +240,7 @@ pub fn bench(dir: &Path, c: Config, prefill: usize, steps: usize, clients: &[usi
     let (workers, bulk) = e.cpu_workers();
     let report = json!({"version":env!("CARGO_PKG_VERSION"),"model":"nemochonk","quant":"MXFP4_MOE",
         "scope":"model only, synchronized logits and CPU argmax, forced continuation, warm expert cache shared across client counts",
-        "load_s":load,"batch":c.batch,"resident_experts_per_layer":c.hot,"context":c.context,
+        "gpu":e.device_info().name,"load_s":load,"batch":c.batch,"resident_experts_per_layer":c.hot,"context":c.context,
         "cpu_workers": workers,"bulk_cpu_workers":bulk,"cpu_sensor":e.monitor.cpu,
         "prefill":{"tokens":prefill,"seconds":cold,"tokens_per_second":prefill as f64/cold,
             "first_prediction":first,"traffic":pp,"usage":usage},"decode":rates_by_clients,"peak_fan_rpm":e.monitor.peak_rpm,"sensors":e.monitor.sensors(),"thermal_pause_s":e.monitor.paused.as_secs_f64()});
