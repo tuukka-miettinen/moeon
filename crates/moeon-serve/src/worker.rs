@@ -344,11 +344,12 @@ impl Queue {
         let (permanent, borrowed) = model.expert_slots();
         let (small, bulk) = model.cpu_workers();
         let (rows, long_rows) = model.cpu_prefill_limits();
-        let s = json!({"active":n,"queued":self.pending.len(),"running":n,
+        let mut s = json!({"active":n,"queued":self.pending.len(),"running":n,
             "cpu_workers":small,"bulk_cpu_workers":bulk,
             "cpu_pacing":model.monitor.cpu_pacing(),
             "prefill_cpu_rows":rows,"long_prefill_cpu_rows":long_rows,
             "busy_cache":model.busy_cache_enabled(),
+            "expert_pressure":model.expert_pressure_enabled(),
             "expert_bytes":model.traffic.expert_bytes(),
             "resident_limit":permanent / 28,"vram_experts":permanent,"workspace_experts":borrowed,
             "interleaved_steps":self.turns,"suspended":self.held.len(),
@@ -358,8 +359,14 @@ impl Queue {
             "host_prefix_bytes":host_bytes,"host_prefix_entries":host_entries,"host_prefix_hits":self.cache.restored,"host_prefix_stores":self.cache.stored,
             "prefix_hits":self.hits,"prefix_captures":self.captures,"requests":self.admissions,"speculation":self.spec,"mtp":model.has_draft(),"mtp_vocab":model.draft_vocabulary(),
             "mtp_adaptive":model.adaptive_draft().is_some(),"mtp_policy":model.adaptive_draft(),"mtp_history":self.mtp_history,"traffic":model.traffic,
-            "fan_rpm":model.monitor.rpm,"peak_fan_rpm":model.monitor.peak_rpm,"sensors":model.monitor.sensors(),"cpu_sensor":model.monitor.cpu,"thermal_pause_s":model.monitor.paused.as_secs_f64(),
-            "sessions":self.active.iter().map(Lane::status).chain(self.held.iter().cloned()).collect::<Vec<_>>()});
+            "fan_rpm":model.monitor.rpm,"peak_fan_rpm":model.monitor.peak_rpm,"sensors":model.monitor.sensors(),"cpu_sensor":model.monitor.cpu,"thermal_pause_s":model.monitor.paused.as_secs_f64()});
+        s["sessions"] = Value::Array(
+            self.active
+                .iter()
+                .map(Lane::status)
+                .chain(self.held.iter().cloned())
+                .collect(),
+        );
         *self.status.lock().unwrap() = s;
     }
     fn admit(&mut self, model: &mut Engine, mut job: Job) -> Result<()> {

@@ -11,21 +11,40 @@ pub(crate) const PAIR: usize = PLANE * 2;
 pub(crate) const STAGING_WAVE: usize = 64;
 pub(crate) const STAGING_PAIRS: usize = 2 * STAGING_WAVE;
 
-/// Distribute `total_slots` permanent hot expert slots across the 28 routed
-/// layers by global top-K frequency from an `.eprof` histogram.
-pub(crate) fn global_allocation(histogram: &[u64], total_slots: usize) -> [usize; 28] {
+/// Allocate the permanent budget across the 28 routed layers. All layers in
+/// a validated profile have the same number of observations.
+pub(crate) fn global_allocation(histogram: &[u64], hot: usize, pressure: bool) -> [usize; 28] {
     debug_assert_eq!(histogram.len(), 28 * EXPERTS);
-    let mut ranked: Vec<(u64, u8)> = Vec::with_capacity(28 * EXPERTS);
-    for l in 0..28 {
-        let base = l * EXPERTS;
-        for e in 0..EXPERTS {
-            ranked.push((histogram[base + e], l as u8));
+    debug_assert!(hot <= EXPERTS);
+    // Keep room for local adaptation even if a small or skewed profile
+    // predicts no misses in some layers.
+    let floor = if pressure { hot / 2 } else { 0 };
+    let mut per_layer = [floor; 28];
+    let mut ranked = Vec::with_capacity(28 * (EXPERTS - floor));
+    for (layer, counts) in histogram.as_chunks::<EXPERTS>().0.iter().enumerate() {
+        let mut order = *counts;
+        let weight = if pressure {
+            // Price a hit more highly in layers where multiple misses
+            // compete for DDR4 bandwidth. Count misses at the same cache
+            // size in every layer, with a minimum of one miss per token.
+            order.sort_unstable_by(|a, b| b.cmp(a));
+            let misses = order[hot..].iter().sum::<u64>();
+            misses.max(order.iter().sum::<u64>() / SELECT as u64)
+        } else {
+            1
+        };
+        for (rank, &count) in order.iter().enumerate().skip(floor) {
+            // A profile may contain close to 2^40 rows. Break pressure
+            // ties by rank to share equal scores across layers. Ordinary
+            // frequency placement retains its original layer tie break.
+            let score = u128::from(count) * u128::from(weight);
+            let tie = if pressure { rank } else { 0 };
+            ranked.push((std::cmp::Reverse(score), tie as u16, layer as u8));
         }
     }
-    ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    let mut per_layer = [0usize; 28];
-    for &(_, l) in ranked.iter().take(total_slots.min(28 * EXPERTS)) {
-        per_layer[l as usize] += 1;
+    ranked.sort_unstable();
+    for &(_, _, layer) in ranked.iter().take(28 * (hot - floor)) {
+        per_layer[layer as usize] += 1;
     }
     per_layer
 }
@@ -1092,6 +1111,41 @@ pub(crate) fn profile(path: &std::path::Path) -> Result<Vec<u64>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pressure_moves_slots_to_layers_with_more_misses() {
+        let mut hist = vec![0; 28 * EXPERTS];
+        for (i, row) in hist.as_chunks_mut::<EXPERTS>().0.iter_mut().enumerate() {
+            // Both groups have 480 selections. At 128 slots one misses
+            // 96 selections and the other misses 224.
+            if i < 14 {
+                row[..160].fill(3);
+            } else {
+                row[..240].fill(2);
+            }
+        }
+        let ordinary = global_allocation(&hist, 128, false);
+        assert_eq!(&ordinary[..14], &[160; 14]);
+        assert_eq!(&ordinary[14..19], &[240; 5]);
+        assert_eq!(ordinary[19], 144);
+        assert_eq!(&ordinary[20..], &[0; 8]);
+
+        let weighted = global_allocation(&hist, 128, true);
+        assert_eq!(&weighted[..14], &[64; 14]);
+        assert_eq!(&weighted[14..], &[192; 14]);
+        assert_eq!(weighted.iter().sum::<usize>(), 28 * 128);
+    }
+
+    #[test]
+    fn pressure_shares_ties_and_handles_large_concentrated_profiles() {
+        let mut hist = vec![0; 28 * EXPERTS];
+        for row in hist.as_chunks_mut::<EXPERTS>().0 {
+            row[..SELECT].fill((1u64 << 40) - 1);
+        }
+        for hot in [0, 1, SELECT - 1, SELECT, 165, 174, 192, EXPERTS] {
+            assert_eq!(global_allocation(&hist, hot, true), [hot; 28]);
+        }
+    }
 
     #[test]
     fn parallel_packing_preserves_the_final_partial_group_and_joins_on_error() -> Result<()> {

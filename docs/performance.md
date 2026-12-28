@@ -283,6 +283,48 @@ All 12 correctness checks, 126 workflow turns, 18 exact rewrites and the Pi and 
 
 The [output projection check](../examples/head.rs) compares each selected row against the full Q8 projection. The [confidence check](../examples/confidence.rs) includes tied high IDs and checks the next embedding as well as the host result. On the [fixed code example](../examples/draft_vocab.rs), the 1,024-row search recovered all 46 checked full-search winners above its usual cutoff that occurred in the history.
 
+### Weighting expert placement by expected misses
+
+A frequent expert can be more expensive to miss in a layer that already sends many other requests to DDR4. With a [local profile](#build-a-local-expert-profile), set `MOEON_EXPERT_PRESSURE=1` to give those layers more space at load time. The default still ranks experts by recorded frequency.
+
+For each layer we count the selections outside its most popular `--hot` experts, with a minimum of one miss per recorded token. We multiply each expert's frequency by that count. Each layer keeps at least half the requested slots, rounded down, and the highest remaining scores divide the balance. The total stays at 28 times `--hot`. The setting has no effect without a profile or when `--hot 0` disables the permanent cache. The bench and server report the active choice as `expert_pressure`.
+
+On [ten fixed continuations](results/am4-pressure.json) we alternated which policy went first. Both used `--hot 166`, [AM4 draft thresholds](#separate-draft-thresholds-on-am4), recent draft tokens, an 82 °C junction target and an 85 °C CPU target. The replay used a prototype. Its per-layer slot counts match the release implementation on this profile.
+
+| Fixed continuation, 3,015 positions | Frequency | Weighted |
+| --- | ---: | ---: |
+| Expert rows on the CPU | 87,217 | 85,986 |
+| Expert pairs copied | 43,029 | 40,633 |
+| Target passes | 1,248 | 1,247 |
+| Mean target pass, excluding cooling | 14.105 ms | 13.883 ms |
+| Total prefill, including cooling | 5.583 s | 5.679 s |
+| Pooled generation, including cooling | 148.9 tok/s | 151.1 tok/s |
+
+Moving work between the CPU and GPU can change rounding. Ten greedy choices differed, two after 4K and eight after 16K. Reversing the run order reproduced all ten. The two candidates ranked first and second in 18 of 20 score vectors and their largest gap was 0.177. The 16K repeat lost ground with cooling included, from 132.6 to 131.9 tok/s. The option remains off by default.
+
+With the same release binary we ran a fresh server for each placement, weighted first. Both used the [AM4 launcher](../examples/am4-xtx.sh) with `--hot 174`, the same profile, an 84 °C junction target and these two draft options. To try the weighted configuration with `MOEON_EXPERT_PROFILE` set, run
+
+```sh
+MOEON_EXPERT_PRESSURE=1 MOEON_MTP_ADAPTIVE=am4 MOEON_MTP_HISTORY=1 sh examples/am4-xtx.sh --port 8080
+```
+
+| Three HTTP rounds, including cooling | Frequency | Weighted |
+| --- | ---: | ---: |
+| Short generation, tok/s | 145.6 | 149.3 |
+| 4K generation, tok/s | 136.7 | 145.3 |
+| 16K generation, tok/s | 141.2 | 145.6 |
+| 4K prefill, tok/s | 4,931 | 4,757 |
+| 16K prefill, tok/s | 4,946 | 4,948 |
+| 4K first token | 858 ms | 888 ms |
+| 16K first token | 3.334 s | 3.335 s |
+| Eight clients combined, tok/s | 288.8 | 291.2 |
+
+The short replies give the clearest comparison. All three response hashes matched, and both runs used 693 decoding passes for 1,491 tokens after the first token of each reply. The three requests copied 24,553 expert pairs with frequency placement and 22,936 with weighted placement. Generation time fell from 10.263 to 10.031 s.
+
+Across all nine single-stream replies, the two runs generated 4,337 tokens in 30.677 s (141.4 tok/s) and 4,194 in 28.665 s (146.3 tok/s). All six long replies differed. Fifteen of the 24 concurrent replies matched. The weighted run also took 30 ms longer to return the first token at 4K. These are measurements of one pair of runs.
+
+Both configurations passed 12 correctness checks, 126 workflow turns, 18 exact rewrites and the Pi and Hermes tool calls. The GPU junction peaked at 88 °C with frequency placement and 87 °C with weighted placement. The CPU peaked at 75.5 and 74.6 °C respectively. Neither run increased swap use.
+
 ### First AM4 profile comparison
 
 The AM4 launcher selected six workers for small jobs and eight for groups of 24 or more on the Ryzen 7 5700X. The [previous run](#eight-http-clients-with-and-without-a-loan) used eight workers throughout. We also changed [attention selection](#keeping-attention-scores-in-registers) between runs. Both used the same batch, expert budget, draft head, local expert profile and 84 °C junction target. The medians include cooling.

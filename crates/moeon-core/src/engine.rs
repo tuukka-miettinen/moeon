@@ -68,6 +68,7 @@ pub struct Engine {
     pub traffic: Traffic,
     pub monitor: crate::thermal::Monitor,
     use_tiles: bool,
+    expert_pressure: bool,
 }
 /// Maximum extra target rows in one verification pass over all lanes.
 pub const MAX_PROPOSALS: usize = 8;
@@ -403,8 +404,11 @@ impl Engine {
         } else {
             None
         };
+        let expert_pressure = profile_hist.is_some()
+            && config.hot > 0
+            && std::env::var("MOEON_EXPERT_PRESSURE").as_deref() == Ok("1");
         let per_layer = if let Some(hist) = &profile_hist {
-            crate::residency::global_allocation(hist, config.hot * 28)
+            crate::residency::global_allocation(hist, config.hot, expert_pressure)
         } else {
             [config.hot; 28]
         };
@@ -470,6 +474,7 @@ impl Engine {
             traffic: Traffic::default(),
             monitor,
             use_tiles: std::env::var_os("MOEON_REFERENCE").is_none(),
+            expert_pressure,
         })
     }
 
@@ -546,6 +551,10 @@ impl Engine {
     /// Whether batches of six or more lanes can age expert scores faster.
     pub fn busy_cache_enabled(&self) -> bool {
         self.use_tiles && self.buf.host.as_ref().is_some_and(|h| h.busy_cache)
+    }
+    /// Whether estimated layer misses influenced the initial slot allocation.
+    pub fn expert_pressure_enabled(&self) -> bool {
+        self.expert_pressure
     }
     /// Worker limits including the caller, or zeroes for GPU-only execution.
     pub fn cpu_workers(&self) -> (usize, usize) {
