@@ -2,12 +2,23 @@
 
 This checklist covers the Uncensored MXFP4_MOE NemoChonk path on one Radeon RX 7900 XTX. See the [HTTP benchmarks](performance.md#http-and-agent-results-on-6ea5baf) for measured speeds and [how the engine works](design.md) for the execution order. Options apply at server startup unless a request parameter is shown.
 
+## Performance plan for the 24 GiB card
+
+Measure time to first token, generation and eight-client throughput separately. The [historical comparison](performance.md#comparing-the-previous-engine) gives targets of 0.963 s at 4K, 3.327 s at 16K, about 156 generated tokens/s and 283 tokens/s across eight clients. The servers used different settings. Judge each change against a saved moeon binary on the same host.
+
+1. **Fit long prompts.** Keep one routing decision per layer across 16,360 tokens. Reuse temporary storage between projections and bound the number of simultaneous rows. Check free VRAM after load and permanent and borrowed expert slots after serving. Aim for a 16,384-row batch with at least 174 configured experts per routed layer on average.
+2. **Reduce prefill time.** Profile dense projections, the recurrence, sparse attention and expert processing separately. Test changes first on fixed rows, then measure fresh 4K and 16K requests. Record transfer counts and CPU work to distinguish computation from waiting for weights.
+3. **Reduce decode time.** Replay fixed continuations to separate target and draft costs. Compare useful tokens per verification pass, transferred expert pairs and CPU rows. Measure any draft changes with full target verification and include tool and edit workloads.
+4. **Check concurrency.** Compare eight synchronized streams including prefill, time until all streams start, and one-, two- and four-agent workflows. Tune batching only if queueing or partial batches account for a measurable delay.
+
+For layout changes, compare complete GPU-only logits, draft IDs and resumed checkpoints at identical batch geometry. Recheck mixed CPU/GPU output separately because placement can change the reduction order. Repeat the HTTP tests with the same model, profile, context, prompt markers, temperature limits and idle intervals. Include cooling in wall time and report it separately. Keep the existing launch defaults until the overall workload benefits.
+
 ## Placement and CPU work
 
 | Technique | Current behavior |
 | --- | --- |
 | Dynamic expert caching in VRAM | [Active](../crates/moeon-core/src/residency.rs). Each layer scores recent routes, promotes useful experts and protects active slots. A local `.eprof` histogram distributes the permanent budget across 28 routed layers by frequency. A double-buffered 128-pair staging ring frees about 717 MiB compared with full-layer staging. The [tuned launcher](../examples/xtx-avx2.sh) starts with 4,928 permanent slots at `--hot 176`. Conversation state can [borrow and return memory](performance.md#making-room-for-conversation-history). |
-| Reusing prefill buffers | [Optional](performance.md#using-idle-prefill-memory-for-decoding). With `MOEON_DECODE_CACHE=1`, the tuned 4K configuration can cache 341 extra expert pairs during decode. Up to 278 survive a tool reply of 256 rows or less. See `workspace_experts` in `/stats` for current capacity. |
+| Reusing prefill buffers | [Optional](performance.md#using-idle-prefill-memory-for-decoding). With `MOEON_DECODE_CACHE=1`, the [compact workspace](performance.md#sharing-scratch-space-across-a-16k-prompt) can cache 336 extra expert pairs during decode at a 4K batch limit. Up to 273 survive a tool reply of 256 rows or less. At a 16K batch limit the corresponding capacities are 538 during decode and 201 through 4K rows. See `workspace_experts` in `/stats` for current capacity. |
 | Expert prewarming | [Optional](performance.md#build-a-local-expert-profile). Set `MOEON_EXPERT_PROFILE` to a local histogram. Placement continues to adapt. |
 | Parallel CPU and GPU experts | [Optional](performance.md#keeping-some-routes-on-the-cpu). Try `MOEON_CPU_WORKERS=4` and `MOEON_CPU_SHARE=35`. The GPU runs shared and resident work while the CPU computes selected misses. |
 | Asynchronous PCIe transfers | [Active](performance.md#computing-while-weights-move). One HIP stream stages missing weights while another computes. Some layers still have to wait. |

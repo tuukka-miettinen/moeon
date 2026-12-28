@@ -116,7 +116,7 @@ impl Engine {
             let pass = Pass {
                 d,
                 b,
-                mqa: super::MqaRows::new(&b.z, n),
+                scratch: b.scratch(n),
                 count: n,
                 seq: n,
                 time: time + step + 1,
@@ -168,7 +168,7 @@ impl Pass<'_> {
                 increment,
                 extra,
                 w.addr(),
-                self.b.x.addr(),
+                self.scratch.x,
             ],
             &[],
         )
@@ -194,10 +194,10 @@ impl Pass<'_> {
                 b.seq.addr(),
                 b.ids.addr(),
                 model.embed.addr(),
-                b.x.addr(),
+                self.scratch.x,
                 head.en.addr(),
                 head.hn.addr(),
-                b.raw.addr(),
+                self.scratch.temp,
             ],
             &[repeat as usize],
         )?;
@@ -209,13 +209,13 @@ impl Pass<'_> {
                 &[
                     b.rows.addr(),
                     b.seq.addr(),
-                    b.x.addr(),
+                    self.scratch.x,
                     b.undo.as_ref().map_or(0, Buffer::addr),
                 ],
                 &[],
             )?;
         }
-        self.mat(&head.eh, b.raw.addr(), b.streams.addr(), 2 * D, D)?;
+        self.mat(&head.eh, self.scratch.temp, b.streams.addr(), 2 * D, D)?;
         self.norm(&head.attn, 0, 0)?;
         self.keys(&head.k, &head.v, &head.indexer)
     }
@@ -223,26 +223,36 @@ impl Pass<'_> {
     fn predict(&self, model: &Model, head: &Draft, step: usize) -> Result<()> {
         let b = self.b;
         let n = self.count;
-        let x = b.x.addr();
+        let x = self.scratch.x;
         let y = b.y.addr();
-        self.mat(&head.q, x, self.mqa.q, D, 4096)?;
+        self.mat(&head.q, x, self.scratch.mqa.q, D, 4096)?;
         self.attend(&head.out, &head.indexer, false)?;
         self.norm(&head.shortcut, 0, 0)?;
         if self.use_tiles && n <= 8 {
-            self.short_route(&head.gate, &head.bias, &head.shrink, b.raw.addr(), None)?;
+            self.short_route(
+                &head.gate,
+                &head.bias,
+                &head.shrink,
+                self.scratch.experts.raw,
+                None,
+            )?;
         } else {
             self.run(
                 "mat32",
                 64,
                 n,
-                &[head.gate.addr(), x, b.router.addr()],
+                &[head.gate.addr(), x, self.scratch.temp],
                 &[D, 512, 512, 0],
             )?;
             self.run(
                 "routes",
                 n,
                 1,
-                &[b.router.addr(), head.bias.addr(), b.raw.addr()],
+                &[
+                    self.scratch.temp,
+                    head.bias.addr(),
+                    self.scratch.experts.raw,
+                ],
                 &[],
             )?;
             self.mat(&head.shrink, x, b.latent.addr(), D, 768)?;
@@ -254,7 +264,7 @@ impl Pass<'_> {
             n,
             1,
             &[
-                b.raw.addr(),
+                self.scratch.experts.raw,
                 head.up.addr(),
                 head.down.addr(),
                 tasks,
@@ -263,31 +273,31 @@ impl Pass<'_> {
             &[PAIR / 2],
         )?;
         self.norm(&head.ffn, y, 0)?;
-        self.proj(&head.shared_up, x, b.z.addr(), [D, 4096, 4096], true)?;
-        self.mat(&head.shared_down, b.z.addr(), y, 4096, D)?;
+        self.proj(&head.shared_up, x, self.scratch.temp, [D, 4096, 4096], true)?;
+        self.mat(&head.shared_down, self.scratch.temp, y, 4096, D)?;
         self.run(
             "fast_up",
             512,
             n * 10,
-            &[tasks, b.latent.addr(), b.raw.addr()],
+            &[tasks, b.latent.addr(), self.scratch.experts.raw],
             &[],
         )?;
         self.run(
             "fast_down",
             96,
             n * 10,
-            &[tasks, b.raw.addr(), b.z.addr()],
+            &[tasks, self.scratch.experts.raw, self.scratch.x],
             &[],
         )?;
         self.run(
             "combine",
             n,
             1,
-            &[b.z.addr(), weights, head.norm.addr(), b.latent.addr()],
+            &[self.scratch.x, weights, head.norm.addr(), b.latent.addr()],
             &[],
         )?;
-        self.mat(&head.expand, b.latent.addr(), b.x.addr(), 768, D)?;
-        self.norm(&head.head, y, b.x.addr())?;
+        self.mat(&head.expand, b.latent.addr(), self.scratch.x, 768, D)?;
+        self.norm(&head.head, y, self.scratch.x)?;
         self.tick("projection")?;
         let vocabulary = b.draft_vocab;
         self.project_head(model, x, n, vocabulary)?;
@@ -295,19 +305,24 @@ impl Pass<'_> {
         let tiles = vocabulary / 1024;
         // Up to 256 tiles per lane. Each stores the winning score,
         // token ID and normalized mass in three words of scratch.
-        debug_assert!(b.raw.size() >= 256 * n * 12);
+        debug_assert!(self.scratch.experts.capacity * 4096 * 4 >= 256 * n * 12);
         self.run(
             "draft_max",
             tiles,
             n,
-            &[b.logits.addr(), b.raw.addr()],
+            &[b.logits.addr(), self.scratch.experts.raw],
             &[vocabulary],
         )?;
         self.run(
             "draft_next",
             n,
             1,
-            &[b.raw.addr(), b.ids.addr(), b.guesses.addr(), b.seq.addr()],
+            &[
+                self.scratch.experts.raw,
+                b.ids.addr(),
+                b.guesses.addr(),
+                b.seq.addr(),
+            ],
             &[step * n, tiles],
         )?;
         self.tick("argmax")

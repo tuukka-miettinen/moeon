@@ -175,7 +175,7 @@ impl Pass<'_> {
             "merge_host",
             jobs.len(),
             1,
-            &[h.output.addr(), self.b.z.addr()],
+            &[h.output.addr(), self.scratch.x],
             &[MAX_JOBS],
         )
     }

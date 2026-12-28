@@ -4,6 +4,29 @@ moeon 0.0.1 is under development. The main question is how long a coding agent w
 
 For the eight-core AVX2 host, start with [the tuned launch](#one-launch-for-the-rx-7900-xtx-and-a-ryzen-with-avx2). Older entries preserve the settings used for each measurement.
 
+## Sharing scratch space across a 16K prompt
+
+The [scratch layout](../crates/moeon-core/src/engine/scratch.rs) keeps all 16,360 tokens in a single routing pass. Each recurrent layer packs the activations once, then projects and filters a stripe of rows at a time. At each boundary the three previous raw rows and recurrent matrix stay with the conversation. Checkpoints use the original sequence offsets. The results occupy only half the width of the inputs, so writing them behind the next unread row is safe.
+
+The same space later holds attention scores, feed-forward activations or expert results. In the expert phase all ten ranks remain available for the original ordered reduction. A 16,384-row batch needs 632 MiB for this allocation. The five buffers it replaces used 2,496 MiB. Residual streams, the shared output, latent routes and transfer descriptors have longer lifetimes and remain separate.
+
+### Matched memory and score check
+
+With the Q8_0 draft, sparse GPU experts, the same local expert profile, a 65,536-token context, a 16,384-row batch and 135 permanent experts per layer on average, free VRAM after loading increased from 1.84 to 3.66 GiB. Peak VRAM in a paired GPU-only test dropped from 23,707 to 21,847 MiB. The runs used the original engine at `df6a9d3` and the compact layout, both with stream tracing. A single 16,360-token pass took 3.856 and 3.912 seconds respectively. The clear gain here is **1,860 MiB of memory**.
+
+We compared all 262,144 logits at 50 positions and all 132 draft IDs bit for bit. All matched. Inputs included 4,095, 4,096, 4,097, 6,145, 8,193, 16,360 and 16,384 rows, plus two packed batches of five conversations. The check included continuations from both the final state and interior checkpoints. The [workspace example](../examples/workspace.rs) also checks interrupted execution, resizing and temporary expert placement. With `MOEON_BATCH=16384`, enabling the temporary slots preserved 31,981,568 logits and 296 proposals. At 4K the same check preserved 28,049,408 logits and 296 proposals.
+
+### First HTTP screen at 174 experts
+
+We alternated fresh 4K and 16K requests for three rounds after a warmup, then ran three bursts of eight clients generating 128 tokens each. The two servers used the [tuned settings](#http-and-agent-results-on-3f54b1e) with different batch and expert limits. The second started warmer. These medians include cooling.
+
+| Engine and batch / hot | Start junction / CPU | 4K prefill · first token · decode | 16K prefill · first token · decode | Eight clients |
+| --- | ---: | ---: | ---: | ---: |
+| `df6a9d3` · 4,096 / 176 | 39 / 35.1 °C | 4,092 tok/s · 1.026 s · 136.7 tok/s | 4,030 tok/s · 4.087 s · 137.7 tok/s | 244.9 tok/s |
+| Compact · 16,384 / 174 | 52 / 48.1 °C | 4,028 tok/s · 1.042 s · 137.7 tok/s | 3,619 tok/s · 4.783 s · 121.6 tok/s | 247.1 tok/s |
+
+The 16K server loaded 4,872 permanent slots with 0.25 GiB free. After the bursts it reported 4,380 permanent and 538 temporary slots, against 4,575 and 341 in the control. These counts include empty slots. The 16K requests transferred a median 14,688 expert pairs against 19,636, including generation. Their median cooling time grew from zero to 0.744 s across the entire request. Output lengths were 451, 512 and 512 tokens against 512 in all three control runs. This screen alone gives no reason to switch the launcher default.
+
 ## Single-batch budget for 16K prompts on 6ea5baf
 
 We compared three launch budgets with the saved `6ea5baf` release binary. Each column is one fresh quick screen (one warmup, one 4,096-token prompt and one 16,360-token prompt) with the tuned launcher defaults, a Q8_0 MTP head, adaptive drafting, eight workers, 62% CPU share, 384 prefill CPU rows, a 512 MiB cache and a 65,536-token context. The rows are single observations, not three-round medians, and no eight-client burst was run for the two reduced-expert configurations. Starting GPU junction / CPU temperatures were 42 / 39.25 °C, 43 / 38.875 °C and 35 / 35.375 °C respectively.

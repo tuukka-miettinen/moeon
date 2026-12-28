@@ -1,6 +1,7 @@
 //! Compute and transfer streams per engine. Device resources never cross worker threads.
 mod draft;
 mod host;
+mod scratch;
 mod trace;
 use crate::{
     gguf::Weights,
@@ -11,6 +12,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use moeon_hip::{Buffer, Device, Fence, Host, Launch, Stream};
+use scratch::Scratch;
 use std::{path::Path, sync::Arc};
 
 #[derive(Debug, Clone)]
@@ -151,40 +153,6 @@ impl Trial<'_> {
     }
 }
 
-/// The two largest arenas have different owners in each phase. During
-/// GDP they hold raw and filtered channels. During MQA the filtered arena
-/// holds value rows then the disjoint projections below. Scores use raw.
-/// During expert dispatch raw holds a stripe of activations and filtered
-/// holds all 10x768 outputs. The compute stream serializes phase changes.
-/// Offsets are calculated per pass. The draft and the target both have
-/// to leave the borrowed tail of the arena untouched.
-struct MqaRows {
-    q: u64,
-    idx: u64,
-    inq: u64,
-    query: u64,
-    proj: u64,
-    top: u64,
-}
-impl MqaRows {
-    fn new(z: &Buffer, n: usize) -> Self {
-        let mut used = 256 * n * 4;
-        let mut reserve = |width: usize| {
-            let at = z.addr() + used as u64;
-            used += n * width * 4;
-            assert!(used <= z.size());
-            at
-        };
-        Self {
-            q: reserve(4096),
-            idx: reserve(128),
-            inq: reserve(D),
-            query: reserve(512),
-            proj: reserve(4),
-            top: reserve(2048),
-        }
-    }
-}
 struct Work {
     draft_vocab: usize,
     panels: Option<Buffer>,
@@ -198,16 +166,12 @@ struct Work {
     rows: Buffer,
     logit_rows: Buffer,
     streams: Buffer,
-    x: Buffer,
+    arena: Buffer,
     y: Buffer,
-    raw: Buffer,
-    z: Buffer,
-    gate: Buffer,
     alpha: Buffer,
     beta: Buffer,
     partials: Buffer,
     logits: Buffer,
-    router: Buffer,
     latent: Buffer,
     routes: Host,
     descriptors: Host,
@@ -236,7 +200,6 @@ impl Work {
             "sparse expert layout needs AVX2, FMA and F16C"
         );
         let rows = |width| d.allocate(c.batch * width * 4);
-        let z = rows(GDP_WIDTH)?;
         let streams = rows(3 * D)?;
         let draft_vocab = std::env::var("MOEON_MTP_VOCAB").map_or(Ok(VOCAB), |s| {
             s.parse::<usize>().context("invalid MOEON_MTP_VOCAB")
@@ -265,28 +228,12 @@ impl Work {
             logit_rows: d.allocate(4 * (MAX_SEQUENCES + MAX_PROPOSALS))?,
             workspace: Workspace::new(streams.addr(), c),
             streams,
-            // Short column reductions write eight partials for each of
-            // ten routes. The shared FFN is finished with x at that point.
-            x: d.allocate(
-                4 * (4096 * c.batch).max(if columns {
-                    160.min(c.batch * 10) * 8 * 768
-                } else {
-                    0
-                }),
-            )?,
+            arena: d.allocate(Scratch::bytes(c.batch, c.context))?,
             y: rows(D)?,
-            raw: d.allocate(
-                4 * (GDP_WIDTH * c.batch)
-                    .max(c.context)
-                    .max(40960 * c.batch.min(SHORT_ROWS)),
-            )?,
-            z,
-            gate: rows(1536)?,
             alpha: rows(24)?,
             beta: rows(72)?,
             partials: d.allocate(16 * 16 * 260 * 4 * c.batch.min(16))?,
             logits: d.allocate((MAX_SEQUENCES + MAX_PROPOSALS) * VOCAB * 4)?,
-            router: rows(512)?,
             latent: rows(768)?,
             routes: d.mapped(c.batch * 80)?,
             descriptors: d.mapped(c.batch * 360)?,
@@ -331,7 +278,7 @@ enum Lending {
 struct Workspace {
     streams: u64,
     rows: usize,
-    short_raw: usize,
+    context: usize,
     shared: Vec<u64>,
     short: Vec<u64>,
 }
@@ -343,12 +290,7 @@ impl Workspace {
             // Leave room for a 4K chunk on larger configurations, or a
             // short tool response on the standard 4K configuration.
             rows: if c.batch > 4096 { 4096 } else { 256 },
-            // Reserve every short attention score and one up projection
-            // per route. Wider prompts can process these in stripes.
-            short_raw: 4
-                * (SHORT_PICKS * moeon_router::EXPANDED)
-                    .max(SHORT_ROWS * c.context)
-                    .max(SHORT_ROWS * GDP_WIDTH),
+            context: c.context,
             shared: Vec::new(),
             short: Vec::new(),
         }
@@ -389,18 +331,21 @@ impl Workspace {
         }
     }
 
-    // Both the attention score matrix and the expert stripes use raw.
-    // Their grid sizes must respect the same boundary as the cache.
-    fn raw_bytes(&self, lending: Lending, capacity: usize) -> usize {
+    fn arena_bytes(&self, lending: Lending, capacity: usize) -> usize {
         match lending {
             Lending::None => capacity,
-            Lending::Shared => capacity.min(self.rows * GDP_WIDTH * 4),
-            Lending::Decode => capacity.min(self.short_raw),
+            Lending::Shared => capacity.min(Scratch::bytes(self.rows, self.context)),
+            Lending::Decode => capacity.min(Scratch::bytes(SHORT_ROWS, self.context)),
         }
     }
 }
 
 impl Work {
+    fn scratch(&self, n: usize) -> Scratch {
+        let bytes = self.workspace.arena_bytes(self.lending, self.arena.size());
+        Scratch::new(self.arena.addr(), bytes, n)
+    }
+
     fn collect_spare_pairs(&mut self) {
         use moeon_router::LATENT;
         let slots = &mut self.workspace;
@@ -411,27 +356,12 @@ impl Work {
             slots.add(q.addr(), q.size(), 0, shared);
         }
         slots.add(
-            self.raw.addr(),
-            self.raw.size(),
-            slots.short_raw,
-            slots.raw_bytes(Lending::Shared, self.raw.size()),
+            self.arena.addr(),
+            self.arena.size(),
+            slots.arena_bytes(Lending::Decode, self.arena.size()),
+            slots.arena_bytes(Lending::Shared, self.arena.size()),
         );
-        // Short column reductions can write eight partials per route.
-        // Through 16 rows this can exceed the nominal 4096 floats per row.
-        slots.add(
-            self.x.addr(),
-            self.x.size(),
-            SHORT_PICKS * 8 * LATENT * 4,
-            slots.rows * 4096 * 4,
-        );
-        for (buf, width) in [
-            (&self.z, GDP_WIDTH),
-            (&self.y, D),
-            (&self.gate, 1536),
-            (&self.latent, LATENT),
-            (&self.router, 512),
-            (&self.streams, 3 * D),
-        ] {
+        for (buf, width) in [(&self.y, D), (&self.latent, LATENT), (&self.streams, 3 * D)] {
             slots.add(
                 buf.addr(),
                 buf.size(),
@@ -998,7 +928,7 @@ impl Engine {
             let pass = Pass {
                 d,
                 b,
-                mqa: MqaRows::new(&b.z, count),
+                scratch: b.scratch(count),
                 count,
                 seq: batch.len(),
                 time,
@@ -1047,7 +977,7 @@ impl Engine {
                     "gather_hidden",
                     12,
                     last.len(),
-                    &[b.x.addr(), b.logit_rows.addr(), b.y.addr()],
+                    &[pass.scratch.x, b.logit_rows.addr(), b.y.addr()],
                     &[],
                 )?;
                 pass.project_head(&self.model, b.y.addr(), last.len(), VOCAB)?;
@@ -1058,14 +988,14 @@ impl Engine {
                     "text_max",
                     256,
                     last.len(),
-                    &[b.logits.addr(), b.router.addr()],
+                    &[b.logits.addr(), pass.scratch.temp],
                     &[crate::token::TEXT as usize],
                 )?;
                 pass.run(
                     "compact_scores",
                     last.len(),
                     1,
-                    &[b.logits.addr(), b.router.addr(), b.tasks.addr()],
+                    &[b.logits.addr(), pass.scratch.temp, b.tasks.addr()],
                     &[],
                 )?;
             }
@@ -1142,7 +1072,7 @@ impl Engine {
 struct Pass<'a> {
     d: &'a Device,
     b: &'a Work,
-    mqa: MqaRows,
+    scratch: Scratch,
     count: usize,
     seq: usize,
     time: usize,
@@ -1151,11 +1081,6 @@ struct Pass<'a> {
     profile: Option<std::cell::RefCell<std::collections::BTreeMap<&'static str, u64>>>,
 }
 impl Pass<'_> {
-    fn raw_bytes(&self) -> usize {
-        let b = self.b;
-        b.workspace.raw_bytes(b.lending, b.raw.size())
-    }
-
     fn pace(&self, large: bool) -> Result<()> {
         if let Some(m) = &self.monitor {
             m.borrow_mut().pace(self.d, large)?;
@@ -1385,7 +1310,7 @@ impl Pass<'_> {
                 self.b.streams.addr(),
                 r.coeff.addr(),
                 r.norm.addr(),
-                self.b.x.addr(),
+                self.scratch.x,
             ],
             &[],
         )
@@ -1407,7 +1332,8 @@ impl Pass<'_> {
     }
     fn delta(&self, layer: &Block, g: &Gdp) -> Result<()> {
         let b = self.b;
-        let x = b.x.addr();
+        let x = self.scratch.x;
+        let scratch = &self.scratch.gdp;
         if self.use_tiles && self.count <= 16 {
             let (key, rows) = match self.count {
                 1 => ("gdp1", 1),
@@ -1430,10 +1356,10 @@ impl Pass<'_> {
                     g.beta.addr(),
                     g.gate.addr(),
                     x,
-                    b.raw.addr(),
+                    scratch.raw,
                     b.alpha.addr(),
                     b.beta.addr(),
-                    b.gate.addr(),
+                    scratch.gate,
                 ],
                 &[0, 0, 0, 0, self.count],
             )?;
@@ -1443,9 +1369,9 @@ impl Pass<'_> {
                 self.seq,
                 &[
                     b.seq.addr(),
-                    b.raw.addr(),
+                    scratch.raw,
                     g.conv.addr(),
-                    b.z.addr(),
+                    scratch.filtered,
                     b.alpha.addr(),
                     b.beta.addr(),
                     g.dt.addr(),
@@ -1454,83 +1380,12 @@ impl Pass<'_> {
                 ],
                 &[g.index],
             )?;
+            self.advance_delta(g, 0, self.count)?;
         } else {
-            let stride = GDP_WIDTH;
-            // Each projection consumes the same D-wide activation. Until
-            // the recurrent output projection, y can hold the FP16 panels.
-            let shared = self.count >= 320 && self.use_tiles && self.b.panels.is_some();
-            if shared {
-                let workspace = self.b.panels.as_ref().unwrap();
-                let n = self.count;
-                let padded = n.next_multiple_of(96);
-                assert!(2 * padded * D <= 4 * n * D && padded * D * 2 <= b.y.size());
-                self.run("panel_x", D / 1024, padded / 8, &[x, b.y.addr()], &[D, n])?;
-                for (w, out, height, pitch) in [
-                    (&layer.q, b.raw.addr(), 3072, stride),
-                    (&layer.k, b.raw.addr() + 4 * 3072, 9216, stride),
-                    (&layer.v, b.raw.addr() + 4 * 12288, 4608, stride),
-                    (&g.gate, b.gate.addr(), 1536, 1536),
-                ] {
-                    assert!(2 * D * height <= workspace.size());
-                    self.run(
-                        "panel_w",
-                        D / 1024,
-                        height / 8,
-                        &[w.addr(), workspace.addr()],
-                        &[D, height],
-                    )?;
-                    let (key, cols, rows) = if height >= 2048 && n * height >= 8 * 1024 * 1024 {
-                        ("panel34", 64, 384)
-                    } else {
-                        ("panel22", 128, 64)
-                    };
-                    self.run(
-                        key,
-                        height.div_ceil(cols),
-                        n.div_ceil(rows),
-                        &[workspace.addr(), b.y.addr(), out],
-                        &[D, height, pitch, 0, n],
-                    )?;
-                }
-            } else {
-                for (w, offset, height) in [
-                    (&layer.q, 0, 3072),
-                    (&layer.k, 3072, 9216),
-                    (&layer.v, 12288, 4608),
-                ] {
-                    self.proj(w, x, b.raw.addr() + 4 * offset, [D, height, stride], false)?;
-                }
-            }
-            self.run(
-                "causal_filter",
-                66,
-                self.count,
-                &[
-                    b.seq.addr(),
-                    b.rows.addr(),
-                    b.raw.addr(),
-                    g.conv.addr(),
-                    b.z.addr(),
-                ],
-                &[g.index],
-            )?;
-            self.run(
-                "filter_tail",
-                66,
-                self.seq,
-                &[
-                    b.seq.addr(),
-                    b.raw.addr(),
-                    b.undo.as_ref().map_or(0, Buffer::addr),
-                ],
-                &[g.index],
-            )?;
-            self.run("norm_keys", 12, self.count, &[b.z.addr()], &[])?;
+            // These two small projections need the original x. Each
+            // stripe then replaces D input channels with 1,536 results.
             self.mat(&g.alpha, x, b.alpha.addr(), D, 24)?;
             self.mat(&g.beta, x, b.beta.addr(), D, 72)?;
-            if !shared {
-                self.mat(&g.gate, x, b.gate.addr(), D, 1536)?;
-            }
             self.run(
                 "delta_params",
                 self.count,
@@ -1538,7 +1393,117 @@ impl Pass<'_> {
                 &[b.alpha.addr(), b.beta.addr(), g.dt.addr(), g.rate.addr()],
                 &[],
             )?;
+            let packed = self.use_tiles && self.count >= 320 && b.panels.is_some();
+            if packed {
+                let padded = self.count.next_multiple_of(96);
+                assert!(2 * padded * D <= 4 * self.count * D);
+                self.run(
+                    "panel_x",
+                    D / 1024,
+                    padded / 8,
+                    &[x, b.y.addr()],
+                    &[D, self.count],
+                )?;
+            }
+            for start in (0..self.count).step_by(scratch.rows) {
+                let n = scratch.rows.min(self.count - start);
+                self.delta_projections(layer, g, start, n, packed)?;
+                self.run(
+                    "causal_filter",
+                    66,
+                    n,
+                    &[
+                        b.seq.addr(),
+                        b.rows.addr() + (8 * start) as u64,
+                        scratch.raw,
+                        g.conv.addr(),
+                        scratch.filtered,
+                    ],
+                    &[g.index],
+                )?;
+                self.run(
+                    "filter_tail",
+                    66,
+                    self.seq,
+                    &[
+                        b.seq.addr(),
+                        scratch.raw,
+                        b.undo.as_ref().map_or(0, Buffer::addr),
+                    ],
+                    &[g.index, start, n],
+                )?;
+                self.run("norm_keys", 12, n, &[scratch.filtered], &[])?;
+                self.advance_delta(g, start, n)?;
+            }
         }
+        self.run(
+            "norm_values",
+            3,
+            self.count,
+            &[self.scratch.x, g.norm.addr()],
+            &[],
+        )?;
+        self.mat(&layer.out, self.scratch.x, b.y.addr(), 1536, D)
+    }
+
+    fn delta_projections(
+        &self,
+        layer: &Block,
+        g: &Gdp,
+        start: usize,
+        n: usize,
+        packed: bool,
+    ) -> Result<()> {
+        let scratch = &self.scratch.gdp;
+        let mut offset = 0;
+        for (w, out, height, pitch) in [
+            (&layer.q, scratch.raw, 3072, GDP_WIDTH),
+            (&layer.k, scratch.raw + 4 * 3072, 9216, GDP_WIDTH),
+            (&layer.v, scratch.raw + 4 * 12288, 4608, GDP_WIDTH),
+            (&g.gate, scratch.gate, 1536, 1536),
+        ] {
+            if !packed {
+                let x = self.scratch.x + (4 * start * D) as u64;
+                self.q8(w, x, out, [D, height, pitch], false, n)?;
+                continue;
+            }
+            // At large batch sizes all four weight panels fit together.
+            // Retain them across stripes. Small passes reuse one panel.
+            let workspace = self.b.panels.as_ref().unwrap();
+            let weights = workspace.addr() + offset as u64;
+            let bytes = 2 * D * height;
+            assert!(offset + bytes <= workspace.size());
+            if start == 0 {
+                self.run(
+                    "panel_w",
+                    D / 1024,
+                    height / 8,
+                    &[w.addr(), weights],
+                    &[D, height],
+                )?;
+            }
+            if self.count > scratch.rows {
+                offset += bytes;
+            }
+            let (key, cols, rows) = if height >= 2048 && self.count * height >= 8 * 1024 * 1024 {
+                ("panel34", 64, 384)
+            } else {
+                ("panel22", 128, 64)
+            };
+            self.run(
+                key,
+                height.div_ceil(cols),
+                n.div_ceil(rows),
+                &[weights, self.b.y.addr() + (2 * start * D) as u64, out],
+                &[D, height, pitch, 0, n],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn advance_delta(&self, g: &Gdp, start: usize, n: usize) -> Result<()> {
+        let b = self.b;
+        let scratch = &self.scratch.gdp;
         self.tick("gdp_prepare")?;
         // Two state rows per wave. On short sequences use the
         // smaller register footprint of a two-step window.
@@ -1557,28 +1522,22 @@ impl Pass<'_> {
             self.seq,
             &[
                 b.seq.addr(),
-                b.z.addr(),
-                b.alpha.addr(),
-                b.beta.addr(),
-                b.gate.addr(),
-                b.x.addr(),
+                scratch.filtered,
+                b.alpha.addr() + (4 * 24 * start) as u64,
+                b.beta.addr() + (4 * 72 * start) as u64,
+                scratch.gate,
+                self.scratch.x + (4 * 1536 * start) as u64,
                 b.undo.as_ref().map_or(0, Buffer::addr),
             ],
-            &[g.index],
+            &[g.index, start, n],
         )?;
-        self.tick("gdp_state")?;
-        self.run(
-            "norm_values",
-            3,
-            self.count,
-            &[b.x.addr(), g.norm.addr()],
-            &[],
-        )?;
-        self.mat(&layer.out, b.x.addr(), b.y.addr(), 1536, D)
+        self.tick("gdp_state")
     }
+
     fn sparse(&self, layer: &Block, m: &Mqa) -> Result<()> {
         let b = self.b;
-        let x = b.x.addr();
+        let x = self.scratch.x;
+        let mq = &self.scratch.mqa;
         if self.use_tiles && self.count <= 8 {
             const MQA: [&str; 8] = [
                 "mqa_proj1",
@@ -1602,11 +1561,11 @@ impl Pass<'_> {
                     layer.v.addr(),
                     m.key.addr(),
                     m.proj.addr(),
-                    self.mqa.q,
-                    b.gate.addr(),
-                    b.z.addr(),
-                    self.mqa.idx,
-                    self.mqa.proj,
+                    mq.q,
+                    mq.k,
+                    mq.v,
+                    mq.idx,
+                    mq.proj,
                 ],
                 &[if with_proj { 4 } else { 0 }, 0, 0, 0, self.count],
             )?;
@@ -1614,31 +1573,26 @@ impl Pass<'_> {
                 "center_index",
                 self.count,
                 1,
-                &[self.mqa.idx, m.kn.addr(), m.kb.addr(), self.mqa.idx],
+                &[mq.idx, m.kn.addr(), m.kb.addr(), mq.idx],
                 &[],
             )?;
             self.run(
                 "append_kv",
                 self.count,
                 1,
-                &[
-                    b.seq.addr(),
-                    b.rows.addr(),
-                    b.gate.addr(),
-                    b.z.addr(),
-                    self.mqa.idx,
-                ],
+                &[b.seq.addr(), b.rows.addr(), mq.k, mq.v, mq.idx],
                 &[m.index],
             )?;
             return self.attend(&layer.out, m, with_proj);
         }
-        self.mat(&layer.q, x, self.mqa.q, D, 4096)?;
+        self.mat(&layer.q, x, mq.q, D, 4096)?;
         self.keys(&layer.k, &layer.v, m)?;
         self.attend(&layer.out, m, false)
     }
     fn keys(&self, k: &Buffer, v: &Buffer, m: &Mqa) -> Result<()> {
         let b = self.b;
-        let x = b.x.addr();
+        let x = self.scratch.x;
+        let mq = &self.scratch.mqa;
         if self.use_tiles && self.count <= 8 {
             const KV: [&str; 8] = [
                 "mqa_kv1", "mqa_kv2", "mqa_kv3", "mqa_kv4", "mqa_kv5", "mqa_kv6", "mqa_kv7",
@@ -1648,72 +1602,59 @@ impl Pass<'_> {
                 KV[self.count - 1],
                 40,
                 1,
-                &[
-                    k.addr(),
-                    x,
-                    v.addr(),
-                    m.key.addr(),
-                    b.gate.addr(),
-                    b.z.addr(),
-                    self.mqa.idx,
-                ],
+                &[k.addr(), x, v.addr(), m.key.addr(), mq.k, mq.v, mq.idx],
                 &[0, 0, 0, 0, self.count],
             )?;
         } else {
-            self.mat(k, x, b.gate.addr(), D, 256)?;
-            self.mat(v, x, b.z.addr(), D, 256)?;
-            self.mat(&m.key, x, self.mqa.idx, D, 128)?;
+            self.mat(k, x, mq.k, D, 256)?;
+            self.mat(v, x, mq.v, D, 256)?;
+            self.mat(&m.key, x, mq.idx, D, 128)?;
         }
         self.run(
             "center_index",
             self.count,
             1,
-            &[self.mqa.idx, m.kn.addr(), m.kb.addr(), self.mqa.idx],
+            &[mq.idx, m.kn.addr(), m.kb.addr(), mq.idx],
             &[],
         )?;
         self.run(
             "append_kv",
             self.count,
             1,
-            &[
-                b.seq.addr(),
-                b.rows.addr(),
-                b.gate.addr(),
-                b.z.addr(),
-                self.mqa.idx,
-            ],
+            &[b.seq.addr(), b.rows.addr(), mq.k, mq.v, mq.idx],
             &[m.index],
         )?;
         Ok(())
     }
     fn attend(&self, out: &Buffer, m: &Mqa, proj_done: bool) -> Result<()> {
         let b = self.b;
-        let x = b.x.addr();
+        let x = self.scratch.x;
+        let mq = &self.scratch.mqa;
         if self.time > 2048 {
             self.run(
                 "center_query",
                 self.count,
                 1,
-                &[x, m.qn.addr(), m.qb.addr(), self.mqa.inq],
+                &[x, m.qn.addr(), m.qb.addr(), b.y.addr()],
                 &[],
             )?;
-            self.mat(&m.query, self.mqa.inq, self.mqa.query, D, 512)?;
+            self.mat(&m.query, b.y.addr(), mq.query, D, 512)?;
             if !proj_done {
                 if m.proj.size() == D * 4 * 4 {
                     self.run(
                         "mat32",
                         1,
                         self.count,
-                        &[m.proj.addr(), x, self.mqa.proj],
+                        &[m.proj.addr(), x, mq.proj],
                         &[D, 4, 4, 0],
                     )?;
                 } else {
-                    self.mat(&m.proj, x, self.mqa.proj, D, 4)?;
+                    self.mat(&m.proj, x, mq.proj, D, 4)?;
                 }
             }
-            // Stripe by actual history. This bounds scratch at max(expert
-            // workspace, one score row) even for a million-token capacity.
-            let mut stripe = self.raw_bytes() / (4 * self.time);
+            // The normalized query in y is dead. Keep only the selected
+            // positions there and stripe the scores by actual history.
+            let mut stripe = mq.score_words / self.time;
             if b.quiet_wait {
                 // Keep a single sparse-index dispatch near or below the
                 // work of 4,096 inputs over 16,384 history positions.
@@ -1738,9 +1679,9 @@ impl Pass<'_> {
                     &[
                         b.seq.addr(),
                         rows,
-                        self.mqa.query + offset(512),
-                        self.mqa.proj + offset(4),
-                        b.raw.addr(),
+                        mq.query + offset(512),
+                        mq.proj + offset(4),
+                        mq.scores,
                     ],
                     &[m.index, grid, self.time, n],
                 )?;
@@ -1754,19 +1695,14 @@ impl Pass<'_> {
                     },
                     n,
                     1,
-                    &[
-                        b.seq.addr(),
-                        rows,
-                        b.raw.addr(),
-                        self.mqa.top + offset(2048),
-                    ],
+                    &[b.seq.addr(), rows, mq.scores, b.y.addr() + offset(2048)],
                     &[self.time],
                 )?;
             }
         }
         if self.use_tiles && self.count > 16 && self.time > 48 {
-            let z = b.raw.addr();
-            let mut stripe = self.raw_bytes() / (4 * 16 * 2048);
+            let z = mq.scores;
+            let mut stripe = mq.score_words / (16 * 2048);
             if b.quiet_wait {
                 stripe = stripe.min(2112);
             }
@@ -1774,8 +1710,8 @@ impl Pass<'_> {
                 let n = stripe.min(self.count - start);
                 let offset = |width: usize| (4 * start * width) as u64;
                 let rows = b.rows.addr() + offset(2);
-                let q = self.mqa.q + offset(4096);
-                let top = self.mqa.top + offset(2048);
+                let q = mq.q + offset(4096);
+                let top = b.y.addr() + offset(2048);
                 self.run(
                     "mqa_logits",
                     self.time.min(2048).div_ceil(128),
@@ -1788,7 +1724,7 @@ impl Pass<'_> {
                     "mqa_sum4",
                     n,
                     1,
-                    &[b.seq.addr(), rows, z, b.x.addr() + offset(4096), top],
+                    &[b.seq.addr(), rows, z, x + offset(4096), top],
                     &[m.index],
                 )?;
             }
@@ -1812,9 +1748,9 @@ impl Pass<'_> {
                 &[
                     b.seq.addr(),
                     b.rows.addr(),
-                    self.mqa.q,
+                    mq.q,
                     b.partials.addr(),
-                    self.mqa.top,
+                    b.y.addr(),
                 ],
                 &[m.index],
             )?;
@@ -1822,7 +1758,12 @@ impl Pass<'_> {
                 "attend_reduce",
                 16,
                 self.count,
-                &[b.seq.addr(), b.rows.addr(), b.partials.addr(), b.x.addr()],
+                &[
+                    b.seq.addr(),
+                    b.rows.addr(),
+                    b.partials.addr(),
+                    self.scratch.x,
+                ],
                 &[],
             )?;
         } else {
@@ -1833,14 +1774,14 @@ impl Pass<'_> {
                 &[
                     b.seq.addr(),
                     b.rows.addr(),
-                    self.mqa.q,
-                    b.x.addr(),
-                    self.mqa.top,
+                    mq.q,
+                    self.scratch.x,
+                    b.y.addr(),
                 ],
                 &[m.index],
             )?;
         }
-        self.mat(out, b.x.addr(), b.y.addr(), 4096, D)
+        self.mat(out, self.scratch.x, b.y.addr(), 4096, D)
     }
     fn stage(&self, r: &mut Routed, traffic: &mut Traffic) -> Result<Plan> {
         let b = self.b;
@@ -2005,14 +1946,15 @@ impl Pass<'_> {
         if queue_first {
             cpu()?;
         }
+        // Combine consumes every ranked output before expand reuses x.
         self.run(
             "combine",
             self.count,
             1,
-            &[b.z.addr(), weights, r.norm.addr(), b.latent.addr()],
+            &[self.scratch.x, weights, r.norm.addr(), b.latent.addr()],
             &[],
         )?;
-        self.mat(&r.expand, b.latent.addr(), b.x.addr(), 768, D)
+        self.mat(&r.expand, b.latent.addr(), self.scratch.x, 768, D)
     }
     fn expert_rows(
         &self,
@@ -2026,7 +1968,8 @@ impl Pass<'_> {
         let groups = tasks + (plan.jobs.len() * 24) as u64;
         // Keep only one activation stripe. Task.output preserves the
         // original routing order regardless of grouping or stripe cuts.
-        let cap = (self.raw_bytes() / (4 * 4096)).min(16384);
+        let scratch = &self.scratch.experts;
+        let cap = scratch.capacity;
         for start in singles.clone().step_by(cap) {
             let count = cap.min(singles.end - start);
             let records = tasks + (start * 24) as u64;
@@ -2045,11 +1988,11 @@ impl Pass<'_> {
                 up,
                 grid,
                 count - used,
-                &[records, b.latent.addr(), b.raw.addr()],
+                &[records, b.latent.addr(), scratch.raw],
                 &[used],
             )?;
             if let Some(h) = &b.census {
-                self.run("nonzero_groups", 16, count, &[b.raw.addr(), h.addr()], &[])?;
+                self.run("nonzero_groups", 16, count, &[scratch.raw, h.addr()], &[])?;
             }
             if b.columns {
                 // Select a reduction order from the original batch size.
@@ -2057,19 +2000,18 @@ impl Pass<'_> {
                 // move into the cache. Both partitions must use the same
                 // summation tree even when one has very few rows.
                 if self.count <= 16 {
-                    debug_assert!(count * 8 * 768 * 4 <= b.x.size());
                     self.run(
                         "column_parts",
                         48,
                         count,
-                        &[records, b.raw.addr(), b.x.addr()],
+                        &[records, scratch.raw, scratch.auxiliary],
                         &[],
                     )?;
                     self.run(
                         "column_sum",
                         3,
                         count,
-                        &[b.x.addr(), b.z.addr(), records],
+                        &[scratch.auxiliary, self.scratch.x, records],
                         &[],
                     )?;
                 } else {
@@ -2077,7 +2019,7 @@ impl Pass<'_> {
                         "column_down",
                         6,
                         count,
-                        &[records, b.raw.addr(), b.z.addr()],
+                        &[records, scratch.raw, self.scratch.x],
                         &[],
                     )?;
                 }
@@ -2086,7 +2028,7 @@ impl Pass<'_> {
                     down,
                     96,
                     count - 2 * used + used.div_ceil(2),
-                    &[records, b.raw.addr(), b.z.addr()],
+                    &[records, scratch.raw, self.scratch.x],
                     &[used],
                 )?;
             }
@@ -2105,34 +2047,30 @@ impl Pass<'_> {
             // Keep the direct gather when the pack would see little reuse.
             let narrow = last[0] as usize + last[1] as usize - base <= 16 * stripe.len()
                 && stripe.iter().all(|g| g[1] <= 32);
-            // The shared FFN has consumed x. We can reuse that space
-            // until the final expand. At most ten routes per input row
-            // need 10 * 768 * 2 bytes, below x's 4096 * 4 bytes per row.
             let (up, down, grid, src) = if narrow {
                 ("thin_up", "thin_down", 32, b.latent.addr())
             } else {
-                debug_assert!((last[0] as usize + last[1] as usize - base) * 768 * 2 <= b.x.size());
                 self.run(
                     "pack_expert",
                     8,
                     stripe.len(),
-                    &[tasks, b.latent.addr(), b.x.addr(), table],
+                    &[tasks, b.latent.addr(), scratch.auxiliary, table],
                     &[base],
                 )?;
-                ("staged_up", "staged_down", 16, b.x.addr())
+                ("staged_up", "staged_down", 16, scratch.auxiliary)
             };
             self.run(
                 up,
                 grid,
                 stripe.len(),
-                &[tasks, src, b.raw.addr(), table],
+                &[tasks, src, scratch.raw, table],
                 &[base],
             )?;
             self.run(
                 if b.columns { "column_prefill" } else { down },
                 if b.columns { 3 } else { grid / 16 * 3 },
                 stripe.len(),
-                &[tasks, b.raw.addr(), b.z.addr(), table],
+                &[tasks, scratch.raw, self.scratch.x, table],
                 &[base],
             )?;
             first += stripe.len();
@@ -2165,8 +2103,8 @@ impl Pass<'_> {
             1,
             &[
                 gate.addr(),
-                b.x.addr(),
-                b.router.addr(),
+                self.scratch.x,
+                self.scratch.temp,
                 shrink.addr(),
                 b.latent.addr(),
             ],
@@ -2177,7 +2115,13 @@ impl Pass<'_> {
                 "route_input_wave",
                 2 * n,
                 1,
-                &[b.router.addr(), bias.addr(), routes, b.latent.addr(), dest],
+                &[
+                    self.scratch.temp,
+                    bias.addr(),
+                    routes,
+                    b.latent.addr(),
+                    dest,
+                ],
                 &[n],
             )
         } else {
@@ -2185,7 +2129,7 @@ impl Pass<'_> {
                 "routes_wave",
                 n,
                 1,
-                &[b.router.addr(), bias.addr(), routes],
+                &[self.scratch.temp, bias.addr(), routes],
                 &[],
             )
         }
@@ -2205,8 +2149,31 @@ impl Pass<'_> {
         if let Some(ffn) = &layer.ffn {
             self.read(&ffn.read)?;
             let height = if ffn.routed.is_some() { 4096 } else { 12288 };
-            self.proj(&ffn.up, b.x.addr(), b.z.addr(), [D, height, height], true)?;
-            self.mat(&ffn.down, b.z.addr(), b.y.addr(), height, D)?;
+            let stripe = if ffn.routed.is_some() {
+                self.count
+            } else {
+                self.scratch.dense_rows
+            };
+            for start in (0..self.count).step_by(stripe) {
+                let rows = stripe.min(self.count - start);
+                let offset = (4 * D * start) as u64;
+                self.q8(
+                    &ffn.up,
+                    self.scratch.x + offset,
+                    self.scratch.temp,
+                    [D, height, height],
+                    true,
+                    rows,
+                )?;
+                self.q8(
+                    &ffn.down,
+                    self.scratch.temp,
+                    b.y.addr() + offset,
+                    [height, D, D],
+                    false,
+                    rows,
+                )?;
+            }
         }
         Ok(())
     }
@@ -2235,7 +2202,7 @@ impl Pass<'_> {
                 b.routed.record(&self.d.stream)?;
                 self.tick("routing")?;
             } else {
-                let gate = [r.gate.addr(), b.x.addr(), b.router.addr()];
+                let gate = [r.gate.addr(), self.scratch.x, self.scratch.temp];
                 if self.count >= 8 && self.use_tiles {
                     self.run("gate4x4", 16, self.count.div_ceil(4), &gate, &[self.count])?;
                 } else if self.count >= 8 {
@@ -2247,14 +2214,14 @@ impl Pass<'_> {
                     "routes",
                     self.count,
                     1,
-                    &[b.router.addr(), r.bias.addr(), b.routes.addr()],
+                    &[self.scratch.temp, r.bias.addr(), b.routes.addr()],
                     &[],
                 )?;
                 if self.host_share() == 0 {
                     b.routed.record(&self.d.stream)?;
                 }
                 self.tick("routing")?;
-                self.mat(&r.shrink, b.x.addr(), b.latent.addr(), D, 768)?;
+                self.mat(&r.shrink, self.scratch.x, b.latent.addr(), D, 768)?;
                 if self.host_share() > 0 {
                     self.save_inputs()?;
                     b.routed.record(&self.d.stream)?;
@@ -2266,7 +2233,7 @@ impl Pass<'_> {
         }
         let core = || self.attention_and_shared(layer);
         // Long prompts synchronize inside attention for temperature checks.
-        // Overlap those waits with CPU work and join before using b.z for
+        // Overlap those waits with CPU work and join before using x for
         // expert output. The shortcut fence makes host inputs readable.
         let early = if self.count > 2048
             && self.prefill_rows() != 0
@@ -2288,7 +2255,7 @@ impl Pass<'_> {
                     None => self.stage(r, traffic)?,
                 };
                 self.experts(r, plan, early)?;
-                b.x.addr()
+                self.scratch.x
             } else {
                 0
             };
@@ -2356,7 +2323,7 @@ mod tests {
     }
 
     #[test]
-    fn borrowed_score_buffer_fits_long_histories_and_all_expert_rows() {
+    fn borrowed_arena_covers_every_phase_at_each_boundary() {
         for (batch, rows) in [(4096, 256), (4097, 4096), (16384, 4096)] {
             let ws = Workspace::new(
                 1,
@@ -2366,27 +2333,19 @@ mod tests {
                     ..Config::default()
                 },
             );
-            let capacity = batch * GDP_WIDTH * 4;
+            let capacity = Scratch::bytes(batch, MAX_CONTEXT);
+            for n in [1, 8, 9, rows, rows + 1, batch] {
+                let mode = ws.lending(1, n);
+                let bytes = ws.arena_bytes(mode, capacity);
+                assert!(bytes >= Scratch::bytes(n, MAX_CONTEXT));
+                assert!(bytes <= capacity);
+                let arena = Scratch::new(1 << 32, bytes, n);
+                assert!(arena.mqa.score_words >= MAX_CONTEXT * n.min(SHORT_ROWS));
+                assert_eq!(ws.arena_bytes(mode, 8192), 8192);
+            }
             assert_eq!(ws.lending(1, rows), Lending::Shared);
             assert_eq!(ws.lending(1, rows + 1), Lending::None);
-            let shared = ws.raw_bytes(Lending::Shared, capacity);
-            assert!(shared >= MAX_CONTEXT * 4);
-            assert_eq!(shared, rows * GDP_WIDTH * 4);
-            let short = ws.raw_bytes(Lending::Decode, capacity);
-            assert!(short >= SHORT_ROWS * moeon_router::SELECT * moeon_router::EXPANDED * 4);
-            assert_eq!(short, SHORT_ROWS * MAX_CONTEXT * 4);
-            for mode in [Lending::None, Lending::Decode, Lending::Shared] {
-                assert_eq!(ws.raw_bytes(mode, 8192), 8192);
-            }
         }
-        let ws = Workspace::new(
-            1,
-            &Config {
-                context: 128,
-                ..Config::default()
-            },
-        );
-        assert_eq!(ws.short_raw, SHORT_PICKS * moeon_router::EXPANDED * 4);
     }
 
     #[test]

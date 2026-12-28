@@ -1,7 +1,7 @@
 //! Verify temporary expert storage across prefill, decode, interrupted
 //! prompts, cache shrinkage, restoration and eight parallel sessions.
 //! Run with the real MXFP4 model, GPU experts only, and an optional MTP head.
-//! Set MOEON_BATCH=16384 to test the larger workspace and 4K boundary.
+//! Set MOEON_BATCH=16384 to test the 4K boundary and a packed 16K pass.
 use anyhow::{Result, ensure};
 use moeon_core::{
     engine::{BetweenLayers, Config, Engine, Input},
@@ -14,7 +14,7 @@ struct Hook {
     scores: Vec<Vec<u32>>,
 }
 fn collect(row: &[f32]) -> Result<Vec<u32>> {
-    ensure!(row.iter().all(|v| v.is_finite()));
+    ensure!(row.len() == 262144 && row.iter().all(|v| v.is_finite()));
     Ok(row.iter().map(|x| x.to_bits()).collect())
 }
 impl BetweenLayers for Hook {
@@ -140,6 +140,40 @@ fn run(e: &mut Engine, ids: &[u32], slots: usize) -> Result<Vec<Vec<u32>>> {
     ensure!(h.called == 4);
     drop(s);
     ensure!(e.reserve(1500 << 20)?);
+    if e.config().batch >= 16360 {
+        // One short sequence straddles the first GDP stripe boundary.
+        // Two interior cuts end exactly at a boundary. Exercise both
+        // tails after a nested pass has reused the scratch allocation.
+        let widths = [2783, 2, 13575];
+        let cuts = [2782, 1, 2783];
+        let mut states = (0..3).map(|_| e.state()).collect::<Result<Vec<_>>>()?;
+        let mut inputs = states
+            .iter_mut()
+            .zip(widths)
+            .map(|(state, n)| Input {
+                state,
+                ids: &ids[..n],
+                predict: true,
+            })
+            .collect::<Vec<_>>();
+        h.layer = 0;
+        let (rows, saved) = e.forward_interleaved(&mut inputs, &cuts, Some(&mut h))?;
+        ensure!(rows.len() == 3 && saved.len() == 3 && h.called == 6);
+        ensure!(e.expert_slots().1 == 0);
+        for (i, snapshot) in saved.into_iter().enumerate() {
+            let mut snapshot = snapshot.unwrap();
+            ensure!(states[i].len() == widths[i] && snapshot.len() == cuts[i]);
+            h.scores.push(collect(rows[i].all().unwrap())?);
+            for state in [&mut states[i], &mut snapshot] {
+                let next = e.forward(&mut [Input {
+                    state,
+                    ids: &ids[37..40],
+                    predict: true,
+                }])?;
+                h.scores.push(collect(&next[0])?);
+            }
+        }
+    }
     let mut lanes = (0..8).map(|_| e.state()).collect::<Result<Vec<_>>>()?;
     for k in 0..6 {
         let mut input = lanes

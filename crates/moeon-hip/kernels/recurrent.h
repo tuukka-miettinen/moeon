@@ -3,16 +3,28 @@
 DEVICE float* gdp_memory(Sequence s,int layer){
     return reinterpret_cast<float*>(s.state)+layer*MEMORY;
 }
+// A packed sequence can begin before this stripe, end inside it, or
+// miss it entirely. Offsets into checkpoint records stay sequence-local.
+struct GdpSpan { u32 start, count, offset; };
+DEVICE GdpSpan gdp_span(Sequence s, Args a){
+    u32 base=a.n[1], rows=a.n[2];
+    if(!rows)return {s.start,s.count,0}; // whole-pass recurrence benchmark
+    u32 lo=s.start>base?s.start:base;
+    u32 hi=s.start+s.count<base+rows?s.start+s.count:base+rows;
+    return {lo-base,hi>lo?hi-lo:0,lo-s.start};
+}
 KERNEL void causal_filter(Args a){
-    int i=gx()*256+tid(), t=gy();
+    u32 i=gx()*256+tid(), t=gy();
     Row r=a.at<Row>(1)[t];
     Sequence s=a.at<Sequence>(0)[r.sequence];
     float* prev=gdp_memory(s,a.n[0])+STATE;
-    const float* current=a.at(2)+s.start*CHANNELS;
+    // filter_tail already rolled the preceding stripe into prev.
+    u32 local=r.offset<t?r.offset:t;
+    const float* current=a.at(2)+(t-local)*CHANNELS;
     float sum=0;
     #pragma unroll
     for(int j=0;j<4;j++){
-        int z=r.offset+j;
+        int z=local+j;
         float x=z<3?prev[z*CHANNELS+i]:current[(z-3)*CHANNELS+i];
         sum=fma(a.at(3)[i*4+j],x,sum);
     }
@@ -23,13 +35,17 @@ KERNEL void causal_filter(Args a){
 KERNEL void filter_tail(Args a){
     int i=gx()*256+tid();
     Sequence s=a.at<Sequence>(0)[gy()];
+    GdpSpan span=gdp_span(s,a);
+    if(!span.count)return;
     float* prev=gdp_memory(s,a.n[0])+STATE;
-    auto raw=a.at(1)+s.start*CHANNELS;
+    auto raw=a.at(1)+span.start*CHANNELS;
     // Save the intermediate windows before mutating any previous row.
     u32 start=(s.undo>>16)?s.undo&0xffff:1;
     u32 end=(s.undo>>16)?start+1:s.count;
-    if(s.undo)for(u32 k=start;k<end;k++){
-        int slot=record_at(s,k-1);
+    if(s.undo)for(u32 cut=start;cut<end;cut++){
+        if(cut<=span.offset || cut>span.offset+span.count)continue;
+        u32 k=cut-span.offset;
+        int slot=record_at(s,cut-1);
         auto checkpoint=a.at(2)+slot*RECORD+a.n[0]*MEMORY+STATE;
         #pragma unroll
         for(int j=0;j<3;j++){
@@ -39,7 +55,7 @@ KERNEL void filter_tail(Args a){
     }
     #pragma unroll
     for(int j=0;j<3;j++){
-        int z=j+s.count;
+        int z=j+span.count;
         prev[j*CHANNELS+i]=z<3?prev[z*CHANNELS+i]:raw[(z-3)*CHANNELS+i];
     }
 }
@@ -69,10 +85,12 @@ KERNEL void delta_params(Args a){
 // Decay once per input and perform three rank-one delta updates in order.
 KERNEL void delta_state(Args a){
     Sequence seq=a.at<Sequence>(0)[gy()];
+    GdpSpan span=gdp_span(seq,a);
+    if(!span.count)return;
     int i=gx()*8+tid()/32, h=i/64, lane=tid()&31;
     auto memory=reinterpret_cast<f4*>(gdp_memory(seq,a.n[0]))+i*32+lane;
     f4 row=*memory;
-    for(u32 t=seq.start;t<seq.start+seq.count;t++){
+    for(u32 t=span.start;t<span.start+span.count;t++){
         const float* qkv=a.at(1)+t*CHANNELS;
         auto proj=reinterpret_cast<const f4*>(qkv+128*h)+lane;
         row*=a.at(2)[24*t+h];
@@ -84,7 +102,7 @@ KERNEL void delta_state(Args a){
             float delta=beta*(val-reduce32(inner4(row,key)));
             row+=key*delta;
         }
-        int slot=record_at(seq,t-seq.start);
+        int slot=record_at(seq,span.offset+t-span.start);
         if(slot>=0){
             auto checkpoint=a.at(6)+slot*RECORD+a.n[0]*MEMORY;
             reinterpret_cast<f4*>(checkpoint)[i*32+lane]=row;
@@ -131,18 +149,25 @@ template<int Parts> DEVICE float dot_lanes(f4* state,const f4* input){
 template<int Parts,int Window> DEVICE void recurrence_rows(Args a){
     constexpr int Lanes=32/Parts;
     Sequence seq=a.at<Sequence>(0)[gy()];
+    // Only the four-step kernel can receive a striped prompt. The
+    // two-step kernels operate on at most 512 rows per sequence on average.
+    GdpSpan span{seq.start,seq.count,0};
+    if constexpr(Window==4){
+        span=gdp_span(seq,a);
+        if(!span.count)return;
+    }
     int i=(gx()*256+tid())/Lanes, h=i/64, lane=tid()%Lanes;
     auto memory=reinterpret_cast<f4*>(gdp_memory(seq,a.n[0]))+i*32+lane;
     f4 state[Parts];
     #pragma unroll
     for(int z=0;z<Parts;z++)state[z]=memory[z*Lanes];
     #pragma unroll 1
-    for(u32 at=0;at<seq.count;at+=Window){
+    for(u32 at=0;at<span.count;at+=Window){
         f4 vectors[Window][4][Parts];
         float values[Window][3],beta[Window][3],decay[Window],gate[Window];
         #pragma unroll
         for(int p=0;p<Window;p++){
-            u32 t=seq.start+(at+p<seq.count?at+p:at);
+            u32 t=span.start+(at+p<span.count?at+p:at);
             const float* qkv=a.at(1)+t*CHANNELS;
             auto proj=reinterpret_cast<const f4*>(qkv+128*h)+lane;
             decay[p]=a.at(2)[24*t+h];
@@ -160,7 +185,7 @@ template<int Parts,int Window> DEVICE void recurrence_rows(Args a){
         }
         #pragma unroll
         for(int p=0;p<Window;p++){
-            if(at+p<seq.count){
+            if(at+p<span.count){
                 #pragma unroll
                 for(int z=0;z<Parts;z++)state[z]*=decay[p];
                 #pragma unroll
@@ -170,7 +195,7 @@ template<int Parts,int Window> DEVICE void recurrence_rows(Args a){
                     #pragma unroll
                     for(int z=0;z<Parts;z++)state[z]+=key[z]*adjust;
                 }
-                int slot=record_at(seq,at+p);
+                int slot=record_at(seq,span.offset+at+p);
                 if(slot>=0){
                     auto checkpoint=reinterpret_cast<f4*>(a.at(6)+slot*RECORD+a.n[0]*MEMORY)+i*32+lane;
                     #pragma unroll
@@ -179,7 +204,7 @@ template<int Parts,int Window> DEVICE void recurrence_rows(Args a){
                 float y=dot_lanes<Parts>(state,vectors[p][0])*0.08838834765f;
                 if(!lane){
                     float g=gate[p];
-                    a.at(5)[VALUES*(seq.start+at+p)+i]=y*g*sigmoid(g);
+                    a.at(5)[VALUES*(span.start+at+p)+i]=y*g*sigmoid(g);
                 }
             }
         }
