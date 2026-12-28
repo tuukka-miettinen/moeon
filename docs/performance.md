@@ -69,6 +69,31 @@ The AM4 launcher selected six workers for small jobs and eight for groups of 24 
 
 All six solo responses and 24 concurrent responses matched. The first burst took 4.77 s including 930 ms of cooling with the AM4 profile, compared with 4.09 s including 285 ms before. The next two bursts reached 250.7 and 248.1 tok/s. Lower CPU time in the controlled replay did not yield a clear throughput win under sustained load. Both runs peaked at 86 °C junction and 69.5 °C CPU with no swap growth. The AM4 run started at 51 °C junction and 54.8 °C CPU.
 
+## Keeping the GPU busy during CPU prefill
+
+In [mixed prefill](../crates/moeon-core/src/engine.rs) the CPU reads a separate copy of the input and writes its results into mapped host memory. The GPU can run its expert groups while the CPU is still working. Previously the GPU worker waited for the CPU immediately after submitting attention and the shared feed-forward layer. It now queues the GPU expert groups too, waits for the CPU before merging the host rows, then combines all ranks in their original order.
+
+We replayed the same 4,096 tokens on the Ryzen 7 5700X, restricting the process to both SMT threads of four, six or eight cores. This tests different core budgets on a single processor. Each run used `MOEON_CPU_WORKERS=am4`, `MOEON_PREFILL_CPU_ROWS=384`, `--batch 16384`, `--hot 166`, the local expert profile and an 82 °C junction target. We restored the initial expert cache before each repeat, then let the CPU cool to 55 °C or less. Two controls bracketed two trials of the new schedule. The table shows means. Active time excludes cooling, and CPU seconds sum all threads.
+
+| Available cores | Previous wall | New wall | Previous active | New active | Previous CPU | New CPU |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | 1,158 ms | 994 ms | 1,114 ms | 922 ms | 2.46 s | 2.56 s |
+| 6 | 1,073 ms | 945 ms | 1,001 ms | 878 ms | 3.03 s | 3.07 s |
+| 8 | 1,071 ms | 909 ms | 953 ms | 875 ms | 3.67 s | 3.63 s |
+
+All twelve passes used 10,301 CPU rows and 3,779 transferred pairs. All 262,144 logits matched at each core budget. In separate trials, capping CPU work at 288 rows per layer on four cores took 890 ms active, and raising the limit to 512 on eight cores took 866 ms. Both changed expert placement and some scores. We kept the 384-row default. A single 16,360-token batch already uses GPU experts throughout.
+
+The host starts this overlap at 1,024 rows. Below that point the cost of starting and joining a separate thread eats into the time saved. We took prefixes of the same input on all eight cores, with two trials between two controls per length. Every logit matched at each length.
+
+| Rows | Previous active | Overlapped active | Previous CPU | Overlapped CPU |
+| ---: | ---: | ---: | ---: | ---: |
+| 256 | 317.4 ms | 317.8 ms | 2.02 s | 2.32 s |
+| 512 | 374.4 ms | 367.0 ms | 2.35 s | 2.67 s |
+| 1,058 | 481.7 ms | 470.7 ms | 2.67 s | 2.68 s |
+| 2,048 | 609.1 ms | 582.6 ms | 3.17 s | 3.16 s |
+
+We also compared the release build with `a3be64c` using 143 permanent slots per routed layer on average to leave room for multiple checkpoints. The 11 cases included 1,024, 2,048, 2,049, 4,095, 4,096 and 4,097 rows, packed conversations and continuations from both the original and restored states. The CPU job and transfer counts matched. All 17,301,504 logits and 168 draft IDs were identical.
+
 ## HTTP and agent results on 28a77f7
 
 The [AM4 launcher](#am4-profile) ran the [full three-round protocol](#http-and-agent-results-on-3f54b1e) with the Uncensored MXFP4_MOE model, a local expert profile, Q8_0 MTP, a 65,536-token context, eight slots, a 512 MiB prefix cache and `MOEON_JUNCTION_C=84`. This [run on the Ryzen 7 5700X](results/am4-mxfp4.json) used a batch limit of 16,384 and `--hot 174`. GPU junction started at 55 °C and the CPU at 52.4 °C. Peaks during the complete suite were 85 °C and 69.5 °C with no swap growth.
@@ -1316,7 +1341,7 @@ Each `host target` line reports wall time and expert traffic for one pass. Each 
 
 - `route_wait` measures how long the host waited for the routing fence. Work already queued on the GPU can account for most of this interval.
 - `plan` builds the placement plan. `submit` includes writing descriptors and submitting copies. The GPU and DMA engines can still be busy after submission.
-- `cpu_experts` includes the host's wait for worker results. `output_wait` ends at the final device synchronization before the host reads predictions.
+- `cpu_experts` covers inline CPU work and submission of its results. In [overlapped prefill](#keeping-the-gpu-busy-during-cpu-prefill), `prefill_join` measures only the remaining wait for the CPU after submitting the GPU work. `output_wait` ends at the final device synchronization before the host reads predictions.
 - `elapsed_target_ms` includes target preparation, execution, cooling and output reads. It excludes draft passes and HTTP work. Adding the CPU and GPU intervals would count overlapping work twice.
 
 Tracing adds event overhead and suspends layer interleaving. Unset `MOEON_TRACE` for throughput comparisons. Run `python3 -B tools/test_timings.py` to check the report without a GPU.

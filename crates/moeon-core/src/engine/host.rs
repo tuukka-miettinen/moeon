@@ -176,9 +176,11 @@ impl Pass<'_> {
             std::thread::scope(|scope| {
                 let active = std::thread::Builder::new().spawn_scoped(scope, work)?;
                 let result = submit();
+                let join = self.host_start();
                 active
                     .join()
                     .map_err(|_| anyhow::anyhow!("prefill worker panicked"))??;
+                self.host_mark("prefill_join", join);
                 result
             })
         } else {

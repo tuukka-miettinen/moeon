@@ -1969,16 +1969,15 @@ impl Pass<'_> {
         self.mark("schedule", before)?;
         Ok(plan)
     }
-    fn experts(&self, r: &Routed, plan: Plan, early: bool) -> Result<()> {
+    // When a worker is already running alongside the shared path, the
+    // caller will merge its rows after all GPU work has been submitted.
+    fn dispatch_experts(&self, plan: &Plan, inline: Option<&Routed>) -> Result<()> {
         let b = self.b;
         let before = self.profile.as_ref().map(|_| std::time::Instant::now());
-        let tasks = b.tasks.addr();
-        let groups = tasks + (plan.jobs.len() * 24) as u64;
-        let weights = groups + (plan.groups.len() * 8) as u64;
         if plan.ready_singles + plan.ready_groups > 0 {
             self.tick("descriptors")?;
             self.expert_rows(
-                &plan,
+                plan,
                 0..plan.ready_singles,
                 0..plan.ready_groups,
                 plan.ready_pairs,
@@ -1990,10 +1989,11 @@ impl Pass<'_> {
         // both sets of GPU rows before starting the host calculation.
         // Each route has a unique output. Only combine needs every row.
         let cpu = || {
+            let Some(r) = inline else {
+                return Ok(());
+            };
             let t = self.host_start();
-            if !early {
-                self.calculate_host(&r.bank, &plan.host, None::<fn() -> Result<()>>)?;
-            }
+            self.calculate_host(&r.bank, &plan.host, None::<fn() -> Result<()>>)?;
             self.merge_host(&plan.host)?;
             self.host_mark("cpu_experts", t);
             Ok::<_, anyhow::Error>(())
@@ -2020,7 +2020,7 @@ impl Pass<'_> {
                 self.mark("place", before)?;
             }
             self.expert_rows(
-                &plan,
+                plan,
                 prev_s..wave.singles_end,
                 prev_g..wave.groups_end,
                 wave.pairs,
@@ -2053,6 +2053,13 @@ impl Pass<'_> {
         if queue_first {
             cpu()?;
         }
+        Ok(())
+    }
+    fn combine_experts(&self, r: &Routed, plan: &Plan) -> Result<()> {
+        let b = self.b;
+        let tasks = b.tasks.addr();
+        let groups = tasks + (plan.jobs.len() * 24) as u64;
+        let weights = groups + (plan.groups.len() * 8) as u64;
         // Combine consumes every ranked output before expand reuses x.
         self.run(
             "combine",
@@ -2378,30 +2385,44 @@ impl Pass<'_> {
                 staged = Some(self.stage(r, traffic)?);
             }
         }
-        let core = || self.attention_and_shared(layer);
-        // Long prompts synchronize inside attention for temperature checks.
-        // Overlap those waits with CPU work and join before using x for
-        // expert output. The shortcut fence makes host inputs readable.
-        let early = if self.count > 2048
+        // A staged plan has already waited for the shortcut fence. The
+        // host reads a private copy of the input and writes a separate
+        // mapping. Submit the GPU ranks while the CPU works, then join
+        // before merge_host reads the mapping and combine uses all ranks.
+        let overlap = if self.count >= 1024
             && self.prefill_rows() != 0
             && let Some(plan) = &staged
             && !plan.host.is_empty()
             && let Some(r) = layer.ffn.as_ref().and_then(|f| f.routed.as_ref())
         {
-            self.calculate_host(&r.bank, &plan.host, Some(core))?;
+            self.calculate_host(
+                &r.bank,
+                &plan.host,
+                Some(|| {
+                    self.attention_and_shared(layer)?;
+                    self.tick("shared_ffn")?;
+                    self.dispatch_experts(plan, None)
+                }),
+            )?;
+            self.merge_host(&plan.host)?;
             true
         } else {
-            core()?;
+            self.attention_and_shared(layer)?;
             false
         };
         if let Some(ffn) = &mut layer.ffn {
             let routed = if let Some(r) = &mut ffn.routed {
-                self.tick("shared_ffn")?;
+                if !overlap {
+                    self.tick("shared_ffn")?;
+                }
                 let plan = match staged {
                     Some(ready) => ready,
                     None => self.stage(r, traffic)?,
                 };
-                self.experts(r, plan, early)?;
+                if !overlap {
+                    self.dispatch_experts(&plan, Some(r))?;
+                }
+                self.combine_experts(r, &plan)?;
                 self.scratch.x
             } else {
                 0
