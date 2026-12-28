@@ -43,9 +43,19 @@ pub(crate) enum Attention {
     Sparse(Mqa),
 }
 
+pub(crate) struct Gate {
+    pub weights: Buffer,
+    pub bf16: bool,
+}
+impl Gate {
+    pub fn addr(&self) -> u64 {
+        self.weights.addr()
+    }
+}
+
 pub(crate) struct Routed {
     pub read: Read,
-    pub gate: Buffer,
+    pub gate: Gate,
     pub bias: Buffer,
     pub shrink: Buffer,
     pub norm: Buffer,
@@ -95,7 +105,7 @@ pub(crate) struct Draft {
     pub indexer: Mqa,
     pub ffn: Buffer,
     pub shortcut: Buffer,
-    pub gate: Buffer,
+    pub gate: Gate,
     pub bias: Buffer,
     pub shrink: Buffer,
     pub expand: Buffer,
@@ -129,7 +139,7 @@ impl Draft {
             indexer: l.mqa(8)?,
             ffn: l.vector("ffn_norm", D)?,
             shortcut: l.vector("ffn_pre_exp_norm", D)?,
-            gate: l.upload("ffn_gate_inp", Kind::F32, &[D, 512])?,
+            gate: l.gate("ffn_gate_inp")?,
             bias: l.vector("exp_probs_b.bias", 512)?,
             shrink: l.q("ffn_latent_down", D, 768)?,
             expand: l.q("ffn_latent_up", 768, D)?,
@@ -178,6 +188,24 @@ impl Loader<'_> {
     }
     fn upload(&self, name: &str, kind: Kind, dims: &[usize]) -> Result<Buffer> {
         self.d.upload(self.tensor(name, kind, dims)?)
+    }
+    /// Store FP32 router weights losslessly as BF16 when every element has
+    /// zero low 16 bits, halving VRAM bandwidth with bit-exact FP32 values.
+    fn gate(&self, name: &str) -> Result<Gate> {
+        let bytes = self.tensor(name, Kind::F32, &[D, 512])?;
+        let words: &[u32] = bytemuck::cast_slice(bytes);
+        if words.iter().all(|&w| (w & 0xffff) == 0) {
+            let packed: Vec<u16> = words.iter().map(|&w| (w >> 16) as u16).collect();
+            Ok(Gate {
+                weights: self.d.upload(&packed)?,
+                bf16: true,
+            })
+        } else {
+            Ok(Gate {
+                weights: self.d.upload(bytes)?,
+                bf16: false,
+            })
+        }
     }
     fn vector(&self, key: &str, len: usize) -> Result<Buffer> {
         self.upload(key, Kind::F32, &[len])
@@ -229,7 +257,7 @@ impl Loader<'_> {
         let bias = self.vector("exp_probs_b.bias", 512)?;
         Ok(Routed {
             read: self.read("moe", "ffn_pre_exp_norm")?,
-            gate: self.upload("ffn_gate_inp", Kind::F32, &[D, 512])?,
+            gate: self.gate("ffn_gate_inp")?,
             bias,
             shrink: self.q("ffn_latent_down", D, 768)?,
             norm: self.vector("ffn_routed_norm", 768)?,

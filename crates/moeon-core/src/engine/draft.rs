@@ -375,7 +375,7 @@ impl Pass<'_> {
             )?;
         } else {
             self.run(
-                "mat32",
+                if head.gate.bf16 { "mat_bf16" } else { "mat32" },
                 64,
                 n,
                 &[head.gate.addr(), x, self.scratch.temp],

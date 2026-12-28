@@ -172,6 +172,7 @@ struct Work {
     partials: Buffer,
     logits: Buffer,
     latent: Buffer,
+    route_flag: Buffer,
     routes: Host,
     descriptors: Host,
     tasks: Buffer,
@@ -235,6 +236,7 @@ impl Work {
             partials: d.allocate(16 * 16 * 260 * 4 * c.batch.min(16))?,
             logits: d.allocate((MAX_SEQUENCES + MAX_PROPOSALS) * VOCAB * 4)?,
             latent: rows(768)?,
+            route_flag: d.upload(&[0u32; 16])?,
             routes: d.mapped(c.batch * 80)?,
             descriptors: d.mapped(c.batch * 360)?,
             tasks: rows(90)?,
@@ -2307,7 +2309,7 @@ impl Pass<'_> {
     // cover the 768 rows used by the selected experts.
     fn short_route(
         &self,
-        gate: &Buffer,
+        gate: &crate::model::Gate,
         bias: &Buffer,
         shrink: &Buffer,
         routes: u64,
@@ -2316,11 +2318,47 @@ impl Pass<'_> {
         let n = self.count;
         debug_assert!((1..=8).contains(&n));
         let b = self.b;
-        const KEYS: [&str; 8] = [
+        if gate.bf16 && n <= 4 {
+            const FUSED_KEYS: [&str; 4] = [
+                "twin_bf16_route_1",
+                "twin_bf16_route_2",
+                "twin_bf16_route_3",
+                "twin_bf16_route_4",
+            ];
+            return self.run(
+                FUSED_KEYS[n - 1],
+                96 + 64 * n,
+                1,
+                &[
+                    gate.addr(),
+                    self.scratch.x,
+                    self.scratch.temp,
+                    shrink.addr(),
+                    b.latent.addr(),
+                    bias.addr(),
+                    routes,
+                    host.unwrap_or(0),
+                    b.route_flag.addr(),
+                ],
+                &[],
+            );
+        }
+        const F32_KEYS: [&str; 8] = [
             "twin1", "twin2", "twin3", "twin4", "twin5", "twin6", "twin7", "twin8",
         ];
+        const BF16_KEYS: [&str; 8] = [
+            "twin_bf16_1",
+            "twin_bf16_2",
+            "twin_bf16_3",
+            "twin_bf16_4",
+            "twin_bf16_5",
+            "twin_bf16_6",
+            "twin_bf16_7",
+            "twin_bf16_8",
+        ];
+        let keys = if gate.bf16 { &BF16_KEYS } else { &F32_KEYS };
         self.run(
-            KEYS[n - 1],
+            keys[n - 1],
             if n == 2 || n >= 7 { 224 } else { 160 },
             1,
             &[
@@ -2500,7 +2538,11 @@ impl Pass<'_> {
                     let weights = self.scratch.temp + (4 * 512 * self.count) as u64;
                     let x = weights + (4 * 512 * D) as u64;
                     self.run(
-                        "pack_gate",
+                        if r.gate.bf16 {
+                            "pack_gate_bf16"
+                        } else {
+                            "pack_gate"
+                        },
                         D / 256,
                         128 + self.count.div_ceil(4),
                         &[gate[0], gate[1], weights, x],
@@ -2514,11 +2556,33 @@ impl Pass<'_> {
                         &[self.count],
                     )?;
                 } else if self.count >= 8 && self.use_tiles {
-                    self.run("gate4x4", 16, self.count.div_ceil(4), &gate, &[self.count])?;
+                    self.run(
+                        if r.gate.bf16 {
+                            "gate4x4_bf16"
+                        } else {
+                            "gate4x4"
+                        },
+                        16,
+                        self.count.div_ceil(4),
+                        &gate,
+                        &[self.count],
+                    )?;
                 } else if self.count >= 8 {
-                    self.run("gate8", 64, self.count.div_ceil(8), &gate, &[self.count])?;
+                    self.run(
+                        if r.gate.bf16 { "gate8_bf16" } else { "gate8" },
+                        64,
+                        self.count.div_ceil(8),
+                        &gate,
+                        &[self.count],
+                    )?;
                 } else {
-                    self.run("mat32", 64, self.count, &gate, &[D, 512, 512, 0])?;
+                    self.run(
+                        if r.gate.bf16 { "mat_bf16" } else { "mat32" },
+                        64,
+                        self.count,
+                        &gate,
+                        &[D, 512, 512, 0],
+                    )?;
                 }
                 self.run(
                     if self.use_tiles {

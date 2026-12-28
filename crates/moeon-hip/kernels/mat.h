@@ -47,21 +47,33 @@ DEVICE float qrow(const u8 GLOBAL* w,const float GLOBAL* x,int width) {
     return reduce32(dot);
 }
 
+DEVICE float bf16_to_f32(u16 w){
+    return __builtin_bit_cast(float,((u32)w)<<16);
+}
 DEVICE float frow(const float GLOBAL* w,const float GLOBAL* x,int width){
     float dot=0;
     for(int j=tid()&31;j<width;j+=32)dot=fma(w[j],x[j],dot);
     return reduce32(dot);
 }
+DEVICE float brow(const u16 GLOBAL* w,const float GLOBAL* x,int width){
+    float dot=0;
+    for(int j=tid()&31;j<width;j+=32)dot=fma(bf16_to_f32(w[j]),x[j],dot);
+    return reduce32(dot);
+}
 
-template<bool Q> DEVICE void mat(Args a){
+template<int Mode> DEVICE void mat(Args a){
     unsigned r=gx()*8+wave_id(), t=gy(), width=a.n[0], height=a.n[1];
     if(r>=height)return;
     const float GLOBAL* x=a.at(1)+t*width;
-    float v=Q?qrow(a.at<u8>(0)+r*(width/32)*34,x,width):frow(a.at(0)+r*width,x,width);
+    float v;
+    if constexpr(Mode==1)v=qrow(a.at<u8>(0)+r*(width/32)*34,x,width);
+    else if constexpr(Mode==2)v=brow(a.at<u16>(0)+r*width,x,width);
+    else v=frow(a.at(0)+r*width,x,width);
     if(!(tid()&31)) a.at(2)[t*a.n[2]+r]=a.n[3]?square_relu(v):v;
 }
-KERNEL WG256 void mat8(Args a){mat<true>(a);}
-KERNEL WG256 void mat32(Args a){mat<false>(a);}
+KERNEL WG256 void mat8(Args a){mat<1>(a);}
+KERNEL WG256 void mat32(Args a){mat<0>(a);}
+KERNEL WG256 void mat_bf16(Args a){mat<2>(a);}
 
 // The same dispatch can reference resident weights and the staging area.
 // A work descriptor contains the two weight addresses and token indices.
