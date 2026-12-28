@@ -77,6 +77,48 @@ The AM4 launcher selected six workers for small jobs and eight for groups of 24 
 
 All six solo responses and 24 concurrent responses matched. The first burst took 4.77 s including 930 ms of cooling with the AM4 profile, compared with 4.09 s including 285 ms before. The next two bursts reached 250.7 and 248.1 tok/s. Lower CPU time in the controlled replay did not yield a clear throughput win under sustained load. Both runs peaked at 86 °C junction and 69.5 °C CPU with no swap growth. The AM4 run started at 51 °C junction and 54.8 °C CPU.
 
+## HTTP and agent results on 8906ec9
+
+The [three-round run](results/am4-8906ec9.json) used the same 5700X, 7900 XTX, Q8_0 MTP, local expert profile, 16,384-token batch limit, `--hot 174`, 84 °C junction target and four-second gaps as the [previous AM4 run](#http-and-agent-results-on-5e27dd6). The new run started at 52 °C junction and 55.25 °C CPU. It includes the [cache update for busy sessions](#expert-placement-with-six-to-eight-clients), smaller transfers, AVX2 changes and [four-wave projection](#four-waves-for-column-packed-experts). Medians include cooling. The [Pyroclast 0.6.21 results](#comparing-the-previous-engine) came from earlier runs on the same host with different settings and generated text.
+
+| Measurement | `5e27dd6` | `8906ec9` | Earlier Pyroclast |
+| --- | ---: | ---: | ---: |
+| 4K prefill, tok/s | 4,731 | 4,756 | 4,381 |
+| 4K first token | 0.893 s | 0.888 s | 0.963 s |
+| 4K generation, tok/s | 136.3 | 138.2 | 157.4 |
+| 16K prefill, tok/s | 4,741 | 4,635 | 4,961 |
+| 16K first token | 3.478 s | 3.558 s | 3.327 s |
+| 16K generation, tok/s | 132.9 | 127.2 | 155.5 |
+| Eight clients combined, tok/s | 265.0 | 154.8 | 282.7 |
+
+4K prefill rose 0.5% and generation rose 1.4%. At 16K, prefill fell 2.2% and generation fell 4.3%. All six 4K and 16K replies matched the earlier hashes. The three 16K requests took 22.34 s in total, up from 21.36 s. Recorded cooling increased from 0.16 to 1.44 s. Excluding those pauses, the same requests took 20.90 s, down from 21.20 s. The pause counter covers the full request, so it cannot isolate cooling during prefill.
+
+The biggest slowdown came with eight concurrent requests. Throughput was 173.7, 154.8 and 147.4 tok/s, including the initial prompts. Each burst reached the 69.5 °C CPU pacing threshold. Recorded pauses were 2.31, 3.14 and 3.34 s. The three bursts spent a total of 8.78 s cooling, up from 0.61 s. Their median throughput excluding pauses rose from 279.7 to 285.4 tok/s. The last stream started in a median 300 ms in both runs. Across the 24 streams, the median 95th-percentile gap between updates grew from 36 to 347 ms.
+
+Across those bursts the CPU handled 68,461 expert rows, down from 73,461, and the GPU received 50,945 expert pairs, down from 54,874. All 26 sequential response hashes matched, including warmups and checks. Of the 24 concurrent responses, 18 matched. The changed cache policy can alter CPU placement and rounding during concurrent requests. Differences in starting temperatures, cooling and replies limit what can be inferred from a single pair of runs.
+
+All 12 correctness checks, 126 workflow turns, 18 exact file rewrites and live Pi and Hermes checks passed. One, two and four agents completed six turns each in median wall times of 1.22, 1.96 and 3.59 s. Each four-agent run included 0.76–0.80 s of cooling. Across all 201 requests the GPU junction peaked at 87 °C, the CPU reached 71.75 °C and swap use did not grow.
+
+### Public HTTP replay on 8906ec9
+
+The [public replay](#repeatable-http-measurements) ran twice per server with run ID `70639210`, eight clients, a 128-token cap and four seconds between cases. Both `0413e57` and `8906ec9` used the faster cache adaptation. The [results](results/am4-8906ec9.json) include totals under `public_replay`. Each server handled ten measurements covering 24 streamed responses. All response hashes, CPU job counts and expert transfers matched. Each server transferred 230.1 GiB of expert weights.
+
+| Two eight-client bursts | `0413e57` | `8906ec9` |
+| --- | ---: | ---: |
+| Generated tokens | 2,048 | 2,048 |
+| Wall time including prefill | 7.518 s | 8.611 s |
+| Recorded cooling | 0 s | 1.148 s |
+| Combined throughput | 272.4 tok/s | 237.8 tok/s |
+| Throughput excluding cooling | 272.4 tok/s | 274.4 tok/s |
+| Process CPU time per token | 18.48 ms | 18.33 ms |
+| Mean time until the last stream started | 323 ms | 321 ms |
+
+The new run reached the 69.5 °C CPU pacing threshold during both bursts. The earlier CPU peak was 68.25 °C. With cooling included the new run was 12.7% slower. Across all ten measurements, process CPU time fell from 80.50 to 79.29 s and wall time rose from 23.20 to 24.13 s. On single requests, wall time including generation fell 1.4% at 4K and 0.6% at 16K. These synthetic prompts differ from those in the three-round suite.
+
+After the replay, `python3 tools/compare.py --rounds 2 --tokens 128` checked six cached prompts with and without speculation. All 24 responses matched their case's reference after removing generated tool call IDs. This included a seeded sample, a tool call and a stop string.
+
+On a fresh server we repeated the public replay with `MOEON_CPU_WORKERS=4` for both small and bulk jobs. All 24 responses still matched. CPU time across the ten measurements fell from 79.29 to 59.59 s. The two eight-client bursts still reached 69.5 °C on the CPU and spent 5.00 s cooling. Together they delivered 160.1 tok/s including cooling and 262.6 tok/s excluding it. The AM4 launcher keeps its six and eight worker limits. A lower worker count saved CPU time on this host but did not solve the cooling delays.
+
 ## Four waves for column-packed experts
 
 The AVX2 workers and Radeon read the same [column layout](#sharing-sparse-expert-weights-between-the-cpu-and-gpu) for the MXFP4 down projection. In a prompt, the [GPU kernel](../crates/moeon-hip/kernels/columns.h) now uses four waves for 128 outputs at a time. Previously eight waves covered 256 outputs. Six workgroups still produce all 768 outputs for each token. Alternating between two tiles in shared memory lets each group transpose the next weights with a single barrier per 32 input channels. A group of 33–48 tokens uses three 16-token tiles, saving the fourth tile's matrix operations. The order of the products is unchanged.
