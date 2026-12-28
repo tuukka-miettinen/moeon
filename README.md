@@ -6,6 +6,12 @@ A Rust inference engine for coding agents, tuned for **AMD Socket AM4, DDR4 and 
 
 **0.0.1 · in development.** The full 40-block model runs locally. The real-weight smoke test checks greedy generation, packed sessions, prefix restoration and retrieval beyond 2,048 tokens. [Use Pi or Hermes](docs/agents.md) through a local Chat Completions endpoint.
 
+## Precision rule
+
+**Never trade precision or correctness for speed.** Every performance change, including an opt-in setting, must preserve the model’s output. If a faster path changes a score or a greedy token, reject it and look for a speedup elsewhere.
+
+Before merging, replay identical token IDs on the same hardware with the same checkpoint, settings and starting state. Compare the full next-token scores (logits) bit for bit against the unchanged moeon build through prefill and decode. Require zero greedy token differences and repeat the end-to-end checks for the affected paths. A correct answer on a few prompts alone cannot establish numerical equivalence.
+
 ## Why AM4
 
 The model has 44.62 GiB of expert weights and the GPU has 24 GiB of VRAM. On our [Ryzen 7 5700X](https://www.amd.com/en/support/downloads/drivers.html/processors/ryzen/ryzen-5000-series/amd-ryzen-7-5700x.html) system, DDR4 supplies both CPU workers and PCIe transfers to the GPU. The engine keeps frequent experts in VRAM, runs some misses on AVX2 workers and transfers others while the GPU computes. For a CPU miss, skipping inactive columns saves reads from system memory.
@@ -79,8 +85,6 @@ moeon serve nemochonk --hot 144 --batch 2048 --cache-mib 512
 ```
 
 The draft consumes about 1.68 GiB of extra VRAM plus one extra KV layer. Reduce `--hot` for concurrent long prompts. For coding prompts try a [shorter draft search](docs/performance.md#shorter-draft-searches) with `MOEON_MTP_VOCAB=65536`. Try `MOEON_MTP_ADAPTIVE=1` to [vary draft length with confidence](docs/performance.md#letting-confidence-set-the-draft-length) during a single greedy chat. Unset `MOEON_MTP` to run with source lookup alone. Every emitted token is sampled from the original model.
-
-With both settings enabled, `MOEON_MTP_HISTORY=1` lets the draft [reuse recent tokens](docs/performance.md#recent-tokens-in-the-draft-vocabulary) from the current request. This helped some fixed coding tasks. Results on long live replies varied, so the launchers leave it off.
 
 ## Benchmarks
 

@@ -231,7 +231,6 @@ pub fn bench(dir: &Path, c: Config, prefill: usize, steps: usize, clients: &[usi
         "cpu_pacing":e.monitor.cpu_pacing(),
         "prefill_cpu_rows":rows,"long_prefill_cpu_rows":long_rows,
         "busy_cache":e.busy_cache_enabled(),
-        "expert_pressure":e.expert_pressure_enabled(),
         "prefill":{"tokens":prefill,"seconds":cold,"tokens_per_second":prefill as f64/cold,
             "first_prediction":first,"traffic":pp,"usage":usage},"decode":rates_by_clients,"peak_fan_rpm":e.monitor.peak_rpm,"sensors":e.monitor.sensors(),"thermal_pause_s":e.monitor.paused.as_secs_f64()});
     println!("{}", serde_json::to_string_pretty(&report)?);

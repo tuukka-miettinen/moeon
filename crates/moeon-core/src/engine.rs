@@ -12,7 +12,6 @@ use crate::{
     token::Tokenizer,
 };
 use anyhow::{Context, Result, ensure};
-pub use draft::AdaptiveDraft;
 use moeon_hip::{Buffer, Device, Fence, Host, Launch, Stream};
 use scratch::Scratch;
 use std::{path::Path, sync::Arc};
@@ -68,7 +67,6 @@ pub struct Engine {
     pub traffic: Traffic,
     pub monitor: crate::thermal::Monitor,
     use_tiles: bool,
-    expert_pressure: bool,
 }
 /// Maximum extra target rows in one verification pass over all lanes.
 pub const MAX_PROPOSALS: usize = 8;
@@ -159,7 +157,6 @@ impl Trial<'_> {
 
 struct Work {
     draft_vocab: usize,
-    adaptive_draft: Option<AdaptiveDraft>,
     panels: Option<Buffer>,
     undo: Option<Buffer>,
     census: Option<Buffer>,
@@ -208,9 +205,6 @@ impl Work {
         draft::validate_vocab(draft_vocab)?;
         let mut work = Self {
             draft_vocab,
-            adaptive_draft: std::env::var("MOEON_MTP_ADAPTIVE")
-                .ok()
-                .and_then(|s| AdaptiveDraft::parse(&s)),
             undo: None,
             panels: if c.batch >= 320 && std::env::var_os("MOEON_DIRECT_TILES").is_none() {
                 let cap = c.batch.min(2048).next_multiple_of(96);
@@ -404,11 +398,8 @@ impl Engine {
         } else {
             None
         };
-        let expert_pressure = profile_hist.is_some()
-            && config.hot > 0
-            && std::env::var("MOEON_EXPERT_PRESSURE").as_deref() == Ok("1");
         let per_layer = if let Some(hist) = &profile_hist {
-            crate::residency::global_allocation(hist, config.hot, expert_pressure)
+            crate::residency::global_allocation(hist, config.hot * 28)
         } else {
             [config.hot; 28]
         };
@@ -474,7 +465,6 @@ impl Engine {
             traffic: Traffic::default(),
             monitor,
             use_tiles: std::env::var_os("MOEON_REFERENCE").is_none(),
-            expert_pressure,
         })
     }
 
@@ -551,10 +541,6 @@ impl Engine {
     /// Whether batches of six or more lanes can age expert scores faster.
     pub fn busy_cache_enabled(&self) -> bool {
         self.use_tiles && self.buf.host.as_ref().is_some_and(|h| h.busy_cache)
-    }
-    /// Whether estimated layer misses influenced the initial slot allocation.
-    pub fn expert_pressure_enabled(&self) -> bool {
-        self.expert_pressure
     }
     /// Worker limits including the caller, or zeroes for GPU-only execution.
     pub fn cpu_workers(&self) -> (usize, usize) {

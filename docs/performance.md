@@ -42,6 +42,12 @@ moeon paces work inside the engine, with extra headroom on long prompts. The ext
 
 Across all nine individual replies, moeon generated 138.9 tok/s after the first token of each reply. Pyroclast generated 133.9, 136.5 and 136.7 tok/s in the table’s order. Both eight-slot Pyroclast runs and the moeon run passed all 12 correctness checks. The one-slot test only measured speed. The completed Pyroclast runs peaked at 85, 87 and 88 °C junction with no increase in swap use.
 
+### Precision checks on AM4
+
+To check agreement with the upstream build above, we fed both engines the same 4,499 token IDs from a record summary and a recorded continuation. Each engine processed 4,095 tokens together and then one token at a time. We saved all 262,144 scores after each step, starting at a context length of 4,096. We bypassed chat formatting, sampling and speculation. Forcing the same history prevents one disagreement from changing the inputs at later positions.
+
+The highest-scoring tokens agreed at 400 of 404 positions (99.0%). At all four disagreements the same two tokens traded first and second place. This measures agreement on one sequence. To decide which scores are closer to the model computation, compare both with an independent implementation using the same decoded weights and higher-precision arithmetic. For a performance change within moeon, the [precision rule](../README.md#precision-rule) requires an exact match against the unchanged build.
+
 ### Compare AM4 settings with fixed inputs
 
 Use the same model paths, draft setting and local expert profile for both runs. These commands start a fresh process for each configuration. Run them one at a time with the server stopped.
@@ -204,126 +210,17 @@ We tried giving more permanent cache slots to layers with many misses. For each 
 
 Changing the placement also changes which experts run on the CPU. The top text token differed at 27 of 4,550 scored positions. Adding one eighth of each layer's total count to its uncached count before weighting reduced the mean speedup to about 1% and still changed 25 choices. We kept the original allocation.
 
-### Separate draft thresholds on AM4
+### Rejected AM4 experiments
 
-For a single greedy stream with the Q8_0 MTP head, try the AM4 policy on your own prompts.
+We removed three optional settings under the [precision rule](../README.md#precision-rule). The AM4 launcher keeps its original settings. The linked measurements document the trials and are excluded from the current performance figures.
 
-```sh
-MOEON_MTP_ADAPTIVE=am4 sh examples/am4-xtx.sh --port 8080
-```
+| Trial | Target choices changed in 3,015 fixed positions | What ruled it out |
+| --- | ---: | --- |
+| [Separate thresholds for starting and continuing drafts](results/am4-adaptive.json) | 1 | At the disagreement the winning token led by 0.00208 in the standard run. Its competitor led by 0.00195 in the trial. |
+| [Recent tokens in the draft vocabulary](results/am4-recent.json) | 0 | All six long live replies differed. Checking only the top token on the fixed replay missed that change. |
+| [Weighting expert placement by expected misses](results/am4-pressure.json) | 10 | Reversing the run order reproduced all ten changes. All six long live replies differed. |
 
-The [default policy](#letting-confidence-set-the-draft-length) uses the same confidence threshold to start another prediction and to keep it. The AM4 policy requires more confidence to start a guess than to keep it. Once the draft head has computed a guess, the only remaining cost is the extra verification row. The table gives the required product of draft probabilities so far. The first guess is always verified.
-
-| Guess | Default (`1`) | AM4 to start | AM4 to keep |
-| ---: | ---: | ---: | ---: |
-| 2 | 0.56 | 0.75 | 0.55 |
-| 3 | 0.86 | 0.85 | 0.65 |
-| 4 | 0.93 | 0.95 | 0.75 |
-
-`/stats` reports `mtp_policy` as `joint`, `am4` or `null`. Setting `MOEON_MTP_ADAPTIVE=0` disables adaptive depth. Explicit request depths, sampling and multiple active streams retain their fixed limits. Every candidate still goes through target verification.
-
-We [compared the two policies](results/am4-adaptive.json) using 4K and 16K record summaries and eight shorter tasks on the 5700X and 7900 XTX. We used the same continuations to select the cutoffs and time them. Each run restored the starting expert profile at `--hot 166`. We let the policy choose the groups and checked guesses against the fixed continuation, recording the target's independent greedy choice. The starting policy alternated by task.
-
-| Across 3,015 fixed positions | Default | AM4 |
-| --- | ---: | ---: |
-| Draft steps | 2,695 | 2,489 |
-| Guesses discarded before verification | 527 | 326 |
-| Target passes | 1,288 | 1,270 |
-| Decode including cooling | 153.7 tok/s | 155.3 tok/s |
-| Process CPU time | 69.87 s | 69.20 s |
-
-Repeating just the two long prompts in reverse order gave 138.2 and 142.1 tok/s combined. The target's top choice differed at one of the 3,015 positions. Downloading the full scores there showed a lead of 0.00208 for one token under the default policy and 0.00195 for the other under AM4. Different verification groups can change the placement of CPU experts and the rounding of their results.
-
-We also generated fresh replies with the same release binary at `--hot 174`. We started the AM4 server first. Each server ran a warmup and three rounds with four seconds between requests. The rates below are medians including cooling.
-
-| Live generation | Default | AM4 | Matching response hashes |
-| --- | ---: | ---: | ---: |
-| Short | 145.8 tok/s | 145.4 tok/s | 3/3 |
-| 4K | 142.9 tok/s | 146.9 tok/s | 0/3 |
-| 16K | 138.4 tok/s | 136.4 tok/s | 0/3 |
-
-Across the nine requests, the default generated 4,178 tokens after the first token of each reply in 29.49 s (141.7 tok/s). AM4 generated 4,148 in 28.93 s (143.4 tok/s). Peak CPU and GPU junction temperatures were 71.6 and 88 °C for the default and 70 and 86 °C for AM4. Neither run grew swap. The mixed live results and different long replies are why both launchers still default to `1`.
-
-### Recent tokens in the draft vocabulary
-
-The [AM4 launcher](../examples/am4-xtx.sh) searches the first 65,536 tokens for the Q8_0 draft. A name or piece of code outside that range can recur in the same request. To let the draft predict it, try
-
-```sh
-MOEON_MTP_HISTORY=1 sh examples/am4-xtx.sh --port 8080
-```
-
-For one greedy stream with automatic depth, the [draft](../crates/moeon-core/src/engine/draft.rs) keeps the first 65,024 rows and fills the last 512 with the latest distinct IDs outside that prefix. It fills any gaps with the usual rows in ascending order and sorts the selection to preserve the lower ID on a tie. The GPU uses the actual winning token for the next embedding and the host prediction. The server reads only this request's prompt and generated tokens through the pending token. The target still verifies each guess over its full vocabulary.
-
-The option works with both adaptive policies and any supported shortened search size on the interleaved output path. It leaves full searches, explicit depths, sampling and simultaneous streams alone. The `mtp_history` field in `/stats` reports whether the option was requested.
-
-We replayed [ten fixed continuations](results/am4-recent.json) with the joint policy, prompt lookup and `--hot 166`. We restored the initial expert profile before each case and alternated which configuration ran first, starting with recent tokens enabled. We advanced along the recorded text and compared the target's greedy choice at all 3,015 positions. The choices matched between configurations.
-
-| Fixed text | Default | Recent tokens |
-| --- | ---: | ---: |
-| MTP proposals matching the continuation | 1,495 / 2,168 | 1,511 / 2,152 |
-| Target passes | 1,288 | 1,267 |
-| Pooled generation including cooling | 154.8 tok/s | 156.7 tok/s |
-| Rust generation | 166.2 tok/s | 174.6 tok/s |
-| 4K generation | 141.2 tok/s | 141.9 tok/s |
-| 16K generation | 136.0 tok/s | 136.2 tok/s |
-
-The Rust task accounted for seven of the 21 saved target passes. The long prompts saved two passes between them. The CPU peaked at 67.25 °C and the GPU junction at 82 °C. There were no cooling pauses or swap growth.
-
-For live generation we repeated the [HTTP suite on aa827b9](#http-and-agent-results-on-aa827b9) with recent tokens enabled. We ran the default first, then the new build on a fresh server. Both used the joint policy, `--hot 174` and the same CPU and GPU temperature limits. Medians over three rounds include cooling.
-
-| Live generation | Default | Recent tokens | Matching response hashes |
-| --- | ---: | ---: | ---: |
-| Short | 141.4 tok/s | 144.1 tok/s | 3/3 |
-| 4K | 138.8 tok/s | 141.2 tok/s | 0/3 |
-| 16K | 135.0 tok/s | 134.0 tok/s | 0/3 |
-
-Across those nine requests, the default generated 4,185 tokens after the first token of each reply in 30.13 seconds (138.9 tok/s). With recent tokens enabled it generated 4,078 in 29.26 seconds (139.4 tok/s). Changing the proposals changes the batches and can change which experts run on the CPU. Close token decisions can flip. The long replies differed and the overall rate changed little, so this option stays off by default.
-
-All 12 correctness checks, 126 workflow turns, 18 exact rewrites and the Pi and Hermes calls passed. The eight-client bursts ran later on the same servers. Although the option only acts on a single active stream, expert traffic differed during these bursts and 18 of 24 response hashes matched. The new run peaked at 71.75 °C CPU and 85 °C GPU junction with no swap growth.
-
-The [output projection check](../examples/head.rs) compares each selected row against the full Q8 projection. The [confidence check](../examples/confidence.rs) includes tied high IDs and checks the next embedding as well as the host result. On the [fixed code example](../examples/draft_vocab.rs), the 1,024-row search recovered all 46 checked full-search winners above its usual cutoff that occurred in the history.
-
-### Weighting expert placement by expected misses
-
-A frequent expert can be more expensive to miss in a layer that already sends many other requests to DDR4. With a [local profile](#build-a-local-expert-profile), set `MOEON_EXPERT_PRESSURE=1` to give those layers more space at load time. The default still ranks experts by recorded frequency.
-
-For each layer we count the selections outside its most popular `--hot` experts, with a minimum of one miss per recorded token. We multiply each expert's frequency by that count. Each layer keeps at least half the requested slots, rounded down, and the highest remaining scores divide the balance. The total stays at 28 times `--hot`. The setting has no effect without a profile or when `--hot 0` disables the permanent cache. The bench and server report the active choice as `expert_pressure`.
-
-On [ten fixed continuations](results/am4-pressure.json) we alternated which policy went first. Both used `--hot 166`, [AM4 draft thresholds](#separate-draft-thresholds-on-am4), recent draft tokens, an 82 °C junction target and an 85 °C CPU target. The replay used a prototype. Its per-layer slot counts match the release implementation on this profile.
-
-| Fixed continuation, 3,015 positions | Frequency | Weighted |
-| --- | ---: | ---: |
-| Expert rows on the CPU | 87,217 | 85,986 |
-| Expert pairs copied | 43,029 | 40,633 |
-| Target passes | 1,248 | 1,247 |
-| Mean target pass, excluding cooling | 14.105 ms | 13.883 ms |
-| Total prefill, including cooling | 5.583 s | 5.679 s |
-| Pooled generation, including cooling | 148.9 tok/s | 151.1 tok/s |
-
-Moving work between the CPU and GPU can change rounding. Ten greedy choices differed, two after 4K and eight after 16K. Reversing the run order reproduced all ten. The two candidates ranked first and second in 18 of 20 score vectors and their largest gap was 0.177. The 16K repeat lost ground with cooling included, from 132.6 to 131.9 tok/s. The option remains off by default.
-
-With the same release binary we ran a fresh server for each placement, weighted first. Both used the [AM4 launcher](../examples/am4-xtx.sh) with `--hot 174`, the same profile, an 84 °C junction target and these two draft options. To try the weighted configuration with `MOEON_EXPERT_PROFILE` set, run
-
-```sh
-MOEON_EXPERT_PRESSURE=1 MOEON_MTP_ADAPTIVE=am4 MOEON_MTP_HISTORY=1 sh examples/am4-xtx.sh --port 8080
-```
-
-| Three HTTP rounds, including cooling | Frequency | Weighted |
-| --- | ---: | ---: |
-| Short generation, tok/s | 145.6 | 149.3 |
-| 4K generation, tok/s | 136.7 | 145.3 |
-| 16K generation, tok/s | 141.2 | 145.6 |
-| 4K prefill, tok/s | 4,931 | 4,757 |
-| 16K prefill, tok/s | 4,946 | 4,948 |
-| 4K first token | 858 ms | 888 ms |
-| 16K first token | 3.334 s | 3.335 s |
-| Eight clients combined, tok/s | 288.8 | 291.2 |
-
-The short replies give the clearest comparison. All three response hashes matched, and both runs used 693 decoding passes for 1,491 tokens after the first token of each reply. The three requests copied 24,553 expert pairs with frequency placement and 22,936 with weighted placement. Generation time fell from 10.263 to 10.031 s.
-
-Across all nine single-stream replies, the two runs generated 4,337 tokens in 30.677 s (141.4 tok/s) and 4,194 in 28.665 s (146.3 tok/s). All six long replies differed. Fifteen of the 24 concurrent replies matched. The weighted run also took 30 ms longer to return the first token at 4K. These are measurements of one pair of runs.
-
-Both configurations passed 12 correctness checks, 126 workflow turns, 18 exact rewrites and the Pi and Hermes tool calls. The GPU junction peaked at 88 °C with frequency placement and 87 °C with weighted placement. The CPU peaked at 75.5 and 74.6 °C respectively. Neither run increased swap use.
+Changing verification groups or expert placement can move computation between CPU and GPU and affect rounding. Even when all tool and rewrite tests pass, compare the complete scores and the generated replies.
 
 ### First AM4 profile comparison
 

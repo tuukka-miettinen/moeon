@@ -55,6 +55,10 @@ fn tool_limit(lanes: usize, ordinary: usize) -> usize {
     }
 }
 
+fn adaptive_enabled() -> bool {
+    std::env::var("MOEON_MTP_ADAPTIVE").as_deref() == Ok("1")
+}
+
 // Extra verification rows amortize the weight reads of a single decoder.
 // Several independent streams already share those reads. MTP proposals
 // then increase expert transfers for too few additional accepted tokens.
@@ -89,6 +93,7 @@ pub struct Job {
     lookup: bool,
     gpu_only: bool,
     mtp_depth: Option<usize>,
+    adaptive: bool,
     permit: OwnedSemaphorePermit,
 }
 impl Job {
@@ -145,7 +150,11 @@ impl Job {
                     .context("moeon_mtp_depth must be 0..4")? as usize,
             )
         };
+        // Only a solo greedy request with automatic depth can shorten
+        // or extend its exploratory draft. Explicit depths remain fixed.
+        let adaptive = mtp_depth.is_none() && decoder.greedy() && adaptive_enabled();
         Ok(Self {
+            adaptive,
             prompt: p,
             // A fixed random draw can cross a nucleus threshold after a
             // very small CPU/GPU rounding difference. Use one stable
@@ -292,7 +301,6 @@ struct Queue {
     held: Vec<Value>,
     turns: usize,
     cooperative: bool,
-    mtp_history: bool,
     active: Vec<Lane>,
     pending: Vec<Job>,
     cache: History,
@@ -319,7 +327,6 @@ impl Worker {
                 held: vec![],
                 turns: 0,
                 cooperative: std::env::var("MOEON_INTERLEAVE").as_deref() != Ok("0"),
-                mtp_history: std::env::var("MOEON_MTP_HISTORY").as_deref() == Ok("1"),
                 active: vec![],
                 pending: vec![],
                 cache: History::new(cache_bytes, host_bytes),
@@ -344,12 +351,11 @@ impl Queue {
         let (permanent, borrowed) = model.expert_slots();
         let (small, bulk) = model.cpu_workers();
         let (rows, long_rows) = model.cpu_prefill_limits();
-        let mut s = json!({"active":n,"queued":self.pending.len(),"running":n,
+        let s = json!({"active":n,"queued":self.pending.len(),"running":n,
             "cpu_workers":small,"bulk_cpu_workers":bulk,
             "cpu_pacing":model.monitor.cpu_pacing(),
             "prefill_cpu_rows":rows,"long_prefill_cpu_rows":long_rows,
             "busy_cache":model.busy_cache_enabled(),
-            "expert_pressure":model.expert_pressure_enabled(),
             "expert_bytes":model.traffic.expert_bytes(),
             "resident_limit":permanent / 28,"vram_experts":permanent,"workspace_experts":borrowed,
             "interleaved_steps":self.turns,"suspended":self.held.len(),
@@ -357,16 +363,9 @@ impl Queue {
             "max_packed":self.max_packed,"slots":self.slots,"passes":self.steps,
             "prefix_cache_bytes":self.cache.gpu.bytes(),"prefix_entries":self.cache.gpu.len(),
             "host_prefix_bytes":host_bytes,"host_prefix_entries":host_entries,"host_prefix_hits":self.cache.restored,"host_prefix_stores":self.cache.stored,
-            "prefix_hits":self.hits,"prefix_captures":self.captures,"requests":self.admissions,"speculation":self.spec,"mtp":model.has_draft(),"mtp_vocab":model.draft_vocabulary(),
-            "mtp_adaptive":model.adaptive_draft().is_some(),"mtp_policy":model.adaptive_draft(),"mtp_history":self.mtp_history,"traffic":model.traffic,
-            "fan_rpm":model.monitor.rpm,"peak_fan_rpm":model.monitor.peak_rpm,"sensors":model.monitor.sensors(),"cpu_sensor":model.monitor.cpu,"thermal_pause_s":model.monitor.paused.as_secs_f64()});
-        s["sessions"] = Value::Array(
-            self.active
-                .iter()
-                .map(Lane::status)
-                .chain(self.held.iter().cloned())
-                .collect(),
-        );
+            "prefix_hits":self.hits,"prefix_captures":self.captures,"requests":self.admissions,"speculation":self.spec,"mtp":model.has_draft(),"mtp_vocab":model.draft_vocabulary(),"mtp_adaptive":adaptive_enabled(),"traffic":model.traffic,
+            "fan_rpm":model.monitor.rpm,"peak_fan_rpm":model.monitor.peak_rpm,"sensors":model.monitor.sensors(),"cpu_sensor":model.monitor.cpu,"thermal_pause_s":model.monitor.paused.as_secs_f64(),
+            "sessions":self.active.iter().map(Lane::status).chain(self.held.iter().cloned()).collect::<Vec<_>>()});
         *self.status.lock().unwrap() = s;
     }
     fn admit(&mut self, model: &mut Engine, mut job: Job) -> Result<()> {
@@ -457,11 +456,7 @@ impl Queue {
                 (i + n - first) % n,
             )
         });
-        // Explicit depths, sampling and multiple lanes use fixed limits.
-        let adaptive = n == 1
-            && model.adaptive_draft().is_some()
-            && self.active[0].job.mtp_depth.is_none()
-            && self.active[0].job.decoder.greedy();
+        let adaptive = n == 1 && self.active[0].job.adaptive;
         let mut budget = spare;
         let mut inputs = vec![vec![]; n];
         let mut use_draft = vec![0usize; n];
@@ -534,28 +529,24 @@ impl Queue {
         // Draft steps share vocabulary weights across all selected lanes.
         let depth = use_draft.iter().copied().max().unwrap_or(0);
         if depth > 0 {
-            let mut active = Vec::with_capacity(n);
-            let mut history = &[][..];
-            for (i, lane) in self.active.iter_mut().enumerate() {
-                if use_draft[i] == 0 {
-                    continue;
-                }
-                if adaptive && self.mtp_history {
-                    history = &lane.job.prompt.ids;
-                }
-                active.push(Input {
+            let mut active = self
+                .active
+                .iter_mut()
+                .enumerate()
+                .filter(|(i, _)| use_draft[*i] > 0)
+                .map(|(i, lane)| Input {
                     state: &mut lane.state,
                     ids: &inputs[i][..1],
                     predict: false,
-                });
-            }
+                })
+                .collect::<Vec<_>>();
             // Avoid writing speculative keys beyond a shorter lane's
             // remaining window even when a peer allows a deeper guess.
             let common = active
                 .iter()
                 .fold(depth, |d, l| d.min(model.config().context - l.state.len()));
             let proposed = if adaptive {
-                model.propose_adaptive_with_history(&mut active, common, history)?
+                model.propose_adaptive(&mut active, common)?
             } else {
                 model.propose(&mut active, common)?
             };

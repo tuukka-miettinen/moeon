@@ -4,6 +4,8 @@ The primary platform is AMD Socket AM4 with DDR4 and a single Radeon RX 7900 XTX
 
 ## Performance plan for AM4
 
+Follow the [precision rule](../README.md#precision-rule) for every optimization. Reject changes that alter a single logit or greedy choice, including [optional modes that change the reply](performance.md#rejected-am4-experiments).
+
 The CPU workers and GPU transfers both read experts from system memory. A staged expert costs 3.1875 MiB over PCIe. A CPU expert reads the up projection and only the active columns of the down projection. Reusing an expert in VRAM avoids both reads. Keep track of these costs separately.
 
 1. **Measure the host.** Record physical cores available to the process, worker count, memory configuration and GPU link width and speed under load. [AM4 boards](https://www.amd.com/en/products/processors/chipsets/am4.html) span several PCIe generations. The 5700X measurements use PCIe 4.0 ×16. Treat slower links and smaller CPUs as separate benchmarks.
@@ -29,7 +31,6 @@ For layout changes, compare complete GPU-only logits, draft IDs and resumed chec
 | Reusing prefill buffers | [Optional](performance.md#using-idle-prefill-memory-for-decoding). With `MOEON_DECODE_CACHE=1`, the [compact workspace](performance.md#sharing-scratch-space-across-a-16k-prompt) can cache 336 extra expert pairs during decode at a 4K batch limit. Up to 273 survive a tool reply of 256 rows or less. At a 16K batch limit the corresponding capacities are 538 during decode and 201 through 4K rows. See `workspace_experts` in `/stats` for current capacity. |
 | Reusing idle draft weights | With the same option and MTP loaded, [busy batches](performance.md#lending-draft-memory-to-the-target) can borrow another 512 slots. The server starts a loan with at least six active lanes, no suspended work and no lane requesting a neural draft. It restores the weights before the next neural proposal. |
 | Expert prewarming | [Optional](performance.md#build-a-local-expert-profile). Set `MOEON_EXPERT_PROFILE` to a local histogram. Placement continues to adapt. |
-| Miss-weighted expert placement | With a local profile, [`MOEON_EXPERT_PRESSURE=1`](performance.md#weighting-expert-placement-by-expected-misses) allocates more slots to layers with frequent misses. This can change greedy choices. The default uses frequency alone. |
 | Loading sparse experts | [Parallel packing](performance.md#loading-expert-banks-on-am4) uses up to four CPU helpers while the engine pins the next layer's host memory. Quiet mode and configurations with fewer than two CPU workers load serially. |
 | Parallel CPU and GPU experts | [Optional](performance.md#keeping-some-routes-on-the-cpu). Try `MOEON_CPU_WORKERS=4` and `MOEON_CPU_SHARE=35`. The GPU runs shared and resident work while the CPU computes selected misses. With up to eight input tokens, the GPU [reads CPU results directly](performance.md#reading-short-cpu-expert-results-directly). |
 | Asynchronous PCIe transfers | [Active](performance.md#computing-while-weights-move). One HIP stream stages missing weights while another computes. Some layers still have to wait. |
@@ -59,8 +60,7 @@ For layout changes, compare complete GPU-only logits, draft IDs and resumed chec
 
 | Technique | Current behavior |
 | --- | --- |
-| Multi-token prediction | [Optional Q8_0 prediction head](performance.md#neural-proposals). With `MOEON_MTP_ADAPTIVE=1`, confidence can vary proposal depth for a single greedy stream. The [optional AM4 policy](performance.md#separate-draft-thresholds-on-am4) uses different thresholds to start and retain a guess. The target model verifies proposals. |
-| Recent draft tokens | With a shortened vocabulary, `MOEON_MTP_HISTORY=1` lets [adaptive drafting](performance.md#recent-tokens-in-the-draft-vocabulary) search recent high token IDs from this request. The number of rows scored stays fixed. |
+| Multi-token prediction | [Optional Q8_0 prediction head](performance.md#neural-proposals). With `MOEON_MTP_ADAPTIVE=1`, confidence can vary proposal depth for a single greedy stream. The target model verifies proposals. |
 | Prompt lookup | [Enabled for eligible requests](performance.md#verified-copies). Matches can come from the prompt or recent output. [Tool argument drafts](performance.md#drafting-tool-arguments-across-coding-sessions) can reuse an earlier call or the first required field with `MOEON_TOOL_DRAFT=1`. Use `"moeon_lookup": false` to disable it for a request. |
 | Repeated source code | [Included in lookup](../crates/moeon-cache/src/lookup.rs). The engine can use decoded contents and [JSON-escaped file text](performance.md#rewriting-a-file-through-a-tool) when proposing a continuation. A match cannot cross a source boundary. |
 | Prefix reuse | [Active](performance.md#checkpoints-inside-prefill). The cache matches exact token prefixes and checkpoints both recurrent state and attention pages. |

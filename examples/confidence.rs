@@ -7,29 +7,12 @@ use moeon_hip::{Device, Launch};
 fn main() -> Result<()> {
     let dev = Device::open()?;
     let mut m = Monitor::new(&dev.info.pci)?;
-    let tail: Vec<u32> = (0..512).map(|i| 262144 - 1023 + i * 2).collect();
-    let mapping = dev.upload(&tail)?;
-    for (n, vocabulary, recent) in [
-        (1usize, 1024usize, false),
-        (6, 65536, false),
-        (8, 262144, false),
-        (1, 1024, true),
-        (1, 65536, true),
-    ] {
-        let prefix = if recent {
-            vocabulary - tail.len()
-        } else {
-            vocabulary
-        };
+    for (n, vocabulary) in [(1usize, 1024usize), (6, 65536), (8, 262144)] {
         let mut logits = vec![0.0f32; n * vocabulary];
         for (t, row) in logits.chunks_mut(vocabulary).enumerate() {
             // Ties within one tile, ties across tiles, a late winner and
             // large offsets where an unstabilized exponential overflows.
             match t {
-                0 if recent => {
-                    row[vocabulary - 2] = 1000.;
-                    row[vocabulary - 1] = 1000.;
-                }
                 0 => {}
                 1 => {
                     row[1023] = 1000.;
@@ -76,14 +59,8 @@ fn main() -> Result<()> {
                 [n as u32, 1, 1],
                 256,
                 Launch::args(
-                    &[
-                        tiles.addr(),
-                        ids.addr(),
-                        out.addr(),
-                        seq.addr(),
-                        mapping.addr(),
-                    ],
-                    &[n as u32, blocks as u32, prefix as u32],
+                    &[tiles.addr(), ids.addr(), out.addr(), seq.addr()],
+                    &[n as u32, blocks as u32],
                 ),
             )?;
         }
@@ -102,12 +79,7 @@ fn main() -> Result<()> {
                     .map(|&x| (f64::from(x) - f64::from(maximum)).exp())
                     .sum::<f64>();
             let [got, bits] = observed[t + n];
-            let expected = if id < prefix {
-                id as u32
-            } else {
-                tail[id - prefix]
-            };
-            ensure!(next[t] == got && got == expected, "choice at row {t}");
+            ensure!(next[t] == got && got as usize == id, "choice at row {t}");
             let measured = f64::from(f32::from_bits(bits));
             ensure!(
                 (measured - probability).abs() <= probability * 1e-5,

@@ -1,6 +1,6 @@
 //! Transfer each batch's page addresses, sequences, rows and token IDs
 //! together. The target and the draft both use this layout.
-use super::{Config, MAX_PROPOSALS, MAX_SEQUENCES, draft};
+use super::{Config, MAX_PROPOSALS, MAX_SEQUENCES};
 use crate::state::PAGE;
 
 #[derive(Clone, Copy)]
@@ -13,13 +13,10 @@ pub(super) struct Tables {
 
 impl Tables {
     pub fn capacity(c: &Config) -> usize {
-        let pages = 8 * c.context.div_ceil(PAGE);
-        let target = MAX_SEQUENCES * pages
+        8 * MAX_SEQUENCES * c.context.div_ceil(PAGE)
             + 32 * MAX_SEQUENCES
             + 12 * c.batch
-            + 4 * (MAX_SEQUENCES + MAX_PROPOSALS);
-        // A recent-token draft uses only one sequence and one pending ID.
-        target.max(pages + 32 + 12 + 4 * draft::TAIL)
+            + 4 * (MAX_SEQUENCES + MAX_PROPOSALS)
     }
 
     pub fn pack(
@@ -94,9 +91,6 @@ mod tests {
             &[0; 16],
             &[0; MAX_SEQUENCES + MAX_PROPOSALS],
         );
-        let (_, recent) = Tables::pack(0, &[0; 2], &[[0; 4]], &[[0; 2]], &[0], &[0; draft::TAIL]);
-        assert_eq!(data.len().max(recent.len()), Tables::capacity(&c));
-        let wide = Config { batch: 4096, ..c };
-        assert_eq!(data.len() + 12 * (wide.batch - 16), Tables::capacity(&wide));
+        assert_eq!(data.len(), Tables::capacity(&c));
     }
 }
