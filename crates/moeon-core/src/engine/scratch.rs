@@ -5,7 +5,7 @@
 //! | Route | x, router scores and packed router inputs | unused |
 //! | GDP | x, one stripe of raw, filtered and gate | packed input |
 //! | MQA | x, q, KV or index query, projection, score stripe | normalized query, then top positions |
-//! | Shared FFN | x, up projection | down projection |
+//! | Shared FFN | x, packed up projection or one FP32 stripe | down projection |
 //! | Experts | all ranked outputs, up stripe, packed inputs or partials | shared result |
 //! | Expand | x (replaces ranked outputs after combine) | shared result |
 //!
@@ -187,6 +187,11 @@ mod tests {
                 }
                 assert!(next(s.temp, DENSE * s.dense_rows) <= end);
                 assert!(next(s.temp, 4096 * n) <= end);
+                if n >= 2048 {
+                    // The packed FFN stores all rows through the final
+                    // tile. A dense activation is the widest case.
+                    assert!(next(s.temp, DENSE / 2 * n.next_multiple_of(48)) <= end);
+                }
                 let m = &s.mqa;
                 assert_eq!(next(s.x, MQA_WIDTH * n), m.q);
                 assert_eq!(next(m.q, MQA_WIDTH * n), m.k);

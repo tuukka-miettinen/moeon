@@ -17,6 +17,8 @@ fn main() -> Result<()> {
         ("blk.3.ffn_down_shexp.weight", 4096, 3072, 2048),
         ("blk.3.ffn_down_shexp.weight", 4096, 3072, 514),
         ("blk.0.attn_k.weight", 3072, 9216, 4096),
+        ("blk.0.ffn_up.weight", 3072, 12288, 2048),
+        ("blk.3.ffn_up_shexp.weight", 3072, 4096, 2049),
         ("blk.3.ffn_up_shexp.weight", 3072, 4096, 4096),
     ] {
         let weight = d.upload(w.checked(name, Kind::Q8, &[k, n])?)?;
@@ -45,7 +47,7 @@ fn main() -> Result<()> {
                     method,
                     [
                         k.div_ceil(1024) as u32,
-                        (rows.next_multiple_of(48) / 8) as u32,
+                        (rows.next_multiple_of(96) / 8) as u32,
                         1,
                     ],
                     256,
@@ -122,6 +124,41 @@ fn main() -> Result<()> {
                 let gemm = markers[2].micros_since(&markers[1])?;
                 results[idx].push((prep + gemm, prep, gemm));
             }
+        }
+        if name.contains("ffn_up") {
+            let key = "panel_up34";
+            let padded = m.next_multiple_of(48);
+            let compact = d.allocate(2 * padded * n)?;
+            let mut expected = vec![0u16; padded * n];
+            let mut actual = vec![0u16; padded * n];
+            mon.pace(&d, true)?;
+            // SAFETY: dest holds the last checked FP32 activation.
+            // Both packs write full tiles including the final padding.
+            unsafe {
+                d.run(
+                    "panel_x",
+                    [n.div_ceil(1024) as u32, (padded / 8) as u32, 1],
+                    256,
+                    Launch::args(&[dest.addr(), compact.addr()], &[n as u32, m as u32]),
+                )?;
+            }
+            d.sync()?;
+            compact.read(0, &mut expected)?;
+            unsafe {
+                d.stream.zero(compact.addr(), compact.size())?;
+                d.run(
+                    key,
+                    [(n / 64) as u32, m.div_ceil(384) as u32, 1],
+                    256,
+                    Launch::args(
+                        &[wp.addr(), xp.addr(), compact.addr()],
+                        &[k as u32, n as u32, n as u32, 0, m as u32],
+                    ),
+                )?;
+            }
+            d.sync()?;
+            compact.read(0, &mut actual)?;
+            ensure!(actual == expected, "{key} changed activations at {m} rows");
         }
         for ((name, _, _), mut times) in variants.into_iter().zip(results) {
             times.sort_by(|a, b| a.0.total_cmp(&b.0));

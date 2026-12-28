@@ -23,7 +23,7 @@ template<bool Quantized> DEVICE void panels(Args a){
 KERNEL void panel_w(Args a){panels<true>(a);}
 KERNEL void panel_x(Args a){panels<false>(a);}
 
-template<int TM,int TN,int WX=4> DEVICE void product_panels(Args a){
+template<int TM,int TN,int WX=4,bool Pack=false> DEVICE void product_panels(Args a){
     constexpr int WY=8/WX;
     int lane=tid()&31, u=lane%16, wave=tid()/32;
     int mt=(gy()*WY+wave/WX)*TM, nt=(gx()*WX+wave%WX)*TN;
@@ -55,7 +55,15 @@ template<int TM,int TN,int WX=4> DEVICE void product_panels(Args a){
             for(int z=0;z<8;z++){
                 int t=16*(mt+i)+2*z+lane/16, r=16*(nt+j)+u;
                 float y=acc[i][j][z];
-                if(t<rows&&r<height)a.at(2)[t*stride+r]=a.n[3]?square_relu(y):y;
+                if constexpr(Pack){
+                    // Store the exact fragment layout needed by the down
+                    // projection. panel_x supplied zeros for the final
+                    // partial tile, and both passes have the same TM.
+                    float z=square_relu(y);
+                    asm("" : "+v"(z)); // round the square before the f16 cast
+                    int row=(mt+i)*height+16*(nt+j)+t%16;
+                    a.at<f16>(2)[16*row+u]=(f16)z;
+                }else if(t<rows&&r<height)a.at(2)[t*stride+r]=a.n[3]?square_relu(y):y;
             }
         }
     }
@@ -67,3 +75,4 @@ KERNEL void panel33(Args a){product_panels<3,3>(a);}
 // Stack all eight waves along the input-token axis. They read the same
 // 64 weight rows and write disjoint 48 by 64 output tiles.
 KERNEL void panel34(Args a){product_panels<3,4,1>(a);}
+KERNEL void panel_up34(Args a){product_panels<3,4,1,true>(a);}

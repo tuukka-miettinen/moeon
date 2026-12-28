@@ -4,6 +4,12 @@ moeon 0.0.1 is under development. The main question is how long a coding agent w
 
 For the eight-core AVX2 host, start with [the tuned launch](#one-launch-for-the-rx-7900-xtx-and-a-ryzen-with-avx2). Older entries preserve the settings used for each measurement.
 
+## Writing packed feed-forward activations
+
+Starting at 2,048 rows, the feed-forward up projection writes the 16-column FP16 fragments that the down projection reads. It still rounds the squared activation to FP32 before converting to FP16. This removes a full FP32 write and reread of the intermediate matrix. The two projections can process different numbers of rows per dispatch because both end stripes on 48-row tile boundaries. The [panels example](../examples/panels.rs) compares these fragments, including zero padding, against a separate activation and packing pass.
+
+We alternated tiled projection variants on the same loaded model with 160 permanent experts per layer on average. All variants returned the same full logit vector at 4,096 and 16,360 rows. Using a 3 × 4 wave tile for both dense and shared feed-forward projections reduced the stream time attributed to large panel operations from 314.7 to 303.9 ms at 4K and from 1,125.5 to 1,104.0 ms at 16K. Active time for the whole prompt changed from 1,068.1 to 1,066.5 ms and from 3,817.4 to 3,801.6 ms respectively. These small differences are single observations within the sweep.
+
 ## Sleeping through long prefill dependencies
 
 The CPU and a ROCm helper thread could both stay busy while a long GPU queue drained. Blocking events alone left the helper waiting on dependencies between the compute and transfer streams. With CPU temperature monitoring active and at least 1,024 rows, the worker now polls three kinds of events, sleeping for 50 to 300 µs between queries. It waits for routing results, for weights to arrive and for a staging slot to become safe to overwrite. Both streams can still make progress while it sleeps. All temperature limits and checks stay in place.

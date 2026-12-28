@@ -1080,6 +1080,15 @@ impl Engine {
     }
 }
 
+// Both FFN projections use the same row tile, so the up pass can
+// produce the half fragments consumed directly by the down pass.
+#[derive(Clone, Copy)]
+enum PanelOp {
+    Projection { activate: bool },
+    FfnUp,
+    FfnDown,
+}
+
 struct Pass<'a> {
     d: &'a Device,
     b: &'a Work,
@@ -1159,7 +1168,7 @@ impl Pass<'_> {
         x: u64,
         y: u64,
         shape: [usize; 3],
-        act: bool,
+        op: PanelOp,
         n: usize,
     ) -> Result<()> {
         let [width, height, stride] = shape;
@@ -1168,16 +1177,19 @@ impl Pass<'_> {
             && height >= 2048
             && height.is_multiple_of(64)
             && n * height >= 8 * 1024 * 1024;
-        let (key, cols, rows, align) = if vertical {
-            ("panel34", 64, 384, 48)
-        } else {
-            ("panel22", 128, 64, 32)
+        let (key, cols, rows, align) = match op {
+            PanelOp::FfnUp => ("panel_up34", 64, 384, 48),
+            PanelOp::FfnDown => ("panel34", 64, 384, 48),
+            PanelOp::Projection { .. } if vertical => ("panel34", 64, 384, 48),
+            PanelOp::Projection { .. } => ("panel22", 128, 64, 32),
         };
-        // One operand spans whole columns of a projection. Striping
-        // across prompt rows keeps scratch bounded on a large prefill.
-        // A 3 by 4 wave tile requires 48-row activation padding and
-        // complete groups of 64 weight rows. The two axes differ.
-        assert!(width.is_multiple_of(32) && height.is_multiple_of(if vertical { 64 } else { 32 }));
+        // Stripe at a multiple of the input tile. The two projections
+        // may have different capacities but share all tile boundaries.
+        let act = matches!(op, PanelOp::Projection { activate: true });
+        let output_bytes = if matches!(op, PanelOp::FfnUp) { 2 } else { 4 };
+        assert!(
+            width.is_multiple_of(32) && height.is_multiple_of(if cols == 64 { 64 } else { 32 })
+        );
         let weights = 2 * width * height;
         assert!(temp.size() > weights);
         let cap = ((temp.size() - weights) / (2 * width)) / align * align;
@@ -1193,18 +1205,27 @@ impl Pass<'_> {
         )?;
         for start in (0..n).step_by(cap) {
             let count = cap.min(n - start);
-            self.run(
-                "panel_x",
-                xgrid,
-                count.next_multiple_of(align) / 8,
-                &[x + (4 * start * width) as u64, xp],
-                &[width, count],
-            )?;
+            let input = if matches!(op, PanelOp::FfnDown) {
+                x + (2 * start * width) as u64
+            } else {
+                self.run(
+                    "panel_x",
+                    xgrid,
+                    count.next_multiple_of(align) / 8,
+                    &[x + (4 * start * width) as u64, xp],
+                    &[width, count],
+                )?;
+                xp
+            };
             self.run(
                 key,
                 height.div_ceil(cols),
                 count.div_ceil(rows),
-                &[temp.addr(), xp, y + (4 * start * stride) as u64],
+                &[
+                    temp.addr(),
+                    input,
+                    y + (output_bytes * start * stride) as u64,
+                ],
                 &[width, height, stride, act as usize, count],
             )?;
         }
@@ -1257,7 +1278,7 @@ impl Pass<'_> {
             && width <= 12288
             && width * height <= 12288 * D
         {
-            return self.panels(w, x, y, shape, act, n);
+            return self.panels(w, x, y, shape, PanelOp::Projection { activate: act }, n);
         }
         if self.use_tiles && n >= 96 && height >= 512 {
             let (key, cols, rows) = if n < 160 || (height < 2048 && n < 512) {
@@ -2184,6 +2205,24 @@ impl Pass<'_> {
         if let Some(ffn) = &layer.ffn {
             self.read(&ffn.read)?;
             let height = if ffn.routed.is_some() { 4096 } else { 12288 };
+            if self.use_tiles && self.count >= 2048 && self.b.panels.is_some() {
+                self.panels(
+                    &ffn.up,
+                    self.scratch.x,
+                    self.scratch.temp,
+                    [D, height, height],
+                    PanelOp::FfnUp,
+                    self.count,
+                )?;
+                return self.panels(
+                    &ffn.down,
+                    self.scratch.temp,
+                    b.y.addr(),
+                    [height, D, D],
+                    PanelOp::FfnDown,
+                    self.count,
+                );
+            }
             let stripe = if ffn.routed.is_some() {
                 self.count
             } else {
