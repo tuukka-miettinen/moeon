@@ -5,6 +5,7 @@ use moeon_core::{
     engine::{Config, Engine, Input},
     residency::Traffic,
     state::{PAGE, STATE_BYTES, State},
+    thermal::process_cpu_seconds,
     token::{BOS, END_INST, END_THINK, INST, THINK, Tokenizer},
 };
 use serde_json::{Value, json};
@@ -65,22 +66,6 @@ fn traffic(t: Traffic) -> Value {
         "expert_bytes":t.expert_bytes(),"cpu_jobs":t.cpu_jobs})
 }
 
-#[cfg(target_os = "linux")]
-fn process_seconds() -> Option<f64> {
-    let mut time = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: the kernel writes a single timespec into local storage.
-    let status = unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut time) };
-    (status == 0).then_some(time.tv_sec as f64 + time.tv_nsec as f64 * 1e-9)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn process_seconds() -> Option<f64> {
-    None
-}
-
 struct Phase {
     start: Instant,
     cpu: Option<f64>,
@@ -90,7 +75,7 @@ struct Phase {
 impl Phase {
     fn start(e: &Engine) -> Self {
         Self {
-            cpu: process_seconds(),
+            cpu: process_cpu_seconds(),
             paused: e.monitor.paused,
             start: Instant::now(),
         }
@@ -98,7 +83,7 @@ impl Phase {
 
     fn finish(self, e: &Engine) -> (f64, Value) {
         let wall = self.start.elapsed().as_secs_f64();
-        let cpu = self.cpu.zip(process_seconds()).map(|(a, b)| b - a);
+        let cpu = self.cpu.zip(process_cpu_seconds()).map(|(a, b)| b - a);
         let paused = (e.monitor.paused - self.paused).as_secs_f64();
         let (permanent, workspace) = e.expert_slots();
         let link = e

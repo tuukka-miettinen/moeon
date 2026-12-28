@@ -10,6 +10,25 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Total user and system CPU time across this process's threads.
+/// Only sampled at benchmark boundaries and on explicit stats requests.
+#[cfg(target_os = "linux")]
+pub fn process_cpu_seconds() -> Option<f64> {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: the kernel writes a single timespec into local storage.
+    let status = unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut time) };
+    (status == 0).then_some(time.tv_sec as f64 + time.tv_nsec as f64 * 1e-9)
+}
+
+/// Process CPU accounting is currently available only on Linux.
+#[cfg(not(target_os = "linux"))]
+pub fn process_cpu_seconds() -> Option<f64> {
+    None
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Sensor {
     pub name: String,
@@ -263,6 +282,16 @@ impl Monitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn process_cpu_time_is_monotonic() {
+        let start = process_cpu_seconds().unwrap();
+        let end = process_cpu_seconds().unwrap();
+        assert!(start.is_finite() && start >= 0.);
+        assert!(end.is_finite() && end >= start);
+    }
+
     fn sensor(name: &str, t: f32) -> Sensor {
         Sensor {
             name: name.into(),

@@ -20,7 +20,7 @@ use axum::{
 use moeon_cache::ToolCache;
 use moeon_core::{
     engine::{Config, Engine},
-    thermal::Monitor,
+    thermal::{Monitor, process_cpu_seconds},
     token::Tokenizer,
 };
 use serde_json::{Value, json};
@@ -92,6 +92,7 @@ async fn stats(State(a): State<Shared>) -> Json<Value> {
     let mut status = a.status.lock().unwrap().clone();
     refresh_sensors(&mut status, (*a.probe).clone());
     if let Some(fields) = status.as_object_mut() {
+        fields.insert("process_cpu_s".into(), json!(process_cpu_seconds()));
         let queued = fields
             .get("queued")
             .and_then(Value::as_u64)

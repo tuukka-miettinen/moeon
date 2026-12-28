@@ -99,7 +99,7 @@ For full-file changes, [the edit benchmark](docs/performance.md#rewriting-a-file
 
 For agents that switch between conversations, try `MOEON_HOST_CACHE_MIB=2048` with at least 2 GiB of extra host memory available. This optional [second prefix cache](docs/performance.md#switching-between-conversations) stores older checkpoints in RAM. Measure reuse with `python3 tools/rotate.py`.
 
-Run `python3 tools/replay.py --cases short code clients --clients 2` against the local server to measure streamed latency and combined throughput. The [HTTP benchmark guide](docs/performance.md#repeatable-http-measurements) also covers 4K and 16K inputs. To compare generated messages across builds at three nonzero temperatures, use [the seeded sampling test](docs/performance.md#comparing-seeded-replies-between-builds).
+Run `python3 tools/replay.py --cases short code clients --clients 2` against the local server to measure streamed latency, combined throughput, CPU time and expert transfer bytes. The [HTTP benchmark guide](docs/performance.md#repeatable-http-measurements) also covers 4K and 16K inputs. To compare generated messages across builds at three nonzero temperatures, use [the seeded sampling test](docs/performance.md#comparing-seeded-replies-between-builds).
 
 `moeon bench nemochonk` measures prompt processing followed by fixed code continuations. Each step computes full logits and an argmax. Feeding known continuation tokens makes comparisons repeatable. Use the smoke test for actual generated answers. [Initial measurements](docs/results/initial-replay.json) include one cold prompt followed by one, two and eight clients sharing the prompt state.
 

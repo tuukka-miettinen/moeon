@@ -131,6 +131,18 @@ def measure(args, case, run, index, gate):
     )
 
 
+def usage(before, after):
+    """Report one idle-to-idle interval. Older servers lack some counters."""
+    result = {}
+    for key in ("process_cpu_s", "expert_bytes"):
+        a, b = before.get(key), after.get(key)
+        result[key] = b - a if a is not None and b is not None and b >= a else None
+    for key in ("cpu_workers", "bulk_cpu_workers", "prefill_cpu_rows", "long_prefill_cpu_rows",
+                "vram_experts", "workspace_experts"):
+        result[key] = after.get(key)
+    return result
+
+
 def replay(args, pool, case, run):
     clients = args.clients if case == "clients" else 1
     gate = threading.Barrier(clients)
@@ -150,7 +162,7 @@ def replay(args, pool, case, run):
     report = dict(case=case, run=run, clients=clients, requests=rows,
                   combined_tps=count/seconds, last_start_ms=last, elapsed_s=seconds,
                   thermal_pause_s=after.get("thermal_pause_s", 0) - before.get("thermal_pause_s", 0),
-                  traffic=delta, peak_fan_rpm=after.get("peak_fan_rpm"),
+                  traffic=delta, usage=usage(before, after), peak_fan_rpm=after.get("peak_fan_rpm"),
                   sensors=after.get("sensors"), cpu=after.get("cpu_sensor"))
     started = f"{last:.1f} ms" if last is not None else "unavailable"
     cached = sum(r["cached"] for r in rows)
@@ -165,6 +177,9 @@ def summarize(rows, cases):
         runs = [r for r in rows if r["case"] == case]
         group = {k: statistics.median(r[k] for r in runs)
                  for k in ("combined_tps", "elapsed_s", "thermal_pause_s")}
+        for key in ("process_cpu_s", "expert_bytes"):
+            values = [r["usage"][key] for r in runs]
+            group[key] = statistics.median(values) if None not in values else None
         starts = [r["last_start_ms"] for r in runs if r["last_start_ms"] is not None]
         group["last_start_ms"] = statistics.median(starts) if starts else None
         requests = [r for batch in runs for r in batch["requests"]]

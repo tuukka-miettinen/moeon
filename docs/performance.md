@@ -40,7 +40,7 @@ The [model replay](../crates/moeon-bench/src/turn.rs) uses full logits and prede
 | `traffic.expert_bytes` | Bytes of expert pairs sent to the GPU in this phase. Other PCIe traffic is excluded. |
 | `traffic.cpu_jobs` | Rows computed on CPU. Multiple rows can share the same expert weights. |
 
-Use `prefill` and each entry of `decode` for the phase results. For live serving, `/stats` exposes the same worker and row limits and a cumulative `expert_bytes` counter. Subtract two readings to measure an interval.
+Use `prefill` and each entry of `decode` for the phase results. For live serving, `/stats` exposes the same worker and row limits and cumulative `expert_bytes` and `process_cpu_s` counters. Subtract two readings to measure an interval. The server reads its CPU clock when a client requests stats.
 
 Check the link under load when comparing AM4 boards. For a test without model weights, run `cargo run --release --locked --example bandwidth` and look for the link reading after the host-to-device copies. The copy timings report measured GB/s. Linux reports signaling speed in GT/s per lane and may reduce that speed at idle.
 
@@ -687,6 +687,10 @@ python3 tools/replay.py --rounds 3 --run 60614814 --tokens 128 --require-cold > 
 ```
 
 This client uses Python's standard library. The synthetic prompts match the *lengths* of the earlier development tests. Their content differs. It checks token counts against the NemoChonk tokenizer and records the SHA-256 digest of each streamed response without saving the text. Digest comparisons require the same prompt, reasoning effort and output limit. The benchmark never runs generated code.
+
+Each measurement includes a `usage` object with the worker limits, CPU row budgets and expert slot counts at the end of the run. The client subtracts idle server readings before and after the entire request or burst to report process CPU seconds and expert bytes transferred. These totals include prompt processing and generation across all lanes. CPU time also includes server work such as tokenization and HTTP handling. Run against an otherwise idle server. A missing or decreasing counter produces `null` for that measurement and its case median.
+
+We checked these counters on the AM4 host with `python3 tools/replay.py --rounds 2 --tokens 128 --clients 8 --run 70639210 --pause 4 --require-cold`. The two rounds covered ten measurements and 24 responses. In every interval `expert_bytes` matched `traffic.pairs_copied` times 3,342,336, a total of 233.1 GiB. The two eight-client bursts used a median 19.41 CPU seconds across server threads over 3.82 seconds of wall time.
 
 | Case | Input tokens | Work |
 | --- | ---: | --- |
