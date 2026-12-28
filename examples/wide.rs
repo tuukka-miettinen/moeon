@@ -129,6 +129,41 @@ fn main() -> Result<()> {
                 .count();
             ensure!(errors == 0, "{a} {m} had {errors} different values");
         }
+        // The last variant left both the packed inputs and the reference
+        // half panels in place. Compare before the down projection can
+        // mask a misplaced row. Splitting a run exercises the stripe bound.
+        let mut expected = vec![0u16; n * 4096];
+        mid.read(0, &mut expected)?;
+        let mut actual = vec![0xffffu16; expected.len()];
+        mid.write(0, &actual)?;
+        monitor.pace(&d, true)?;
+        let mut first = 0;
+        for stripe in wide.chunks(63) {
+            let base = stripe[0][0];
+            let row = base as usize - OFFSET;
+            // SAFETY: the two packed buffers are offset to the start of
+            // this stripe. The group descriptors use absolute job indices.
+            unsafe {
+                d.run(
+                    "staged_pairs",
+                    [32, stripe.len() as u32, 1],
+                    128,
+                    Launch::args(
+                        &[
+                            jobs.addr(),
+                            pack.addr() + (row * 768 * 2) as u64,
+                            mid.addr() + (row * 4096 * 2) as u64,
+                            spread.addr() + (first * 8) as u64,
+                        ],
+                        &[base, stripe.len() as u32],
+                    ),
+                )?;
+            }
+            first += stripe.len();
+        }
+        d.sync()?;
+        mid.read(0, &mut actual)?;
+        ensure!(actual == expected, "staged_pairs {m} changed a half panel");
         // Rotate the starting kernel every round so frequency changes
         // and warm cache lines do not systematically favor one shape.
         let mut times = shapes.map(|_| Vec::with_capacity(12));

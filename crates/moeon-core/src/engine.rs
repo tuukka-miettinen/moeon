@@ -1165,7 +1165,9 @@ impl Pass<'_> {
         // engine workspace. Grids use the bounded batch and sequence sizes.
         unsafe {
             let threads = match key {
-                "mqa_sum4" | "index_packed" | "filter_norm" | "column_prefill" => 128,
+                "mqa_sum4" | "index_packed" | "filter_norm" | "column_prefill" | "staged_pairs" => {
+                    128
+                }
                 "routes_wave" => 32,
                 k if k.starts_with("index_cached") => 1024,
                 _ => 256,
@@ -2242,8 +2244,8 @@ impl Pass<'_> {
             // Keep the direct gather when the pack would see little reuse.
             let narrow = last[0] as usize + last[1] as usize - base <= 16 * stripe.len()
                 && stripe.iter().all(|g| g[1] <= 32);
-            let (up, down, grid, src) = if narrow {
-                ("thin_up", "thin_down", 32, b.latent.addr())
+            let (up, grid, src) = if narrow {
+                ("thin_up", 32, b.latent.addr())
             } else {
                 self.run(
                     "pack_expert",
@@ -2252,18 +2254,29 @@ impl Pass<'_> {
                     &[tasks, b.latent.addr(), scratch.auxiliary, table],
                     &[base],
                 )?;
-                ("staged_up", "staged_down", 16, scratch.auxiliary)
+                if b.columns {
+                    ("staged_pairs", 32, scratch.auxiliary)
+                } else {
+                    ("staged_up", 16, scratch.auxiliary)
+                }
             };
             self.run(
                 up,
                 grid,
                 stripe.len(),
                 &[tasks, src, scratch.raw, table],
-                &[base],
+                &[base, stripe.len()],
             )?;
+            let (down, grid) = if b.columns {
+                ("column_prefill", 6)
+            } else if narrow {
+                ("thin_down", 6)
+            } else {
+                ("staged_down", 3)
+            };
             self.run(
-                if b.columns { "column_prefill" } else { down },
-                if b.columns { 6 } else { grid / 16 * 3 },
+                down,
+                grid,
                 stripe.len(),
                 &[tasks, scratch.raw, self.scratch.x, table],
                 &[base],

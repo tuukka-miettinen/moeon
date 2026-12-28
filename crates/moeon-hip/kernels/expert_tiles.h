@@ -59,11 +59,12 @@ KERNEL void tile_down(Args a){expert_tile<false,2>(a);}
 // next 16-feature panel. Down can load both halves of a 32-feature
 // packet contiguously, with one binary16 conversion at the producer.
 // When two token tiles share a weight packet we decode it only once.
-template<bool Up,int TM,int TN,bool Staged=false> DEVICE void expert_panel(Args a,Group group,int first=0){
+template<bool Up,int TM,int TN,bool Staged=false,int Waves=8>
+DEVICE void expert_panel(Args a,Group group,int first=0){
     constexpr int width=Up?768:4096;
     constexpr int height=Up?4096:768;
     const int lane=tid()&31, u=lane%16;
-    const int out=16*TN*(gx()*8+tid()/32);
+    const int out=16*TN*(gx()*Waves+tid()/32);
     if(out>=height)return;
     const auto tasks=a.at<Task>(0)+group.first;
     const auto w=reinterpret_cast<const u8*>(Up?tasks[0].up:tasks[0].down);
@@ -175,3 +176,57 @@ template<bool Up> DEVICE void staged_job(Args a){
 }
 KERNEL void staged_up(Args a){staged_job<true>(a);}
 KERNEL void staged_down(Args a){staged_job<false>(a);}
+
+// Two full groups of the same expert can share every decoded packet.
+// Each Y workgroup takes half the features of both groups. Keep the two
+// 64-row panels separate so the down projection can read them as usual.
+DEVICE void paired_up(Args a,Group left){
+    const int base=left.first-a.n[0], lane=tid()%32, u=lane%16;
+    const auto w=reinterpret_cast<const u8*>(a.at<Task>(0)[left.first].up);
+    const int tile=(gy()&1)*128+gx()*4+tid()/32;
+    const auto x=a.at<h16>(1)+base*48+u;
+    acc8 acc[8]={};
+    #pragma unroll 1
+    for(int k=0;k<24;k++){
+        auto packet=w+((tile*16+u)*24+k)*17;
+        h16 lo=mx_fragment(packet,0),hi=mx_fragment(packet,1);
+        const auto src=x+k*128;
+        #pragma unroll
+        for(int side=0;side<2;side++){
+            #pragma unroll
+            for(int i=0;i<8;i++){
+                int rel=(i/4)*64*48+(i%4)*16;
+                acc[i]=product(src[rel+side*64],side?hi:lo,acc[i]);
+            }
+        }
+    }
+    #pragma unroll
+    for(int i=0;i<8;i++){
+        auto offset=(base+(i/4)*64)*4096+(tile*64+(i%4)*16+lane/16)*16+u;
+        #pragma unroll
+        for(int q=0;q<8;q++){
+            float z=square_relu(acc[i][q]);
+            asm("" : "+v"(z));
+            a.at<f16>(2)[offset+32*q]=(f16)z;
+        }
+    }
+}
+KERNEL __attribute__((amdgpu_flat_work_group_size(128,128)))
+void staged_pairs(Args a){
+    const auto groups=a.at<Group>(3);
+    const auto tasks=a.at<Task>(0);
+    const auto g=groups[gy()];
+    // Both groups must make the same decision within this stripe.
+    if(g.count==64 && (gy()^1u)<a.n[1]){
+        auto left=groups[gy()&~1u],right=groups[gy()|1u];
+        if(left.count==64 && right.count==64 && left.first+64==right.first &&
+           tasks[left.first].up==tasks[right.first].up){
+            paired_up(a,left);
+            return;
+        }
+    }
+    if(g.count>48)expert_panel<true,4,2,true,4>(a,g);
+    else if(g.count>32)expert_panel<true,3,2,true,4>(a,g);
+    else if(g.count>16)expert_panel<true,2,2,true,4>(a,g);
+    else expert_panel<true,1,2,true,4>(a,g);
+}

@@ -109,6 +109,19 @@ Separate release checks matched the saved GPU-only and mixed CPU/GPU references 
 
 Reading the next layer's inputs while writing the current layer's results took 3,301.6 ms of active compute at 16K, compared with 3,301.5 ms for the simpler approach in the same profiling run. Keeping the work inside a single layer lets an interrupted prompt resume with just its residuals. On the fixed 404-token decode, variants that combined short stream operations took 13.65–13.73 ms per target pass against 13.60 ms for the control. Short batches keep the separate passes.
 
+### Sharing MXFP4 packets across expert groups
+
+When two adjacent 64-row groups use the same expert within one stripe, the [up projection](../crates/moeon-hip/kernels/expert_tiles.h) can decode each MXFP4 packet once for 128 rows. Each workgroup handles half the output features of both groups. The two output panels keep their usual layout. Unpaired groups use up to four 16-row tiles, including a three-tile path for 33–48 rows. This kernel runs on the column-packed path. The short decode kernels, cache placement and scratch size stay the same.
+
+We switched between the previous up kernel from `a82cab0` and the paired kernel in one build with profiling off, using the [same AM4 setup](#narrow-q8-projections-during-prefill). We ran the previous kernel first and last at 4K and reversed the order at 16K. Each cell averages two prompt passes.
+
+| Prompt tokens | Previous (ms) | Paired (ms) | Previous excluding cooling (ms) | Paired excluding cooling (ms) |
+| ---: | ---: | ---: | ---: | ---: |
+| 4,096 | 820.6 | 814.1 | 820.6 | 814.1 |
+| 16,360 | 3,267.4 | 3,215.4 | 3,262.6 | 3,215.4 |
+
+All 262,144 final scores matched bit for bit at each length. At 4K each pass copied 3,779 pairs and used 10,301 CPU rows. At 16K the counts were 5,426 and 10,188. The GPU junction peaked at 83 °C and the CPU at 65.8 °C with no swap growth. The [wide panel check](../examples/wide.rs) compared all 262,766,592 intermediate half-precision values across ten shapes, including odd stripe boundaries and adjacent groups from different experts. A separate mixed CPU/GPU release run matched all 16,777,216 saved logits, 168 draft proposals and the recorded expert traffic.
+
 ### Two short-batch experiments on AM4
 
 We kept the existing decode kernels and cache policy after two tests on the same 404-token continuation. Each run restored the local expert profile and replayed the same 193 verification groups. Rates below exclude cooling and prompt processing.
