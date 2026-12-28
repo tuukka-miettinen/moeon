@@ -533,6 +533,10 @@ impl Engine {
     pub fn has_cpu_workers(&self) -> bool {
         self.buf.host.is_some() && self.use_tiles
     }
+    /// Whether batches of six or more lanes can age expert scores faster.
+    pub fn busy_cache_enabled(&self) -> bool {
+        self.use_tiles && self.buf.host.as_ref().is_some_and(|h| h.busy_cache)
+    }
     /// Worker limits including the caller, or zeroes for GPU-only execution.
     pub fn cpu_workers(&self) -> (usize, usize) {
         self.buf
@@ -1923,6 +1927,7 @@ impl Pass<'_> {
                 share: self.host_share(),
                 decode_share: self.decode_share(),
                 prefill_rows: self.prefill_rows(),
+                busy_cache: self.busy_cache(),
             },
         )?;
         let gathering = self.gather_inputs(&plan.host)?;

@@ -354,6 +354,7 @@ impl Queue {
         let s = json!({"active":n,"queued":self.pending.len(),"running":n,
             "cpu_workers":small,"bulk_cpu_workers":bulk,
             "prefill_cpu_rows":rows,"long_prefill_cpu_rows":long_rows,
+            "busy_cache":model.busy_cache_enabled(),
             "expert_bytes":model.traffic.expert_bytes(),
             "resident_limit":permanent / 28,"vram_experts":permanent,"workspace_experts":borrowed,
             "interleaved_steps":self.turns,"suspended":self.held.len(),

@@ -95,19 +95,30 @@ impl Policy {
         }
     }
 
-    fn observe(&mut self, counts: &[u16; EXPERTS], n: usize) {
+    fn observe(&mut self, counts: &[u16; EXPERTS], n: usize, busy: bool) {
+        // Several unrelated streams can replace the working set quickly.
+        // Give their packed prompt more influence. Avoid discounting
+        // the history on every short speculative verification pass.
+        let packed = busy && n >= 64;
+        let period = if busy && n <= super::engine::SHORT_ROWS {
+            16
+        } else {
+            32
+        };
         self.steps += 1;
-        if self.steps.is_multiple_of(32) {
+        let shift = 2 * u32::from(packed) + u32::from(self.steps.is_multiple_of(period));
+        if shift != 0 {
             for x in &mut self.score {
-                *x /= 2;
+                *x >>= shift;
             }
         }
+        let (weight, cap) = if packed { (256, 64) } else { (32, 16) };
         for (i, &count) in counts.iter().enumerate() {
             // Cap the influence of a large prefill chunk on decode placement.
-            self.score[i] += if n <= 8 {
+            self.score[i] += if n <= super::engine::SHORT_ROWS {
                 count as u32 * 8
             } else {
-                (count as u32 * 32).div_ceil(n as u32).min(16)
+                (count as u32 * weight).div_ceil(n as u32).min(cap)
             };
         }
     }
@@ -280,7 +291,7 @@ impl Session {
         let p = &mut self.current;
         let mut budget = p.host_budget(counts, share, tile);
         let mut result = [false; EXPERTS];
-        p.observe(counts, n);
+        p.observe(counts, n, false);
         for (id, &count) in counts.iter().enumerate() {
             if count != 0
                 && p.admit(id, counts).is_none()
@@ -341,6 +352,7 @@ pub(crate) struct HostBudget {
     pub share: usize,
     pub decode_share: DecodeShare,
     pub prefill_rows: usize,
+    pub busy_cache: bool,
 }
 pub(crate) struct Bank {
     raw: Host,
@@ -507,6 +519,7 @@ impl Bank {
             share: host_share,
             decode_share,
             prefill_rows,
+            busy_cache,
         } = host;
         let n = picks.len() / SELECT;
         let mut counts = [0u16; EXPERTS];
@@ -523,7 +536,7 @@ impl Bank {
             ids.push(id);
             weights.push(w);
         }
-        self.policy.observe(&counts, n);
+        self.policy.observe(&counts, n, busy_cache);
         let mut budget = 0;
         let assigned = if let Some(s) = &mut self.session {
             s.hosts(&counts, n, host_share, tile)
@@ -1018,6 +1031,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn busy_cache_favors_the_new_prompt_and_ages_decode_hits() {
+        let mut p = Policy::new(0);
+        let mut counts = [0; EXPERTS];
+        counts[..3].copy_from_slice(&[0, 1, 128]);
+        p.score[0] = 128;
+        p.observe(&counts, 128, true);
+        assert_eq!(&p.score[..3], &[32, 2, 64]);
+        // A short verification pass must leave the prefill scores intact.
+        counts.fill(0);
+        p.observe(&counts, 16, true);
+        assert_eq!(p.score[0], 32);
+        p.steps = 15;
+        p.observe(&counts, 8, true);
+        assert_eq!(p.score[0], 16);
+        // The default schedule still ages only on multiples of 32.
+        p.steps = 15;
+        p.observe(&counts, 8, false);
+        assert_eq!(p.score[0], 16);
+        p.steps = 31;
+        p.observe(&counts, 128, false);
+        assert_eq!(p.score[0], 8);
+    }
+
+    #[test]
+    fn busy_cache_discounts_history_only_for_matrix_prefill() {
+        let mut counts = [0; EXPERTS];
+        counts[0] = 4;
+        for (n, busy, expected) in [(63, true, 67), (64, true, 32), (64, false, 66)] {
+            let mut p = Policy::new(0);
+            p.score[0] = 64;
+            p.observe(&counts, n, busy);
+            assert_eq!(p.score[0], expected);
+        }
+    }
+
+    #[test]
     fn prefill_budget_bounds_work_and_skips_resident_experts() {
         let mut p = Policy::new(1);
         p.owner[0] = 0;
@@ -1475,10 +1524,10 @@ mod tests {
         let mut p = Policy::new(1);
         let mut a = [0; 512];
         a[17] = 1;
-        p.observe(&a, 1);
+        p.observe(&a, 1, false);
         assert_eq!(p.admit(17, &a), Some(0));
         a[18] = 7;
-        p.observe(&a, 7);
+        p.observe(&a, 7, false);
         assert_eq!(p.admit(18, &a), None);
         a[17] = 0;
         assert_eq!(p.admit(18, &a), Some(0));

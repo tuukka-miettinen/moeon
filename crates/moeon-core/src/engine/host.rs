@@ -39,8 +39,8 @@ struct Prefill {
 }
 
 impl Prefill {
-    fn read(columns: bool) -> Result<Self> {
-        if !columns || std::env::var("MOEON_CPU_STABLE").as_deref() == Ok("1") {
+    fn read(dynamic: bool) -> Result<Self> {
+        if !dynamic {
             return Ok(Self::default());
         }
         let limit = |name| -> Result<usize> {
@@ -84,6 +84,7 @@ pub(super) struct Transport {
     share: usize,
     decode_share: DecodeShare,
     prefill: Prefill,
+    pub(super) busy_cache: bool,
 }
 fn number(option: &str, fallback: usize) -> Result<usize> {
     std::env::var(option).map_or(Ok(fallback), |v| {
@@ -128,7 +129,8 @@ impl Transport {
             &std::env::var("MOEON_DECODE_CPU_SHARE").unwrap_or_else(|_| "0".into()),
         )?;
         let workers = RefCell::new(Workers::with_bulk_threads(threads, bulk)?);
-        let prefill = Prefill::read(columns)?;
+        let dynamic = columns && std::env::var("MOEON_CPU_STABLE").as_deref() != Ok("1");
+        let prefill = Prefill::read(dynamic)?;
         let input = d.mapped(prefill.capacity(batch) * LATENT * 4)?;
         let output = d.mapped(MAX_JOBS * (LATENT + 1) * 4)?;
         // SAFETY: private allocations. Initialize all bytes before
@@ -144,6 +146,7 @@ impl Transport {
             share,
             decode_share,
             prefill,
+            busy_cache: dynamic && std::env::var("MOEON_BUSY_CACHE").as_deref() == Ok("1"),
         }))
     }
 }
@@ -159,6 +162,9 @@ impl Pass<'_> {
     }
     pub(super) fn host_share(&self) -> usize {
         self.host().map_or(0, |h| h.share)
+    }
+    pub(super) fn busy_cache(&self) -> bool {
+        self.seq >= 6 && self.host().is_some_and(|h| h.busy_cache)
     }
     pub(super) fn decode_share(&self) -> DecodeShare {
         if self.b.columns && self.count <= super::SHORT_ROWS {

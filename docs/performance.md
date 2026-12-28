@@ -16,7 +16,7 @@ The launcher sets a 16,384-token batch limit, an average of 174 permanent expert
 
 The [AM4 worker setting](../crates/moeon-core/src/engine/host/am4.rs) counts distinct physical cores in the process affinity mask and respects the parallelism available to the process. It leaves placement to Linux. Without topology information it budgets two logical CPUs per core, rounding up. At most six workers handle small jobs. Large batches of sparse experts can use up to eight, with at least three groups per worker. Consecutive rows for one expert form groups of up to four. The caller counts as one worker, so a 5700X starts seven helpers and normally wakes five. Numeric settings keep a fixed pool of 1–16 workers. Zero turns CPU offload off.
 
-The AM4 launcher also enables [CPU experts above 4K](#cpu-experts-above-4k). It sets `MOEON_LONG_PREFILL_CPU_ROWS` to the value of `MOEON_PREFILL_CPU_ROWS` (384 by default) unless you specify a separate limit. The setting applies to the number of tokens in a single packed forward pass. Individual conversations can be shorter. The binary and the AVX2 launcher default to zero for the long-prompt limit.
+The AM4 launcher also enables [faster cache adaptation for six to eight clients](#expert-placement-with-six-to-eight-clients) and [CPU experts above 4K](#cpu-experts-above-4k). It sets `MOEON_LONG_PREFILL_CPU_ROWS` to the value of `MOEON_PREFILL_CPU_ROWS` (384 by default) unless you specify a separate limit. The setting applies to the number of tokens in a single packed forward pass. Individual conversations can be shorter. The binary and the AVX2 launcher default to zero for both `MOEON_BUSY_CACHE` and the long-prompt limit.
 
 ### Compare AM4 settings with fixed inputs
 
@@ -76,6 +76,25 @@ The AM4 launcher selected six workers for small jobs and eight for groups of 24 
 | Eight clients after long prompts, tok/s | 250.3 | 248.1 |
 
 All six solo responses and 24 concurrent responses matched. The first burst took 4.77 s including 930 ms of cooling with the AM4 profile, compared with 4.09 s including 285 ms before. The next two bursts reached 250.7 and 248.1 tok/s. Lower CPU time in the controlled replay did not yield a clear throughput win under sustained load. Both runs peaked at 86 °C junction and 69.5 °C CPU with no swap growth. The AM4 run started at 51 °C junction and 54.8 °C CPU.
+
+## Expert placement with six to eight clients
+
+With `MOEON_BUSY_CACHE=1`, [the cache](../crates/moeon-core/src/residency.rs) gives recent routes more weight in batches with at least six active sessions. The setting requires sparse experts and CPU workers. GPU-only requests and stable placement skip this policy. Its effect on which weights stay in VRAM can persist into later requests. Check `busy_cache` in `/stats`, the model benchmark or the HTTP replay's `usage` object.
+
+During packed prefill of at least 64 rows, the policy quarters the existing scores, then adds a term proportional to each expert's share of the new tokens. It multiplies that fraction by 256 and caps the result at 64. The previous multiplier and cap were 32 and 16. During decode of up to eight rows, scores halve every 16 passes instead of every 32. The CPU share and total number of expert slots stay the same.
+
+We timed two successive bursts using different sections of repository source files, a local profile and a fixed continuation for each client. The GPU held 4,550 permanent experts and [borrowed](#lending-draft-memory-to-the-target) 713 more during prefill and 1,050 during decode. Two controls bracketed the other policies. We restored the initial cache before each pair of bursts. Throughput includes prefill and cooling. The CPU and transfer columns count the full request per generated token, including prefill.
+
+| Clients | Prompt + generated tokens per client | Cache setting | Combined tok/s | CPU ms per token | Pairs copied per token |
+| ---: | ---: | --- | ---: | ---: | ---: |
+| 6 | 128 + 128 | Off | 250.9 | 18.62 | 17.60 |
+| 6 | 128 + 128 | On | 257.9 | 17.76 | 16.71 |
+| 8 | 42 + 112 | Off | 302.0 | 15.93 | 15.06 |
+| 8 | 42 + 112 | On | 309.7 | 15.12 | 14.08 |
+
+The six-client test ran each setting twice and the eight-client test ran the new setting once. Most of the gain came in the first burst. The second six-client burst took about the same time and transferred 1.7% more pairs. Moving work between the CPU and GPU changed the winning text token at 6 of 1,536 positions in the six-client replay and 5 of 1,792 with eight clients. All repeated runs with the same placement matched.
+
+We repeated the [public HTTP replay](#repeatable-http-measurements) on two fresh servers. Across both eight-client bursts, combined throughput rose from 268.1 to 272.4 tok/s. Neither server paused for cooling in those bursts. CPU time per generated token fell 2.5% and transferred pairs fell 3.1%. The last stream started in 321 ms on average before and 323 ms after the change. Response hashes matched for 15 of 16 concurrent replies and 7 of 8 solo replies. Set `MOEON_BUSY_CACHE=0` to keep the previous scoring policy in the AM4 launcher.
 
 ## CPU experts above 4K
 
