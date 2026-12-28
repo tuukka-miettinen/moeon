@@ -61,9 +61,9 @@ KERNEL WG256 void pack8(Args a){packed_q8<8>(a);}
 
 // Read an activation stripe once for several output rows. Each
 // accumulator keeps the same lane mapping and operation order as pack8.
-template<int Batch,int Steps,int Rows=2,int Spacing=8>
+template<int Batch,int Steps,int Rows=2,int Spacing=8,bool WriteStreams=false>
 DEVICE void q8_rows(Args a, u32 row=gx()*(8*Rows)+wave_id()){
-    const u32 width=a.n[0],height=a.n[1],stride=a.n[2];
+    const u32 width=a.n[0],stride=a.n[2];
     const u32 first=gy()*Batch, lane=tid()&31, q=(lane&7)*4;
     const u32 blocks=width/32;
     float acc[Rows][Batch]={};
@@ -95,21 +95,58 @@ DEVICE void q8_rows(Args a, u32 row=gx()*(8*Rows)+wave_id()){
             }
         }
     }
-    #pragma unroll
-    for(int r=0;r<Rows;r++){
+    if constexpr(WriteStreams){
+        float ys[Rows][Batch];
         #pragma unroll
-        for(int k=0;k<Batch;k++){
-            float y=reduce32(acc[r][k]);
-            if(!lane && (Batch<8 || first+k<a.n[4]))
-                a.at(2)[(first+k)*stride+row+Spacing*r]=a.n[3]?square_relu(y):y;
+        for(int r=0;r<Rows;r++){
+            #pragma unroll
+            for(int k=0;k<Batch;k++)ys[r][k]=reduce32(acc[r][k]);
+        }
+        // Butterfly reduce32 leaves every lane holding the full sum, so
+        // lanes 0..Rows*Batch-1 update all (row, token) streams in parallel.
+        if(lane<Rows*Batch){
+            const u32 my_r=lane%Rows, my_k=lane/Rows;
+            if(Batch<8 || first+my_k<a.n[4]){
+                float y=0;
+                #pragma unroll
+                for(int r=0;r<Rows;r++){
+                    #pragma unroll
+                    for(int k=0;k<Batch;k++){
+                        if(my_r==(u32)r && my_k==(u32)k)y=ys[r][k];
+                    }
+                }
+                const auto mix=a.at<f16>(3);
+                const auto coeff=a.at(4);
+                const float GLOBAL* add=a.p[5]?a.at(5):nullptr;
+                const u32 col=row+Spacing*my_r, t=first+my_k;
+                float update=add?(add[t*HIDDEN+col]+y):y;
+                float GLOBAL* s=a.at(2)+3*HIDDEN*t+col;
+                float p=s[0], qv=s[HIDDEN], rv=s[HIDDEN*2];
+                #pragma unroll
+                for(int j=0;j<3;j++){
+                    const auto m=mix+j*3;
+                    float prev=fma(p,(float)m[0],fma(qv,(float)m[1],rv*(float)m[2]));
+                    s[j*HIDDEN]=fma(coeff[j],update,prev);
+                }
+            }
+        }
+    }else{
+        #pragma unroll
+        for(int r=0;r<Rows;r++){
+            #pragma unroll
+            for(int k=0;k<Batch;k++){
+                float y=reduce32(acc[r][k]);
+                if(!lane && (Batch<8 || first+k<a.n[4]))
+                    a.at(2)[(first+k)*stride+row+Spacing*r]=a.n[3]?square_relu(y):y;
+            }
         }
     }
 }
 // The dispatcher supplies whole pairs of eight rows. Only the last
 // group of the eight-token path can have fewer inputs than its width.
-template<int Batch> DEVICE void paired_q8(Args a){
-    if(Batch<=4 && !(a.n[0]%512))q8_rows<Batch,4>(a);
-    else q8_rows<Batch,2>(a);
+template<int Batch,bool WriteStreams=false> DEVICE void paired_q8(Args a){
+    if(Batch<=4 && !(a.n[0]%512))q8_rows<Batch,4,2,8,WriteStreams>(a);
+    else q8_rows<Batch,2,2,8,WriteStreams>(a);
 }
 KERNEL WG256 void duo1(Args a){paired_q8<1>(a);}
 KERNEL WG256 void duo2(Args a){paired_q8<2>(a);}
@@ -119,6 +156,18 @@ KERNEL WG256 void duo5(Args a){paired_q8<5>(a);}
 KERNEL WG256 void duo6(Args a){paired_q8<6>(a);}
 KERNEL WG256 void duo7(Args a){paired_q8<7>(a);}
 KERNEL WG256 void duo8(Args a){paired_q8<8>(a);}
+
+// Fused Q8 projection + residual stream update (eliminates write_streams launches).
+KERNEL WG256 void duo_write1(Args a){paired_q8<1,true>(a);}
+KERNEL WG256 void duo_write2(Args a){paired_q8<2,true>(a);}
+KERNEL WG256 void duo_write3(Args a){paired_q8<3,true>(a);}
+KERNEL WG256 void duo_write4(Args a){paired_q8<4,true>(a);}
+
+// Single-row-per-wave Q8 decode for tall matrices (height >= 4096, width % 1024 == 0 or % 768 == 0).
+KERNEL WG256 void q8_r1_1(Args a){q8_rows<1,8,1,1>(a,gx()*8+wave_id());}
+KERNEL WG256 void q8_r1_2(Args a){q8_rows<2,4,1,1>(a,gx()*8+wave_id());}
+KERNEL WG256 void q8_r1_3(Args a){q8_rows<3,4,1,1>(a,gx()*8+wave_id());}
+KERNEL WG256 void q8_r1_4(Args a){q8_rows<4,8,1,1>(a,gx()*8+wave_id());}
 
 // Twelve tokens share each packet. Three rows per wave cover the
 // 24/72 GDP outputs without padding, four cover the 128/256 MQA outputs.
@@ -167,21 +216,28 @@ KERNEL void head_pack(Args a){
     if(t<24)reinterpret_cast<Scale4 GLOBAL*>(line)[t]=k;
 }
 template<int Batch,int Rows,int Unroll=1> DEVICE void head(Args a){
-    const int first=gy()*Batch,lane=tid()&31;
-    const int row=gx()*(8*Rows)+wave_id(), stride=a.n[1];
+    const u32 first=gy()*Batch, lane=tid()&31;
+    const u32 row=gx()*(8*Rows)+wave_id(), stride=a.n[1];
+    const u8 GLOBAL* base=a.at<u8>(0)+(u64)row*3264;
+    const float GLOBAL* xbase[Batch];
+    #pragma unroll
+    for(int k=0;k<Batch;k++){
+        const u32 t=Batch<5 || first+k<a.n[4]?first+k:first;
+        xbase[k]=a.at(1)+(u64)t*3072;
+    }
     float acc[Rows][Batch]={};
     #pragma unroll Unroll
-    for(int s=0;s<6;s++){
+    for(u32 s=0;s<6;s++){
         Word4 words[Rows];
         Scale4 scales[Rows];
         #pragma unroll
-        for(int r=0;r<Rows;r++){
-            const auto line=a.at<u8>(0)+(row+r*8)*3264;
+        for(u32 r=0;r<Rows;r++){
+            const auto line=base+(r*8u)*3264u;
             words[r]=reinterpret_cast<const Word4 GLOBAL*>(line+192)[s*32+lane];
-            scales[r]=reinterpret_cast<const Scale4 GLOBAL*>(line)[s*4+lane/8];
+            scales[r]=reinterpret_cast<const Scale4 GLOBAL*>(line)[s*4+(lane>>3)];
         }
         #pragma unroll
-        for(int p=0;p<4;p++){
+        for(u32 p=0;p<4;p++){
             f4 levels[Rows];
             #pragma unroll
             for(int r=0;r<Rows;r++){
@@ -190,8 +246,7 @@ template<int Batch,int Rows,int Unroll=1> DEVICE void head(Args a){
             }
             #pragma unroll
             for(int k=0;k<Batch;k++){
-                const int t=Batch<5 || first+k<a.n[4]? first+k:first;
-                auto x=*reinterpret_cast<const f4 GLOBAL*>(a.at(1)+t*3072+s*512+p*128+lane*4);
+                auto x=*reinterpret_cast<const f4 GLOBAL*>(xbase[k]+s*512+p*128+lane*4);
                 #pragma unroll
                 for(int r=0;r<Rows;r++){
                     float sum=0;
@@ -203,18 +258,18 @@ template<int Batch,int Rows,int Unroll=1> DEVICE void head(Args a){
         }
     }
     #pragma unroll
-    for(int r=0;r<Rows;r++){
+    for(u32 r=0;r<Rows;r++){
         #pragma unroll
         for(int k=0;k<Batch;k++){
             float y=reduce32(acc[r][k]);
-            if(!lane && (Batch<5 || first+k<a.n[4]))a.at(2)[(first+k)*stride+row+r*8]=y;
+            if(!lane && (Batch<5 || first+k<a.n[4]))a.at(2)[(u64)(first+k)*stride+row+r*8]=y;
         }
     }
 }
 
 KERNEL WG256 void head1(Args a){head<1,1,6>(a);}
-KERNEL WG256 void head2(Args a){head<2,1,6>(a);}
-KERNEL WG256 void head3(Args a){head<3,2,2>(a);}
+KERNEL WG256 void head2(Args a){head<2,1,3>(a);}
+KERNEL WG256 void head3(Args a){head<3,1,3>(a);}
 KERNEL WG256 void head4(Args a){head<4,2,2>(a);}
 KERNEL WG256 void head5(Args a){head<5,2,1>(a);}
 KERNEL WG256 void head6(Args a){head<6,2,1>(a);}
@@ -223,8 +278,10 @@ KERNEL WG256 void head8(Args a){head<8,2,2>(a);}
 
 // Fused MQA projections sharing the same 3072-wide input x:
 // q(4096) + k(256) + v(256) + idx_k(128) + optional idx_p(4).
+// Single-row-per-wave for Batch <= 4 saturates all 96 CUs cleanly.
 template<int Batch> DEVICE void mqa_fused(Args a){
-    u32 g=(gx()*8+wave_id())*2;
+    constexpr u32 Rows=Batch<=4?1:2;
+    u32 g=(gx()*8+wave_id())*Rows;
     u64 w, dst;
     u32 row, height;
     if(g<4096){
@@ -242,8 +299,8 @@ template<int Batch> DEVICE void mqa_fused(Args a){
     }
     a.p[0]=w; a.p[2]=dst;
     a.n[0]=3072; a.n[1]=height; a.n[2]=height; a.n[3]=0;
-    constexpr int Steps=Batch==3?3:(Batch<5?4:2);
-    q8_rows<Batch,Steps,2,1>(a,row);
+    constexpr int Steps=Batch<=2?6:(Batch<=4?4:2);
+    q8_rows<Batch,Steps,Rows,1>(a,row);
 }
 KERNEL WG256 void mqa_proj1(Args a){mqa_fused<1>(a);}
 KERNEL WG256 void mqa_proj2(Args a){mqa_fused<2>(a);}
@@ -254,9 +311,10 @@ KERNEL WG256 void mqa_proj6(Args a){mqa_fused<6>(a);}
 KERNEL WG256 void mqa_proj7(Args a){mqa_fused<7>(a);}
 KERNEL WG256 void mqa_proj8(Args a){mqa_fused<8>(a);}
 
-// Fused K+V+idx_k for draft_keys (256+256+128 = 640 rows = 40 WGs).
+// Fused K+V+idx_k for draft_keys (256+256+128 = 640 rows).
 template<int Batch> DEVICE void mqa_kv_fused(Args a){
-    u32 g=(gx()*8+wave_id())*2;
+    constexpr u32 Rows=Batch<=4?1:2;
+    u32 g=(gx()*8+wave_id())*Rows;
     u64 w, dst;
     u32 row, height;
     if(g<256){
@@ -268,8 +326,8 @@ template<int Batch> DEVICE void mqa_kv_fused(Args a){
     }
     a.p[0]=w; a.p[2]=dst;
     a.n[0]=3072; a.n[1]=height; a.n[2]=height; a.n[3]=0;
-    constexpr int Steps=Batch==3?3:(Batch<5?4:2);
-    q8_rows<Batch,Steps,2,1>(a,row);
+    constexpr int Steps=Batch<=2?6:(Batch<=4?4:2);
+    q8_rows<Batch,Steps,Rows,1>(a,row);
 }
 KERNEL WG256 void mqa_kv1(Args a){mqa_kv_fused<1>(a);}
 KERNEL WG256 void mqa_kv2(Args a){mqa_kv_fused<2>(a);}

@@ -309,9 +309,16 @@ impl Pass<'_> {
             "mqa_proj8",
         ];
         let with_proj = self.time > 2048 && m.proj.size() != D * 4 * 4;
+        let groups = if self.count <= 4 {
+            if with_proj { 593 } else { 592 }
+        } else if with_proj {
+            297
+        } else {
+            296
+        };
         self.run(
             MQA[self.count - 1],
-            if with_proj { 297 } else { 296 },
+            groups,
             1,
             &[
                 head.q.addr(),
@@ -363,7 +370,7 @@ impl Pass<'_> {
                 false
             }
         };
-        self.attend(&head.out, &head.indexer, proj_done)?;
+        self.attend(&head.out, &head.indexer, proj_done, None)?;
         self.norm(&head.shortcut, 0, 0)?;
         if self.use_tiles && n <= 8 {
             self.short_route(

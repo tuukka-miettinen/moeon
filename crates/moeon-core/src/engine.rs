@@ -1306,7 +1306,7 @@ impl Pass<'_> {
         ];
         self.run(
             HEADS[batch - 1],
-            vocabulary / if batch <= 2 { 8 } else { 16 },
+            vocabulary / if batch <= 3 { 8 } else { 16 },
             n.div_ceil(batch),
             &[model.output.addr(), x, y],
             &[D, vocabulary, vocabulary, 0, n],
@@ -1364,6 +1364,22 @@ impl Pass<'_> {
                     &[width, height, stride, 0, n],
                 );
             }
+        }
+        // Single-row-per-wave decode for tall matrices (shared_up, dense_up).
+        if self.use_tiles
+            && (1..=4).contains(&n)
+            && height >= 4096
+            && height.is_multiple_of(8)
+            && width.is_multiple_of(1024)
+        {
+            const R1_KEYS: [&str; 4] = ["q8_r1_1", "q8_r1_2", "q8_r1_3", "q8_r1_4"];
+            return self.run(
+                R1_KEYS[n - 1],
+                height / 8,
+                1,
+                &[w.addr(), x, y],
+                &[width, height, stride, act as usize, n],
+            );
         }
         // Two output rows share each activation read. Four packets in
         // flight help small batches. Larger batches use two to save VGPRs.
@@ -1435,7 +1451,33 @@ impl Pass<'_> {
             &[],
         )
     }
-    fn delta(&self, layer: &Block, g: &Gdp) -> Result<()> {
+    fn mat_write(&self, w: &Buffer, x: u64, width: usize, write: &Write, add: u64) -> Result<()> {
+        if self.use_tiles && self.count <= 4 && width.is_multiple_of(256) {
+            const KEYS: [&str; 4] = ["duo_write1", "duo_write2", "duo_write3", "duo_write4"];
+            return self.run(
+                KEYS[self.count - 1],
+                D / 16,
+                1,
+                &[
+                    w.addr(),
+                    x,
+                    self.b.streams.addr(),
+                    write.mix.addr(),
+                    write.coeff.addr(),
+                    add,
+                ],
+                &[width, D, D, 0, self.count],
+            );
+        }
+        let dest = if add != 0 {
+            self.scratch.x
+        } else {
+            self.b.y.addr()
+        };
+        self.mat(w, x, dest, width, D)?;
+        self.write(write, if add != 0 { dest } else { 0 })
+    }
+    fn delta(&self, layer: &Block, g: &Gdp, write: Option<&Write>) -> Result<()> {
         let b = self.b;
         let x = self.scratch.x;
         let scratch = &self.scratch.gdp;
@@ -1445,7 +1487,7 @@ impl Pass<'_> {
                 1 => ("gdp1", 8),
                 2 => ("gdp2", 8),
                 3 => ("gdp3", 8),
-                4 => ("gdp4", 16),
+                4 => ("gdp4", 8),
                 5 => ("gdp5", 16),
                 6 => ("gdp6", 16),
                 _ => ("gdp8", 32),
@@ -1556,7 +1598,11 @@ impl Pass<'_> {
             &[self.scratch.x, g.norm.addr()],
             &[],
         )?;
-        self.mat(&layer.out, self.scratch.x, b.y.addr(), 1536, D)
+        if let Some(write) = write {
+            self.mat_write(&layer.out, self.scratch.x, 1536, write, 0)
+        } else {
+            self.mat(&layer.out, self.scratch.x, b.y.addr(), 1536, D)
+        }
     }
 
     fn delta_projections(
@@ -1647,7 +1693,7 @@ impl Pass<'_> {
         self.tick("gdp_state")
     }
 
-    fn sparse(&self, layer: &Block, m: &Mqa) -> Result<()> {
+    fn sparse(&self, layer: &Block, m: &Mqa, write: Option<&Write>) -> Result<()> {
         let x = self.scratch.x;
         let mq = &self.scratch.mqa;
         if self.use_tiles && self.count <= 8 {
@@ -1662,9 +1708,16 @@ impl Pass<'_> {
                 "mqa_proj8",
             ];
             let with_proj = self.time > 2048 && m.proj.size() != D * 4 * 4;
+            let groups = if self.count <= 4 {
+                if with_proj { 593 } else { 592 }
+            } else if with_proj {
+                297
+            } else {
+                296
+            };
             self.run(
                 MQA[self.count - 1],
-                if with_proj { 297 } else { 296 },
+                groups,
                 1,
                 &[
                     layer.q.addr(),
@@ -1695,11 +1748,11 @@ impl Pass<'_> {
                 &[self.tables.seq, self.tables.rows, mq.k, mq.v, mq.idx],
                 &[m.index],
             )?;
-            return self.attend(&layer.out, m, with_proj);
+            return self.attend(&layer.out, m, with_proj, write);
         }
         self.mat(&layer.q, x, mq.q, D, 4096)?;
         self.keys(&layer.k, &layer.v, m)?;
-        self.attend(&layer.out, m, false)
+        self.attend(&layer.out, m, false, write)
     }
     fn keys(&self, k: &Buffer, v: &Buffer, m: &Mqa) -> Result<()> {
         let x = self.scratch.x;
@@ -1711,7 +1764,7 @@ impl Pass<'_> {
             ];
             self.run(
                 KV[self.count - 1],
-                40,
+                if self.count <= 4 { 80 } else { 40 },
                 1,
                 &[k.addr(), x, v.addr(), m.key.addr(), mq.k, mq.v, mq.idx],
                 &[0, 0, 0, 0, self.count],
@@ -1737,7 +1790,7 @@ impl Pass<'_> {
         )?;
         Ok(())
     }
-    fn attend(&self, out: &Buffer, m: &Mqa, proj_done: bool) -> Result<()> {
+    fn attend(&self, out: &Buffer, m: &Mqa, proj_done: bool, write: Option<&Write>) -> Result<()> {
         let b = self.b;
         let x = self.scratch.x;
         let mq = &self.scratch.mqa;
@@ -1933,7 +1986,11 @@ impl Pass<'_> {
                 &[m.index],
             )?;
         }
-        self.mat(out, self.scratch.x, b.y.addr(), 4096, D)
+        if let Some(write) = write {
+            self.mat_write(out, self.scratch.x, 4096, write, 0)
+        } else {
+            self.mat(out, self.scratch.x, b.y.addr(), 4096, D)
+        }
     }
     // With long queues the HIP helper can spin on cross-stream waits
     // even with blocking events. In CPU-paced prefill let the engine
@@ -2147,7 +2204,7 @@ impl Pass<'_> {
         }
         Ok(())
     }
-    fn combine_experts(&self, r: &Routed, plan: &Plan) -> Result<()> {
+    fn combine_experts(&self, r: &Routed, plan: &Plan, write: &Write) -> Result<()> {
         let b = self.b;
         let tasks = b.tasks.addr();
         let groups = tasks + (plan.jobs.len() * 24) as u64;
@@ -2167,7 +2224,7 @@ impl Pass<'_> {
             &[src, weights, r.norm.addr(), b.latent.addr()],
             &[],
         )?;
-        self.mat(&r.expand, b.latent.addr(), self.scratch.x, 768, D)
+        self.mat_write(&r.expand, b.latent.addr(), 768, write, b.y.addr())
     }
     fn expert_rows(
         &self,
@@ -2403,11 +2460,12 @@ impl Pass<'_> {
         if !input_ready {
             self.read(&layer.read)?;
         }
-        match &layer.attention {
-            Attention::Delta(g) => self.delta(layer, g)?,
-            Attention::Sparse(m) => self.sparse(layer, m)?,
-        }
         let packed = layer.ffn.as_ref().filter(|_| self.ffn_panels());
+        let attn_write = packed.is_none().then_some(&layer.write);
+        match &layer.attention {
+            Attention::Delta(g) => self.delta(layer, g, attn_write)?,
+            Attention::Sparse(m) => self.sparse(layer, m, attn_write)?,
+        }
         if let Some(ffn) = packed {
             // The padded FP16 fragments fit in the FP32 attention input.
             let rows = self.count.next_multiple_of(FFN_TILE_ROWS);
@@ -2427,8 +2485,6 @@ impl Pass<'_> {
                 ],
                 &[self.count],
             )?;
-        } else {
-            self.write(&layer.write, 0)?;
         }
         self.tick(match &layer.attention {
             Attention::Delta(_) => "GDP",
@@ -2460,6 +2516,7 @@ impl Pass<'_> {
             } else {
                 self.scratch.dense_rows
             };
+            let fuse_dense = ffn.routed.is_none() && self.use_tiles && self.count <= 4;
             for start in (0..self.count).step_by(stripe) {
                 let rows = stripe.min(self.count - start);
                 let offset = (4 * D * start) as u64;
@@ -2471,14 +2528,19 @@ impl Pass<'_> {
                     true,
                     rows,
                 )?;
-                self.q8(
-                    &ffn.down,
-                    self.scratch.temp,
-                    b.y.addr() + offset,
-                    [height, D, D],
-                    false,
-                    rows,
-                )?;
+                if fuse_dense {
+                    debug_assert!(start == 0 && rows == self.count);
+                    self.mat_write(&ffn.down, self.scratch.temp, height, &ffn.write, 0)?;
+                } else {
+                    self.q8(
+                        &ffn.down,
+                        self.scratch.temp,
+                        b.y.addr() + offset,
+                        [height, D, D],
+                        false,
+                        rows,
+                    )?;
+                }
             }
         }
         Ok(())
@@ -2635,7 +2697,7 @@ impl Pass<'_> {
             false
         };
         if let Some(ffn) = &mut layer.ffn {
-            let routed = if let Some(r) = &mut ffn.routed {
+            if let Some(r) = &mut ffn.routed {
                 if !overlap {
                     self.tick("shared_ffn")?;
                 }
@@ -2646,13 +2708,14 @@ impl Pass<'_> {
                 if !overlap {
                     self.dispatch_experts(&plan, Some(r))?;
                 }
-                self.combine_experts(r, &plan)?;
-                self.scratch.x
+                self.combine_experts(r, &plan, &ffn.write)?;
+                self.tick("routed_ffn")?;
             } else {
-                0
-            };
-            self.write(&ffn.write, routed)?;
-            self.tick(if routed == 0 { "dense" } else { "routed_ffn" })?;
+                if !(self.use_tiles && self.count <= 4 && !self.ffn_panels()) {
+                    self.write(&ffn.write, 0)?;
+                }
+                self.tick("dense")?;
+            }
         }
         Ok(())
     }
