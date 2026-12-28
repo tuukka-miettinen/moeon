@@ -55,10 +55,6 @@ fn tool_limit(lanes: usize, ordinary: usize) -> usize {
     }
 }
 
-fn adaptive_enabled() -> bool {
-    std::env::var("MOEON_MTP_ADAPTIVE").as_deref() == Ok("1")
-}
-
 // Extra verification rows amortize the weight reads of a single decoder.
 // Several independent streams already share those reads. MTP proposals
 // then increase expert transfers for too few additional accepted tokens.
@@ -93,7 +89,6 @@ pub struct Job {
     lookup: bool,
     gpu_only: bool,
     mtp_depth: Option<usize>,
-    adaptive: bool,
     permit: OwnedSemaphorePermit,
 }
 impl Job {
@@ -150,11 +145,7 @@ impl Job {
                     .context("moeon_mtp_depth must be 0..4")? as usize,
             )
         };
-        // Only a solo greedy request with automatic depth can shorten
-        // or extend its exploratory draft. Explicit depths remain fixed.
-        let adaptive = mtp_depth.is_none() && decoder.greedy() && adaptive_enabled();
         Ok(Self {
-            adaptive,
             prompt: p,
             // A fixed random draw can cross a nucleus threshold after a
             // very small CPU/GPU rounding difference. Use one stable
@@ -363,7 +354,8 @@ impl Queue {
             "max_packed":self.max_packed,"slots":self.slots,"passes":self.steps,
             "prefix_cache_bytes":self.cache.gpu.bytes(),"prefix_entries":self.cache.gpu.len(),
             "host_prefix_bytes":host_bytes,"host_prefix_entries":host_entries,"host_prefix_hits":self.cache.restored,"host_prefix_stores":self.cache.stored,
-            "prefix_hits":self.hits,"prefix_captures":self.captures,"requests":self.admissions,"speculation":self.spec,"mtp":model.has_draft(),"mtp_vocab":model.draft_vocabulary(),"mtp_adaptive":adaptive_enabled(),"traffic":model.traffic,
+            "prefix_hits":self.hits,"prefix_captures":self.captures,"requests":self.admissions,"speculation":self.spec,"mtp":model.has_draft(),"mtp_vocab":model.draft_vocabulary(),
+            "mtp_adaptive":model.adaptive_draft().is_some(),"mtp_policy":model.adaptive_draft(),"traffic":model.traffic,
             "fan_rpm":model.monitor.rpm,"peak_fan_rpm":model.monitor.peak_rpm,"sensors":model.monitor.sensors(),"cpu_sensor":model.monitor.cpu,"thermal_pause_s":model.monitor.paused.as_secs_f64(),
             "sessions":self.active.iter().map(Lane::status).chain(self.held.iter().cloned()).collect::<Vec<_>>()});
         *self.status.lock().unwrap() = s;
@@ -456,7 +448,11 @@ impl Queue {
                 (i + n - first) % n,
             )
         });
-        let adaptive = n == 1 && self.active[0].job.adaptive;
+        // Explicit depths, sampling and multiple lanes use fixed limits.
+        let adaptive = n == 1
+            && model.adaptive_draft().is_some()
+            && self.active[0].job.mtp_depth.is_none()
+            && self.active[0].job.decoder.greedy();
         let mut budget = spare;
         let mut inputs = vec![vec![]; n];
         let mut use_draft = vec![0usize; n];

@@ -12,6 +12,7 @@ use crate::{
     token::Tokenizer,
 };
 use anyhow::{Context, Result, ensure};
+pub use draft::AdaptiveDraft;
 use moeon_hip::{Buffer, Device, Fence, Host, Launch, Stream};
 use scratch::Scratch;
 use std::{path::Path, sync::Arc};
@@ -157,6 +158,7 @@ impl Trial<'_> {
 
 struct Work {
     draft_vocab: usize,
+    adaptive_draft: Option<AdaptiveDraft>,
     panels: Option<Buffer>,
     undo: Option<Buffer>,
     census: Option<Buffer>,
@@ -205,6 +207,9 @@ impl Work {
         draft::validate_vocab(draft_vocab)?;
         let mut work = Self {
             draft_vocab,
+            adaptive_draft: std::env::var("MOEON_MTP_ADAPTIVE")
+                .ok()
+                .and_then(|s| AdaptiveDraft::parse(&s)),
             undo: None,
             panels: if c.batch >= 320 && std::env::var_os("MOEON_DIRECT_TILES").is_none() {
                 let cap = c.batch.min(2048).next_multiple_of(96);

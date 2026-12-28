@@ -16,22 +16,51 @@ pub(super) fn validate_vocab(n: usize) -> Result<()> {
     Ok(())
 }
 
-// Use joint probability only to decide how much work to verify.
-// Always keep the first candidate. Once the product falls below the
-// next cutoff it cannot recover by multiplying another probability.
-const MIN_JOINT: [f32; 3] = [0.56, 0.86, 0.93];
-fn stop_after(done: usize, limit: usize, joint: f32) -> Option<usize> {
-    debug_assert!((1..=4).contains(&limit) && (1..=limit).contains(&done));
-    if done > 1 && joint < MIN_JOINT[done - 2] {
-        Some(done - 1)
-    } else if done == limit || joint < MIN_JOINT[done - 1] {
-        Some(done)
-    } else {
-        None
+/// Confidence thresholds for a single greedy stream with automatic depth.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AdaptiveDraft {
+    Joint,
+    Am4,
+}
+
+impl AdaptiveDraft {
+    pub(super) fn parse(value: &str) -> Option<Self> {
+        match value {
+            "1" => Some(Self::Joint),
+            "am4" => Some(Self::Am4),
+            _ => None,
+        }
+    }
+
+    // The first guess is always verified. For the next three, computing
+    // another guess costs more than keeping one we have already paid for.
+    // Only the target decides which tokens the request accepts.
+    fn stop_after(self, done: usize, limit: usize, joint: f32) -> Option<usize> {
+        debug_assert!((1..=4).contains(&limit) && (1..=limit).contains(&done));
+        let (keep, extend) = match self {
+            Self::Joint => {
+                let min = [0.56, 0.86, 0.93];
+                (min, min)
+            }
+            Self::Am4 => ([0.55, 0.65, 0.75], [0.75, 0.85, 0.95]),
+        };
+        if done > 1 && joint < keep[done - 2] {
+            Some(done - 1)
+        } else if done == limit || joint < extend[done - 1] {
+            Some(done)
+        } else {
+            None
+        }
     }
 }
 
 impl Engine {
+    /// The server's default policy. Explicit depths always use `propose`.
+    pub fn adaptive_draft(&self) -> Option<AdaptiveDraft> {
+        self.buf.adaptive_draft
+    }
+
     /// Limit only the draft head's candidate search. Verification and
     /// sampling always see the output of the full target vocabulary.
     pub fn set_draft_vocabulary(&mut self, limit: usize) -> Result<()> {
@@ -84,7 +113,7 @@ impl Engine {
     /// proposal steps feed their own hidden vectors and argmax back on GPU.
     /// No target KV or recurrent state advances until verification.
     pub fn propose(&mut self, lanes: &mut [Input<'_>], depth: usize) -> Result<Vec<Vec<u32>>> {
-        self.predict_prefix(lanes, depth, false)
+        self.predict_prefix(lanes, depth, None)
     }
 
     /// Stop a solo proposal early when the joint probability of the draft
@@ -98,14 +127,15 @@ impl Engine {
             lanes.len() == 1 && (1..=4).contains(&depth),
             "adaptive draft requires one lane and at most four steps"
         );
-        self.predict_prefix(lanes, depth, true)
+        let policy = self.adaptive_draft().unwrap_or(AdaptiveDraft::Joint);
+        self.predict_prefix(lanes, depth, Some(policy))
     }
 
     fn predict_prefix(
         &mut self,
         lanes: &mut [Input<'_>],
         depth: usize,
-        adaptive: bool,
+        adaptive: Option<AdaptiveDraft>,
     ) -> Result<Vec<Vec<u32>>> {
         let n = lanes.len();
         ensure!(
@@ -161,7 +191,7 @@ impl Engine {
             pass.tick("draft_pace")?;
             pass.draft_keys(&self.model, head, false, step > 0)?;
             pass.predict(&self.model, head, step)?;
-            if !adaptive && step + 1 < depth {
+            if adaptive.is_none() && step + 1 < depth {
                 continue;
             }
             d.sync()?;
@@ -172,11 +202,11 @@ impl Engine {
             let completed =
                 unsafe { std::slice::from_raw_parts(b.predictions.cpu().cast::<[u32; 2]>(), done) };
             guesses[..done].copy_from_slice(completed);
-            if adaptive {
+            if let Some(policy) = adaptive {
                 let chance = f32::from_bits(guesses[step][1]);
                 ensure!((0.0..=1.0).contains(&chance), "invalid draft confidence");
                 joint *= chance;
-                let Some(keep) = stop_after(step + 1, depth, joint) else {
+                let Some(keep) = policy.stop_after(step + 1, depth, joint) else {
                     continue;
                 };
                 guesses.truncate(keep);
@@ -372,14 +402,32 @@ mod tests {
     use super::*;
     #[test]
     fn confidence_limits_only_the_unverified_suffix() {
-        assert_eq!(stop_after(1, 1, 1.0), Some(1));
-        assert_eq!(stop_after(1, 4, 0.0), Some(1));
-        assert_eq!(stop_after(1, 4, MIN_JOINT[0]), None);
-        assert_eq!(stop_after(2, 4, MIN_JOINT[0] * 0.5), Some(1));
-        assert_eq!(stop_after(2, 4, MIN_JOINT[0]), Some(2));
-        assert_eq!(stop_after(2, 2, 1.0), Some(2));
-        assert_eq!(stop_after(3, 4, MIN_JOINT[1]), Some(3));
-        assert_eq!(stop_after(4, 4, MIN_JOINT[1]), Some(3));
-        assert_eq!(stop_after(4, 4, 1.0), Some(4));
+        let policy = AdaptiveDraft::Joint;
+        assert_eq!(policy.stop_after(1, 1, 1.0), Some(1));
+        assert_eq!(policy.stop_after(1, 4, 0.0), Some(1));
+        assert_eq!(policy.stop_after(1, 4, 0.56), None);
+        assert_eq!(policy.stop_after(2, 4, 0.28), Some(1));
+        assert_eq!(policy.stop_after(2, 4, 0.56), Some(2));
+        assert_eq!(policy.stop_after(2, 2, 1.0), Some(2));
+        assert_eq!(policy.stop_after(3, 4, 0.86), Some(3));
+        assert_eq!(policy.stop_after(4, 4, 0.86), Some(3));
+        assert_eq!(policy.stop_after(4, 4, 1.0), Some(4));
+    }
+
+    #[test]
+    fn am4_separates_starting_a_guess_from_keeping_it() {
+        let policy = AdaptiveDraft::Am4;
+        assert_eq!(AdaptiveDraft::parse("am4"), Some(policy));
+        assert_eq!(AdaptiveDraft::parse("1"), Some(AdaptiveDraft::Joint));
+        assert_eq!(AdaptiveDraft::parse("0"), None);
+        assert_eq!(AdaptiveDraft::parse(""), None);
+        for (done, keep, extend) in [(1, 0.55, 0.75), (2, 0.65, 0.85), (3, 0.75, 0.95)] {
+            assert_eq!(policy.stop_after(done, 4, extend - 0.01), Some(done));
+            assert_eq!(policy.stop_after(done, 4, extend), None);
+            assert_eq!(policy.stop_after(done, done, 1.0), Some(done));
+            assert_eq!(policy.stop_after(done + 1, 4, keep - 0.01), Some(done));
+            assert_eq!(policy.stop_after(done + 1, 4, keep), Some(done + 1));
+        }
+        assert_eq!(policy.stop_after(4, 4, 1.0), Some(4));
     }
 }

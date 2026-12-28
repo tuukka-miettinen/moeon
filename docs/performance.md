@@ -83,6 +83,46 @@ We kept the existing decode kernels and cache policy after two tests on the same
 * Changing the number of outputs and loads per wave in the shared Q8 feed-forward projections increased mean target time from 13.549 to 13.614 ms over three runs each. All saved score fields matched.
 * While the GPU scored the vocabulary, we copied up to five high-scoring experts that the CPU had just used into the GPU cache. CPU work fell from 12,847 to 12,146 rows, but copies rose from 5,767 to 6,372 pairs. The trial reached 141.0 tok/s against 140.7 and 140.8 for the surrounding controls. Raising the cap to eight used 6,785 copies for 141.0 tok/s. All 521 winning text tokens matched at both caps. The extra PCIe traffic bought little speed.
 
+### Separate draft thresholds on AM4
+
+For a single greedy stream with the Q8_0 MTP head, try the AM4 policy on your own prompts.
+
+```sh
+MOEON_MTP_ADAPTIVE=am4 sh examples/am4-xtx.sh --port 8080
+```
+
+The [default policy](#letting-confidence-set-the-draft-length) uses the same confidence threshold to start another prediction and to keep it. The AM4 policy requires more confidence to start a guess than to keep it. Once the draft head has computed a guess, the only remaining cost is the extra verification row. The table gives the required product of draft probabilities so far. The first guess is always verified.
+
+| Guess | Default (`1`) | AM4 to start | AM4 to keep |
+| ---: | ---: | ---: | ---: |
+| 2 | 0.56 | 0.75 | 0.55 |
+| 3 | 0.86 | 0.85 | 0.65 |
+| 4 | 0.93 | 0.95 | 0.75 |
+
+`/stats` reports `mtp_policy` as `joint`, `am4` or `null`. Setting `MOEON_MTP_ADAPTIVE=0` disables adaptive depth. Explicit request depths, sampling and multiple active streams retain their fixed limits. Every candidate still goes through target verification.
+
+We [compared the two policies](results/am4-adaptive.json) using 4K and 16K record summaries and eight shorter tasks on the 5700X and 7900 XTX. We used the same continuations to select the cutoffs and time them. Each run restored the starting expert profile at `--hot 166`. We let the policy choose the groups and checked guesses against the fixed continuation, recording the target's independent greedy choice. The starting policy alternated by task.
+
+| Across 3,015 fixed positions | Default | AM4 |
+| --- | ---: | ---: |
+| Draft steps | 2,695 | 2,489 |
+| Guesses discarded before verification | 527 | 326 |
+| Target passes | 1,288 | 1,270 |
+| Decode including cooling | 153.7 tok/s | 155.3 tok/s |
+| Process CPU time | 69.87 s | 69.20 s |
+
+Repeating just the two long prompts in reverse order gave 138.2 and 142.1 tok/s combined. The target's top choice differed at one of the 3,015 positions. Downloading the full scores there showed a lead of 0.00208 for one token under the default policy and 0.00195 for the other under AM4. Different verification groups can change the placement of CPU experts and the rounding of their results.
+
+We also generated fresh replies with the same release binary at `--hot 174`. We started the AM4 server first. Each server ran a warmup and three rounds with four seconds between requests. The rates below are medians including cooling.
+
+| Live generation | Default | AM4 | Matching response hashes |
+| --- | ---: | ---: | ---: |
+| Short | 145.8 tok/s | 145.4 tok/s | 3/3 |
+| 4K | 142.9 tok/s | 146.9 tok/s | 0/3 |
+| 16K | 138.4 tok/s | 136.4 tok/s | 0/3 |
+
+Across the nine requests, the default generated 4,178 tokens after the first token of each reply in 29.49 s (141.7 tok/s). AM4 generated 4,148 in 28.93 s (143.4 tok/s). Peak CPU and GPU junction temperatures were 71.6 and 88 °C for the default and 70 and 86 °C for AM4. Neither run grew swap. The mixed live results and different long replies are why both launchers still default to `1`.
+
 ### First AM4 profile comparison
 
 The AM4 launcher selected six workers for small jobs and eight for groups of 24 or more on the Ryzen 7 5700X. The [previous run](#eight-http-clients-with-and-without-a-loan) used eight workers throughout. We also changed [attention selection](#keeping-attention-scores-in-registers) between runs. Both used the same batch, expert budget, draft head, local expert profile and 84 °C junction target. The medians include cooling.
