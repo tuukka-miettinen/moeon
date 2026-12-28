@@ -2,7 +2,7 @@
 //! is used, including the eight attention-only layers and the four dense FFNs.
 use crate::{
     gguf::{Kind, Weights},
-    residency::Bank,
+    residency::{Bank, BankLoader},
 };
 use anyhow::{Context, Result, ensure};
 use moeon_hip::{Buffer, Device, Host};
@@ -115,7 +115,6 @@ impl Draft {
             d: dev,
             w: &w,
             prefix: "blk.40.".into(),
-            columns: false,
         };
         let mut draft = Self {
             eh: l.q("nextn.eh_proj", D * 2, D)?,
@@ -166,7 +165,6 @@ struct Loader<'a> {
     d: &'a Device,
     w: &'a Weights,
     prefix: String,
-    columns: bool,
 }
 impl Loader<'_> {
     fn tensor(&self, name: &str, kind: Kind, dims: &[usize]) -> Result<&[u8]> {
@@ -227,7 +225,7 @@ impl Loader<'_> {
             index,
         })
     }
-    fn routed(&self, hot: usize) -> Result<Routed> {
+    fn routed(&self, banks: &mut BankLoader<'_>) -> Result<Routed> {
         let bias = self.vector("exp_probs_b.bias", 512)?;
         Ok(Routed {
             read: self.read("moe", "ffn_pre_exp_norm")?,
@@ -236,16 +234,14 @@ impl Loader<'_> {
             shrink: self.q("ffn_latent_down", D, 768)?,
             norm: self.vector("ffn_routed_norm", 768)?,
             expand: self.q("ffn_latent_up", 768, D)?,
-            bank: Bank::new(
+            bank: banks.load(
                 self.d,
-                hot,
-                self.columns,
                 self.tensor("ffn_up_exps", Kind::Mx4, &[768, 4096, 512])?,
                 self.tensor("ffn_down_exps", Kind::Mx4, &[4096, 768, 512])?,
             )?,
         })
     }
-    fn ffn(&self, dense: bool, hot: usize) -> Result<Ffn> {
+    fn ffn(&self, dense: bool, banks: &mut BankLoader<'_>) -> Result<Ffn> {
         let (up, down, routed) = if dense {
             (
                 self.q("ffn_up", D, 12288)?,
@@ -256,7 +252,7 @@ impl Loader<'_> {
             (
                 self.q("ffn_up_shexp", D, 4096)?,
                 self.q("ffn_down_shexp", 4096, D)?,
-                Some(Box::new(self.routed(hot)?)),
+                Some(Box::new(self.routed(banks)?)),
             )
         };
         Ok(Ffn {
@@ -267,7 +263,13 @@ impl Loader<'_> {
             routed,
         })
     }
-    fn block(&self, i: usize, ng: &mut usize, nm: &mut usize, hot: usize) -> Result<Block> {
+    fn block(
+        &self,
+        i: usize,
+        ng: &mut usize,
+        nm: &mut usize,
+        banks: &mut BankLoader<'_>,
+    ) -> Result<Block> {
         let (q, k, v, out, attention) = if [3, 7, 12, 17, 22, 27, 32, 36].contains(&i) {
             let m = self.mqa(*nm)?;
             *nm += 1;
@@ -280,7 +282,7 @@ impl Loader<'_> {
         let ffn = if [2, 6, 11, 16, 21, 26, 31, 35].contains(&i) {
             None
         } else {
-            Some(self.ffn(!(2..38).contains(&i), hot)?)
+            Some(self.ffn(!(2..38).contains(&i), banks)?)
         };
         Ok(Block {
             read: self.read("attn", "attn_norm")?,
@@ -307,12 +309,12 @@ impl Model {
         w: &mut Weights,
         per_layer: &[usize; 28],
         columns: bool,
+        workers: usize,
     ) -> Result<Self> {
         let l = Loader {
             d,
             w,
             prefix: String::new(),
-            columns,
         };
         let head = l.read("head", "output_norm")?;
         let rows = l.tensor("token_embd", Kind::Q8, &[D, VOCAB])?;
@@ -338,25 +340,17 @@ impl Model {
         }
         w.release_window();
         let mut blocks = Vec::with_capacity(40);
-        let (mut ng, mut nm, mut nr) = (0, 0, 0);
+        let (mut ng, mut nm) = (0, 0);
+        let mut banks = BankLoader::new(per_layer, columns, workers);
         let start = std::time::Instant::now();
         for i in 0..40 {
-            let is_routed = ![2, 6, 11, 16, 21, 26, 31, 35].contains(&i) && (2..38).contains(&i);
-            let hot = if is_routed {
-                let h = per_layer[nr];
-                nr += 1;
-                h
-            } else {
-                0
-            };
             let l = Loader {
                 d,
                 w,
                 prefix: format!("blk.{i}."),
-                columns,
             };
             blocks.push(
-                l.block(i, &mut ng, &mut nm, hot)
+                l.block(i, &mut ng, &mut nm, &mut banks)
                     .with_context(|| format!("loading block {i}"))?,
             );
             w.release_experts(i);
@@ -368,7 +362,10 @@ impl Model {
                 );
             }
         }
-        ensure!(ng == 32 && nm == 8 && nr == 28, "invalid attention layout");
+        ensure!(
+            ng == 32 && nm == 8 && banks.complete(),
+            "invalid block layout"
+        );
         Ok(Model {
             draft: None,
             embed,

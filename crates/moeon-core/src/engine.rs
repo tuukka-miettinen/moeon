@@ -421,7 +421,14 @@ impl Engine {
             dev.free()? > 4_850_000_000 + PAIR * total_hot,
             "insufficient VRAM for this model configuration, reduce --hot"
         );
-        let mut model = Model::load(&dev, &mut w, &per_layer, buf.columns)?;
+        // Keep one CPU thread for the HIP allocations. The loader's
+        // helpers finish before the inference workers start using a bank.
+        let workers = if buf.columns && !buf.quiet_wait {
+            buf.host.as_ref().map_or(1, |h| h.thread_counts().0)
+        } else {
+            1
+        };
+        let mut model = Model::load(&dev, &mut w, &per_layer, buf.columns, workers)?;
         if buf.columns {
             eprintln!("sparse MXFP4 down projections enabled for CPU and GPU");
         }

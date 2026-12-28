@@ -367,46 +367,107 @@ pub(crate) struct Bank {
     session: Option<Box<Session>>,
     pub(crate) observed: Option<Histogram>,
 }
-impl Bank {
-    pub fn new(
-        dev: &Device,
-        capacity: usize,
-        columns: bool,
-        up: &[u8],
-        down: &[u8],
-    ) -> Result<Self> {
+// A PCIe miss fetches both projections. Keep each pair contiguous, even
+// when several threads are packing disjoint ranges of the same layer.
+fn pack_pairs(dst: &mut [u8], up: &[u8], down: &[u8], columns: bool) -> Result<()> {
+    for ((pair, a), b) in dst
+        .as_chunks_mut::<PAIR>()
+        .0
+        .iter_mut()
+        .zip(up.as_chunks::<PLANE>().0)
+        .zip(down.as_chunks::<PLANE>().0)
+    {
+        pair[..PLANE].copy_from_slice(a);
+        if columns {
+            moeon_router::host::pack_columns(b, &mut pair[PLANE..])?;
+        } else {
+            pair[PLANE..].copy_from_slice(b);
+        }
+    }
+    Ok(())
+}
+
+// Only the caller touches HIP. The worker slices cannot outlive this
+// scope, even when allocating the following bank fails.
+fn pack_while_pinning<T>(
+    dst: &mut [u8],
+    up: &[u8],
+    down: &[u8],
+    helpers: usize,
+    pin: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let pairs = (dst.len() / PAIR).div_ceil(helpers);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(helpers);
+        for ((out, a), b) in dst
+            .chunks_mut(pairs * PAIR)
+            .zip(up.chunks(pairs * PLANE))
+            .zip(down.chunks(pairs * PLANE))
+        {
+            handles.push(
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, move || pack_pairs(out, a, b, true))?,
+            );
+        }
+        let next = pin();
+        for h in handles {
+            h.join()
+                .map_err(|_| anyhow::anyhow!("expert packer panicked"))??;
+        }
+        next
+    })
+}
+
+/// Allocate each pinned bank once, at most one routed layer ahead.
+pub(crate) struct BankLoader<'a> {
+    capacities: std::slice::Iter<'a, usize>,
+    columns: bool,
+    helpers: usize,
+    next: Option<Host>,
+}
+
+impl<'a> BankLoader<'a> {
+    pub fn new(capacities: &'a [usize; 28], columns: bool, workers: usize) -> Self {
+        Self {
+            capacities: capacities.iter(),
+            columns,
+            helpers: workers.saturating_sub(1).min(4),
+            next: None,
+        }
+    }
+
+    pub fn complete(&self) -> bool {
+        self.capacities.len() == 0
+    }
+
+    pub fn load(&mut self, dev: &Device, up: &[u8], down: &[u8]) -> Result<Bank> {
+        let &capacity = self.capacities.next().context("too many routed blocks")?;
         ensure!(
             capacity <= EXPERTS && up.len() == PLANE * EXPERTS && down.len() == up.len(),
             "incorrect expert shape"
         );
-        let mut raw = dev.mapped(PAIR * EXPERTS)?;
-        // SAFETY: private, newly allocated memory, all bytes filled here.
-        unsafe {
-            let dst = raw.as_bytes_mut();
-            // A PCIe miss fetches both projections. Lay each pair out as
-            // one contiguous region without changing either matrix.
-            for ((pair, a), b) in dst
-                .as_chunks_mut::<PAIR>()
-                .0
-                .iter_mut()
-                .zip(up.as_chunks::<PLANE>().0.iter())
-                .zip(down.as_chunks::<PLANE>().0.iter())
-            {
-                pair[..PLANE].copy_from_slice(a);
-                if columns {
-                    moeon_router::host::pack_columns(b, &mut pair[PLANE..])?;
-                } else {
-                    pair[PLANE..].copy_from_slice(b);
-                }
-            }
+        let allocate = || dev.mapped(PAIR * EXPERTS);
+        let mut raw = match self.next.take() {
+            Some(raw) => raw,
+            None => allocate()?,
+        };
+        // SAFETY: this allocation has never been submitted to the GPU.
+        // Both paths initialize every byte before the bank is published.
+        let dst = unsafe { raw.as_bytes_mut() };
+        if self.columns && self.helpers > 0 {
+            self.next = pack_while_pinning(dst, up, down, self.helpers, || {
+                (!self.complete()).then(allocate).transpose()
+            })?;
+        } else {
+            pack_pairs(dst, up, down, self.columns)?;
         }
         let hot = (0..capacity)
             .step_by(CHUNK)
             .map(|i| dev.allocate(PAIR * CHUNK.min(capacity - i)))
             .collect::<Result<Vec<_>>>()?;
-        Ok(Self {
+        Ok(Bank {
             raw,
-            columns,
+            columns: self.columns,
             hot,
             temporary: Vec::new(),
             shared: 0,
@@ -415,7 +476,9 @@ impl Bank {
             observed: None,
         })
     }
+}
 
+impl Bank {
     /// Seed the VRAM set from an optional local histogram. The counts
     /// contain no token IDs or text. Online observations decay this prior.
     pub fn prime(&mut self, dev: &Device, histogram: &[u64]) -> Result<()> {
@@ -1029,6 +1092,34 @@ pub(crate) fn profile(path: &std::path::Path) -> Result<Vec<u64>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parallel_packing_preserves_the_final_partial_group_and_joins_on_error() -> Result<()> {
+        if !moeon_router::quant::fast_cpu() {
+            return Ok(());
+        }
+        let planes = 3 * PLANE;
+        let up: Vec<_> = (0..planes).map(|i| (i / PLANE + 1) as u8).collect();
+        let down: Vec<_> = (0..planes).map(|i| (i + i / PLANE) as u8).collect();
+        let mut reference = vec![0; planes * 2];
+        pack_pairs(&mut reference, &up, &down, true)?;
+        let mut dst = vec![0; reference.len()];
+        let owner = std::thread::current().id();
+        let value = pack_while_pinning(&mut dst, &up, &down, 2, || {
+            assert_eq!(std::thread::current().id(), owner);
+            Ok(42)
+        })?;
+        assert_eq!(value, 42);
+        assert!(reference == dst);
+
+        dst.fill(0);
+        let result: Result<()> = pack_while_pinning(&mut dst, &up, &down, 4, || {
+            anyhow::bail!("allocation failed")
+        });
+        assert_eq!(result.unwrap_err().to_string(), "allocation failed");
+        assert!(reference == dst);
+        Ok(())
+    }
 
     #[test]
     fn busy_cache_favors_the_new_prompt_and_ages_decode_hits() {
