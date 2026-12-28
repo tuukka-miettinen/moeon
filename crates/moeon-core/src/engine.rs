@@ -1366,19 +1366,20 @@ impl Pass<'_> {
         let x = self.scratch.x;
         let scratch = &self.scratch.gdp;
         if self.use_tiles && self.count <= 16 {
-            let (key, rows) = match self.count {
-                1 => ("gdp1", 1),
-                2 => ("gdp2", 2),
-                3 => ("gdp3", 3),
-                4 => ("gdp4", 4),
-                5 => ("gdp5", 5),
-                6 => ("gdp6", 6),
-                _ => ("gdp8", 8),
+            // Eight waves per group, each producing 1, 2 or 4 outputs.
+            let (key, outputs) = match self.count {
+                1 => ("gdp1", 8),
+                2 => ("gdp2", 8),
+                3 => ("gdp3", 8),
+                4 => ("gdp4", 16),
+                5 => ("gdp5", 16),
+                6 => ("gdp6", 16),
+                _ => ("gdp8", 32),
             };
             self.run(
                 key,
-                18528 / 16,
-                self.count.div_ceil(rows),
+                18528 / outputs,
+                self.count.div_ceil(8),
                 &[
                     layer.q.addr(),
                     layer.k.addr(),
@@ -2062,11 +2063,10 @@ impl Pass<'_> {
             } else {
                 0
             };
-            let (up, down, grid, used) = match (self.use_tiles, count, pairs) {
-                (true, _, 2..) => ("paired_up", "paired_down", 128, pairs),
-                (true, 4.., _) => ("quad_up", "fast_down", 128, 0),
-                (true, _, _) => ("fast_up", "fast_down", 512, 0),
-                (false, _, _) => ("mx_up", "mx_down", 512, 0),
+            let (up, down, grid, used) = match (self.use_tiles, pairs) {
+                (true, 2..) => ("paired_up", "paired_down", 256, pairs),
+                (true, _) => ("single_up", "fast_down", 256, 0),
+                (false, _) => ("mx_up", "mx_down", 512, 0),
             };
             self.run(
                 up,

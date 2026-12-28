@@ -123,14 +123,16 @@ DEVICE void expert_rows(Args a,int pos,int stripe){
         }
     }
 }
-KERNEL void quad_up(Args a){expert_rows<true,4,3,1>(a,gy(),gx());}
+// Two outputs per wave allow all three 256-element stripes to stay in
+// flight, including when two tokens share the weights.
+KERNEL void single_up(Args a){expert_rows<true,2,3,1>(a,gy(),gx());}
 
 // The paired jobs occupy the prefix of this dispatch. Each remaining
 // group reads a single record after those pairs.
 KERNEL void paired_up(Args a){
     const int pairs=a.n[0];
-    if(gy()<pairs)expert_rows<true,4,1,2>(a,gy()*2,gx());
-    else expert_rows<true,4,3,1>(a,gy()+pairs,gx());
+    if(gy()<pairs)expert_rows<true,2,3,2>(a,gy()*2,gx());
+    else expert_rows<true,2,3,1>(a,gy()+pairs,gx());
 }
 // Each pair takes 48 blocks, each single takes 96. Skip the unused
 // half row of blocks for an odd number of pairs.

@@ -4,6 +4,14 @@ moeon 0.0.1 is under development. The main question is how long a coding agent w
 
 For the eight-core AVX2 host, start with [the tuned launch](#one-launch-for-the-rx-7900-xtx-and-a-ryzen-with-avx2). Older entries preserve the settings used for each measurement.
 
+## Adjusting work per wave for short batches
+
+The [six GDP projections](../crates/moeon-hip/kernels/short_gdp.h) now assign one output per wave for one to three inputs, two for four to six and four for the eight-input kernel. The last kernel also covers partial groups. In a sweep over six rotating copies of the weights, two inputs took 73.6 µs against 79.1 µs and eight took 96.0 µs against 110.0 µs. The [vector expert up projection](../crates/moeon-hip/kernels/vector.h) processes two rows per wave for both single and paired jobs. Each wave unrolls all three stripes of 256 inputs.
+
+The gains were smaller with the CPU and GPU working together. On the [404-token replay](#timing-the-same-404-token-continuation) the two controls took 13.840 and 13.842 ms per target step. Changing only GDP gave 13.805 and 13.839 ms. Changing both took 13.723 ms. The full prompt scores and all 34,386 verification fields matched. These tests used 4,648 permanent slots after a reset before each replay.
+
+We also replayed eight fixed streams, each with a 42-token prefix followed by 128 forced tokens. With 4,550 permanent and 538 borrowed slots, the controls ran at 262.1 and 262.0 tok/s including prefill. The two changes together gave 263.2 tok/s. All compact scores matched, with the same 17,162 expert transfers and 21,669 CPU rows during generation. See the HTTP measurements separately for generated responses.
+
 ## HTTP comparison after recurrent filtering
 
 The `c6e8404` server used `MOEON_BATCH=16384`, `MOEON_HOT=174`, `MOEON_JUNCTION_C=84`, a 65,536-token context and the tuned AVX2 settings on the same RX 7900 XTX. We alternated three uncached requests at each size and then ran three bursts of eight clients generating 128 tokens each. The medians include cooling.

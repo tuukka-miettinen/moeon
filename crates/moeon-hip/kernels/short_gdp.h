@@ -1,8 +1,9 @@
-// The six GDP projections share a 3072-wide input. Each matrix
-// has an even number of rows. A wave can handle two adjacent outputs
-// and reuse each activation without ever crossing a matrix boundary.
+// The six GDP projections share a 3072-wide input. Short batches benefit
+// from more independent waves. With eight inputs, four adjacent outputs
+// can share one activation load. All six heights are multiples of four.
 template<int Batch> DEVICE void project_gdp(Args a){
-    int row=(gx()*8+tid()/32)*2;
+    constexpr int Rows=Batch<=3?1:(Batch==8?4:2);
+    int row=(gx()*8+tid()/32)*Rows;
     u64 w,dst;
     int rows,stride;
     // Keep source indices constant so they can be scalarized by Clang.
@@ -21,9 +22,8 @@ template<int Batch> DEVICE void project_gdp(Args a){
     }
     a.p[0]=w;a.p[1]=a.p[6];a.p[2]=dst;
     a.n[0]=HIDDEN;a.n[1]=rows;a.n[2]=stride;a.n[3]=0;
-    // At three tokens, unrolling three packets beat four on gfx1100.
-    constexpr int Steps=Batch==3?3:(Batch<5?4:2);
-    double_row<Batch,Steps,1>(a,row);
+    constexpr int Steps=Batch<=2?6:(Batch<=4?4:2);
+    q8_rows<Batch,Steps,Rows,1>(a,row);
 }
 KERNEL void gdp1(Args a){project_gdp<1>(a);}
 KERNEL void gdp2(Args a){project_gdp<2>(a);}

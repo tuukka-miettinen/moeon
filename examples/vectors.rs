@@ -37,15 +37,15 @@ fn main() -> Result<()> {
                 .collect::<Vec<_>>(),
         )?;
         for (keys, dim, input, output) in [
-            (&["mx_up", "fast_up", "quad_up"][..], 4096, &x, &tmp),
+            (&["mx_up", "fast_up", "single_up"][..], 4096, &x, &tmp),
             (&["mx_down", "fast_down"][..], 768, &tmp, &y),
         ] {
             let call = |i: usize| unsafe {
                 dev.run(
                     keys[i],
                     [
-                        if keys[i] == "quad_up" {
-                            128
+                        if keys[i] == "single_up" {
+                            256
                         } else {
                             (dim / 8) as u32
                         },

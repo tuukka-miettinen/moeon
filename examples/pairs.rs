@@ -55,14 +55,14 @@ fn main() -> Result<()> {
                 .collect::<Vec<_>>(),
         )?;
         for (keys, dim, input, output) in [
-            (&["quad_up", "paired_up"][..], 4096, &x, &tmp),
+            (&["single_up", "paired_up"][..], 4096, &x, &tmp),
             (&["fast_down", "paired_down"][..], 768, &tmp, &y),
         ] {
             let call = |i: usize| unsafe {
                 dev.run(
                     keys[i],
                     [
-                        if dim == 4096 { 128 } else { 96 },
+                        if dim == 4096 { 256 } else { 96 },
                         (if dim == 4096 {
                             [n, n - pairs][i]
                         } else {

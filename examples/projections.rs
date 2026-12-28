@@ -48,6 +48,11 @@ fn main() -> Result<()> {
         let mut reference = vec![0f32; OUT * rows];
         let mut observed = vec![0f32; OUT * rows];
         let key = ["gdp1", "gdp2", "gdp3", "gdp4", "gdp5", "gdp6", "gdp8"][(rows - 1).min(6)];
+        let outputs = match rows {
+            1..=3 => 8,
+            4..=6 => 16,
+            _ => 32,
+        };
         let keys = ["mat8", key];
         let run = |id: usize| -> Result<()> {
             let key = keys[id];
@@ -74,7 +79,7 @@ fn main() -> Result<()> {
                 unsafe {
                     dev.run(
                         key,
-                        [1158, rows.div_ceil(8) as u32, 1],
+                        [(OUT / outputs) as u32, rows.div_ceil(8) as u32, 1],
                         256,
                         Launch::args(&args, &[0, 0, 0, 0, rows as u32]),
                     )?;

@@ -50,8 +50,8 @@ KERNEL void pack8(Args a){packed_q8<8>(a);}
 
 // Read an activation stripe once for several output rows. Each
 // accumulator keeps the same lane mapping and operation order as pack8.
-template<int Batch,int Steps,int Spacing=8> DEVICE void double_row(Args a, u32 row=gx()*16+tid()/32){
-    constexpr int Rows=2;
+template<int Batch,int Steps,int Rows=2,int Spacing=8>
+DEVICE void q8_rows(Args a, u32 row=gx()*(8*Rows)+tid()/32){
     const u32 width=a.n[0],height=a.n[1],stride=a.n[2];
     const u32 first=gy()*Batch, lane=tid()&31, q=(lane&7)*4;
     const u32 blocks=width/32;
@@ -97,8 +97,8 @@ template<int Batch,int Steps,int Spacing=8> DEVICE void double_row(Args a, u32 r
 // The dispatcher supplies whole pairs of eight rows. Only the last
 // group of the eight-token path can have fewer inputs than its width.
 template<int Batch> DEVICE void paired_q8(Args a){
-    if(Batch<=4 && !(a.n[0]%512))double_row<Batch,4>(a);
-    else double_row<Batch,2>(a);
+    if(Batch<=4 && !(a.n[0]%512))q8_rows<Batch,4>(a);
+    else q8_rows<Batch,2>(a);
 }
 KERNEL void duo1(Args a){paired_q8<1>(a);}
 KERNEL void duo2(Args a){paired_q8<2>(a);}
@@ -194,7 +194,7 @@ KERNEL void head6(Args a){head<6,2,1>(a);}
 KERNEL void head7(Args a){head<7,2,2>(a);}
 KERNEL void head8(Args a){head<8,2,2>(a);}
 
-// Fused MQA projections sharing the same 3072-wide input x using double_row:
+// Fused MQA projections sharing the same 3072-wide input x:
 // q(4096) + k(256) + v(256) + idx_k(128) + optional idx_p(4).
 template<int Batch> DEVICE void mqa_fused(Args a){
     u32 g=(gx()*8+(tid()>>5))*2;
@@ -216,7 +216,7 @@ template<int Batch> DEVICE void mqa_fused(Args a){
     a.p[0]=w; a.p[2]=dst;
     a.n[0]=3072; a.n[1]=height; a.n[2]=height; a.n[3]=0;
     constexpr int Steps=Batch==3?3:(Batch<5?4:2);
-    double_row<Batch,Steps,1>(a,row);
+    q8_rows<Batch,Steps,2,1>(a,row);
 }
 KERNEL void mqa_proj1(Args a){mqa_fused<1>(a);}
 KERNEL void mqa_proj2(Args a){mqa_fused<2>(a);}
@@ -242,7 +242,7 @@ template<int Batch> DEVICE void mqa_kv_fused(Args a){
     a.p[0]=w; a.p[2]=dst;
     a.n[0]=3072; a.n[1]=height; a.n[2]=height; a.n[3]=0;
     constexpr int Steps=Batch==3?3:(Batch<5?4:2);
-    double_row<Batch,Steps,1>(a,row);
+    q8_rows<Batch,Steps,2,1>(a,row);
 }
 KERNEL void mqa_kv1(Args a){mqa_kv_fused<1>(a);}
 KERNEL void mqa_kv2(Args a){mqa_kv_fused<2>(a);}
