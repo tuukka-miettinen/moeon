@@ -61,6 +61,28 @@ We replayed [two eight-stream bursts](#lending-draft-memory-to-the-target) with 
 
 With one stream we replayed [404 forced tokens](#timing-the-same-404-token-continuation) twice at each worker count, starting with 4,648 permanent slots. Generation at 4K averaged 138.0 tok/s with eight workers and 138.1 with six. Active 4K prefill took 946 and 991 ms respectively. This is why the extra helpers participate in large groups. The single-chunk 16K prompt ran entirely on the GPU in that build. All prompt logits and verification fields matched at both lengths.
 
+### Loading expert banks on AM4
+
+The loader on `87bbc50` packs disjoint ranges of each sparse expert bank while the engine thread pins the next bank. It leaves one worker for the engine and uses at most four helpers. Each helper finishes before the loader releases the source tensors. Quiet mode, unpacked weights and configurations with zero or one CPU worker keep the serial path.
+
+We started a fresh server for each release build on the 5700X and 7900 XTX using the AM4 launcher, Q8_0 draft and the same expert profile. The parallel build ran first. We polled `/health` every 100 ms and left the OS page cache in place. These are single starts with cached model data. Disk speed can change the result on a cold machine.
+
+| Release build | Load 40 blocks | Launch to healthy | Peak CPU | Peak GPU junction |
+| --- | ---: | ---: | ---: | ---: |
+| Serial, `5deb31f` | 53.7 s | 55.55 s | 60.0 °C | 81 °C |
+| Parallel, `87bbc50` | 30.1 s | 32.85 s | 59.4 °C | 80 °C |
+
+Time to readiness fell by 22.7 s (41%). Peaks include one warmup, a short request and the 4K and 16K prompts. All four response hashes and expert traffic counters matched. Neither run grew swap.
+
+In a separate [404-token replay](#timing-the-same-404-token-continuation) with 4,648 permanent slots, block loading took 53.5 and 29.1 s. All 262,144 prompt logits and 34,386 compact verification fields matched bit for bit. Both runs copied 5,767 expert pairs and used 12,847 CPU rows in generation. Active decode was 141.3 and 140.6 tok/s respectively. The saving comes at startup.
+
+### Two short-batch experiments on AM4
+
+We kept the existing decode kernels and cache policy after two tests on the same 404-token continuation. Each run restored the local expert profile and replayed the same 193 verification groups. Rates below exclude cooling and prompt processing.
+
+* Changing the number of outputs and loads per wave in the shared Q8 feed-forward projections increased mean target time from 13.549 to 13.614 ms over three runs each. All saved score fields matched.
+* While the GPU scored the vocabulary, we copied up to five high-scoring experts that the CPU had just used into the GPU cache. CPU work fell from 12,847 to 12,146 rows, but copies rose from 5,767 to 6,372 pairs. The trial reached 141.0 tok/s against 140.7 and 140.8 for the surrounding controls. Raising the cap to eight used 6,785 copies for 141.0 tok/s. All 521 winning text tokens matched at both caps. The extra PCIe traffic bought little speed.
+
 ### First AM4 profile comparison
 
 The AM4 launcher selected six workers for small jobs and eight for groups of 24 or more on the Ryzen 7 5700X. The [previous run](#eight-http-clients-with-and-without-a-loan) used eight workers throughout. We also changed [attention selection](#keeping-attention-scores-in-registers) between runs. Both used the same batch, expert budget, draft head, local expert profile and 84 °C junction target. The medians include cooling.
