@@ -125,21 +125,22 @@ KERNEL void norm_values(Args a){
     p[32]=v*inv*a.at(1)[i+32];
 }
 
-// Split each 128-wide row across 16 lanes. A lane owns the two float4s
-// that used to meet in the first XOR step. Adding them locally keeps
-// the same FP32 reduction tree and fits two independent rows per wave.
-// Parts=1 retains the prior full-wave path for the recurrence benchmark.
+// Each lane owns the float4s that meet in the first XOR steps of
+// reduce32. With eight lanes we add offsets 16 and then 8 locally.
+// This keeps the original FP32 tree for one, two or four rows per wave.
 template<int Parts> DEVICE float dot_lanes(f4* state,const f4* input){
     float terms[Parts];
     #pragma unroll
     for(int i=0;i<Parts;i++)terms[i]=inner4(state[i],input[i]);
     float v;
-    static_assert(Parts==1 || Parts==2);
-    if constexpr(Parts==2){
+    static_assert(Parts==1 || Parts==2 || Parts==4);
+    if constexpr(Parts==4){
+        v=(terms[0]+terms[2])+(terms[1]+terms[3]);
+    }else if constexpr(Parts==2){
         v=terms[0]+terms[1];
     }else{v=terms[0];}
     if constexpr(Parts==1)v+=partner<16>(v);
-    v+=partner<8>(v);
+    if constexpr(Parts<=2)v+=partner<8>(v);
     v+=partner<4>(v);v+=partner<2>(v);v+=partner<1>(v);
     return v;
 }
@@ -149,10 +150,9 @@ template<int Parts> DEVICE float dot_lanes(f4* state,const f4* input){
 template<int Parts,int Window> DEVICE void recurrence_rows(Args a){
     constexpr int Lanes=32/Parts;
     Sequence seq=a.at<Sequence>(0)[gy()];
-    // Only the four-step kernel can receive a striped prompt. The
-    // two-step kernels operate on at most 512 rows per sequence on average.
+    // Only the long kernel can receive a stripe of a prompt.
     GdpSpan span{seq.start,seq.count,0};
-    if constexpr(Window==4){
+    if constexpr(Window>2){
         span=gdp_span(seq,a);
         if(!span.count)return;
     }
@@ -215,4 +215,7 @@ template<int Parts,int Window> DEVICE void recurrence_rows(Args a){
 
 KERNEL void delta_pair(Args a){recurrence_rows<1,2>(a);}
 KERNEL void delta_short(Args a){recurrence_rows<2,2>(a);}
-KERNEL void delta_long(Args a){recurrence_rows<2,4>(a);}
+// A three-step window holds 192 projection floats per lane. Limit
+// the workgroup to its actual launch size to avoid register spills.
+KERNEL __attribute__((amdgpu_flat_work_group_size(256,256)))
+void delta_long(Args a){recurrence_rows<4,3>(a);}

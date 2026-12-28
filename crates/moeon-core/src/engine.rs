@@ -1536,11 +1536,11 @@ impl Pass<'_> {
         let b = self.b;
         let scratch = &self.scratch.gdp;
         self.tick("gdp_prepare")?;
-        // Two state rows per wave. On short sequences use the
-        // smaller register footprint of a two-step window.
+        // Four state rows per wave for long prompts. The two-row
+        // path needs fewer registers and keeps short passes responsive.
         let (key, groups) = if self.use_tiles {
             if self.count >= 512 * self.seq {
-                ("delta_long", 96)
+                ("delta_long", 48)
             } else {
                 ("delta_short", 96)
             }

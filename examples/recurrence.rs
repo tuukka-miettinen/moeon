@@ -30,6 +30,7 @@ fn main() -> Result<()> {
     let state = d.allocate(4 * STATE)?;
     let saved = d.allocate(4 * STATE)?;
     const NAMES: &[&str] = &["delta_state", "delta_pair", "delta_short", "delta_long"];
+    const ROWS_PER_WAVE: [u32; NAMES.len()] = [1, 1, 2, 4];
     for (n, off, cut) in [
         (1usize, 0, 0),
         (2, 1, 0),
@@ -64,7 +65,7 @@ fn main() -> Result<()> {
         let launch = |i: usize| unsafe {
             d.run(
                 NAMES[i],
-                [if i < 2 { 192 } else { 96 }, 1, 1],
+                [V as u32 / (8 * ROWS_PER_WAVE[i]), 1, 1],
                 256,
                 Launch::args(
                     &[

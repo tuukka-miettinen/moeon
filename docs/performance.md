@@ -20,6 +20,12 @@ The `82a2ddc` server ran the tuned launcher with `MOEON_BATCH=16384`, `MOEON_HOT
 
 The [earlier control](#first-http-screen-at-174-experts) used a cooler start, a 4,096-row batch limit and 176 experts per layer. The [historical server](#comparing-the-previous-engine) also used different settings. The changes improved prefill in this comparison. Long-context generation was slower than the control. Output lengths at 16K were 451, 512 and 512 tokens. All six prompt hashes and all 24 concurrent hashes matched the [same-budget screen](#reserving-pages-for-the-next-step). Median cooling across an entire 16K request fell to 18 ms. The GPU junction peaked at 85 °C, the CPU at 67.6 °C, and swap use stayed flat.
 
+## Four recurrent state rows per wave
+
+For at least 512 prompt tokens per sequence on average, the [gated delta kernel](../crates/moeon-hip/kernels/recurrent.h) assigns eight lanes to a state row. Each lane holds four groups of four floats and performs the first two reductions locally in the same order as the full wave. A window of three time steps and a fixed 256-thread workgroup let the compiler keep all projected inputs in registers. On gfx1100 the long kernel used 220 vector registers per thread with no spills, compared with 192 and six spills in the previous build. Short prompts and decoding keep the two-row kernel.
+
+The [recurrence example](../examples/recurrence.rs) compared all 16 shapes against the full-wave reference. Outputs, final states and interior checkpoints matched bit for bit. On 4,096 inputs with a checkpoint at 4,003 the long kernel took 2.05 ms against 2.69 ms in the previous run. In the [matched GPU-only test](#matched-memory-and-score-check), all 13,107,200 logits and 132 draft IDs matched. On the first 16,360-token prompt, time attributed to recurrent state updates fell from 325 to 252 ms and active prefill from 3.73 to 3.64 s. The same length packed across five conversations took 3.84 s against 3.97 s.
+
 ## Sharing sparse attention keys across queries
 
 For one conversation with at least 256 fresh rows, the [sparse index](../crates/moeon-hip/kernels/index.h) can pack queries and keys after their projections. Each group of eight lanes processes three keys across ten queries. Each lane computes four of the original FP32 partial sums and combines them in the same order as the first two wave exchanges. The attention cache and its precision stay unchanged. Packing uses space below the live attention queries. If the history exceeds that space or a batch mixes conversations, the index keeps reading the original pages.
@@ -1467,6 +1473,8 @@ The combined change cut active target and draft time by 7%. All 521 top text IDs
 **Host memory.** With [Linux transparent huge pages](https://docs.kernel.org/admin-guide/mm/transhuge.html) requested only for the process's expert buffers and [HIP host registration](https://rocm.docs.amd.com/projects/HIP/en/docs-7.1.1/reference/hip_runtime_api/modules/memory_management.html), Linux reported 44.5 GiB of anonymous huge pages. Mean target time was 17.47 ms with normal placement and 16.72 ms with the 50% CPU-first rule. Those times were within 1% of the usual allocation. The extra memory management code was dropped. No system settings changed.
 
 ## Two recurrent state rows per wave
+
+This section describes the earlier two-row implementation. Long prompts now use [four rows per wave](#four-recurrent-state-rows-per-wave).
 
 NemoChonk's gated delta update keeps 128 numbers per state row. Each of the 16 lanes now holds two groups of four numbers, one from each half of a row. Adding their two partial dot products reproduces the first step of the old 32-lane reduction in registers. Two rows can advance independently on the same wave. The kernel reads two consecutive input positions at a time for short sequences and four when the average sequence in the batch has at least 512 inputs. Updates and intermediate checkpoints still follow token order.
 
