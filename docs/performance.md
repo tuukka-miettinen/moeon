@@ -4,6 +4,22 @@ moeon 0.0.1 is under development. The main question is how long a coding agent w
 
 For the eight-core AVX2 host, start with [the tuned launch](#one-launch-for-the-rx-7900-xtx-and-a-ryzen-with-avx2). Older entries preserve the settings used for each measurement.
 
+## HTTP comparison through the packed index
+
+The `82a2ddc` server ran the tuned launcher with `MOEON_BATCH=16384`, `MOEON_HOT=174`, `MOEON_JUNCTION_C=84`, a 65,536-token context and the same expert profile. It started at 54 °C junction and 50.4 °C CPU. We alternated three uncached requests at each size after warmup and then ran three bursts of eight clients generating 128 tokens each. The medians include cooling.
+
+| Measure | Earlier moeon control | Packed index build | Historical Pyroclast 0.6.21 |
+| --- | ---: | ---: | ---: |
+| 4K prefill, tok/s | 4,092 | 4,139 | 4,381 |
+| 4K first token | 1.026 s | 1.014 s | 0.963 s |
+| 4K generation, tok/s | 136.7 | 139.4 | 157.4 |
+| 16K prefill, tok/s | 4,030 | 4,280 | 4,961 |
+| 16K first token | 4.087 s | 3.849 s | 3.327 s |
+| 16K generation, tok/s | 137.7 | 132.7 | 155.5 |
+| Eight clients combined, tok/s | 244.9 | 256.4 | 282.7 |
+
+The [earlier control](#first-http-screen-at-174-experts) used a cooler start, a 4,096-row batch limit and 176 experts per layer. The [historical server](#comparing-the-previous-engine) also used different settings. The changes improved prefill in this comparison. Long-context generation was slower than the control. Output lengths at 16K were 451, 512 and 512 tokens. All six prompt hashes and all 24 concurrent hashes matched the [same-budget screen](#reserving-pages-for-the-next-step). Median cooling across an entire 16K request fell to 18 ms. The GPU junction peaked at 85 °C, the CPU at 67.6 °C, and swap use stayed flat.
+
 ## Sharing sparse attention keys across queries
 
 For one conversation with at least 256 fresh rows, the [sparse index](../crates/moeon-hip/kernels/index.h) can pack queries and keys after their projections. Each group of eight lanes processes three keys across ten queries. Each lane computes four of the original FP32 partial sums and combines them in the same order as the first two wave exchanges. The attention cache and its precision stay unchanged. Packing uses space below the live attention queries. If the history exceeds that space or a batch mixes conversations, the index keeps reading the original pages.
