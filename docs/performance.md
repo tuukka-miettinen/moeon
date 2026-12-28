@@ -6,7 +6,7 @@ For AM4 and a dedicated RX 7900 XTX, start with [the AM4 profile](#am4-profile).
 
 ## AM4 profile
 
-After the [standard setup](#standard-mode-on-the-radeon-rx-7900-xtx), run the [AM4 launcher](../examples/am4-xtx.sh) from the repository root. It targets a 24 GiB card, AVX2, FMA, F16C and the Linux k10temp sensor. It uses your existing model, draft, expert profile and temperature settings.
+After the [standard setup](#standard-mode-on-the-radeon-rx-7900-xtx), run the [AM4 launcher](../examples/am4-xtx.sh) from the repository root. It targets a 24 GiB card, AVX2, FMA, F16C and the Linux k10temp sensor. It uses your existing model, draft and expert profile. The launcher sets [CPU pacing](#cpu-pacing-with-the-standard-gpu-settings) to 75 °C unless you specify another target. GPU settings stay unchanged.
 
 ```sh
 sh examples/am4-xtx.sh --port 8080
@@ -1624,9 +1624,13 @@ The first HTTP run completed the 26 sequential requests, all 12 sanity checks wi
 
 ### CPU pacing with the standard GPU settings
 
-Set `MOEON_CPU_PACING=1` to read the Linux AMD k10temp sensor alongside the GPU sensors. The server pauses at 69.5 °C CPU and resumes below 69 °C once the GPU has also cooled. For large batches the CPU sleeps briefly between HIP event queries. This option requires a readable CPU sensor. Quiet mode keeps its own 67 °C CPU threshold when a sensor is available. Both modes leave system power and fan settings unchanged. The guard checks temperatures periodically, so actual peaks may exceed the pause thresholds. In particular, model loading and shutdown occur outside generation pacing.
+Set `MOEON_CPU_PACING=1` to require the Linux AMD k10temp sensor alongside the GPU sensors. Both launchers enable this option. The [AM4 launcher](#am4-profile) sets `MOEON_CPU_TARGET_C=75` by default. Standard mode accepts targets from 60 to 80 °C. The engine pauses at the configured target and sets the resume threshold 2 °C lower. With a target of 75 °C it stays paused at 73 °C and resumes below 73 °C once the GPU has also cooled.
 
-The first pacing experiment used a 68 °C CPU threshold and a full synchronization on large batches. The [next experiment](results/cpu-pacing.json) used the settings above. Each completed all three rounds and returned the same 50 response hashes as [compute descriptors](#dispatching-experts-on-the-compute-stream), including all 12 sanity responses.
+Without an explicit target, the AVX2 launcher and direct invocations with CPU pacing keep the original 69.5 °C pause and 69 °C resume thresholds. [Quiet mode](#quiet-operation) keeps its own 67 °C and 66 °C thresholds. When a CPU sensor is active, a reading of 85 °C or higher stops inference independently of the pacing target. The `cpu_pacing` field in `/stats` and the benchmark report shows `target_c`, `resume_below_c` and `stop_c`. It is null without a CPU sensor.
+
+The engine leaves system power and fan settings unchanged. It checks temperatures periodically, so actual peaks may exceed the pause thresholds. In particular, model loading and shutdown occur outside generation pacing.
+
+The first pacing experiment used a 68 °C CPU threshold and a full synchronization on large batches. The [next experiment](results/cpu-pacing.json) used 69.5 °C with brief sleeps between HIP event queries. Each completed all three rounds and returned the same 50 response hashes as [compute descriptors](#dispatching-experts-on-the-compute-stream), including all 12 sanity responses.
 
 | Pacing experiment | Total cooling | 1,058-token first token | 4K generation | 16K first token | Eight clients together |
 | --- | ---: | ---: | ---: | ---: | ---: |

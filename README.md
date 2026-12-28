@@ -53,6 +53,8 @@ python3 tools/workflow.py --clients 2
 
 The [AM4 launcher](examples/am4-xtx.sh) uses up to six CPU workers for small jobs and eight for large groups, bounded by the available cores. It fits a 16K prompt in one batch on the test host. If VRAM is tight, try `MOEON_HOT=160 sh examples/am4-xtx.sh`. The [previous launcher](examples/xtx-avx2.sh) remains available with a 4K batch and eight fixed workers.
 
+The AM4 launcher enables [CPU pacing](docs/performance.md#cpu-pacing-with-the-standard-gpu-settings). It pauses at 75 °C and resumes below 73 °C once the GPU has cooled. To change the target, run `MOEON_CPU_TARGET_C=72 sh examples/am4-xtx.sh`. A CPU reading of 85 °C stops inference when CPU monitoring is active.
+
 The AM4 profile shares [long prompts](docs/performance.md#cpu-experts-above-4k) between the CPU and GPU and adapts the expert cache faster with [six to eight clients](docs/performance.md#expert-placement-with-six-to-eight-clients). CPU and GPU arithmetic differs slightly, so replies can change. Set `MOEON_LONG_PREFILL_CPU_ROWS=0` to keep batches above 4,096 tokens on the GPU or `MOEON_BUSY_CACHE=0` to keep the previous cache policy.
 
 With the server stopped, run `sh examples/am4-xtx.sh bench --prompt 16360 --steps 64 --clients 1,2,8` to [compare worker settings](docs/performance.md#compare-am4-settings-with-fixed-inputs). The JSON report includes CPU time, cooling and expert transfer bytes for prefill and each client count.

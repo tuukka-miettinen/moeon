@@ -37,10 +37,49 @@ pub struct Sensor {
     #[serde(skip)]
     path: PathBuf,
 }
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CpuPacing {
+    target_c: f32,
+    resume_below_c: f32,
+    stop_c: f32,
+}
+
+impl CpuPacing {
+    fn new(quiet: bool, setting: Option<&str>) -> Result<Self> {
+        let (target_c, resume_below_c) = if quiet {
+            (67., 66.)
+        } else if let Some(value) = setting {
+            let c = value
+                .parse::<f32>()
+                .context("MOEON_CPU_TARGET_C needs a temperature in Celsius")?;
+            ensure!(
+                (60.0..=80.0).contains(&c),
+                "MOEON_CPU_TARGET_C needs a value from 60 to 80"
+            );
+            (c, c - 2.)
+        } else {
+            // Preserve the original pacing for launchers without a target.
+            (69.5, 69.)
+        };
+        Ok(Self {
+            target_c,
+            resume_below_c,
+            stop_c: 85.,
+        })
+    }
+
+    fn check(&self, c: f32) -> Result<()> {
+        ensure!(c > 0. && c < self.stop_c, "CPU thermal stop at {c} °C");
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 pub struct Monitor {
     sensors: Vec<Sensor>,
     pub cpu: Option<Sensor>,
+    cpu_pacing: CpuPacing,
     deadline: Instant,
     pub paused: Duration,
     quiet: bool,
@@ -105,10 +144,13 @@ impl Monitor {
         // Leave extra margin for long dispatches. The independent 90 °C
         // read limit and the quiet profile do not depend on this setting.
         let junction_c = junction_target(std::env::var("MOEON_JUNCTION_C").ok().as_deref())?;
+        let cpu_pacing =
+            CpuPacing::new(quiet, std::env::var("MOEON_CPU_TARGET_C").ok().as_deref())?;
         let mut monitor = Self {
             quiet,
             junction_c,
             cpu,
+            cpu_pacing,
             fan,
             rpm: 0,
             peak_rpm: 0,
@@ -137,6 +179,9 @@ impl Monitor {
     pub fn sensors(&self) -> &[Sensor] {
         &self.sensors
     }
+    pub fn cpu_pacing(&self) -> Option<&CpuPacing> {
+        self.cpu.as_ref().map(|_| &self.cpu_pacing)
+    }
     pub fn read(&mut self) -> Result<f32> {
         let mut high = 0f32;
         for sensor in &mut self.sensors {
@@ -148,7 +193,7 @@ impl Monitor {
         }
         if let Some(s) = &mut self.cpu {
             let v = fs::read_to_string(&s.path)?.trim().parse::<i32>()? as f32 / 1000.;
-            ensure!(v > 0. && v < 80., "CPU thermal stop at {v} °C");
+            self.cpu_pacing.check(v)?;
             s.current_c = v;
             s.peak_c = s.peak_c.max(v);
         }
@@ -171,10 +216,10 @@ impl Monitor {
         self.pace(d, false)
     }
     fn should_pause(&self, large: bool, margin: f32) -> bool {
-        let cpu_limit = if self.quiet {
-            67. - margin.min(1.)
+        let cpu_limit = if margin > 0. {
+            self.cpu_pacing.resume_below_c
         } else {
-            69.5 - margin.min(0.5)
+            self.cpu_pacing.target_c
         };
         self.cpu.as_ref().is_some_and(|s| s.current_c >= cpu_limit)
             || self.sensors.iter().any(|s| {
@@ -308,10 +353,10 @@ mod tests {
             assert!(junction_target(Some(setting)).is_err());
         }
     }
-    #[test]
-    fn cooling_increases_with_heat_or_fan_speed() {
-        let mut m = Monitor {
-            quiet: true,
+    fn monitor(quiet: bool, target: Option<&str>) -> Monitor {
+        Monitor {
+            quiet,
+            cpu_pacing: CpuPacing::new(quiet, target).unwrap(),
             junction_c: 79.,
             sensors: vec![
                 sensor("junction", 59.),
@@ -325,7 +370,49 @@ mod tests {
             rpm: 0,
             peak_rpm: 0,
             paused: Duration::ZERO,
-        };
+        }
+    }
+
+    #[test]
+    fn cpu_target_is_bounded_and_cannot_change_the_stop() {
+        for value in ["59.9", "80.1", "85", "NaN", "inf", "-1", "bad", ""] {
+            assert!(CpuPacing::new(false, Some(value)).is_err());
+        }
+        for value in [None, Some("60"), Some("72.5"), Some("75"), Some("80")] {
+            let pacing = CpuPacing::new(false, value).unwrap();
+            assert!(pacing.check(84.999).is_ok());
+            for c in [0., -1., 85., 85.001, f32::NAN] {
+                assert!(pacing.check(c).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn cpu_pause_and_resume_use_separate_boundaries() {
+        for (quiet, target, pause, resume) in [
+            (false, Some("75"), 75., 73.),
+            (false, Some("72.5"), 72.5, 70.5),
+            (false, None, 69.5, 69.),
+            (true, Some("75"), 67., 66.),
+        ] {
+            let mut m = monitor(quiet, target);
+            assert!(m.cpu_pacing().is_none());
+            for large in [false, true] {
+                m.cpu = Some(sensor("cpu", pause));
+                assert!(m.should_pause(large, 0.));
+                m.cpu = Some(sensor("cpu", pause - 0.125));
+                assert!(!m.should_pause(large, 0.));
+                m.cpu = Some(sensor("cpu", resume));
+                assert!(m.should_pause(large, 1.));
+                m.cpu = Some(sensor("cpu", resume - 0.125));
+                assert!(!m.should_pause(large, 1.));
+            }
+        }
+    }
+
+    #[test]
+    fn cooling_increases_with_heat_or_fan_speed() {
+        let mut m = monitor(true, None);
         let mut last = m.cooling_ratio(false);
         for t in 60..=68 {
             m.sensors[0].current_c = t as f32;
@@ -342,7 +429,7 @@ mod tests {
         m.sensors[1].current_c = 60.;
         m.cpu = Some(sensor("cpu", 66.));
         assert!(m.cooling_ratio(false) >= 1.);
-        m.quiet = false;
+        m = monitor(false, None);
         assert!(!m.should_pause(false, 0.));
         m.junction_c = 85.;
         m.rpm = 0;
@@ -358,13 +445,7 @@ mod tests {
         m.sensors[0].current_c = 85.;
         assert!(m.should_pause(false, 0.));
         m.sensors[0].current_c = 60.;
-        m.cpu = Some(sensor("cpu", 69.25));
-        assert!(!m.should_pause(false, 0.));
-        assert!(m.should_pause(false, 1.));
-        m.cpu = Some(sensor("cpu", 69.5));
-        assert!(m.should_pause(false, 0.));
-        m.cpu = None;
-        m.quiet = true;
+        m = monitor(true, None);
         for rpm in [800, 850, 950, 1050, 1150] {
             let prev = m.cooling_ratio(false);
             m.rpm = rpm;
