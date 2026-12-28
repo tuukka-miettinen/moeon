@@ -40,9 +40,17 @@ fn main() -> Result<()> {
     let weights = Weights::open(std::env::var("MOEON_MODEL")?.as_ref())?;
     let dev = Device::open()?;
     let mut monitor = Monitor::new(&dev.info.pci)?;
-    let widths: [usize; 64] = std::array::from_fn(|i| i + 1);
+    // Cover every tail length, two pairs sharing weights, a full pair
+    // of different experts and an unpaired final group in the stripe.
+    let widths: [usize; 71] = std::array::from_fn(|i| (i + 1).min(64));
+    let expert_id = |i: usize| match i {
+        64 | 65 => 63,
+        66 => 61,
+        67..=70 => 62,
+        _ => i,
+    };
     let n: usize = widths.iter().sum();
-    let raw = &weights.data("blk.3.ffn_down_exps.weight")?[..PLANE * widths.len()];
+    let raw = &weights.data("blk.3.ffn_down_exps.weight")?[..PLANE * 64];
     let rows = dev.upload(raw)?;
     let mut packed = vec![0u8; raw.len()];
     for (a, b) in raw
@@ -66,7 +74,7 @@ fn main() -> Result<()> {
                 // Both kernels must honor noncontiguous result ranks.
                 tasks.push([
                     0,
-                    base + (expert * PLANE) as u64,
+                    base + (expert_id(expert) * PLANE) as u64,
                     ((n - 1 - i) as u64) << 32,
                 ]);
                 i += 1;
@@ -143,7 +151,7 @@ fn main() -> Result<()> {
             let mut first = 0;
             for (expert, &width) in widths.iter().enumerate() {
                 for r in [0, 7, 8, 15, 127, 128, LATENT - 1] {
-                    let start = expert * PLANE + r * (PLANE / LATENT);
+                    let start = expert_id(expert) * PLANE + r * (PLANE / LATENT);
                     let row = &raw[start..][..PLANE / LATENT];
                     let expected = sparse_dot(
                         row,
@@ -199,7 +207,7 @@ fn main() -> Result<()> {
                 threads,
                 Launch::args(
                     &[base, x.addr(), dst.addr(), groups.addr()],
-                    &[OFFSET as u32],
+                    &[OFFSET as u32, widths.len() as u32],
                 ),
             )?;
         }

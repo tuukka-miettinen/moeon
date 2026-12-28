@@ -177,10 +177,25 @@ template<bool Up> DEVICE void staged_job(Args a){
 KERNEL void staged_up(Args a){staged_job<true>(a);}
 KERNEL void staged_down(Args a){staged_job<false>(a);}
 
+// Both workgroups must pick the same pair within this stripe. On success
+// return the first group so both projections can index its 128 tasks.
+template<bool Up> DEVICE bool paired_groups(Args a,Group& group){
+    if(group.count!=64 || (gy()^1u)>=a.n[1])return false;
+    const auto groups=a.at<Group>(3);
+    auto left=groups[gy()&~1u],right=groups[gy()|1u];
+    if(left.count!=64 || right.count!=64 || left.first+64!=right.first)return false;
+    const auto tasks=a.at<Task>(0);
+    const auto& l=tasks[left.first];
+    const auto& r=tasks[right.first];
+    if(Up?l.up!=r.up:l.down!=r.down)return false;
+    group=left;
+    return true;
+}
+
 // Two full groups of the same expert can share every decoded packet.
 // Each Y workgroup takes half the features of both groups. Keep the two
 // 64-row panels separate so the down projection can read them as usual.
-DEVICE void paired_up(Args a,Group left){
+DEVICE void paired_panel_up(Args a,Group left){
     const int base=left.first-a.n[0], lane=tid()%32, u=lane%16;
     const auto w=reinterpret_cast<const u8*>(a.at<Task>(0)[left.first].up);
     const int tile=(gy()&1)*128+gx()*4+tid()/32;
@@ -213,19 +228,9 @@ DEVICE void paired_up(Args a,Group left){
 }
 KERNEL __attribute__((amdgpu_flat_work_group_size(128,128)))
 void staged_pairs(Args a){
-    const auto groups=a.at<Group>(3);
-    const auto tasks=a.at<Task>(0);
-    const auto g=groups[gy()];
-    // Both groups must make the same decision within this stripe.
-    if(g.count==64 && (gy()^1u)<a.n[1]){
-        auto left=groups[gy()&~1u],right=groups[gy()|1u];
-        if(left.count==64 && right.count==64 && left.first+64==right.first &&
-           tasks[left.first].up==tasks[right.first].up){
-            paired_up(a,left);
-            return;
-        }
-    }
-    if(g.count>48)expert_panel<true,4,2,true,4>(a,g);
+    auto g=a.at<Group>(3)[gy()];
+    if(paired_groups<true>(a,g))paired_panel_up(a,g);
+    else if(g.count>48)expert_panel<true,4,2,true,4>(a,g);
     else if(g.count>32)expert_panel<true,3,2,true,4>(a,g);
     else if(g.count>16)expert_panel<true,2,2,true,4>(a,g);
     else expert_panel<true,1,2,true,4>(a,g);

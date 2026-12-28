@@ -2279,7 +2279,7 @@ impl Pass<'_> {
                 grid,
                 stripe.len(),
                 &[tasks, scratch.raw, self.scratch.x, table],
-                &[base],
+                &[base, stripe.len()],
             )?;
             first += stripe.len();
         }

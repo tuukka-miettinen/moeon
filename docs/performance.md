@@ -122,12 +122,29 @@ We switched between the previous up kernel from `a82cab0` and the paired kernel 
 
 All 262,144 final scores matched bit for bit at each length. At 4K each pass copied 3,779 pairs and used 10,301 CPU rows. At 16K the counts were 5,426 and 10,188. The GPU junction peaked at 83 °C and the CPU at 65.8 °C with no swap growth. The [wide panel check](../examples/wide.rs) compared all 262,766,592 intermediate half-precision values across ten shapes, including odd stripe boundaries and adjacent groups from different experts. A separate mixed CPU/GPU release run matched all 16,777,216 saved logits, 168 draft proposals and the recorded expert traffic.
 
+The [column-packed down projection](../crates/moeon-hip/kernels/columns.h) can also share weights across the same groups. Four waves normally cover 128 outputs for up to 64 input rows. When processing two full groups, each workgroup takes 64 outputs for all 128 rows. Both read the original intermediate layout.
+
+We compared the down kernel from `99c1a1b` with the paired version. Both used the same up kernel and the same stripe checks. The timed down kernels matched the compiled instructions in their respective release builds. Each cell averages two unprofiled runs, with the paired kernel first and last at 4K and the previous kernel first and last at 16K.
+
+| Prompt tokens | Previous (ms) | Paired (ms) | Previous excluding cooling (ms) | Paired excluding cooling (ms) |
+| ---: | ---: | ---: | ---: | ---: |
+| 4,096 | 820.0 | 818.7 | 820.0 | 818.7 |
+| 16,360 | 3,249.9 | 3,220.8 | 3,242.8 | 3,214.1 |
+
+The 4K difference was smaller than the spread between repeats. At 16K both paired passes finished faster, saving 28.7 ms on average after subtracting cooling. Every final score, transfer count and CPU row count matched. The GPU junction peaked at 83 °C and the CPU at 66.3 °C with no swap growth. The [column test](../crates/moeon-core/examples/columns.rs) matched all 2,528 output rows across 71 groups, including different experts side by side and an unpaired final group. The mixed CPU/GPU release run matched all 16,777,216 reference logits, 168 draft proposals and expert traffic.
+
 ### Two short-batch experiments on AM4
 
 We kept the existing decode kernels and cache policy after two tests on the same 404-token continuation. Each run restored the local expert profile and replayed the same 193 verification groups. Rates below exclude cooling and prompt processing.
 
 * Changing the number of outputs and loads per wave in the shared Q8 feed-forward projections increased mean target time from 13.549 to 13.614 ms over three runs each. All saved score fields matched.
 * While the GPU scored the vocabulary, we copied up to five high-scoring experts that the CPU had just used into the GPU cache. CPU work fell from 12,847 to 12,146 rows, but copies rose from 5,767 to 6,372 pairs. The trial reached 141.0 tok/s against 140.7 and 140.8 for the surrounding controls. Raising the cap to eight used 6,785 copies for 141.0 tok/s. All 521 winning text tokens matched at both caps. The extra PCIe traffic bought little speed.
+
+### Weighting cache slots by layer misses
+
+We tried giving more permanent cache slots to layers with many misses. For each layer we multiplied the expert profile counts by the fraction of routes outside that layer's top 169 experts, then ranked all experts together. This kept the initial budget at 4,732 pairs. On seven fixed continuations with one, two or eight streams, target time per step fell by 1.9% on average. For the 4K prompt, transfers during generation fell from 5,706 to 5,337 pairs. The target saved 40 ms on those 193 steps, but prefill took 28 ms longer.
+
+Changing the placement also changes which experts run on the CPU. The top text token differed at 27 of 4,550 scored positions. Adding one eighth of each layer's total count to its uncached count before weighting reduced the mean speedup to about 1% and still changed 25 choices. We kept the original allocation.
 
 ### Separate draft thresholds on AM4
 

@@ -76,30 +76,32 @@ KERNEL void column_down(Args a){stripe_sum<1,2>(a);}
 KERNEL void column_parts(Args a){stripe_sum<8,2>(a);}
 KERNEL void column_sum(Args a){stripe_reduce<8>(a);}
 
-// Four waves share a stripe of 128 output rows. Each lane loads one
-// word from each of four consecutive columns, then transposes the bytes
-// so a WMMA input can read four adjacent words in one aligned load.
-DEVICE Word4 load_columns(const u8* cols){
-    const auto src=reinterpret_cast<const u32*>(cols+128)+64*(tid()/16)+tid()%16;
+// Four waves share 128 output rows, or 64 when processing two panels.
+// One lane per row loads a word from each of four consecutive columns.
+// Transpose the bytes for a single aligned load at the WMMA input.
+template<int Rows> DEVICE Word4 load_columns(const u8* cols){
+    if(Rows<128 && tid()>=Rows)return {};
+    const auto src=reinterpret_cast<const u32*>(cols+128)+64*(tid()/(Rows/8))+tid()%(Rows/8);
     return Word4{src[0],src[16],src[32],src[48]};
 }
-DEVICE void turn(Word4 words,u32* tile){
-    int k=tid()/16, j=tid()%16;
+template<int Rows> DEVICE void turn(Word4 words,u32* tile){
+    if(Rows<128 && tid()>=Rows)return;
+    int k=tid()/(Rows/8), j=tid()%(Rows/8);
     auto ab0=__builtin_amdgcn_perm(words[1],words[0],0x05010400);
     auto ab1=__builtin_amdgcn_perm(words[1],words[0],0x07030602);
     auto cd0=__builtin_amdgcn_perm(words[3],words[2],0x05010400);
     auto cd1=__builtin_amdgcn_perm(words[3],words[2],0x07030602);
     // Two 16-channel halves, each with four words per row pair.
     // The four writes below supply one word to four adjacent pairs.
-    auto dst=tile+256*(k/4)+16*j+k%4;
+    auto dst=tile+2*Rows*(k/4)+16*j+k%4;
     dst[0]=__builtin_amdgcn_perm(cd0,ab0,0x05040100);
     dst[4]=__builtin_amdgcn_perm(cd0,ab0,0x07060302);
     dst[8]=__builtin_amdgcn_perm(cd1,ab1,0x05040100);
     dst[12]=__builtin_amdgcn_perm(cd1,ab1,0x07060302);
 }
-DEVICE h16 unturn(const u32* tile,int row, f16 scale,int side){
+template<int Rows> DEVICE h16 unturn(const u32* tile,int row,f16 scale,int side){
     int pair=row/16*8+row%8;
-    Word4 src=*reinterpret_cast<const Word4*>(tile+4*pair+256*side);
+    Word4 src=*reinterpret_cast<const Word4*>(tile+4*pair+2*Rows*side);
     Word4 d;
     #pragma unroll
     for(int i=0;i<4;i++)d[i]=mx_high(src[i]>>((row&8)>>1));
@@ -109,33 +111,51 @@ DEVICE h16 unturn(const u32* tile,int row, f16 scale,int side){
     return __builtin_bit_cast(h16,pairs)*scale;
 }
 template<int TM> DEVICE void column_group(Args a,Group group){
-    constexpr int width=4096, height=768, TN=2;
+    // Paired groups split each 128-row stripe in half. Both workgroups
+    // consume two separate 64-token panels and keep eight accumulators.
+    constexpr int width=4096, height=768, TN=TM==8?1:2;
+    constexpr int Rows=64*TN;
+    const int first=(gy()&1)*(128-Rows);
     constexpr int blocks=width/32, bytes=128*17;
     const int lane=tid()&31, u=lane%16;
-    const int out=16*TN*(gx()*4+tid()/32);
-    SHARED __attribute__((aligned(16))) u32 buf[2][512];
+    const int out=first+gx()*128+16*TN*(tid()/32);
+    SHARED __attribute__((aligned(16))) u32 buf[2][4*Rows];
     const auto tasks=a.at<Task>(0)+group.first;
     const auto w=reinterpret_cast<const u8*>(tasks[0].down)+gx()*blocks*bytes;
     const int base=group.first-a.n[0];
     const h16* packed[TM];
     #pragma unroll
     for(int i=0;i<TM;i++){
-        int src=u+16*i;
-        src=src<group.count?src:0;
-        packed[i]=a.at<h16>(1)+base*(width/16)+src;
+        int src=u+16*(i%4);
+        if constexpr(TM!=8)src=src<group.count?src:0;
+        packed[i]=a.at<h16>(1)+(base+(i/4)*64)*(width/16)+src;
     }
     acc8 acc[TM][TN]={};
-    Word4 next=load_columns(w);
+    Word4 next=load_columns<Rows>(w+first/2);
     #pragma unroll 1
     for(int block=0;block<blocks;block++){
         // Alternating tiles let us write while other waves finish
         // reading the previous tile. One barrier publishes all 128
         // lanes and protects the tile that will be reused next.
         auto tile=buf[block&1];
-        turn(next,tile);
+        turn<Rows>(next,tile);
         sync();
         // Wrap the unused final prefetch inside this stripe.
-        next=load_columns(w+((block+1)%blocks)*bytes);
+        next=load_columns<Rows>(w+first/2+((block+1)%blocks)*bytes);
+        if constexpr(TM==8){
+            // Each wave computes one 16-row output tile. Decode it once
+            // and stream both groups of four input tiles through it.
+            const int local=out%128+u;
+            f16 scale=(f16)mxscale(w[block*bytes+local]);
+            h16 lo=unturn<Rows>(tile,local-first,scale,0);
+            h16 hi=unturn<Rows>(tile,local-first,scale,1);
+            #pragma unroll
+            for(int i=0;i<TM;i++){
+                acc[i][0]=product(packed[i][2*block*64],lo,acc[i][0]);
+                acc[i][0]=product(packed[i][(2*block+1)*64],hi,acc[i][0]);
+            }
+            continue;
+        }
         h16 v[TM][2];
         #pragma unroll
         for(int i=0;i<TM;i++){
@@ -148,7 +168,7 @@ template<int TM> DEVICE void column_group(Args a,Group group){
         for(int j=0;j<TN;j++){
             const int local=(out+16*j+u)%128;
             f16 scale=(f16)mxscale(w[block*bytes+local]);
-            h16 lo=unturn(tile,local,scale,0),hi=unturn(tile,local,scale,1);
+            h16 lo=unturn<Rows>(tile,local,scale,0),hi=unturn<Rows>(tile,local,scale,1);
             #pragma unroll
             for(int i=0;i<TM;i++){
                 acc[i][j]=product(v[i][0],lo,acc[i][j]);
@@ -161,7 +181,7 @@ template<int TM> DEVICE void column_group(Args a,Group group){
         #pragma unroll
         for(int q=0;q<8;q++){
             int t=i*16+q*2+lane/16;
-            if(t<group.count){
+            if(TM==8 || t<group.count){
                 #pragma unroll
                 for(int j=0;j<TN;j++){
                     int r=out+16*j+u;
@@ -175,7 +195,8 @@ template<int TM> DEVICE void column_group(Args a,Group group){
 KERNEL __attribute__((amdgpu_flat_work_group_size(128,128)))
 void column_prefill(Args a){
     auto group=a.at<Group>(3)[gy()];
-    if(group.count>48)column_group<4>(a,group);
+    if(paired_groups<false>(a,group))column_group<8>(a,group);
+    else if(group.count>48)column_group<4>(a,group);
     else if(group.count>32)column_group<3>(a,group);
     else if(group.count>16)column_group<2>(a,group);
     else column_group<1>(a,group);
