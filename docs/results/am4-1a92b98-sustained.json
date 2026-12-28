@@ -1,0 +1,228 @@
+{
+  "configuration": {
+    "version": "0.0.1",
+    "commit": "1a92b98",
+    "model": "Uncensored MXFP4_MOE",
+    "gpu": "Radeon RX 7900 XTX 24 GiB",
+    "cpu": "Ryzen 7 5700X",
+    "memory": "96 GiB DDR4-3200",
+    "rocm": "7.1",
+    "cpu_target": "Rust default",
+    "context": 65536,
+    "slots": 8,
+    "batch": 16384,
+    "hot": 174,
+    "cache_mib": 512,
+    "cpu_workers": 6,
+    "cpu_share": 62,
+    "decode_cpu_share": "auto",
+    "prefill_cpu_rows": 384,
+    "decode_cache": true,
+    "sparse_experts": true,
+    "mtp": "Q8_0",
+    "draft_vocab": 65536,
+    "expert_profile": "local",
+    "quiet": false,
+    "adaptive": true,
+    "tool_draft": true,
+    "blocking_sync": true,
+    "cpu_pacing": true,
+    "junction_c": 84,
+    "bulk_cpu_workers": 8,
+    "long_prefill_cpu_rows": 384,
+    "busy_cache": true,
+    "cpu_thresholds": {
+      "target_c": 75.0,
+      "resume_below_c": 73.0,
+      "stop_c": 85.0
+    },
+    "supervisor_stop_c": {
+      "cpu": 78,
+      "gpu": 89
+    }
+  },
+  "protocol": {
+    "tool": "tools/replay.py",
+    "tool_commit": "07a0bc9",
+    "cases": [
+      "clients"
+    ],
+    "clients": 8,
+    "run": 70639210,
+    "max_tokens_per_request": 128,
+    "duration_s": 600,
+    "pause_s": 0,
+    "temperature": 0,
+    "require_cold": true,
+    "repeat_input": false,
+    "timing": "Back-to-back groups of eight distinct prompts with a fresh run ID per burst. Wall time includes prompts, decoding, cooling, client setup, stats and completion of the last burst. Model load and shutdown are excluded.",
+    "sampling": "Intervals end at the completed burst closest to each minute. Sensor summaries use the external trace about every 0.1 s during the timed run. Supervisor peaks include load and shutdown and use the more frequent guard readings."
+  },
+  "totals": {
+    "bursts": 85,
+    "requests": 680,
+    "generated": 84128,
+    "fresh_input_tokens": 20995,
+    "cached_input_tokens": 0,
+    "finish_counts": {
+      "length": 652,
+      "stop": 28
+    },
+    "wall_s": 607.14339,
+    "combined_tps": 138.56364,
+    "thermal_pause_s": 296.43373,
+    "thermal_pause_pct": 48.82434,
+    "combined_tps_excluding_pauses": 270.76081,
+    "time_between_bursts_and_client_overhead_s": 0.13513,
+    "process_cpu_s": 1565.54975,
+    "expert_bytes": 4979432226816,
+    "median_burst_tps": 129.23376,
+    "median_last_start_ms": 298.2982,
+    "p95_last_start_ms": 305.54127
+  },
+  "traffic": {
+    "routed": 29453480,
+    "resident": 23773632,
+    "pairs_copied": 1489806,
+    "cpu_jobs": 1951695,
+    "promotions": 1257601
+  },
+  "temperature_samples": {
+    "samples": 5895,
+    "cpu_c": {
+      "median": 73.625,
+      "p95": 74.875,
+      "maximum": 75.0
+    },
+    "gpu_junction_c": {
+      "median": 70.0,
+      "p95": 82.0,
+      "maximum": 84.0
+    },
+    "gpu_memory_c": {
+      "median": 72.0,
+      "p95": 78.0,
+      "maximum": 80.0
+    },
+    "gpu_fan_rpm": {
+      "median": 746.0,
+      "p95": 1492.0,
+      "maximum": 1546.0
+    },
+    "cpu_samples_at_or_above_69_5_c": 5848,
+    "cpu_samples_at_or_above_75_c": 105,
+    "gpu_samples_at_or_above_84_c": 31
+  },
+  "supervisor_peaks": {
+    "cpu_c": 75.0,
+    "gpu_junction_c": 86.0,
+    "gpu_edge_c": 63.0,
+    "gpu_memory_c": 80.0,
+    "gpu_fan_rpm": 1547,
+    "device_vram_mib": 24550,
+    "swap_growth_mib": 0,
+    "min_available_mib": 39307
+  },
+  "intervals": [
+    {
+      "end_s": 60.67803,
+      "bursts": 16,
+      "generated": 16072,
+      "combined_tps": 264.87348,
+      "thermal_pause_s": 2.285,
+      "peak_cpu_c": 74.125,
+      "peak_gpu_junction_c": 84.0,
+      "median_gpu_fan_rpm": 1492.0
+    },
+    {
+      "end_s": 118.95134,
+      "bursts": 12,
+      "generated": 11664,
+      "combined_tps": 200.16023,
+      "thermal_pause_s": 15.21146,
+      "peak_cpu_c": 75.0,
+      "peak_gpu_junction_c": 84.0,
+      "median_gpu_fan_rpm": 985.5
+    },
+    {
+      "end_s": 183.02671,
+      "bursts": 9,
+      "generated": 8696,
+      "combined_tps": 135.71518,
+      "thermal_pause_s": 31.1088,
+      "peak_cpu_c": 75.0,
+      "peak_gpu_junction_c": 84.0,
+      "median_gpu_fan_rpm": 746.0
+    },
+    {
+      "end_s": 236.45162,
+      "bursts": 7,
+      "generated": 6960,
+      "combined_tps": 130.27631,
+      "thermal_pause_s": 27.56218,
+      "peak_cpu_c": 75.0,
+      "peak_gpu_junction_c": 84.0,
+      "median_gpu_fan_rpm": 746.0
+    },
+    {
+      "end_s": 299.39311,
+      "bursts": 8,
+      "generated": 7880,
+      "combined_tps": 125.19564,
+      "thermal_pause_s": 33.89902,
+      "peak_cpu_c": 75.0,
+      "peak_gpu_junction_c": 84.0,
+      "median_gpu_fan_rpm": 746.0
+    },
+    {
+      "end_s": 361.23144,
+      "bursts": 7,
+      "generated": 7064,
+      "combined_tps": 114.23336,
+      "thermal_pause_s": 35.69866,
+      "peak_cpu_c": 75.0,
+      "peak_gpu_junction_c": 84.0,
+      "median_gpu_fan_rpm": 747.0
+    },
+    {
+      "end_s": 419.35046,
+      "bursts": 6,
+      "generated": 6040,
+      "combined_tps": 103.92467,
+      "thermal_pause_s": 35.86419,
+      "peak_cpu_c": 75.0,
+      "peak_gpu_junction_c": 82.0,
+      "median_gpu_fan_rpm": 746.0
+    },
+    {
+      "end_s": 476.63005,
+      "bursts": 6,
+      "generated": 6144,
+      "combined_tps": 107.26335,
+      "thermal_pause_s": 34.92059,
+      "peak_cpu_c": 75.0,
+      "peak_gpu_junction_c": 82.0,
+      "median_gpu_fan_rpm": 746.0
+    },
+    {
+      "end_s": 542.89593,
+      "bursts": 7,
+      "generated": 6752,
+      "combined_tps": 101.89255,
+      "thermal_pause_s": 41.05521,
+      "peak_cpu_c": 75.0,
+      "peak_gpu_junction_c": 82.0,
+      "median_gpu_fan_rpm": 746.0
+    },
+    {
+      "end_s": 607.14339,
+      "bursts": 7,
+      "generated": 6856,
+      "combined_tps": 106.7124,
+      "thermal_pause_s": 38.82861,
+      "peak_cpu_c": 75.0,
+      "peak_gpu_junction_c": 81.0,
+      "median_gpu_fan_rpm": 746.0
+    }
+  ]
+}

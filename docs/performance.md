@@ -77,6 +77,51 @@ The AM4 launcher selected six workers for small jobs and eight for groups of 24 
 
 All six solo responses and 24 concurrent responses matched. The first burst took 4.77 s including 930 ms of cooling with the AM4 profile, compared with 4.09 s including 285 ms before. The next two bursts reached 250.7 and 248.1 tok/s. Lower CPU time in the controlled replay did not yield a clear throughput win under sustained load. Both runs peaked at 86 °C junction and 69.5 °C CPU with no swap growth. The AM4 run started at 51 °C junction and 54.8 °C CPU.
 
+## HTTP and agent results on 1a92b98
+
+The [AM4 run with a 75 °C CPU target](results/am4-1a92b98.json) repeated the [previous HTTP suite](#http-and-agent-results-on-8906ec9) on the same host. We kept the model, draft, expert histogram, 16,384-token batch limit, `--hot 174`, 84 °C junction target, fan curve and power cap. We set the CPU resume threshold to 73 °C and the engine stop to 85 °C. An external supervisor covered the entire test, including model loading and shutdown. Its cutoffs were 78 °C CPU and 89 °C on any GPU sensor.
+
+The table gives medians over three rounds with cooling included. The [historical Pyroclast results](#comparing-the-previous-engine) used different settings and generated different text.
+
+| Measurement | `8906ec9` | `1a92b98` | Earlier Pyroclast |
+| --- | ---: | ---: | ---: |
+| 4K prefill, tok/s | 4,756 | 4,781 | 4,381 |
+| 4K first token | 0.888 s | 0.884 s | 0.963 s |
+| 4K generation, tok/s | 138.2 | 139.6 | 157.4 |
+| 16K prefill, tok/s | 4,635 | 4,854 | 4,961 |
+| 16K first token | 3.558 s | 3.398 s | 3.327 s |
+| 16K generation, tok/s | 127.2 | 136.5 | 155.5 |
+| Eight clients combined, tok/s | 154.8 | 288.4 | 282.7 |
+
+Eight clients generated 128 tokens each in three bursts with four seconds of idle time between bursts. Combined throughput was 287.8, 300.8 and 288.4 tok/s. Total cooling fell from 8.782 s to 0.047 s. The last stream started in a median 305 ms, previously 300 ms. The median of the 24 streams’ 95th-percentile gaps between updates fell from 347 to 32 ms. All 26 sequential and 24 concurrent response hashes matched the previous run. Both runs processed 68,461 CPU expert rows and copied 50,945 expert pairs during these bursts.
+
+The machine started cooler this time. The CPU started at 49.25 °C and the junction at 44 °C, compared with 55.25 and 52 °C previously. The CPU stayed below the old 69.5 °C threshold throughout. This comparison shows what the engine delivered with little cooling time. It cannot isolate the effect of raising the CPU target.
+
+All 12 correctness checks, 126 workflow turns, 18 exact rewrites and live Pi and Hermes calls passed. The one-, two- and four-agent medians were 1.21, 1.96 and 2.78 s. Across all 201 requests the CPU peaked at 67 °C, GPU junction at 82 °C and GPU fan at 952 RPM. Swap usage did not grow.
+
+### Ten minutes with eight clients on 1a92b98
+
+On a fresh server we ran the [timed HTTP replay](#repeatable-http-measurements) with eight clients, a 128-token cap and no idle time between bursts. This used different prompts from the three-round test. Each burst used a new marker and restored zero cached tokens. This run used the original 75 °C pause and 73 °C resume thresholds.
+
+The [full measurement](results/am4-1a92b98-sustained.json) covered 680 requests in 85 bursts. We counted 84,128 generated tokens in 607.14 seconds, including the final burst, for **138.6 tok/s combined**. Cooling took 296.43 s (48.8% of elapsed time). The counter combines CPU and GPU pauses. Subtracting these pauses gives 270.8 tok/s, a diagnostic rate that excludes time the clients spent waiting.
+
+Each interval ends at the completed burst closest to the minute boundary. Throughput includes initial prompts, cooling and time between requests.
+
+| Minute | Generated tokens | Combined tok/s | Cooling, seconds | Peak CPU, °C | Median GPU fan, RPM |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 16,072 | 264.9 | 2.29 | 74.1 | 1,492 |
+| 2 | 11,664 | 200.2 | 15.21 | 75.0 | 986 |
+| 3 | 8,696 | 135.7 | 31.11 | 75.0 | 746 |
+| 4 | 6,960 | 130.3 | 27.56 | 75.0 | 746 |
+| 5 | 7,880 | 125.2 | 33.90 | 75.0 | 746 |
+| 6 | 7,064 | 114.2 | 35.70 | 75.0 | 747 |
+| 7 | 6,040 | 103.9 | 35.86 | 75.0 | 746 |
+| 8 | 6,144 | 107.3 | 34.92 | 75.0 | 746 |
+| 9 | 6,752 | 101.9 | 41.06 | 75.0 | 746 |
+| 10 | 6,856 | 106.7 | 38.83 | 75.0 | 746 |
+
+The supervisor saw a peak CPU temperature of 75 °C, a peak GPU junction temperature of 86 °C and zero swap growth. The GPU fan ran at a median 746 RPM and peaked at 1,547 RPM. We measured fan speed only. No sound level or CPU fan tachometer reading was available.
+
 ## HTTP and agent results on 8906ec9
 
 The [three-round run](results/am4-8906ec9.json) used the same 5700X, 7900 XTX, Q8_0 MTP, local expert profile, 16,384-token batch limit, `--hot 174`, 84 °C junction target and four-second gaps as the [previous AM4 run](#http-and-agent-results-on-5e27dd6). The new run started at 52 °C junction and 55.25 °C CPU. It includes the [cache update for busy sessions](#expert-placement-with-six-to-eight-clients), smaller transfers, AVX2 changes and [four-wave projection](#four-waves-for-column-packed-experts). Medians include cooling. The [Pyroclast 0.6.21 results](#comparing-the-previous-engine) came from earlier runs on the same host with different settings and generated text.
