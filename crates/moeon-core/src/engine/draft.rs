@@ -165,8 +165,8 @@ impl Engine {
                 profile: None,
             };
             pass.tick("draft_pace")?;
-            pass.draft_keys(&self.model, head, false, step > 0)?;
-            pass.predict(&self.model, head, step)?;
+            let q_and_proj = pass.draft_keys_fused(&self.model, head, step > 0)?;
+            pass.predict(&self.model, head, step, q_and_proj)?;
             if !adaptive && step + 1 < depth {
                 continue;
             }
@@ -264,13 +264,106 @@ impl Pass<'_> {
         self.keys(&head.k, &head.v, &head.indexer)
     }
 
-    fn predict(&self, model: &Model, head: &Draft, step: usize) -> Result<()> {
+    /// Draft step projection: fuse head.q (and optional indexer.proj) with
+    /// k, v, and idx_k in mqa_proj1..8 when short tiled dispatch is active.
+    pub(super) fn draft_keys_fused(
+        &self,
+        model: &Model,
+        head: &Draft,
+        repeat: bool,
+    ) -> Result<Option<bool>> {
+        if !self.use_tiles || self.count > 8 {
+            self.draft_keys(model, head, false, repeat)?;
+            return Ok(None);
+        }
+        let b = self.b;
+        self.run(
+            "draft_pair",
+            2,
+            self.count,
+            &[
+                self.tables.rows,
+                self.tables.seq,
+                self.tables.ids,
+                model.embed.addr(),
+                self.scratch.x,
+                head.en.addr(),
+                head.hn.addr(),
+                self.scratch.temp,
+            ],
+            &[repeat as usize],
+        )?;
+        self.mat(&head.eh, self.scratch.temp, b.streams.addr(), 2 * D, D)?;
+        self.norm(&head.attn, 0, 0)?;
+        let m = &head.indexer;
+        let x = self.scratch.x;
+        let mq = &self.scratch.mqa;
+        const MQA: [&str; 8] = [
+            "mqa_proj1",
+            "mqa_proj2",
+            "mqa_proj3",
+            "mqa_proj4",
+            "mqa_proj5",
+            "mqa_proj6",
+            "mqa_proj7",
+            "mqa_proj8",
+        ];
+        let with_proj = self.time > 2048 && m.proj.size() != D * 4 * 4;
+        self.run(
+            MQA[self.count - 1],
+            if with_proj { 297 } else { 296 },
+            1,
+            &[
+                head.q.addr(),
+                x,
+                head.k.addr(),
+                head.v.addr(),
+                m.key.addr(),
+                m.proj.addr(),
+                mq.q,
+                mq.k,
+                mq.v,
+                mq.idx,
+                mq.proj,
+            ],
+            &[if with_proj { 4 } else { 0 }, 0, 0, 0, self.count],
+        )?;
+        self.run(
+            "center_index",
+            self.count,
+            1,
+            &[mq.idx, m.kn.addr(), m.kb.addr(), mq.idx],
+            &[],
+        )?;
+        self.run(
+            "append_kv",
+            self.count,
+            1,
+            &[self.tables.seq, self.tables.rows, mq.k, mq.v, mq.idx],
+            &[m.index],
+        )?;
+        Ok(Some(with_proj))
+    }
+
+    fn predict(
+        &self,
+        model: &Model,
+        head: &Draft,
+        step: usize,
+        q_and_proj: Option<bool>,
+    ) -> Result<()> {
         let b = self.b;
         let n = self.count;
         let x = self.scratch.x;
         let y = b.y.addr();
-        self.mat(&head.q, x, self.scratch.mqa.q, D, 4096)?;
-        self.attend(&head.out, &head.indexer, false)?;
+        let proj_done = match q_and_proj {
+            Some(done) => done,
+            None => {
+                self.mat(&head.q, x, self.scratch.mqa.q, D, 4096)?;
+                false
+            }
+        };
+        self.attend(&head.out, &head.indexer, proj_done)?;
         self.norm(&head.shortcut, 0, 0)?;
         if self.use_tiles && n <= 8 {
             self.short_route(
@@ -320,8 +413,12 @@ impl Pass<'_> {
         self.proj(&head.shared_up, x, self.scratch.temp, [D, 4096, 4096], true)?;
         self.mat(&head.shared_down, self.scratch.temp, y, 4096, D)?;
         self.run(
-            "fast_up",
-            512,
+            if self.use_tiles {
+                "single_up4"
+            } else {
+                "fast_up"
+            },
+            if self.use_tiles { 128 } else { 512 },
             n * 10,
             &[tasks, b.latent.addr(), self.scratch.experts.raw],
             &[],

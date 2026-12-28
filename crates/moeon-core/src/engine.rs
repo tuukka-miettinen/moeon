@@ -2190,7 +2190,8 @@ impl Pass<'_> {
                 0
             };
             let (up, down, grid, used) = match (self.use_tiles, pairs) {
-                (true, 2..) => ("paired_up", "paired_down", 256, pairs),
+                (true, 2..) => ("paired_up", "paired_down", 128, pairs),
+                (true, _) if count >= 4 => ("single_up4", "fast_down", 128, 0),
                 (true, _) => ("single_up", "fast_down", 256, 0),
                 (false, _) => ("mx_up", "mx_down", 512, 0),
             };

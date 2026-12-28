@@ -1,29 +1,40 @@
 // Reuse a Q8 weight tile across short multi-agent batches. Keeping the
 // per-row dot order identical to mat8 also makes packed replay testable.
-template<int Batch,int Steps=1> DEVICE void packed_row(Args a,int row){
-    int first=gy()*Batch;
-    int width=a.n[0], height=a.n[1], stride=a.n[2];
+template<int Batch,int Steps=1> DEVICE void packed_row(Args a,u32 row){
+    const u32 first=gy()*Batch;
+    const u32 width=a.n[0], height=a.n[1], stride=a.n[2];
     if(row>=height)return;
-    const auto weight=a.at<u8>(0)+row*(width/32)*34;
-    int lane=tid()&31, q=(lane&7)*4;
+    const u32 blocks=width/32;
+    const auto weight=a.at<u8>(0)+(u64)row*blocks*34;
+    const float GLOBAL* xbase[Batch];
+    #pragma unroll
+    for(int k=0;k<Batch;k++){
+        u32 t=first+k<a.n[4]?first+k:first;
+        xbase[k]=a.at(1)+(u64)t*width;
+    }
+    const u32 lane=tid()&31, q=(lane&7)*4;
     float acc[Batch]={};
     // Four 128-element stripes give the wave independent loads while
     // preserving the order of every multiply-add in the accumulator.
-    for(int base=lane>>3;base<width/32;base+=4*Steps){
+    for(u32 base=lane>>3;base<blocks;base+=4*Steps){
+        u32 codes[Steps];
+        f16 scales[Steps];
         #pragma unroll
-        for(int part=0;part<Steps;part++){
-            int b=base+4*part;
-            const auto packet=weight+34*b;
-            u32 code=load4(packet+2+q);
-            float scale=(float)*reinterpret_cast<const f16 GLOBAL*>(packet);
+        for(u32 part=0;part<Steps;part++){
+            u32 off=(base+4*part)*34;
+            codes[part]=load4(weight+off+2+q);
+            scales[part]=*reinterpret_cast<const f16 GLOBAL*>(weight+off);
+        }
+        #pragma unroll
+        for(u32 part=0;part<Steps;part++){
+            u32 xoff=(base+4*part)*32+q;
+            float scale=(float)scales[part];
             f4 decoded;
             #pragma unroll
-            for(int j=0;j<4;j++)decoded[j]=(float)(signed char)(code>>(8*j));
+            for(int j=0;j<4;j++)decoded[j]=(float)(signed char)(codes[part]>>(8*j));
             #pragma unroll
             for(int k=0;k<Batch;k++){
-                int t=first+k<a.n[4]?first+k:first;
-                auto p=a.at(1)+t*width+b*32+q;
-                f4 x=*reinterpret_cast<const f4 GLOBAL*>(p);
+                f4 x=*reinterpret_cast<const f4 GLOBAL*>(xbase[k]+xoff);
                 float sum=0;
                 #pragma unroll
                 for(int j=0;j<4;j++)sum=fma(decoded[j],x[j],sum);
@@ -35,11 +46,11 @@ template<int Batch,int Steps=1> DEVICE void packed_row(Args a,int row){
     for(int k=0;k<Batch;k++){
         float y=reduce32(acc[k]);
         if(!lane && first+k<a.n[4])
-            a.at(2)[(first+k)*stride+row]=a.n[3]?square_relu(y):y;
+            a.at(2)[(u64)(first+k)*stride+row]=a.n[3]?square_relu(y):y;
     }
 }
 template<int Batch> DEVICE void packed_q8(Args a){
-    int row=gx()*8+wave_id();
+    u32 row=gx()*8+wave_id();
     if(a.n[0]%512==0)packed_row<Batch,4>(a,row);
     else packed_row<Batch>(a,row);
 }

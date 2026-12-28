@@ -119,7 +119,7 @@ KERNEL void mqa_sum(Args a){
 
 // Four output columns per lane in 4 waves (128 threads), halving address
 // setup and doubling value-vector load width over mqa_sum.
-KERNEL void mqa_sum4(Args a){
+KERNEL WG128 void mqa_sum4(Args a){
     constexpr int V=4;
     SHARED u64 values[WINDOW];
     const u32 width=512/V;

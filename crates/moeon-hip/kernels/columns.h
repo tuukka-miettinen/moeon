@@ -4,6 +4,16 @@
 // The two nibbles of a byte select rows i and i+8 within a 16-row group.
 // A short batch writes eight partials to the reusable input workspace.
 // The direct path keeps large batches within the original memory budget.
+DEVICE f4 unpack_col_levels(u32 code){
+    u32 hi=mx_high(code);
+    f4 v;
+    #pragma unroll
+    for(int k=0;k<4;k++){
+        u16 level=(u16)((hi>>(8*k))<<8);
+        v[k]=(float)__builtin_bit_cast(f16,level);
+    }
+    return v;
+}
 template<int Parts,int Step> DEVICE void stripe_sum(Args a){
     constexpr int Ahead=8;
     const int lane=tid()&31,wave=wave_id(), stripe=gx()/Parts, part=gx()%Parts;
@@ -42,7 +52,7 @@ template<int Parts,int Step> DEVICE void stripe_sum(Args a){
             for(int k=0;k<Ahead;k++){
                 if(k<take){
                     const auto code=codes[k];
-                    const f4 f=unpack_levels(code|(code<<12));
+                    const f4 f=unpack_col_levels(code|(code<<12));
                     const float value=__builtin_bit_cast(float,__builtin_amdgcn_readlane(__builtin_bit_cast(int,mine),indices[k]));
                     #pragma unroll
                     for(int r=0;r<4;r++)partial[r]=fma(f[r],value,partial[r]);

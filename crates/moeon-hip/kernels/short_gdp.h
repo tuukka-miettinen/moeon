@@ -2,10 +2,10 @@
 // from more independent waves. With eight inputs, four adjacent outputs
 // can share one activation load. All six heights are multiples of four.
 template<int Batch> DEVICE void project_gdp(Args a){
-    constexpr int Rows=Batch<=3?1:(Batch==8?4:2);
-    int row=(gx()*8+tid()/32)*Rows;
+    constexpr u32 Rows=Batch<=3?1:(Batch==8?4:2);
+    u32 row=(gx()*8+wave_id())*Rows;
     u64 w,dst;
-    int rows,stride;
+    u32 rows,stride;
     // Keep source indices constant so they can be scalarized by Clang.
     if(row<3072){
         w=a.p[0];dst=a.p[7];rows=3072;stride=CHANNELS;

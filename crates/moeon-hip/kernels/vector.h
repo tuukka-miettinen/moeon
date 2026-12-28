@@ -1,49 +1,46 @@
-// Decode four E2M1 nibbles together. All levels are exactly representable
-// in f16. Convert them to float before any multiply or accumulation.
+// Decode four E2M1 nibbles into two packed f16x2 vectors. All levels are
+// exact in f16 (low byte zero). v_fma_mix_f32 consumes each half directly.
+using h2 = f16 __attribute__((ext_vector_type(2)));
 DEVICE f4 unpack_levels(u32 code){
     u32 hi=mx_high(code);
-    f4 v;
-    #pragma unroll
-    for(int k=0;k<4;k++){
-        u16 level=(u16)((hi>>(8*k))<<8);
-        v[k]=(float)__builtin_bit_cast(f16,level);
-    }
-    return v;
+    h2 p01=__builtin_bit_cast(h2,__builtin_amdgcn_perm(hi,0u,0x05000400u));
+    h2 p23=__builtin_bit_cast(h2,__builtin_amdgcn_perm(hi,0u,0x07000600u));
+    return f4{(float)p01[0],(float)p01[1],(float)p23[0],(float)p23[1]};
 }
 
 // The 768-wide up projection has exactly three iterations. Read four
 // packets per lane at a time for the 4096-wide down projection.
-template<int Steps> DEVICE float mx_packed_row(const u8 GLOBAL* w,const float GLOBAL* x,int width){
-    const int lane=tid()&31,q=(lane&3)*4;
+template<int Steps> DEVICE float mx_packed_row(const u8 GLOBAL* w,const float GLOBAL* x,u32 width){
+    const u32 lane=tid()&31,q=(lane&3)*4;
     float total=0;
-    for(int start=lane>>2;start<width/32;start+=8*Steps){
+    for(u32 start=lane>>2;start<width/32;start+=8*Steps){
         #pragma unroll
-        for(int p=0;p<Steps;p++){
-            int b=start+8*p;
-            const auto packet=w+17*b;
-            u32 code=load4(packet+1+q);
+        for(u32 p=0;p<Steps;p++){
+            u32 b=start+8*p;
+            u32 off=17*b;
+            u32 code=load4(w+off+1+q);
             f4 lo=unpack_levels(code),hi=unpack_levels(code>>4);
-            f4 xx=*reinterpret_cast<const f4 GLOBAL*>(x+b*32+q);
-            f4 yy=*reinterpret_cast<const f4 GLOBAL*>(x+b*32+q+16);
+            f4 xx=*reinterpret_cast<const f4 GLOBAL*>(x+(b*32+q));
+            f4 yy=*reinterpret_cast<const f4 GLOBAL*>(x+(b*32+q+16));
             float a=0,bv=0;
             #pragma unroll
             for(int i=0;i<4;i++){
                 a=fma(lo[i],xx[i],a);
                 bv=fma(hi[i],yy[i],bv);
             }
-            total=fma(a+bv,mxscale(*packet),total);
+            total=fma(a+bv,mxscale(w[off]),total);
         }
     }
     return reduce32(total);
 }
-template<bool Up> DEVICE void fast_experts(Args a,int pos=gy()){
+template<bool Up> DEVICE void fast_experts(Args a,u32 pos=gy()){
     auto job=a.at<Task>(0)[pos];
-    int r=gx()*8+wave_id();
-    constexpr int width=Up?768:4096;
-    auto w=global_ptr<const u8>(Up?job.up:job.down);
-    auto x=a.at(1)+(Up?job.input:pos)*width;
-    float v=mx_packed_row<Up?3:4>(w+r*(width/32*17),x,width);
-    if(!(tid()&31))a.at(2)[(Up?pos:job.output)*(Up?4096:768)+r]=Up?square_relu(v):v;
+    u32 r=gx()*8+wave_id();
+    constexpr u32 width=Up?768:4096;
+    auto w=global_ptr<const u8>(Up?job.up:job.down)+(u64)r*(width/32*17);
+    auto x=a.at(1)+(u64)(Up?job.input:pos)*width;
+    float v=mx_packed_row<Up?3:4>(w,x,width);
+    if(!(tid()&31))a.at(2)[(u64)(Up?pos:job.output)*(Up?4096:768)+r]=Up?square_relu(v):v;
 }
 KERNEL WG256 void fast_up(Args a){fast_experts<true>(a);}
 KERNEL WG256 void fast_down(Args a){fast_experts<false>(a);}
@@ -80,32 +77,41 @@ KERNEL void merge_host(Args a){
 // A wave handles one or two tokens for the same expert. Reuse its
 // unpacked weights and keep independent accumulators per token.
 template<bool Up,int Rows,int Steps,int Tokens>
-DEVICE void expert_rows(Args a,int pos,int stripe){
-    constexpr int width=Up?768:4096;
-    constexpr int height=Up?4096:768;
-    constexpr int blocks=width/32;
+DEVICE void expert_rows(Args a,u32 pos,u32 stripe){
+    constexpr u32 width=Up?768:4096;
+    constexpr u32 height=Up?4096:768;
+    constexpr u32 blocks=width/32;
     const auto jobs=a.at<Task>(0)+pos;
-    const auto w=global_ptr<const u8>(Up?jobs[0].up:jobs[0].down);
-    const int first=(stripe*8+wave_id())*Rows;
-    const int lane=tid()&31,q=(lane&3)*4;
+    const u32 first=(stripe*8+wave_id())*Rows;
+    const auto w=global_ptr<const u8>(Up?jobs[0].up:jobs[0].down)+(u64)first*(blocks*17);
+    const float GLOBAL* xbase[Tokens];
+    #pragma unroll
+    for(int t=0;t<Tokens;t++)xbase[t]=a.at(1)+(u64)(Up?jobs[t].input:pos+t)*width;
+    const u32 lane=tid()&31,q=(lane&3)*4;
     float total[Rows][Tokens]={};
-    for(int base=lane>>2;base<blocks;base+=8*Steps){
+    for(u32 base=lane>>2;base<blocks;base+=8*Steps){
         #pragma unroll
-        for(int p=0;p<Steps;p++){
-            const int b=base+8*p;
+        for(u32 p=0;p<Steps;p++){
+            const u32 b=base+8*p;
+            const u32 xoff=b*32+q;
             f4 xx[Tokens],yy[Tokens];
             #pragma unroll
             for(int t=0;t<Tokens;t++){
-                auto x=a.at(1)+(Up?jobs[t].input:pos+t)*width+b*32+q;
-                xx[t]=*reinterpret_cast<const f4 GLOBAL*>(x);
-                yy[t]=*reinterpret_cast<const f4 GLOBAL*>(x+16);
+                xx[t]=*reinterpret_cast<const f4 GLOBAL*>(xbase[t]+xoff);
+                yy[t]=*reinterpret_cast<const f4 GLOBAL*>(xbase[t]+xoff+16);
+            }
+            u32 codes[Rows];
+            u8 exps[Rows];
+            #pragma unroll
+            for(u32 r=0;r<Rows;r++){
+                const u32 woff=(r*blocks+b)*17;
+                codes[r]=load4(w+woff+1+q);
+                exps[r]=w[woff];
             }
             #pragma unroll
             for(int r=0;r<Rows;r++){
-                auto packet=w+((first+r)*blocks+b)*17;
-                u32 code=load4(packet+1+q);
-                f4 lo=unpack_levels(code), hi=unpack_levels(code>>4);
-                float scale=mxscale(*packet);
+                f4 lo=unpack_levels(codes[r]), hi=unpack_levels(codes[r]>>4);
+                float scale=mxscale(exps[r]);
                 #pragma unroll
                 for(int t=0;t<Tokens;t++){
                     float left=0,right=0;
@@ -121,24 +127,25 @@ DEVICE void expert_rows(Args a,int pos,int stripe){
     }
     #pragma unroll
     for(int t=0;t<Tokens;t++){
-        const int offset=(Up?pos+t:jobs[t].output)*height;
+        const u64 offset=(u64)(Up?pos+t:jobs[t].output)*height+first;
         #pragma unroll
         for(int r=0;r<Rows;r++){
             float v=reduce32(total[r][t]);
-            if(!lane)a.at(2)[offset+first+r]=Up?square_relu(v):v;
+            if(!lane)a.at(2)[offset+r]=Up?square_relu(v):v;
         }
     }
 }
-// Two outputs per wave allow all three 256-element stripes to stay in
-// flight, including when two tokens share the weights.
+// Two outputs per wave keep small cold dispatches balanced across CUs;
+// four outputs per wave amortize input loads for larger expert batches.
 KERNEL WG256 void single_up(Args a){expert_rows<true,2,3,1>(a,gy(),gx());}
+KERNEL WG256 void single_up4(Args a){expert_rows<true,4,3,1>(a,gy(),gx());}
 
 // The paired jobs occupy the prefix of this dispatch. Each remaining
 // group reads a single record after those pairs.
 KERNEL WG256 void paired_up(Args a){
-    const int pairs=a.n[0];
-    if(gy()<pairs)expert_rows<true,2,3,2>(a,gy()*2,gx());
-    else expert_rows<true,2,3,1>(a,gy()+pairs,gx());
+    const u32 pairs=a.n[0];
+    if(gy()<pairs)expert_rows<true,4,3,2>(a,gy()*2,gx());
+    else expert_rows<true,4,3,1>(a,gy()+pairs,gx());
 }
 // Each pair takes 48 blocks, each single takes 96. Skip the unused
 // half row of blocks for an odd number of pairs.
