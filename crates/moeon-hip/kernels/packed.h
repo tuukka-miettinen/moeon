@@ -109,6 +109,22 @@ KERNEL void duo6(Args a){paired_q8<6>(a);}
 KERNEL void duo7(Args a){paired_q8<7>(a);}
 KERNEL void duo8(Args a){paired_q8<8>(a);}
 
+// Twelve tokens share each packet. Three rows per wave cover the
+// 24/72 GDP outputs without padding, four cover the 128/256 MQA outputs.
+// The dispatcher supplies whole groups of rows and q8_rows masks tokens.
+KERNEL __attribute__((amdgpu_flat_work_group_size(256,256)))
+void prefill_rates(Args a){
+    a.n[0]=HIDDEN;
+    a.n[3]=0;
+    q8_rows<12,2,3,1>(a,(gx()*8+tid()/32)*3);
+}
+KERNEL __attribute__((amdgpu_flat_work_group_size(256,256)))
+void prefill_keys(Args a){
+    a.n[0]=HIDDEN;
+    a.n[3]=0;
+    q8_rows<12,1,4,1>(a,(gx()*8+tid()/32)*4);
+}
+
 // Interleave four 128-element stripes of a Q8 vocabulary row. Each
 // lane gets one 16-byte load per group. Scales occupy the first 192
 // bytes and the full row still uses 3,264 bytes.

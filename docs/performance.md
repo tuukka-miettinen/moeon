@@ -76,6 +76,19 @@ Time to readiness fell by 22.7 s (41%). Peaks include one warmup, a short reques
 
 In a separate [404-token replay](#timing-the-same-404-token-continuation) with 4,648 permanent slots, block loading took 53.5 and 29.1 s. All 262,144 prompt logits and 34,386 compact verification fields matched bit for bit. Both runs copied 5,767 expert pairs and used 12,847 CPU rows in generation. Active decode was 141.3 and 140.6 tok/s respectively. The saving comes at startup.
 
+### Narrow Q8 projections during prefill
+
+The [packed Q8 kernels](../crates/moeon-hip/kernels/packed.h) share a weight packet across 12 tokens. One wave computes three adjacent GDP outputs (24 or 72 in all) or four MQA outputs (128 or 256 in all). The lane mapping, FP32 accumulation order and output stride stay the same. In a sweep from 96 to 16,360 tokens the 24-output projection took 19% longer at 320 tokens and 19% less time at 1,024. The [dispatcher](../crates/moeon-core/src/engine.rs) keeps the previous kernels below 1,024 rows.
+
+We timed both paths in one instrumented build on the AM4 host with NemoChonk MXFP4_MOE and the Q8_0 draft loaded. Each pass started from the same expert profile with 4,648 permanent slots, a 16,384-row batch limit, six to eight CPU workers and a budget of 384 CPU rows per routed layer. We confirmed fan rotation with a paced warmup before starting each timer. Wall times include cooling during the prompt.
+
+| Prompt tokens | Previous runs (ms) | 12-token runs (ms) | Mean time saved |
+| ---: | ---: | ---: | ---: |
+| 4,096 | 858.1, 862.7 | 852.0, 852.4 | 8.2 ms |
+| 16,360 | 3,385.5, 3,390.2 | 3,363.4, 3,369.7 | 21.3 ms |
+
+We ran the previous kernels first and last at 4K and reversed the order at 16K. All 262,144 final scores matched bit for bit at each length. Expert copies and CPU rows also matched. Peak GPU junction was 82 °C and peak CPU temperature was 65.1 °C. Swap usage stayed flat. The [tiles example](../examples/tiles.rs) checks every output against the scalar reference at 1,024, 1,032 and 1,033 tokens, including the unused tail of the last tile.
+
 ### Two short-batch experiments on AM4
 
 We kept the existing decode kernels and cache policy after two tests on the same 404-token continuation. Each run restored the local expert profile and replayed the same 193 verification groups. Rates below exclude cooling and prompt processing.

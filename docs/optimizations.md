@@ -44,6 +44,7 @@ For layout changes, compare complete GPU-only logits, draft IDs and resumed chec
 | --- | --- |
 | RDNA 3 kernels | [Native HIP kernels](../crates/moeon-hip/kernels) target gfx1100 with wave32 for the RX 7900 XTX. |
 | GPU matrix instructions | [WMMA](../crates/moeon-hip/kernels/tiles.h) accelerates larger groups. Small batches use wave-level vector kernels. |
+| Narrow Q8 projections | At 1,024 prompt rows and above, [GDP and MQA projections](performance.md#narrow-q8-projections-during-prefill) reuse a weight packet across 12 tokens and each activation across three or four outputs. |
 | Register pressure | Kernel tuning includes inspection of register allocation and scratch memory in the compiled device code. Resource use depends on the shape and compiler. |
 | Memory tiling and reuse | [Dense panels](../crates/moeon-hip/kernels/panels.h), [gathered expert inputs](performance.md#gathering-expert-inputs-once) and [shared weight reads](../crates/moeon-hip/kernels/vector.h) reduce repeated loads. |
 | Mixed precision | [Supported layout](../crates/moeon-core/src/gguf.rs) uses MXFP4 experts, Q8_0 dense matrices and floating-point routing. GSQ-RCO IQ3_S is planned. IQ2 is unsupported. |

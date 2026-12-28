@@ -1337,6 +1337,25 @@ impl Pass<'_> {
                 &[width, height, stride, act as usize, n],
             );
         }
+        // The narrow GDP and MQA matrices can reuse a stripe across
+        // three or four adjacent rows. Wait for enough prompt rows to
+        // fill the GPU even on the 24-output projection.
+        if self.use_tiles && n >= 1024 && width == D && !act {
+            let tile = match height {
+                24 | 72 => Some(("prefill_rates", 24)),
+                128 | 256 => Some(("prefill_keys", 32)),
+                _ => None,
+            };
+            if let Some((key, rows)) = tile {
+                return self.run(
+                    key,
+                    height / rows,
+                    n.div_ceil(12),
+                    &[w.addr(), x, y],
+                    &[width, height, stride, 0, n],
+                );
+            }
+        }
         // Two output rows share each activation read. Four packets in
         // flight help small batches. Larger batches use two to save VGPRs.
         if self.use_tiles

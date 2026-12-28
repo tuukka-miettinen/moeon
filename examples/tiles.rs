@@ -13,24 +13,19 @@ fn main() -> Result<()> {
     let mut monitor = Monitor::new(&d.info.pci)?;
     let mut seed = 1234567u32;
     for (name, k, n) in [
+        ("blk.0.ssm_alpha.weight", 3072, 24),
+        ("blk.0.ssm_beta.weight", 3072, 72),
+        ("blk.3.indexer.attn_k.weight", 3072, 128),
+        ("blk.3.attn_k.weight", 3072, 256),
         ("blk.0.attn_k.weight", 3072, 9216),
         ("blk.3.ffn_latent_down.weight", 3072, 768),
         ("blk.3.ffn_down_shexp.weight", 4096, 3072),
     ] {
         let weight = d.upload(w.checked(name, Kind::Q8, &[k, n])?)?;
-        for m in [17usize, 256, 1024] {
-            let x = (0..m * k)
-                .map(|_| {
-                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                    (seed as i32 as f32) * 4.656613e-10
-                })
-                .collect::<Vec<_>>();
-            let input = d.upload(&x)?;
-            let output = d.allocate(m * n * 4)?;
-            let mut reference = vec![0f32; m * n];
-            let mut tmp = vec![0f32; m * n];
-            let mut perf = vec![];
-            for (key, tile_n, tile_m) in [
+        let kernels: &[(&str, usize, usize)] = match n {
+            24 | 72 => &[("mat8", 8, 1), ("pack8", 8, 8), ("prefill_rates", 24, 12)],
+            128 | 256 => &[("mat8", 8, 1), ("duo8", 16, 8), ("prefill_keys", 32, 12)],
+            _ => &[
                 ("mat8", 8, 1),
                 ("pack8", 8, 8),
                 ("tile12", 128, 32),
@@ -38,7 +33,29 @@ fn main() -> Result<()> {
                 ("tile24", 256, 64),
                 ("tile42", 128, 128),
                 ("tile41", 64, 128),
-            ] {
+            ],
+        };
+        // Check the dispatch boundary, a complete tile and a one-token tail.
+        let batches = if n <= 256 {
+            [1024usize, 1032, 1033]
+        } else {
+            [17, 256, 1024]
+        };
+        for m in batches {
+            let x = (0..m * k)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (seed as i32 as f32) * 4.656613e-10
+                })
+                .collect::<Vec<_>>();
+            let input = d.upload(&x)?;
+            // Include the unused tail in the comparison to catch stray stores.
+            let len = if n <= 256 { m.next_multiple_of(12) } else { m } * n;
+            let output = d.allocate(len * 4)?;
+            let mut reference = vec![0f32; len];
+            let mut tmp = vec![0f32; len];
+            let mut perf = vec![];
+            for &(key, tile_n, tile_m) in kernels {
                 monitor.poll(&d)?;
                 let launch = || unsafe {
                     d.run(
@@ -59,6 +76,15 @@ fn main() -> Result<()> {
                 output.read(0, &mut tmp)?;
                 if key == "mat8" {
                     reference.copy_from_slice(&tmp);
+                }
+                if n <= 256 {
+                    ensure!(
+                        reference
+                            .iter()
+                            .zip(&tmp)
+                            .all(|(a, b)| a.to_bits() == b.to_bits()),
+                        "{key} {m}x{k}x{n} differs from mat8"
+                    );
                 }
                 let (mut sq, mut err) = (0f64, 0f64);
                 for (&a, &b) in reference.iter().zip(&tmp) {
