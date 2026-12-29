@@ -1,4 +1,4 @@
-//! Check the two prefill stream kernels against the separate FP32 passes.
+//! Check fused decoding and prefill stream kernels against the separate FP32 passes.
 use anyhow::{Result, ensure};
 use moeon_core::{
     gguf::{Kind, Weights},
@@ -46,6 +46,93 @@ fn main() -> Result<()> {
         seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
         (seed as i32 as f32) * 4.656613e-10
     };
+    // The following read can overwrite the projection input only after
+    // all output channels have been produced. The expansion case also
+    // reuses the buffer containing the shared FFN addend.
+    let flags = d.upload(&[0u32; 1])?;
+    for (width, matrix) in [
+        (768, "blk.3.ffn_latent_up.weight"),
+        (1536, "blk.0.attn_output.weight"),
+        (4096, "blk.3.ffn_down_shexp.weight"),
+        (12288, "blk.0.ffn_down.weight"),
+    ] {
+        let w = d.upload(w.checked(matrix, Kind::Q8, &[width, D])?)?;
+        for rows in 1..=4usize {
+            let mut random = |n| (0..n).map(|_| value()).collect::<Vec<_>>();
+            let data = random(3 * rows * D);
+            let before = d.upload(&data)?;
+            let streams = d.upload(&data)?;
+            let x = d.upload(&random(rows * width.max(D)))?;
+            let tmp = d.upload(&random(rows * D))?;
+            let add = if width == 768 { tmp.addr() } else { 0 };
+            let ref_out = d.allocate(rows * D * 4)?;
+            let shape = [width as u32, D as u32, D as u32, 0, rows as u32];
+            monitor.poll(&d)?;
+            // SAFETY: all variants cover D output channels. The input
+            // allocation holds both the original width and the result.
+            unsafe {
+                d.run(
+                    ["duo_write1", "duo_write2", "duo_write3", "duo_write4"][rows - 1],
+                    [(D / 16) as u32, 1, 1],
+                    256,
+                    Launch::args(
+                        &[
+                            w.addr(),
+                            x.addr(),
+                            before.addr(),
+                            mix.addr(),
+                            write.addr(),
+                            add,
+                        ],
+                        &shape,
+                    ),
+                )?;
+                d.run(
+                    "read_streams",
+                    [rows as u32, 1, 1],
+                    256,
+                    Launch::args(
+                        &[before.addr(), fc.addr(), fnorm.addr(), ref_out.addr()],
+                        &[],
+                    ),
+                )?;
+                d.run(
+                    ["duo_wr1", "duo_wr2", "duo_wr3", "duo_wr4"][rows - 1],
+                    [(D / 16) as u32, 1, 1],
+                    256,
+                    Launch::args(
+                        &[
+                            w.addr(),
+                            x.addr(),
+                            streams.addr(),
+                            mix.addr(),
+                            write.addr(),
+                            add,
+                            fc.addr(),
+                            fnorm.addr(),
+                            x.addr(),
+                            flags.addr(),
+                            tmp.addr(),
+                        ],
+                        &shape,
+                    ),
+                )?;
+            }
+            d.sync()?;
+            compare("decode write", &before, &streams)?;
+            let mut expected = vec![0u32; rows * D];
+            let mut observed = vec![0u32; rows * D];
+            ref_out.read(0, &mut expected)?;
+            x.read(0, &mut observed)?;
+            ensure!(
+                observed == expected,
+                "decode read differs for {matrix}, {rows} rows"
+            );
+            let mut flag = [1u32];
+            flags.read(0, &mut flag)?;
+            ensure!(flag[0] == 0, "stale decode completion counter");
+        }
+    }
     // Dispatch cutoff, full 32-row tile and one live row in the last tile.
     for rows in [2048usize, 2064, 2065, 4095, 4096, 4097] {
         let padded = rows.next_multiple_of(32);

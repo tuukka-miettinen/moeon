@@ -162,11 +162,20 @@ DEVICE void q8_rows(Args a, u32 row=gx()*(8*Rows)+wave_id()){
                 float update=add?(add[t*HIDDEN+col]+y):y;
                 float GLOBAL* s=a.at(2)+3*HIDDEN*t+col;
                 float p=s[0], qv=s[HIDDEN], rv=s[HIDDEN*2];
+                float out[3];
                 #pragma unroll
                 for(int j=0;j<3;j++){
                     const auto m=mix+j*3;
                     float prev=fma(p,(float)m[0],fma(qv,(float)m[1],rv*(float)m[2]));
-                    s[j*HIDDEN]=fma(coeff[j],update,prev);
+                    out[j]=fma(coeff[j],update,prev);
+                    s[j*HIDDEN]=out[j];
+                }
+                if constexpr(ReadNext){
+                    // Mix the next read while all three streams are in
+                    // registers. Only its RMS normalization needs a fence.
+                    const auto rw=a.at(6);
+                    float h=fma(out[2],rw[2],fma(out[1],rw[1],out[0]*rw[0]));
+                    a.at(10)[t*HIDDEN+col]=h;
                 }
             }
         }
@@ -183,8 +192,7 @@ DEVICE void q8_rows(Args a, u32 row=gx()*(8*Rows)+wave_id()){
             if(!is_last)return;
             __builtin_amdgcn_fence(__ATOMIC_ACQUIRE,"agent");
             if(tid()==0)__scoped_atomic_store_n(a.at<u32>(9),0u,__ATOMIC_RELEASE,__MEMORY_SCOPE_DEVICE);
-            const auto rw=a.at(6), rn=a.at(7);
-            const float w0=rw[0], w1=rw[1], w2=rw[2];
+            const auto rn=a.at(7);
             SHARED float parts[Batch][8];
             const u32 w=wave_id(), t0=tid();
             float rnv[12];
@@ -194,11 +202,11 @@ DEVICE void q8_rows(Args a, u32 row=gx()*(8*Rows)+wave_id()){
             float sums[Batch]={};
             #pragma unroll
             for(u32 tok=0;tok<Batch;tok++){
-                const auto sx=a.at(2)+3*HIDDEN*tok;
+                const auto mixed=a.at(10)+HIDDEN*tok;
                 #pragma unroll
                 for(int k=0;k<12;k++){
                     u32 idx=k*256+t0;
-                    float h=fma(sx[2*HIDDEN+idx],w2,fma(sx[HIDDEN+idx],w1,sx[idx]*w0));
+                    float h=mixed[idx];
                     v[tok][k]=h;
                     sums[tok]=fma(h,h,sums[tok]);
                 }
@@ -208,7 +216,7 @@ DEVICE void q8_rows(Args a, u32 row=gx()*(8*Rows)+wave_id()){
                 float psum=reduce32(sums[tok]);
                 if(!lane)parts[tok][w]=psum;
             }
-            sync();
+            sync_lds();
             #pragma unroll
             for(u32 tok=0;tok<Batch;tok++){
                 float total=reduce32(lane<8?parts[tok][lane]:0.f);

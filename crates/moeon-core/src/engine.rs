@@ -1847,6 +1847,12 @@ impl Pass<'_> {
         if self.use_tiles && self.count <= 4 && width.is_multiple_of(256) {
             if let Some(NextRead::Single(nr)) = next_read {
                 const KEYS: [&str; 4] = ["duo_wr1", "duo_wr2", "duo_wr3", "duo_wr4"];
+                // Normalized output may alias the projection input. Store
+                // the intermediate read in y until every wave has finished.
+                // For the routed expansion each lane consumes its own addend
+                // from y before overwriting that element.
+                debug_assert!(self.count <= self.b.safe_y_rows());
+                debug_assert_ne!(x, self.b.y.addr());
                 self.run(
                     KEYS[self.count - 1],
                     D / 16,
@@ -1862,6 +1868,7 @@ impl Pass<'_> {
                         nr.norm,
                         self.scratch.x,
                         self.b.route_flag.addr(),
+                        self.b.y.addr(),
                     ],
                     &[width, D, D, 0, self.count],
                 )?;
