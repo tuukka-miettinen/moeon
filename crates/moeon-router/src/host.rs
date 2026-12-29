@@ -473,6 +473,7 @@ impl Workers {
         self.masks.resize(jobs.len(), [0u32; columns::BLOCKS]);
         const UP: usize = 64;
         const CHUNKS: usize = EXPANDED / UP;
+        const _: () = assert!(2 * CHUNKS == columns::BLOCKS);
         const STRIPES: usize = LATENT / columns::STRIPE;
         let up_tasks = groups.len() * CHUNKS;
         let mid_ptr = self.mid.as_mut_ptr() as usize;
@@ -502,6 +503,10 @@ impl Workers {
                 let g = idx / CHUNKS;
                 let (start, len) = groups[g];
                 let chunk = idx % CHUNKS;
+                // Other workers can be filling adjacent chunks of this same
+                // job. Only this pair of mask words is exclusive until ready.
+                let mask_pair =
+                    |job: usize| (masks_ptr as *mut [u32; 2]).wrapping_add(job * CHUNKS + chunk);
                 let batch = &jobs[start..start + len];
                 let off = (chunk * UP) * (PLANE / EXPANDED);
                 let src = &w[batch[0].expert][off..off + UP * (PLANE / EXPANDED)];
@@ -517,10 +522,10 @@ impl Workers {
                     };
                     product::<LATENT, true, 1>(src, [inp(0)], dst);
                     let m = columns::compute_mask_pair(dst);
+                    // SAFETY: this worker owns (start, chunk) until the
+                    // release below. No reference spans another chunk.
                     unsafe {
-                        let slot = &mut (*(masks_ptr as *mut [u32; columns::BLOCKS]).add(start));
-                        slot[chunk * 2] = m[0];
-                        slot[chunk * 2 + 1] = m[1];
+                        mask_pair(start).write(m);
                     }
                 } else {
                     let mut tmp = [0f32; 4 * UP];
@@ -542,10 +547,7 @@ impl Workers {
                                 (mid_ptr as *mut f32).add((start + k) * EXPANDED + chunk * UP),
                                 UP,
                             );
-                            let slot =
-                                &mut (*(masks_ptr as *mut [u32; columns::BLOCKS]).add(start + k));
-                            slot[chunk * 2] = m[0];
-                            slot[chunk * 2 + 1] = m[1];
+                            mask_pair(start + k).write(m);
                         }
                     }
                 }

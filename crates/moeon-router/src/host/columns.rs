@@ -346,5 +346,27 @@ mod tests {
             .sum::<f32>();
         let signal = reference.iter().map(|r| r * r).sum::<f32>();
         assert!((error / signal).sqrt() < 2e-6);
+
+        // Compare masks produced by independent 64-value chunks against
+        // the full-row mask path, including a final singleton group.
+        let mut serial = Workers::new(1).unwrap();
+        let mut parallel = Workers::new(4).unwrap();
+        let jobs = (0..9)
+            .map(|i| Job {
+                expert: 0,
+                output: ((i + 1) % 2) * SELECT + i,
+            })
+            .collect::<Vec<_>>();
+        let mut expected = vec![0.; LATENT * jobs.len()];
+        let mut actual = vec![f32::NAN; expected.len()];
+        serial
+            .execute_with_columns(&packed, true, &x, &jobs, &mut expected)
+            .unwrap();
+        parallel
+            .execute_with_columns(&packed, true, &x, &jobs, &mut actual)
+            .unwrap();
+        for (a, b) in actual.iter().zip(&expected) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
     }
 }
