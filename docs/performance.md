@@ -75,6 +75,46 @@ Of the four positions where moeon and the original Pyroclast capture differed, F
 
 KL uses the FP64 distribution as the reference. The loss column subtracts the reference negative log-likelihood from each engine's loss on the recorded next token. A positive change means the engine assigned less probability to the continuation on average. Only 403 positions had a following token. The ± values give standard errors over positions, which share context. This recorded continuation alone cannot establish differences in answer quality.
 
+### FP32 timing on AM4
+
+The [optional FP32 build](precision.md#using-the-fp32-profile) came closer to the [FP64 calculation on seven texts](precision.md#accuracy-with-the-fp32-profile). Its largest cost was reading a prompt. The following measurements use the same release code at `dcca809`, a 16,384-token batch limit, the Q8_0 draft and the same AM4 hardware as above. Both builds used a 72 °C junction target and 85 °C CPU target. The launcher normally leaves the GPU target at 79 °C. The separate three-round HTTP suite used an explicit 84 °C setting. Compare rates within each table.
+
+#### Fixed 4K replay
+
+We alternated three runs of each profile, starting with FP32. We processed 4,096 prompt tokens, then replayed 193 verification steps with 521 target rows and 404 committed tokens. The prompts and retained tokens were fixed. Model loading and warmup are excluded. The [individual measurements](results/am4-fp32.json) include cooling, active time and resident slot counts.
+
+| Median | Standard | FP32 |
+| --- | ---: | ---: |
+| 4K prefill time | 1.275 s | 8.729 s |
+| Prefill including pauses, tok/s | 3,212.0 | 469.3 |
+| Decode including pauses, tok/s | 105.97 | 99.09 |
+| Decode excluding pauses, tok/s | 143.30 | 140.88 |
+| Target pass excluding pauses | 13.265 ms | 13.523 ms |
+| Draft pass excluding pauses | 1.295 ms | 1.357 ms |
+
+The optional profile took 6.84 times as long to read the prompt. Active decode throughput fell by 1.7%. With cooling, it fell by 6.5%. The median decode pause increased from 0.993 s to 1.204 s over the 404 tokens.
+
+At `--hot 174` both builds started with 4,872 permanent expert slots. Reserving 512 MiB left 4,808 for standard and 4,847 for FP32. The optional profile omits the FP16 panels and uses a larger KV cache. The numbers include any change in placement. After decode the standard build borrowed 538 temporary slots and the FP32 build borrowed 500. Fixed verification counts cannot predict how many proposed tokens the target will accept on a new reply.
+
+#### Local HTTP comparison
+
+We also ran [the public replay](../tools/replay.py) against a fresh server for each build with `--hot 166`. These are medians of just two rounds with uncached prompts, four seconds between cases and up to 128 output tokens per reply. Generation rates exclude the first token. The eight-client rate includes the full bursts.
+
+| Median | Standard | FP32 |
+| --- | ---: | ---: |
+| 4K prefill, tok/s | 3,257.0 | 459.1 |
+| 16K prefill, tok/s | 3,177.8 | 408.6 |
+| 4K first token | 1.284 s | 8.946 s |
+| 16K first token | 5.191 s | 40.063 s |
+| Short generation, tok/s | 102.4 | 96.6 |
+| 4K generation, tok/s | 104.4 | 92.4 |
+| 16K generation, tok/s | 105.3 | 86.1 |
+| Eight clients combined, tok/s | 200.1 | 177.0 |
+
+Across the two profiles, 13 of 24 streams had matching content digests, token counts and finish reasons. The two code probes requested a single token each and both matched. All six longer single-stream replies differed. Eleven of 16 concurrent streams matched. The permanent expert counts after each case ranged from 4,586 to 4,648 for standard and 4,619 to 4,648 for FP32. Different continuations, placement and scheduling affect these rates.
+
+In a separate [cached prompt check](../tools/compare.py), all 24 choices within each build matched its first target-only result for that case. The six cases covered both target-only and speculative generation in alternating order. Their cached replies also agreed across the two profiles. These comparisons do not guarantee identical answers on other prompts.
+
 ### Single-stream decode kernel optimizations on AM4
 
 Nine kernel and runtime commits (`bd14370` through `e487731`, plus `dd25cbb` updating [the head check](../examples/head.rs)) targeted single-stream decode latency on the AM4 host (Ryzen 7 5700X, 96 GiB DDR4-3200, RX 7900 XTX at 283 W, ROCm 7.1, Clang/LLD 21). The fixed-placement checks matched every saved score. [Live HTTP replies](#live-output-comparison) changed when the server had more memory available for experts.

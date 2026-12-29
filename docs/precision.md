@@ -61,6 +61,60 @@ On `docs/agents.md`, we repeated both moeon runs and also captured both modes wi
 
 We also repeated the [FP64 reference](#cpu-reference) with a different rule for ties in the attention index. Only block 22 had ties at the cutoff. It tied on 637 of 1,024 eligible queries in the Rust input and 324 of 2,048 in the JSON input. Changing the tie rule left every FP64 first choice unchanged. The mean KL against FP64 for standard moeon moved from 0.000375138 to 0.000375258 in decode and from 0.000428183 to 0.000428041 in prefill.
 
+## Accuracy with the FP32 profile
+
+The [optional FP32 build](#using-the-fp32-profile) came closer to the independent FP64 calculation on all seven texts, measured by mean KL in each mode. We kept the four original texts separate from the three additional ones. The [full results](results/am4-fp32.json) include each document, the alternative attention tie rule and the paired measurements. See the [timing comparison](performance.md#fp32-timing-on-am4) for the cost of processing prompts and generating replies.
+
+| Texts | Mode | Profile | Same first choice as FP64 | Mean KL in nats | Total variation | Loss change in nats/token |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| Original four | Decode | Standard | 1,523 / 1,536 | 0.0003751 ± 0.0000347 | 0.4869% | −0.000085 ± 0.000882 |
+| Original four | Decode | FP32 | 1,534 / 1,536 | 0.0000222 ± 0.0000114 | 0.0431% | −0.000265 ± 0.000158 |
+| Original four | Prefill | Standard | 1,528 / 1,536 | 0.0004282 ± 0.0000455 | 0.5229% | −0.001369 ± 0.001026 |
+| Original four | Prefill | FP32 | 1,535 / 1,536 | 0.0000156 ± 0.0000111 | 0.0264% | −0.000118 ± 0.000123 |
+| Additional three | Decode | Standard | 1,140 / 1,152 | 0.0003914 ± 0.0000397 | 0.5633% | +0.000236 ± 0.001146 |
+| Additional three | Decode | FP32 | 1,152 / 1,152 | 0.0000089 ± 0.0000031 | 0.0307% | −0.000113 ± 0.000105 |
+| Additional three | Prefill | Standard | 1,143 / 1,152 | 0.0004264 ± 0.0000367 | 0.6225% | +0.000182 ± 0.001119 |
+| Additional three | Prefill | FP32 | 1,151 / 1,152 | 0.0000319 ± 0.0000046 | 0.0945% | −0.000432 ± 0.000240 |
+
+On the four original texts, mean KL fell by 94.1% in decode and 96.4% in prefill. The improvement varied across positions. Of 14 changed decode choices, 12 moved to the FP64 winner, one moved away and one switched from one incorrect choice to another. All seven changed prefill choices moved to the FP64 winner. On the additional texts, mean KL fell by 97.7% and 92.5%. Twelve decode choices and eight prefill choices moved to the FP64 winner. None moved away. Changing the reference tie rule left all first choices unchanged.
+
+One position in the JSON file, at context length 3,984, accounted for 49.7% of the optional build's total KL in decode and 70.9% in prefill on the original texts. Both modes chose the FP64 winner there. Across positions, the largest score gap between the FP64 winner and the token selected in decode grew from 0.149 to 0.156 despite fewer misses.
+
+We dropped each document in turn and recomputed the reduction in mean KL on the remaining documents. The reduction ranged from 90.0% to 97.4% in decode and 93.7% to 99.4% in prefill on the original set. On the additional set it ranged from 95.9% to 99.3% in decode and 87.0% to 97.5% in prefill.
+
+These measurements show closer arithmetic on this checkpoint. The paired changes in loss on the observed text were within two standard errors of zero in all four comparisons. Generated answers can still diverge after a single different choice.
+
+### Compatibility on the same histories
+
+These counts compare the most likely token with llama.cpp using each KV cache setting. The 99% agreement goal allows 15 differences on the original set and 11 on the additional set. The optional profile missed that goal in every column.
+
+| Texts | Profile | FP16 KV, decode | FP32 KV, decode | FP16 KV, prefill | FP32 KV, prefill |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Original four, 1,536 positions | Standard | 1,515 | 1,512 | 1,521 | 1,520 |
+| Original four, 1,536 positions | FP32 | 1,511 | 1,508 | 1,520 | 1,519 |
+| Additional three, 1,152 positions | Standard | 1,121 | 1,122 | 1,126 | 1,134 |
+| Additional three, 1,152 positions | FP32 | 1,125 | 1,124 | 1,128 | 1,132 |
+
+On the original four texts, when the optional build and llama.cpp disagreed in decode, FP64 chose moeon's token in 24 of 25 cases with the FP16 cache and 27 of 28 with the FP32 cache. It chose llama.cpp's token once in each comparison. In prefill it chose moeon's token at all 16 disagreements with the FP16 cache and all 17 with the FP32 cache. On the additional three texts, FP64 chose moeon's token on every disagreement in all four comparisons.
+
+The [same limit on agreement](#compatibility-with-llamacpp) applies to the additional texts. The llama.cpp FP32 cache decode run differed from FP64 at 28 positions. Passing the 11-difference limit would require missing at least 17 FP64 choices. Even the standard build missed only 12.
+
+### Additional inputs and checks
+
+We used the [same scoring protocol](#inputs-and-execution) on a synthetic English narrative (960 inputs), `README.md` (2,304) and `crates/moeon-core/src/engine.rs` (8,192). The repository files came from `6909c4a`. The English text is unpublished. We scored the final 384 inputs per text and kept one extra label. The llama.cpp batch limit for the 8,192-input prefill was 8,192. Its microbatch stayed at 512. The 8K decode prefix used two chunks.
+
+Both moeon builds started with 4,648 permanent expert slots. The optional build changes the space available for temporary experts. Its changes in precision and placement are measured together. We also compared its smaller GPU launches with the original FP32 prototype. All 805,306,368 scores on the four original texts and all 105,906,176 on the separate 404-position decode replay were bit-identical. On that replay the optional build matched all 404 FP64 winners. Its mean KL was 0.0000373 ± 0.0000077 nats, down from 0.0008255 ± 0.0000968 for standard. It matched 400 choices from llama.cpp with FP16 KV and 399 with FP32 KV.
+
+Running the public scoring tool again on `gguf.rs` decode and `docs/agents.md` prefill reproduced all 201,326,592 FP32 scores from the measurement build bit for bit. The release builds also passed exact workspace checks at both 4K and 16K. Each profile reproduced 60,030,976 scores and 592 draft proposals when borrowing temporary expert storage.
+
+The [activation check](../examples/activations.rs) found that the largest distance from the FP64 result rounded to FP32 fell from 345 to 4 representable steps for the soft-clamped square. Across the synthetic sweep, the standard softplus rounded 125,866 positive results to zero. The FP32 version preserved all of them. These inputs deliberately include very negative numbers.
+
+### Comparing different batch sizes
+
+The [smoke test](../examples/smoke.rs) isolates checkpoint restoration from changes in batch size. With sparse experts enabled, a 17-token prompt in one pass uses the `column_down` reduction. Splitting it anywhere puts both parts at or below 16 rows, where each output combines eight partial sums. In the standard build the largest score difference between the one-pass and split runs was 0.00009251. In the FP32 build it was 0.00000763. The winning token stayed the same in these tests.
+
+With fixed GPU placement, both releases matched the independent split exactly at all 16 cut positions, including after appending a different continuation to the parent. With the original row layout, the standard build also matched the unsplit prompt bit for bit. Keep batch boundaries and placement identical when [testing a speed change](../README.md#precision-rule).
+
 ## Using the FP32 profile
 
 Both builds read the same quantized weights. The default uses a 16-bit KV cache and FP16 inputs for large matrix tiles. The optional `fp32` build keeps attention keys, values and sparse index keys in FP32. It uses FP32 vector operations in place of FP16 matrix tiles for prefill. Two changes to the GPU activation functions reduce rounding error in the soft clamp near zero and preserve small positive outputs of the recurrent softplus for negative inputs.

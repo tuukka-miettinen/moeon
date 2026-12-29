@@ -16,7 +16,7 @@ Before merging, replay identical token IDs on the same hardware with the same ch
 
 We also [check agreement with llama.cpp](docs/performance.md#precision-checks-on-am4). We aim for at least 99% of greedy choices to agree on identical histories with each of its FP16 and FP32 KV cache settings. Investigate disagreements with a higher-precision calculation before changing the math. The bit-for-bit rule still applies to every speed optimization.
 
-The [optional FP32 build](docs/precision.md#using-the-fp32-profile) keeps activations and attention history in FP32 while using the original quantized weights. It tracks the independent FP64 calculation more closely on our test inputs. It also doubles KV storage, slows prompt processing and can change generated text. The standard build remains the default.
+The [optional FP32 build](docs/precision.md#using-the-fp32-profile) keeps activations and attention history in FP32 while using the original quantized weights. It [came closer to the independent FP64 calculation](docs/precision.md#accuracy-with-the-fp32-profile) on our test inputs. It doubles KV storage and can change generated text. On the [fixed 4K replay](docs/performance.md#fp32-timing-on-am4) at a 72 °C junction target, it took 8.73 seconds to read the prompt versus 1.28 seconds for standard. The standard build remains the default.
 
 ## Why AM4
 
