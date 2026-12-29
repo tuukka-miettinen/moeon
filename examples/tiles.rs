@@ -280,6 +280,55 @@ fn check_split_panels(w: &Weights, dev: &Device, monitor: &mut Monitor) -> Resul
             let start = if i < ROWS { COLS } else { 0 };
             ensure!(row[start..].iter().all(|&x| x == empty[0]), "stray store");
         }
+        if activate {
+            // Write the same activation as two separate weight stripes.
+            // The final wave pads through 96 rows. Everything outside
+            // the two stripes, including a guard tile, must stay intact.
+            let padded = ROWS.next_multiple_of(32);
+            let mut expected = vec![u16::MAX; (padded + 16) * stride * 2];
+            let packed = dev.upload(&expected)?;
+            for (base, cols) in [(0, 64), (64, 32)] {
+                // SAFETY: all offsets start on 32-column packet boundaries.
+                // Each packed column spans 16 rows of high and low halves.
+                unsafe {
+                    dev.run(
+                        "panel_split_up",
+                        [1, ROWS.div_ceil(64) as u32, 1],
+                        256,
+                        Launch::args(
+                            &[
+                                wp.addr() + (4 * base * width) as u64,
+                                xp.addr(),
+                                packed.addr() + (4 * 16 * base) as u64,
+                            ],
+                            &[width as u32, cols, stride as u32, 0, ROWS as u32],
+                        ),
+                    )?;
+                }
+            }
+            for t in 0..padded {
+                for r in 0..COLS {
+                    let value = if t < ROWS {
+                        f32::from_bits(observed[t * stride + r])
+                    } else {
+                        0.
+                    };
+                    let hi = half::f16::from_f32(value);
+                    let lo = half::f16::from_f32((value - hi.to_f32()) * 2048.);
+                    let i = (t / 16 * stride * 2 + r / 32 * 64 + r % 32 / 16 * 16 + t % 16) * 16
+                        + r % 16;
+                    expected[i] = hi.to_bits();
+                    expected[i + 512] = lo.to_bits();
+                }
+            }
+            dev.sync()?;
+            let mut actual = vec![0u16; expected.len()];
+            packed.read(0, &mut actual)?;
+            ensure!(
+                actual == expected,
+                "split FFN activation or padding changed"
+            );
+        }
         // Check the rounded operands independently of the matrix
         // product, including all padding visible to a final wave.
         let check = |packed: &[u16], row: usize, col: usize, v: f32| -> Result<()> {

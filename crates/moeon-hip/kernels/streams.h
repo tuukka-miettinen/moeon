@@ -174,13 +174,25 @@ template<int Views> DEVICE void write_read_views(Args a){
 KERNEL WG256 void write_read(Args a){write_read_views<1>(a);}
 KERNEL WG256 void write_read_pair(Args a){write_read_views<2>(a);}
 
+// Store one scalar in the exact panel_split_x layout. Within each
+// 32-column packet, the two 16x16 high halves precede both tails.
+DEVICE void store_split(f16 GLOBAL* panel,u32 t,u32 col,u32 width,float y){
+    const u32 fragment=(t/16)*width*2+(col/32)*64+((col/16)&1)*16+(t&15);
+    const u32 pos=16*fragment+(col&15);
+    asm("" : "+v"(y)); // Materialize the FP32 result before both casts.
+    f16 hi=(f16)y;
+    float tail=(y-(float)hi)*0x1p11f;
+    asm("" : "+v"(tail));
+    panel[pos]=hi;
+    panel[pos+512]=(f16)tail;
+}
+
 // Commit the attention update in FP32, then normalize the updated
-// values directly into the 16x16 half fragments consumed by panel_up34.
+// values directly into the 16x16 half fragments used by the FFN.
 // One workgroup handles one token, including any final padding rows.
-KERNEL __attribute__((amdgpu_flat_work_group_size(256,256)))
-void write_ffn_panel(Args a){
+template<bool Split> DEVICE void write_panel(Args a){
     const int t=gx();
-    f16 GLOBAL* __restrict__ panel=a.at<f16>(6)+(t/16)*HIDDEN*16+(t%16)*16;
+    f16 GLOBAL* __restrict__ panel=a.at<f16>(6);
     float v[12],sum=0;
     const bool valid=t<a.n[0];
     if(valid){
@@ -218,10 +230,16 @@ void write_ffn_panel(Args a){
     for(int k=0;k<12;k++){
         const int i=k*256+tid();
         float y=valid?v[k]*inv*norm[i]:0.f;
-        asm("" : "+v"(y)); // Preserve FP32 rounding before the half cast.
-        panel[256*(i/16)+i%16]=(f16)y;
+        if constexpr(Split){
+            store_split(panel,t,i,HIDDEN,y);
+        }else{
+            asm("" : "+v"(y)); // Preserve FP32 rounding before the half cast.
+            panel[(t/16)*HIDDEN*16+(t%16)*16+256*(i/16)+i%16]=(f16)y;
+        }
     }
 }
+KERNEL WG256 void write_ffn_panel(Args a){write_panel<false>(a);}
+KERNEL WG256 void write_ffn_split_panel(Args a){write_panel<true>(a);}
 
 // Sum experts in rank order so a change of residency cannot reorder additions.
 template<bool Mapped> DEVICE void combine_ranks(Args a){

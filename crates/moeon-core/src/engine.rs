@@ -1426,7 +1426,11 @@ impl Pass<'_> {
                 ))
                 || ((key.starts_with("tile") || key.starts_with("panel")) && n.len() == 5 && {
                     // Compensated panels issue three matrix products per tile.
-                    let products = if key == "panel_split" { 3 } else { 1 };
+                    let products = if matches!(key, "panel_split" | "panel_split_up") {
+                        3
+                    } else {
+                        1
+                    };
                     products * n[0] * n[1] * n[4] >= 48_000_000_000
                 }))
         {
@@ -1447,6 +1451,10 @@ impl Pass<'_> {
         op: PanelOp,
         n: usize,
     ) -> Result<()> {
+        if self.compensate {
+            debug_assert!(matches!(op, PanelOp::FfnUp | PanelOp::FfnDown));
+            return self.packed_split(w, x, y, shape, matches!(op, PanelOp::FfnUp), n);
+        }
         let [width, height, stride] = shape;
         let temp = self.b.panels.as_ref().unwrap();
         let wide = n >= 1024 && height >= 512 && height.is_multiple_of(64);
@@ -1539,6 +1547,57 @@ impl Pass<'_> {
     fn proj(&self, w: &Buffer, x: u64, y: u64, shape: [usize; 3], act: bool) -> Result<()> {
         self.q8(w, x, y, shape, act, self.count)
     }
+    // Both the GDP input and the FFN intermediates already have two
+    // half fragments per element. Use the entire panel buffer for weights.
+    fn packed_split(
+        &self,
+        w: &Buffer,
+        x: u64,
+        y: u64,
+        [width, height, stride]: [usize; 3],
+        pack_up: bool,
+        n: usize,
+    ) -> Result<()> {
+        let workspace = self.b.panels.as_ref().unwrap();
+        let cols = (workspace.size() / (4 * width) / 64 * 64).min(height);
+        assert!(cols > 0 && height.is_multiple_of(32) && stride >= height);
+        for base in (0..height).step_by(cols) {
+            let rows = cols.min(height - base);
+            self.run(
+                "panel_split_w",
+                width.div_ceil(64),
+                rows / 16,
+                &[
+                    w.addr() + (34 * (width / 32) * base) as u64,
+                    workspace.addr(),
+                ],
+                &[width, rows],
+            )?;
+            // A packed column spans 16 tokens in the destination tile.
+            // Keep each long dispatch bounded for temperature sampling.
+            let col = if pack_up { 16 * base } else { base };
+            for start in (0..n).step_by(4096) {
+                let count = (n - start).min(4096);
+                self.run(
+                    if pack_up {
+                        "panel_split_up"
+                    } else {
+                        "panel_split"
+                    },
+                    rows.div_ceil(128),
+                    count.div_ceil(64),
+                    &[
+                        workspace.addr(),
+                        x + (4 * start * width) as u64,
+                        y + (4 * (start * stride + col)) as u64,
+                    ],
+                    &[width, rows, stride, 0, count],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     // Each entry is an FP16 pair. Keep packed weights across input
     // stripes when all output channels fit in the regular workspace.
     fn split_panels(
@@ -2034,26 +2093,7 @@ impl Pass<'_> {
             (&g.gate, scratch.gate, 1536, 1536),
         ] {
             if split_packed {
-                let workspace = self.b.panels.as_ref().unwrap();
-                let max_cols = (workspace.size() / (4 * D) / 64 * 64).min(height);
-                assert!(max_cols > 0);
-                for base in (0..height).step_by(max_cols) {
-                    let rows = max_cols.min(height - base);
-                    self.run(
-                        "panel_split_w",
-                        D / 64,
-                        rows / 16,
-                        &[w.addr() + (34 * (D / 32) * base) as u64, workspace.addr()],
-                        &[D, rows],
-                    )?;
-                    self.run(
-                        "panel_split",
-                        rows.div_ceil(128),
-                        n.div_ceil(64),
-                        &[workspace.addr(), self.b.y.addr(), out + (4 * base) as u64],
-                        &[D, rows, pitch, 0, n],
-                    )?;
-                }
+                self.packed_split(w, self.b.y.addr(), out, [D, height, pitch], false, n)?;
                 continue;
             }
             if !packed {
@@ -3114,7 +3154,7 @@ impl Pass<'_> {
         }
     }
     fn ffn_panels(&self) -> bool {
-        self.use_tiles && self.count >= 2048 && self.b.panels.is_some() && !self.compensate
+        self.use_tiles && self.count >= 2048 && self.b.panels.is_some()
     }
 
     fn attention_and_shared(
@@ -3141,11 +3181,14 @@ impl Pass<'_> {
             Attention::Sparse(m) => self.sparse(layer, m, attn_write, attn_next)?,
         };
         if let Some(ffn) = packed {
-            // The padded FP16 fragments fit in the FP32 attention input.
+            // The split path reserves the padding before the FFN intermediate.
             let rows = self.count.next_multiple_of(FFN_TILE_ROWS);
-            debug_assert!(2 * rows * D <= 4 * self.count * D);
             self.run(
-                "write_ffn_panel",
+                if self.compensate {
+                    "write_ffn_split_panel"
+                } else {
+                    "write_ffn_panel"
+                },
                 rows,
                 1,
                 &[
@@ -3167,22 +3210,35 @@ impl Pass<'_> {
         if let Some(ffn) = &layer.ffn {
             let height = if ffn.routed.is_some() { 4096 } else { 12288 };
             if packed.is_some() {
-                self.panels(
-                    &ffn.up,
-                    self.scratch.x,
-                    self.scratch.temp,
-                    [D, height, height],
-                    PanelOp::FfnUp,
-                    self.count,
-                )?;
-                self.panels(
-                    &ffn.down,
-                    self.scratch.temp,
-                    b.y.addr(),
-                    [height, D, D],
-                    PanelOp::FfnDown,
-                    self.count,
-                )?;
+                let (mid, stripe, bytes) = if self.compensate {
+                    let rows = if ffn.routed.is_none() {
+                        self.scratch.dense_rows
+                    } else {
+                        self.count
+                    };
+                    (self.scratch.split_ffn_mid(self.count), rows, 4)
+                } else {
+                    (self.scratch.temp, self.count, 2)
+                };
+                for start in (0..self.count).step_by(stripe) {
+                    let rows = stripe.min(self.count - start);
+                    self.panels(
+                        &ffn.up,
+                        self.scratch.x + (bytes * start * D) as u64,
+                        mid,
+                        [D, height, height],
+                        PanelOp::FfnUp,
+                        rows,
+                    )?;
+                    self.panels(
+                        &ffn.down,
+                        mid,
+                        b.y.addr() + (4 * start * D) as u64,
+                        [height, D, D],
+                        PanelOp::FfnDown,
+                        rows,
+                    )?;
+                }
                 return Ok(ReadState::None);
             }
             if attn_read_done == ReadState::None {

@@ -106,6 +106,12 @@ pub(super) struct ExpertRows {
 }
 
 impl Scratch {
+    // The full input and each FFN stripe end on a whole wave tile.
+    // A pair of half fragments takes the same space as one FP32.
+    pub fn split_ffn_mid(&self, n: usize) -> u64 {
+        self.x + (4 * D * n.next_multiple_of(super::FFN_TILE_ROWS)) as u64
+    }
+
     // All terms grow monotonically. A prefix sized for N rows is enough
     // for every pass up to N, including an independent draft invocation.
     pub fn bytes(n: usize, context: usize) -> usize {
@@ -229,6 +235,13 @@ mod tests {
                     // The packed FFN stores all rows through the final
                     // tile. A dense activation is the widest case.
                     assert!(next(s.temp, DENSE / 2 * n.next_multiple_of(32)) <= end);
+                    let mid = s.split_ffn_mid(n);
+                    assert_eq!(mid, next(s.x, D * n.next_multiple_of(32)));
+                    assert!(next(mid, 4096 * n.next_multiple_of(32)) <= end);
+                    assert!(next(mid, DENSE * s.dense_rows.next_multiple_of(32)) <= end);
+                    if s.dense_rows < n {
+                        assert!(s.dense_rows.is_multiple_of(32));
+                    }
                 }
                 let m = &s.mqa;
                 assert_eq!(next(s.x, MQA_WIDTH * n), m.q);

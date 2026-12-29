@@ -167,7 +167,9 @@ KERNEL WG256 void panel_split_x(Args a){pack_panel<false,true>(a);}
 // Each wave covers 32 inputs and 32 output channels. Four waves
 // across and two down form a 64 by 128 workgroup tile. Swizzle
 // workgroups in 4-column strips along N to improve L2/Infinity Cache reuse.
-KERNEL WG256 void panel_split(Args a){
+// When PackUp is true, apply square_relu and write the output directly in the
+// split hi+lo FP16 panel layout consumed by the following FFN down projection.
+template<bool PackUp> DEVICE void panel_split_impl(Args a){
     const int lane=tid()&31, u=lane%16, wave=wave_id();
     const int width=a.n[0],height=a.n[1],stride=a.n[2],rows=a.n[4];
     int bx=gx(), by=gy();
@@ -270,8 +272,16 @@ KERNEL WG256 void panel_split(Args a){
             for(int m=0;m<8;m++){
                 const int t=tok+16*i+2*m+lane/16,r=out+16*j+u;
                 float y=fma(0x1p-11f,low[i][j][m],acc[i][j][m]+partials[i][j][m]);
-                if(t<rows&&r<height)a.at(2)[(u64)t*stride+r]=a.n[3]?square_relu(y):y;
+                if constexpr(PackUp){
+                    // The destination may be one column stripe of a wider
+                    // FFN. Its pitch stays fixed across all weight uploads.
+                    store_split(a.at<f16>(2),t,r,stride,t<rows?square_relu(y):0.f);
+                }else if(t<rows&&r<height){
+                    a.at(2)[(u64)t*stride+r]=a.n[3]?square_relu(y):y;
+                }
             }
         }
     }
 }
+KERNEL WG256 void panel_split(Args a){panel_split_impl<false>(a);}
+KERNEL WG256 void panel_split_up(Args a){panel_split_impl<true>(a);}

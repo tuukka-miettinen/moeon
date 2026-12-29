@@ -47,7 +47,7 @@ fn main() -> Result<()> {
         (seed as i32 as f32) * 4.656613e-10
     };
     // Dispatch cutoff, full 32-row tile and one live row in the last tile.
-    for rows in [2048usize, 2064, 2065] {
+    for rows in [2048usize, 2064, 2065, 4095, 4096, 4097] {
         let padded = rows.next_multiple_of(32);
         let data: Vec<f32> = (0..3 * rows * D).map(|_| value()).collect();
         let x = d.upload(&data)?;
@@ -133,6 +133,36 @@ fn main() -> Result<()> {
         d.sync()?;
         compare("residuals", &x, &y)?;
         compare("FFN input", &expected, &actual)?;
+        {
+            let split = d.upload(&data)?;
+            let expected = d.allocate(padded * D * 4)?;
+            let actual = d.upload(&vec![u16::MAX; 2 * padded * D])?;
+            run(
+                "panel_split_x",
+                D / 64,
+                padded / 16,
+                &[reference.addr(), expected.addr()],
+                &[D as u32, rows as u32],
+            )?;
+            run(
+                "write_ffn_split_panel",
+                padded,
+                1,
+                &[
+                    split.addr(),
+                    mix.addr(),
+                    write.addr(),
+                    update.addr(),
+                    fc.addr(),
+                    fnorm.addr(),
+                    actual.addr(),
+                ],
+                &[rows as u32],
+            )?;
+            d.sync()?;
+            compare("split residuals", &x, &split)?;
+            compare("split FFN input", &expected, &actual)?;
+        }
         // Verify write_read and write_read_pair (including in-place aliasing of
         // update/extra with dst0/dst1) against separate write_streams + read_streams.
         let extra = d.upload(&(0..rows * D).map(|_| value()).collect::<Vec<_>>())?;
