@@ -1561,7 +1561,7 @@ impl Pass<'_> {
                 self.run(
                     "panel_split",
                     rows.div_ceil(128),
-                    count.div_ceil(128),
+                    count.div_ceil(64),
                     &[weights, inputs, y + (4 * (first * stride + base)) as u64],
                     &[width, rows, stride, activate as usize, count],
                 )?;

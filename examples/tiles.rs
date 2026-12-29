@@ -253,7 +253,7 @@ fn check_split_panels(w: &Weights, dev: &Device, monitor: &mut Monitor) -> Resul
                 }
                 dev.run(
                     "panel_split",
-                    [COLS.div_ceil(128) as u32, ROWS.div_ceil(128) as u32, 1],
+                    [COLS.div_ceil(128) as u32, ROWS.div_ceil(64) as u32, 1],
                     256,
                     Launch::args(
                         &[wp.addr(), xp.addr(), dest.addr()],

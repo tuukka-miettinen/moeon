@@ -144,59 +144,113 @@ KERNEL WG256 void panel_split_x(Args a){pack_split_panel<false>(a);}
 
 // Accumulate the two first-order corrections separately from the main
 // product. The omitted product of both residuals is second order.
-// Each wave covers 64 inputs and 32 output channels. Four waves
-// across and two down form a 128 by 128 workgroup tile.
+// Each wave covers 32 inputs and 32 output channels. Four waves
+// across and two down form a 64 by 128 workgroup tile. Swizzle
+// workgroups in 4-column strips along N to improve L2/Infinity Cache reuse.
 KERNEL WG256 void panel_split(Args a){
     const int lane=tid()&31, u=lane%16, wave=wave_id();
-    const int out=32*(gx()*4+wave%4), tok=64*(gy()*2+wave/4);
-    int width=a.n[0],height=a.n[1],stride=a.n[2],rows=a.n[4];
+    const int width=a.n[0],height=a.n[1],stride=a.n[2],rows=a.n[4];
+    int bx=gx(), by=gy();
+    const int gx_n=(height+127)/128, gy_n=(rows+63)/64;
+    const int linear=by*gx_n+bx;
+    const int super_size=4*gy_n;
+    const int x0=(linear/super_size)*4;
+    const int rem=linear%super_size;
+    const int sw=(gx_n-x0<4)?(gx_n-x0):4;
+    by=rem/sw;
+    bx=x0+(rem%sw);
+    const int out=32*(bx*4+wave%4), tok=32*(by*2+wave/4);
     if(out>=height||tok>=rows)return;
-    const auto x=a.at<h16>(1)+tok/16*width*2+u;
-    const auto w=a.at<h16>(0)+out/16*width*2+u;
-    acc8 acc[4][2]={}, low[4][2]={}, partials[4][2]={};
-    for(int k=0;k<width;k+=32){
-        #pragma unroll
-        for(int p=0;p<2;p++){
-            h16 b[2],d[2];
+    const auto x=a.at<h16>(1)+(u64)(tok/16)*width*2+u;
+    const auto w=a.at<h16>(0)+(u64)(out/16)*width*2+u;
+    acc8 acc[2][2]={}, low[2][2]={}, partials[2][2]={};
+    int k=0;
+    for(;k+256<=width;k+=256){
+        #pragma unroll 1
+        for(int dk=0;dk<256;dk+=32){
+            const int ko=(k+dk)*2;
             #pragma unroll
-            for(int j=0;j<2;j++){
-                b[j]=w[j*2*width+k*2+p*16];
-                d[j]=w[j*2*width+k*2+p*16+32];
-            }
-            #pragma unroll
-            for(int i=0;i<4;i++){
-                h16 v=x[i*2*width+k*2+p*16];
-                h16 dx=x[i*2*width+k*2+p*16+32];
+            for(int p=0;p<2;p++){
+                const int off=ko+p*16;
+                h16 v[2], b[2];
                 #pragma unroll
-                for(int j=0;j<2;j++){
-                    acc[i][j]=product(v,b[j],acc[i][j]);
-                    low[i][j]=product(v,d[j],low[i][j]);
-                    low[i][j]=product(dx,b[j],low[i][j]);
-                }
+                for(int i=0;i<2;i++) v[i]=x[(u64)i*2*width+off];
+                #pragma unroll
+                for(int j=0;j<2;j++) b[j]=w[(u64)j*2*width+off];
+                #pragma unroll
+                for(int i=0;i<2;i++)
+                    #pragma unroll
+                    for(int j=0;j<2;j++)
+                        acc[i][j]=product(v[i],b[j],acc[i][j]);
+                h16 d[2];
+                #pragma unroll
+                for(int j=0;j<2;j++) d[j]=w[(u64)j*2*width+off+32];
+                #pragma unroll
+                for(int i=0;i<2;i++)
+                    #pragma unroll
+                    for(int j=0;j<2;j++)
+                        low[i][j]=product(v[i],d[j],low[i][j]);
+                h16 dx[2];
+                #pragma unroll
+                for(int i=0;i<2;i++) dx[i]=x[(u64)i*2*width+off+32];
+                #pragma unroll
+                for(int i=0;i<2;i++)
+                    #pragma unroll
+                    for(int j=0;j<2;j++)
+                        low[i][j]=product(dx[i],b[j],low[i][j]);
             }
         }
         // Limit each main WMMA sum to 256 products. Add complete blocks
         // in FP32 before applying the first-order residual.
-        if((k+32)%256==0){
+        #pragma unroll
+        for(int i=0;i<2;i++){
             #pragma unroll
-            for(int i=0;i<4;i++){
-                #pragma unroll
-                for(int j=0;j<2;j++){
-                    partials[i][j]+=acc[i][j];
-                    acc[i][j]={};
-                }
+            for(int j=0;j<2;j++){
+                partials[i][j]+=acc[i][j];
+                acc[i][j]={};
             }
         }
     }
+    for(;k<width;k+=32){
+        const int ko=k*2;
+        #pragma unroll
+        for(int p=0;p<2;p++){
+            const int off=ko+p*16;
+            h16 v[2], b[2], d[2], dx[2];
+            #pragma unroll
+            for(int i=0;i<2;i++) v[i]=x[(u64)i*2*width+off];
+            #pragma unroll
+            for(int j=0;j<2;j++) b[j]=w[(u64)j*2*width+off];
+            #pragma unroll
+            for(int i=0;i<2;i++)
+                #pragma unroll
+                for(int j=0;j<2;j++)
+                    acc[i][j]=product(v[i],b[j],acc[i][j]);
+            #pragma unroll
+            for(int j=0;j<2;j++) d[j]=w[(u64)j*2*width+off+32];
+            #pragma unroll
+            for(int i=0;i<2;i++)
+                #pragma unroll
+                for(int j=0;j<2;j++)
+                    low[i][j]=product(v[i],d[j],low[i][j]);
+            #pragma unroll
+            for(int i=0;i<2;i++) dx[i]=x[(u64)i*2*width+off+32];
+            #pragma unroll
+            for(int i=0;i<2;i++)
+                #pragma unroll
+                for(int j=0;j<2;j++)
+                    low[i][j]=product(dx[i],b[j],low[i][j]);
+        }
+    }
     #pragma unroll
-    for(int i=0;i<4;i++){
+    for(int i=0;i<2;i++){
         #pragma unroll
         for(int j=0;j<2;j++){
             #pragma unroll
             for(int m=0;m<8;m++){
                 const int t=tok+16*i+2*m+lane/16,r=out+16*j+u;
                 float y=fma(0x1p-11f,low[i][j][m],acc[i][j][m]+partials[i][j][m]);
-                if(t<rows&&r<height)a.at(2)[t*stride+r]=a.n[3]?square_relu(y):y;
+                if(t<rows&&r<height)a.at(2)[(u64)t*stride+r]=a.n[3]?square_relu(y):y;
             }
         }
     }
