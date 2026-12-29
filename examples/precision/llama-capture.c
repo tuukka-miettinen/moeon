@@ -9,7 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { VOCAB = 262144, LIMIT = 65536, BATCH = 4096, THREADS = 8 };
+enum { VOCAB = 262144, LIMIT = 65536, CONTEXT = 8192, BATCH = 4096, THREADS = 8 };
 static llama_token ids[LIMIT + 1];
 
 static void require(int ok, const char *why) {
@@ -74,7 +74,7 @@ int main(int argc, char **argv) {
     require(prefill || !strcmp(argv[6], "decode"), "Expected prefill or decode");
     require(fp32 || !strcmp(argv[7], "f16"), "Expected f16 or f32");
     require(end > from && ubatch >= 32, "Invalid range or microbatch");
-    require(!prefill || end <= BATCH, "A single prefill submission accepts up to 4096 inputs");
+    require(!prefill || end <= CONTEXT, "A single prefill submission accepts up to 8192 inputs");
     const unsigned short one = 1;
     require(sizeof(float) == 4 && *(const unsigned char *)&one, "Expected little-endian FP32");
     read_ids(argv[3], end);
@@ -98,8 +98,10 @@ int main(int argc, char **argv) {
             "Expected the 40-block NemoChonk model");
 
     struct llama_context_params p = llama_context_default_params();
-    p.n_ctx = end > 8192 ? LIMIT : 8192;
-    p.n_batch = BATCH;
+    p.n_ctx = end > CONTEXT ? LIMIT : CONTEXT;
+    // Keep the short-document protocol and the decode prefix chunks fixed.
+    // A longer prefill still goes through one call with the same microbatch.
+    p.n_batch = prefill && end > BATCH ? end : BATCH;
     p.n_ubatch = ubatch;
     p.n_seq_max = 1;
     p.n_outputs_max = p.n_outputs_max_per_seq = prefill ? end - from : 1;
