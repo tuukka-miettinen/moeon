@@ -17,7 +17,7 @@ TOOLS = [
 ]
 
 
-def complete(base, **body):
+def complete(base, *, timeout=600, **body):
     payload = dict(model="nemochonk", stream=True, stream_options={"include_usage": True},
                    temperature=0, max_tokens=128, **body)
     req = urllib.request.Request(
@@ -27,7 +27,7 @@ def complete(base, **body):
     content, calls = [], []
     finish, usage, timings = None, None, None
     done = False
-    with urllib.request.urlopen(req, timeout=600) as response:
+    with urllib.request.urlopen(req, timeout=timeout) as response:
         for line in response:
             if not line.startswith(b"data: "):
                 continue

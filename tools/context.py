@@ -27,24 +27,28 @@ def check(args, length, marker):
     pad = length - 34 - 13 * rows
     messages, answer = fixture(marker, rows, pad, args.percent)
     before = idle(args.base)
-    msg, stats = complete(args.base, messages=messages, reasoning_effort="none")
+    # A full window can take more than ten minutes before the first
+    # event. The edited prompt may also be cold if the cache is small.
+    timeout = 14400 if length >= 262144 else 600
+    msg, stats = complete(args.base, messages=messages, reasoning_effort="none", timeout=timeout)
     edit = None
     if args.edit:
         prompt = messages[0]["content"].rsplit("\n", 1)[0]
         prompt += "\nOutput only the word PASS, a hyphen and the six-digit build approval code."
         revised, timing = complete(args.base, messages=[dict(role="user", content=prompt)],
-                                   reasoning_effort="none")
+                                   reasoning_effort="none", timeout=timeout)
         edit = dict(timing=timing, correct=revised["content"].strip() == "PASS-" + answer
                     and timing["finish"] == "stop", reused=timing["cache_n"] > 0)
     after = idle(args.base)
     actual = stats["cache_n"] + stats["prompt_n"]
-    correct = msg["content"].strip() == answer and stats["finish"] == "stop"
+    initial = msg["content"].strip() == answer and stats["finish"] == "stop"
+    correct = initial and actual == length
     if edit:
         correct = correct and edit["correct"] and edit["reused"]
     print(f"{actual} tokens, first visible {stats['first_visible_ms']:.0f} ms, "
           f"match {correct}", file=sys.stderr, flush=True)
     return dict(target=length, actual=actual, marker=marker, percent=args.percent,
-                correct=correct and actual == length, timing=stats, edit=edit,
+                initial_correct=initial, correct=correct, timing=stats, edit=edit,
                 prefill_tps=per_second(stats["prompt_n"], stats["prompt_ms"]),
                 pause_s=after["thermal_pause_s"]-before["thermal_pause_s"],
                 passes=after["passes"]-before["passes"], peak_rpm=after["peak_fan_rpm"],
