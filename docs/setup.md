@@ -104,6 +104,14 @@ A wide prefill can stage one attention layer at a time into two temporary GPU bu
 
 To exercise the full window on a local server with the settings above, run `python3 tools/replay.py --cases 1m --require-cold --tokens 128 --rounds 1`. This opt-in case reserves the final 128 positions for the reply. It can take much longer than a 16K prompt.
 
+To reuse the prefix after an edit, allow room for a full checkpoint. The AM4 launcher's default 512 MiB cache is too small for this case. With MTP, a full window contains 11.25 GiB of pages plus the index, recurrent state and metadata. The retention budget counts both live GPU and spilled pages. It does not allocate the entire budget at startup or increase the pinned RAM limit. Sharing a prefix between snapshots counts each shared allocation once.
+
+```sh
+MOEON_CACHE_MIB=16384 sh examples/am4-xtx.sh --context 1048576 --kv-spill 8 --kv-window 32
+# From a second terminal, check a code near the beginning and change the final instruction.
+python3 tools/context.py --lengths 1048320 --percent 5 --edit
+```
+
 ### Choosing a prefill profile
 
 The server starts in `fast` mode by default. Choose `accurate` to keep the previous prompt arithmetic and reduce rounding error on long inputs.

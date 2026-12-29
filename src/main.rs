@@ -39,6 +39,7 @@ enum Cmd {
         host: std::net::IpAddr,
         #[arg(long, default_value_t = 8)]
         slots: usize,
+        /// Prefix retention budget in MiB, including shared pages in spill RAM.
         #[arg(long, default_value_t = 1024)]
         cache_mib: usize,
         /// Write observed expert frequencies to a new .eprof file on Ctrl-C.

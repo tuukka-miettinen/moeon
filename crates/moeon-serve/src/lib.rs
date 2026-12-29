@@ -21,6 +21,7 @@ use axum::{
 use moeon_cache::ToolCache;
 use moeon_core::{
     engine::{Config, Engine},
+    state::{MAX_CONTEXT, PAGE, PAGE_BYTES_WITH_DRAFT, STATE_BYTES},
     thermal::{Monitor, process_cpu_seconds},
     token::Tokenizer,
 };
@@ -39,6 +40,11 @@ use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio_stream::{StreamExt, wrappers::ReceiverStream};
 use worker::{Job, Packet, Status, Worker};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+// Bound retention, not startup allocation. A full-window checkpoint can
+// own live pages in both VRAM and spill RAM, plus compact device keys.
+const WINDOW_BYTES: usize = MAX_CONTEXT / PAGE * PAGE_BYTES_WITH_DRAFT;
+const MAX_CACHE_MIB: usize =
+    (WINDOW_BYTES + WINDOW_BYTES / 5 + STATE_BYTES).next_power_of_two() >> 20;
 #[derive(Clone)]
 struct Shared {
     queue: mpsc::Sender<Job>,
@@ -241,7 +247,10 @@ pub async fn serve(
         (1..=8).contains(&slots) && slots <= config.batch,
         "use 1..8 slots and at least one row per slot"
     );
-    ensure!(cache_mib <= 8192, "cache budget cannot exceed 8192 MiB");
+    ensure!(
+        cache_mib <= MAX_CACHE_MIB,
+        "cache budget cannot exceed {MAX_CACHE_MIB} MiB"
+    );
     let host_mib = std::env::var("MOEON_HOST_CACHE_MIB").map_or(Ok(0usize), |s| {
         s.parse().context("invalid MOEON_HOST_CACHE_MIB")
     })?;
