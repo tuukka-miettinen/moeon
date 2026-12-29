@@ -162,14 +162,21 @@ fn read_row(file: &mut impl Read, bytes: &mut [u8], row: &mut [f32]) -> Result<(
     Ok(())
 }
 
+fn measurement(x: f64) -> String {
+    // A close FP32 replay can have a nonzero KL well below 1e-9.
+    if x != 0. && x.abs() < 1e-6 {
+        format!("{x:.6e}")
+    } else {
+        format!("{x:.9}")
+    }
+}
+
 fn describe(label: &str, m: &Mean) {
-    let se = m
-        .se()
-        .map_or_else(|| "n/a".to_string(), |v| format!("{v:.9}"));
+    let se = m.se().map_or_else(|| "n/a".to_string(), measurement);
     if m.n == 0 {
         println!("{label} unavailable");
     } else {
-        println!("{label} {:.9} (SE {se}, n={})", m.value, m.n);
+        println!("{label} {} (SE {se}, n={})", measurement(m.value), m.n);
     }
 }
 
@@ -330,6 +337,14 @@ mod tests {
     #[test]
     fn command_line_is_consistent() {
         Options::command().debug_assert();
+    }
+
+    #[test]
+    fn small_measurements_stay_distinct_from_zero() {
+        assert_eq!(measurement(0.), "0.000000000");
+        assert_eq!(measurement(0.000375), "0.000375000");
+        assert_eq!(measurement(1.2e-12), "1.200000e-12");
+        assert_eq!(measurement(-2.5e-11), "-2.500000e-11");
     }
 
     #[test]

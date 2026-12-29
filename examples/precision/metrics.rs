@@ -57,7 +57,16 @@ impl Distribution {
             }
         }
         let peak = f64::from(scores[winner]);
-        let sum: f64 = scores.iter().map(|&v| (f64::from(v) - peak).exp()).sum();
+        // A long tail can matter even if adding each entry to the
+        // largest one individually would round the contribution to zero.
+        let mut sum = 0.;
+        let mut correction = 0.;
+        for &v in scores {
+            let term = (f64::from(v) - peak).exp() - correction;
+            let total = sum + term;
+            correction = (total - sum) - term;
+            sum = total;
+        }
         Ok(Self {
             winner,
             peak,
@@ -94,11 +103,23 @@ impl Summary {
             let lp = p.log_p(a);
             let lq = q.log_p(b);
             let prob = lp.exp();
-            kl += prob * (lp - lq);
-            tv += (prob - lq.exp()).abs();
+            // Add q-p to each KL term. These adjustments sum to zero
+            // and leave nonnegative terms even for nearly equal scores.
+            // With d = ln(q/p), the result is p * (expm1(d) - d).
+            // For widely separated logits, computing q directly avoids
+            // overflow in q/p, even if p underflows to zero.
+            let d = lq - lp;
+            if d.abs() < 0.5 {
+                let change = d.exp_m1();
+                kl += prob * (change - d);
+                tv += prob * change.abs();
+            } else {
+                let change = lq.exp() - prob;
+                kl += change - prob * d;
+                tv += change.abs();
+            }
             self.different_scores += u64::from(a.to_bits() != b.to_bits());
         }
-        let kl = kl.max(0.0);
         let tv = tv * 0.5;
         let nll_change = next.map(|t| p.log_p(reference[t]) - q.log_p(candidate[t]));
         if let Some(delta) = nll_change {
@@ -172,6 +193,41 @@ mod tests {
         assert_eq!(s.different_scores, 3);
         assert_eq!(s.nll_change.n, 0);
         assert!(s.kl.se().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn close_distributions_retain_small_positive_kl() -> Result<()> {
+        let mut s = Summary::default();
+        let x = 1e-7_f32;
+        let row = s.observe(&[0., 0.], &[x, -x], None)?;
+        // KL is log(cosh(x)), which agrees with x²/2 to this accuracy.
+        let expected = 0.5 * f64::from(x).powi(2);
+        assert!((row.kl / expected - 1.).abs() < 1e-8);
+        Ok(())
+    }
+
+    #[test]
+    fn many_small_probabilities_contribute_to_the_normalizer() -> Result<()> {
+        let mut s = Summary::default();
+        let mut p = vec![-40.; 4096];
+        let mut q = vec![-41.; 4096];
+        p[0] = 0.;
+        q[0] = 0.;
+        let row = s.observe(&p, &q, Some(0))?;
+        let a = 4095. * (-40_f64).exp();
+        let b = 4095. * (-41_f64).exp();
+        let loss = b.ln_1p() - a.ln_1p();
+        assert!((row.nll_change.unwrap() - loss).abs() < 3e-16);
+        assert!((row.kl - (loss + a / (1. + a))).abs() < 1e-26);
+        Ok(())
+    }
+
+    #[test]
+    fn large_logit_gaps_do_not_require_a_finite_probability_ratio() -> Result<()> {
+        let mut s = Summary::default();
+        let row = s.observe(&[1000., -1000.], &[-1000., 1000.], Some(0))?;
+        assert_eq!((row.kl, row.tv, row.nll_change), (2000., 1., Some(2000.)));
         Ok(())
     }
 

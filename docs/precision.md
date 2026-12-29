@@ -22,6 +22,8 @@ moeon passed the FP16 prefill check. The FP32 prefill check missed by one choice
 
 For **16 of 21** decode differences with the FP16 cache and **19 of 24** with the FP32 cache, FP64 chose moeon's token. In each comparison FP64 chose llama.cpp's token four times and a third token once. Even fixing every disagreement where moeon missed the FP64 winner would leave too many differences to pass. In prefill, FP64 chose moeon's token on 12 of 15 and 13 of 16 disagreements respectively.
 
+There is a limit to how closely any engine can match both calculations on these decode inputs. The FP32 cache run and FP64 disagree at 28 positions. An engine that differs from that llama.cpp run at most 15 times must differ from FP64 at least 13 times. That leaves **at most 1,523 FP64 matches**. moeon already has 1,523. One more FP64 match would put the 99% llama.cpp goal out of reach on this sample. We keep reporting both results and give mathematical accuracy priority.
+
 ### Closeness to the FP64 calculation
 
 | Engine and mode | Same top choice | Mean KL in nats | Mean total variation | Change in loss, nats/token |
@@ -72,6 +74,8 @@ For each position, let `p` be the reference distribution and `q` the candidate d
 | Total variation | `sum(abs(p - q)) / 2`. A value of 0.01 means one percent of probability mass moved. |
 | Top-1 agreement | Fraction with the same highest-scoring token. Exact ties favor the lowest token ID. |
 | Change in next-token loss | `ln p(y) - ln q(y)` for the actual following ID `y`. A positive value means the candidate assigned less probability to that ID. |
+
+For nearly identical distributions the positive and negative terms of KL can cancel in floating-point arithmetic. The comparison tool sums the softmax weights with compensation and adds `q - p` to each KL term. This leaves the exact sum unchanged and lets the tool accumulate nonnegative contributions. For small differences it evaluates each term as `p * (expm1(d) - d)`, with `d = ln q - ln p`. A small nonzero result prints in scientific notation. Use `--exact` to test whether every score has the same bits.
 
 Pool individual positions across cases, respecting the boundary between texts. Each mean comes with its sample standard deviation divided by the square root of the number of observations. Positions in a document share context, so these standard errors describe variation within the sample. Repeat a run and inspect how much the result changes with execution settings or batch size. Test task quality separately with known answers, tool calls and file rewrites.
 
