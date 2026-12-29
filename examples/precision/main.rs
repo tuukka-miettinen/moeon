@@ -1,5 +1,6 @@
 //! Compare teacher-forced scores using the same token history in every engine.
 mod metrics;
+mod quick;
 mod reference;
 
 use anyhow::{Context, Result, ensure};
@@ -22,6 +23,8 @@ struct Options {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Save or check a short, bit-exact replay for performance changes.
+    Quick(quick::Quick),
     /// Save a fixed sequence of next-token scores without sampling or speculation.
     Capture(Capture),
     /// Compare little-endian FP32 logits, one full vocabulary per position.
@@ -324,6 +327,7 @@ fn compare(args: Compare) -> Result<()> {
 
 fn main() -> Result<()> {
     match Options::parse().action {
+        Action::Quick(args) => quick::run(args),
         Action::Capture(args) => capture(args),
         Action::Reference(args) => reference::evaluate(args),
         Action::Compare(args) => compare(args),

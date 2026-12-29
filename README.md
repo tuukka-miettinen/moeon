@@ -27,6 +27,8 @@ Compare against an [independent FP64 calculation](docs/precision.md#cpu-referenc
 - **Numerical corrections** require independent evidence of better accuracy. Test multiple texts, context lengths and batch sizes. Measure the performance cost separately. Never tune for specific prompts, tokens or expected answers.
 - **Report the evidence.** Publish reproducible accuracy and performance results with the quantization, settings, sample sizes, uncertainty, regressions and missed thresholds. Use llama.cpp and Pyroclast comparisons to investigate differences. Agreement with another engine alone cannot establish correctness.
 
+For performance work, [save a quick replay](docs/precision.md#quick-check-for-performance-changes) once with the trusted build. Run `cargo run --locked --release --example precision -- quick --check results/quick.bin` after each change. A mismatch fails immediately. Repeat the broader checks before merging.
+
 The [standard build](docs/precision.md#accuracy-requirements) met both numerical limits in three of four checks. Decode on the additional texts matched 1,140 of 1,152 FP64 choices, one short of the required 1,141.
 
 ## Why AM4

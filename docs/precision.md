@@ -155,6 +155,33 @@ cargo run --locked --release --features fp32 --target-dir target/fp32 --example 
 cargo run --locked --release --features fp32 --target-dir target/fp32 --example attention
 ```
 
+## Quick check for performance changes
+
+Use the [quick replay](../examples/precision/quick.rs) to catch changes to inference while tuning. It compares with a trusted build on the same machine. The [FP64 evaluation](#accuracy-requirements) measures how close that build is to the mathematical reference.
+
+Set `MOEON_MODEL` and the same worker, cache and expert profile settings you use for the optimization. Set `MOEON_MTP` to the matching draft head to include proposal checks. A run without the head explicitly reports that it skipped proposals. Stop any other inference workload before loading the model.
+
+On the trusted revision, create a local reference once. The command refuses to overwrite an existing file.
+
+```sh
+mkdir -p results
+cargo run --locked --release --example precision -- quick --save results/quick.bin
+```
+
+After each performance change, rebuild and compare in one command.
+
+```sh
+cargo run --locked --release --example precision -- quick --check results/quick.bin
+```
+
+The default settings are `--hot 166 --batch 16384`. Keep both settings, the checkpoint, draft head, GPU and starting placement fixed. To test a different configuration, create a separate baseline with the trusted revision. If a comparison fails, investigate the first reported difference before measuring speed. Keep the original file.
+
+The replay uses synthetic code and fixed token histories. It processes prompts of 47, 321 and 4,097 tokens, verifies groups of one to four inputs, rolls back uncommitted inputs and exercises the compact greedy head. A batch limit of 4,096 shortens the last prompt by one token. A final eight-lane pass checks packed prefill and single-token decode. Draft outputs never determine which tokens the target sees.
+
+The 49 MiB file records the input IDs, key settings, 49 full vocabulary rows, three compact greedy choices and their score tables, and 30 proposals when the draft is enabled. The check fails on any changed bit, including the sign of zero, or on missing or trailing data. On the AM4 host the replay took about three seconds after loading the model. The full command took about 39 seconds with an up-to-date release binary.
+
+Before merging a speed change, repeat [exact comparisons](#comparing-captures) on the affected workloads, including longer contexts, other placements and live requests where relevant. A numerical correction needs fresh [independent evidence](#cpu-reference) before it can become the trusted baseline.
+
 ## What to compare
 
 Give each engine the same sequence of token IDs, including the same special tokens. After a prediction, feed the next ID from the sequence even if the engine predicted something else. This keeps later inputs identical. Turn off sampling and speculative proposals. Compare these paths separately.
