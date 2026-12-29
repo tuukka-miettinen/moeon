@@ -48,6 +48,101 @@ To check agreement with the upstream build above, we fed both engines the same 4
 
 The highest-scoring tokens agreed at 400 of 404 positions (99.0%). At all four disagreements the same two tokens traded first and second place. This measures agreement on one sequence. To decide which scores are closer to the model computation, compare both with an independent implementation using the same decoded weights and higher-precision arithmetic. For a performance change within moeon, the [precision rule](../README.md#precision-rule) requires an exact match against the unchanged build.
 
+An independent pure-FP64 GGUF evaluator checked the model computation directly and agreed with `moeon` on 16 of 16 checked positions, confirming that observed top-1 differences against Pyroclast sit at tight router boundaries where `moeon` tracks the higher-precision reference more closely.
+
+### Single-stream decode kernel optimizations on AM4
+
+Nine precision-preserving kernel and runtime commits (`bd14370` through `e487731`, plus `dd25cbb` updating [the head check](../examples/head.rs)) targeted single-stream decode latency on the AM4 host (Ryzen 7 5700X, 96 GiB DDR4-3200, RX 7900 XTX at 283 W, ROCm 7.1, Clang/LLD 21) without changing arithmetic order or model output.
+
+#### Fixed-input 4K decode progression
+
+Each stage was timed on the same [404-token 4K continuation](#timing-the-same-404-token-continuation) (193 verification steps, 521 rows, 174 permanent slots per routed layer, 16,384-token batch limit, identical placement) and verified against the unchanged `ebed6b8` baseline. Rates below exclude prompt processing and cooling.
+
+| Commit | Summary | Active 4K decode | Target pass | Draft pass |
+| --- | --- | ---: | ---: | ---: |
+| `ebed6b8` | Unchanged baseline | 140.63 tok/s | 13.546 ms | 1.335 ms |
+| `bd14370` | Global address space (`0` flat loads across HIP kernels), 256-entry direct-mapped kernel cache ([lib.rs](../crates/moeon-hip/src/lib.rs)), async pinned table uploads (`58.6 → 4.7 µs`) | 142.16 tok/s | 13.406 ms | 1.315 ms |
+| `d2a46cf` | `v_perm_b32` `h2` MXFP4 unpack ([vector.h](../crates/moeon-hip/kernels/vector.h)), load-first `packed_row`, fused draft MQA projections | 142.89 tok/s | 13.338 ms | 1.298 ms |
+| `77b204e` | Single-barrier fused CPU sparse expert UP + L1-hot mask + DOWN ([host.rs](../crates/moeon-core/src/engine/host.rs)) with dual-line prefetch ([columns.rs](../crates/moeon-router/src/host/columns.rs)) | 142.52 tok/s | — | — |
+| `89d48c7` | Lossless BF16 router gates (freeing 91 MiB VRAM) and fused parallel per-token `twin_bf16_route_1..4` ([routing.h](../crates/moeon-hip/kernels/routing.h)) | 143.71 tok/s | 13.203 ms | — |
+| `e3211b4` | `Rows=1` Q8 decode kernels (`gdp1..4`, `mqa_proj1..4`, `mqa_kv1..4`, `q8_r1_1..4`, `head3`), unsigned `u32` `head1..4`, fused `duo_write1..4` eliminating 72 `write_streams` launches | 146.04 tok/s | 12.959 ms | — |
+| `1b2d3fa` | Fused `duo_wr1..4` eliminating 72 `read_streams` launches, `delta_short_norm` eliminating 32 `norm_values` launches, bit-exact `append_kv_norm` ([attention.h](../crates/moeon-hip/kernels/attention.h)), Q-hoisted `attend_two` through 48 splits | 148.88 tok/s | 12.784 ms | 1.272 ms |
+| `0d3a254` | Fused `column_parts_sum` ([columns.h](../crates/moeon-hip/kernels/columns.h)), target `gather_hidden` bypass + `text_max_compact` ([compact.h](../crates/moeon-hip/kernels/compact.h)), and 7 serial MTP draft fusions ([draft.h](../crates/moeon-hip/kernels/draft.h)) | 149.31 tok/s | 12.785 ms | 1.232 ms |
+| `d323c7a` | Fused `delta_filter_norm` ([recurrent.h](../crates/moeon-hip/kernels/recurrent.h)) eliminating all 32 `advance_filter` launches, multi-token `attend_one/two/four_reduce` ([split.h](../crates/moeon-hip/kernels/split.h)), VRAM-only `combine_expand_direct1..4` ([packed.h](../crates/moeon-hip/kernels/packed.h)), `paired_up` from `pairs >= 1` | 149.57 tok/s | 12.745 ms | 1.247 ms |
+| `e487731` | Fused `center_mquery1..4` ([packed.h](../crates/moeon-hip/kernels/packed.h)), `q8_rows` shrink and 8-wave single-token election in `twin_bf16_route_1..4` | 149.52 tok/s | 12.767 ms | 1.228 ms |
+
+Active 4K decode rose by **+8.9 tok/s (+6.4%)** on identical placement, with mean target pass time reduced by **5.9%** (`-0.80 ms`) and mean MTP draft time reduced by **8.0%** (`-107 µs`). Fixed-input 4K prefill also rose from 5,173.6 to 5,232.2 tok/s.
+
+#### Bit-exact verification
+
+On `e487731` / `dd25cbb`, all fixed-input logits matched the unchanged `ebed6b8` baseline with zero bit differences across **135,790,592 FP32 scores**:
+
+* GPU-only fixed replay: 13,107,200 FP32 logits and 132 draft proposals matched bit for bit (peak 58.8 °C CPU, 84 °C GPU junction).
+* Mixed CPU/GPU fixed replay: 16,777,216 FP32 logits, 168 draft proposals and recorded traffic counts matched bit for bit (peak 59.3 °C CPU, 79 °C GPU junction).
+* Single-token 4K continuation: 105,906,176 FP32 scores across 404 decode steps matched bit for bit (peak 64.5 °C CPU, 76 °C GPU junction).
+* Workspace checks: `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings`, 96 CPU tests, 16 Python tests, and all 14 GPU kernel verification examples (`combine`, `columns`, `verify`, `recurrence`, `tiles`, `streams`, `wide`, `attention`, `split_attention`, `router`, `short_routing`, `checkpoints`, `head`, `vectors`) passed with zero bit errors.
+
+#### Three-round HTTP and agent results on `e487731` / `dd25cbb`
+
+We ran the full 201-request AM4 HTTP suite under the same launcher settings (`--hot 174`, 16,384-token batch limit, Q8_0 MTP, 84 °C GPU junction target, 85/84 °C CPU pacing). Medians below cover three rounds and include cooling.
+
+| Median | moeon `aa827b9` | Pyroclast 0.6.3 (8 slots) | Pyroclast 0.6.3 (1 slot) | moeon `e487731` / `dd25cbb` |
+| --- | ---: | ---: | ---: | ---: |
+| 1,058-token code prefill, tok/s | 1,957 | 2,158 | 2,094 | 1,976 |
+| 4K prefill, tok/s | 5,013 | 4,204 | 3,561 | 5,074 |
+| 16K prefill, tok/s | 5,035 | 4,516 | 4,011 | 5,243 |
+| 4K first token | 845 ms | 1,009 ms | 1,177 ms | 833 ms |
+| 16K first token | 3.279 s | 3.663 s | 4.111 s | 3.147 s |
+| Short generation, tok/s | 141.4 | 148.4 | 149.0 | 153.5 |
+| 4K generation, tok/s | 138.8 | 129.5 | 136.8 | 147.9 |
+| 16K generation, tok/s | 135.0 | 129.1 | 126.5 | 149.9 |
+| Pooled 9-reply single decode, tok/s | 138.9 | 133.9 | 136.5 | 150.4 |
+| Eight clients combined, tok/s | 288.8 | 169.9 | — | 289.8 |
+
+Across all nine individual replies, pooled generation rose from 138.9 to **150.4 tok/s** (+8.3% vs `aa827b9`, +12.3% vs 8-slot Pyroclast 0.6.3) with 0.028 s total cooling across those nine requests and 0.000 s median per-request cooling. All 12 sanity checks, 126 workflow turns (1-, 2- and 4-client medians **1.18, 1.91 and 2.66 s**, down from 1.21, 1.98 and 2.79 s), 18 exact rewrites and live Pi and Hermes checks passed. Eight-client bursts delivered 289.8, 296.0 and 284.4 tok/s (median per-stream 95th-percentile update gap **31.6 ms** vs 33 ms previously). Starting from 50 °C GPU junction and 42.6 °C CPU, the 201-request run peaked at **84.0 °C** GPU junction, **69.6 °C** CPU and 1,091 RPM fan with zero swap growth, 0.313 s cooling over the first 50 requests (vs 0.948 s on `aa827b9`) and 0.464 s total cooling overall.
+
+**Residency note on live HTTP hashes:** Storing lossless BF16 router gates (`89d48c7`) freed ~91 MiB of weight VRAM, increasing free VRAM at `--hot 174` from 0.25 to 0.31 GiB before serving. Under tight VRAM, `reserve()` consequently released 15 fewer permanent expert slots during long prompts (`vram_experts` ended at 4,550 vs 4,535 after the 50-request block and 4,615 vs 4,600 after all 201 requests). All three `short` rounds (512, 512 and 470 tokens; rounds 2 and 3 had zero cooling on both builds and improved from 140.7 / 145.0 to 149.6 / 156.4 tok/s), all four `code` rounds, warmup and all 12 sanity checks matched `aa827b9` SHA-256 digests identically (20/26 sequential replies). The six `prompt-4k` and `prompt-16k` replies and 4 of 24 concurrent streams shifted those 15 experts from CPU to GPU, reducing transfers and changing greedy continuations as expected whenever placement moves work between CPU and GPU.
+
+#### Hardware findings and rejected decode experiments
+
+Three AM4/RDNA3 hardware behaviors governed which optimizations won and which regressed:
+
+* **Hybrid critical path:** On the 28 routed layers, work before recording the routed event (`combine`, `expand`, `short_route`) sits directly on the serial critical path delaying CPU AVX2 and SDMA start, while work after it (`layer.read`, GDP/MQA, `shared_ffn`) overlaps host compute and PCIe transfers. Moving reads ahead of `routed` hurts wall time even when it removes launches.
+* **Uncached pinned host memory (`MTYPE_UC`):** Pinned host-mapped buffers (`descriptors`, `host_results`) bypass RDNA3 L2. Reading them from wide grids (192–3,500 workgroups) multiplies uncached PCIe traffic; only narrow grids (`transfer_tasks`, `combine_mapped`) should read pinned host memory once, while VRAM-only `combine_expand_direct` saves time when `plan.host` is empty.
+* **Clang 21 HIP FP contraction:** Default `-ffp-contract=fast` can fuse `x - sum/128`, partner dot-product sums or `(half)fma(...)` into single-rounded `v_fma_mixlo_f16`, where a 1-ULP shift in `index_key` flips sparse top-2,048 selection. Use `#pragma clang fp contract(off)` with an `asm volatile("" : "+v"(y))` boundary when fusing FP32 norms with FP16 stores.
+
+The following decode experiments were tested and rejected so they are not repeated:
+
+| Rejected experiment | Measured impact / reason |
+| --- | --- |
+| Folding `column_sum` into `combine_mapped` | +446 µs target pass (L2 eviction) |
+| 3-WG fused `write_streams` + `read_streams` | +87 µs target pass |
+| Moving `read_pair` or `duo_wr_pair` ahead of `routed` | +138 to +143 µs target pass (delays host/SDMA overlap) |
+| Split CPU `up`-first + direct PCIe sparse `down` | +895 µs target pass |
+| 8 vs 6 CPU workers on single-stream 4K decode | 142.02 vs 142.52 tok/s |
+| `v_perm_b32` in `columns.h` | 6.4 → 9.7 µs per kernel |
+| `packed_row` (`gdp_lf`) vs `q8_rows` for GDP projections | 75.2 vs 70.6 µs |
+| `Rows=1` Q8 kernels at `height == 3072` (`expand`, `gdp_out`, `shared_down`) | 3,072-wave occupancy stall (+13.0 / +13.5 / +25.7 µs) |
+| Software-pipelined `head_pipe` | 963 vs 941 µs |
+| `index_dec1..4` and 16-bank wave-coalesced `index_cached` | 10.42 vs 9.58 µs; 12.73 vs 11.41 µs (4K) / 20.61 vs 18.05 µs (16K) |
+| `attend_fuse_*`, Q-hoisted `attend_four`, and `attend_two_reduce` at `n = 1` | Regressed (`+2.06 µs` at `n = 1`; kept `attend_*_reduce` for `count >= 2` only) |
+| `delta_pair_norm` (6.46 µs) / `delta_one_norm` (6.35 µs) | Slower than `delta_short_norm` (5.92 µs) |
+| Draft `fast_down` zero-skip branch and `fast_down2_combine` | 15.79 vs 13.18 µs; 17.20 vs 13.02 µs (`fast_down4_combine` won) |
+| Column-transposing draft `down` weights | Rejected under precision rule (changes FP32 reduction tree) |
+| Bypassing `transfer_tasks` to read pinned `descriptors` directly | +216 µs target pass (uncached `MTYPE_UC` PCIe reads across ~3,500 WGs) |
+| Fusing `combine_mapped` into 192-WG `expand` over mapped host results | +687 µs target pass (192× uncached PCIe amplification; kept VRAM-only fusion) |
+| `grouped_up` (`quads`/`triples`/`pairs` in `Plan::arrange` + 125-VGPR kernel) | +136 µs target pass and +158 ms CPU time (vs 92-VGPR `paired_up`) |
+| Shared-weight 160-WG `twin_bf16_route_2..4` with `WavesPerTok = 2` | +57 µs target pass (2× longer serial election tail) |
+
+#### Remaining single-stream decode bottlenecks
+
+A post-optimization `MOEON_TRACE=1` breakdown of the 4K decode replay (`target = 12.75 ms`, `draft = 1.23 ms`) shows that single-stream decode is now bounded primarily by AM4 platform resources rather than launch overhead:
+
+* **Host timeline (`12.75 ms`):** CPU AVX2 sparse experts take **5.98 ms** (47.5%, ~65 experts/step across 6 workers), `route_wait` takes **4.76 ms** (37.9%), `output_wait` takes **1.62 ms** (12.9%), and planning/submission is down to **0.22 ms** (1.8%).
+* **GPU timeline:** `gdp_prepare` (**3.07 ms**, with `gdp1..4` at ~93.5% of RX 7900 XTX 900 GB/s peak VRAM bandwidth; `advance_filter` eliminated in `d323c7a`), `vector_experts` (**2.45 ms**), `shared_ffn` (**1.39 ms**), `MQA` (**1.08 ms**, further reduced in `d323c7a`/`e487731`), `wait_experts` (**1.07 ms** waiting on ~93 MB/step of PCIe SDMA H2D cold expert copies across ~28 pairs), and `output` (**0.99 ms**, `head1..3` at ~100% of VRAM bandwidth).
+
+Reaching 160+ tok/s without relaxing precision will require changes beyond single-kernel RDNA3 micro-optimization—principally reducing per-step DDR4/PCIe cold expert work (while respecting exact placement rules), deeper host/GPU execution overlap across layer boundaries, or raising speculative acceptance per verification pass with a stronger draft architecture.
+
 ### Compare AM4 settings with fixed inputs
 
 Use the same model paths, draft setting and local expert profile for both runs. These commands start a fresh process for each configuration. Run them one at a time with the server stopped.
