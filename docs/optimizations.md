@@ -4,7 +4,7 @@ The primary platform is AMD Socket AM4 with DDR4 and a single Radeon RX 7900 XTX
 
 ## Performance plan for AM4
 
-Follow the [precision rule](../README.md#precision-rule) for every optimization. Reject changes that alter a single logit or greedy choice, including [optional modes that change the reply](performance.md#rejected-am4-experiments).
+Follow the [accuracy rule](../README.md#accuracy-first) for every optimization. Passing the [FP64 accuracy checks](precision.md#accuracy-requirements) never excuses a changed logit, greedy choice or draft proposal in a speed optimization. Use `compare --exact` against the unchanged build for logits, then check proposals and live replies. Reject [optional speed modes that change the reply](performance.md#rejected-am4-experiments).
 
 The CPU workers and GPU transfers both read experts from system memory. A staged expert costs 3.1875 MiB over PCIe. A CPU expert reads the up projection and only the active columns of the down projection. Reusing an expert in VRAM avoids both reads. Keep track of these costs separately.
 

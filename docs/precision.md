@@ -4,13 +4,30 @@ We measure two different things. **Numerical accuracy** asks how closely the eng
 
 The [AM4 results](performance.md#precision-checks-on-am4) use the same two NemoChonk MXFP4_MOE GGUF shards for every engine. The independent CPU calculation expands the stored weights to FP64 in blocks and keeps the recurrent state, attention and expert routing in FP64. Increasing arithmetic precision cannot recover information lost when the checkpoint was quantized. For compatibility, the two llama.cpp runs use FP16 or FP32 for the key and value cache. Those settings describe the cache alone.
 
+## Accuracy requirements
+
+The [accuracy rule](../README.md#accuracy-first) requires at least 99% top-1 agreement with FP64 and mean KL(FP64 ‖ moeon) at most 0.0005 nats. Apply both limits before rounding. Pool the positions within each fixed set of texts and check prefill and decode separately. Combining all seven texts would hide the decode miss on the additional set.
+
+| Standard build | FP64 matches | Minimum matches | Mean KL in nats | Numerical checks |
+| --- | ---: | ---: | ---: | --- |
+| Original four, decode | 1,523 / 1,536 | 1,521 | 0.0003751 | Pass |
+| Original four, prefill | 1,528 / 1,536 | 1,521 | 0.0004282 | Pass |
+| Additional three, decode | 1,140 / 1,152 | 1,141 | 0.0003914 | **Miss by one choice** |
+| Additional three, prefill | 1,143 / 1,152 | 1,141 | 0.0004264 | Pass |
+
+The [additional inputs](#additional-inputs-and-checks) had 12 decode disagreements against a limit of 11. Two occurred in the narrative, six in the README and four in the Rust source. The [full measurements](#accuracy-with-the-fp32-profile) include uncertainty and loss on the observed next tokens.
+
+The separate [404-position diagnostic](performance.md#precision-checks-on-am4) illustrates why we check both metrics. Standard decode matched 401 choices (99.26%) but exceeded the KL limit at 0.000825 nats.
+
+Use [`compare --check-accuracy`](#comparing-captures) for the two numerical checks. Review next-token loss separately. For a numerical correction, use [paired differences](#checking-disagreements-against-a-third-calculation) against the unchanged build on the same labels. Investigate any increase and reject a statistically supported regression. Account for shared context when interpreting uncertainty. For a speed change, require [bit-for-bit agreement](../README.md#accuracy-first) even when both builds meet the numerical limits.
+
 ## Four fixed texts on AM4
 
 We recorded 384 predictions per document, each with a known next token. Every engine received exactly the same history at each position. The [per-document results](results/am4-precision.json) include the token sequence digests, test settings, and counts for each comparison. The earlier [404-position decode replay](performance.md#precision-checks-on-am4) is a separate test.
 
 ### Compatibility with llama.cpp
 
-The [99% goal](../README.md#precision-rule) allows up to **15 differences per column** on 1,536 positions. Each cell below counts matching first choices. We apply the threshold to the counts before rounding.
+These counts measure compatibility with llama.cpp. The earlier 99% compatibility target allowed **15 differences per column** on 1,536 positions. The archived reports retain those comparisons for diagnosis. The current accuracy rule uses FP64 as the reference.
 
 | Output | FP16 KV, decode | FP32 KV, decode | FP16 KV, prefill | FP32 KV, prefill |
 | --- | ---: | ---: | ---: | ---: |
@@ -18,11 +35,11 @@ The [99% goal](../README.md#precision-rule) allows up to **15 differences per co
 | Pyroclast | 1,517 (98.76%) | 1,515 (98.63%) | 1,524 (99.22%) | 1,525 (99.28%) |
 | Independent FP64 | 1,511 (98.37%) | 1,508 (98.18%) | 1,519 (98.89%) | 1,518 (98.83%) |
 
-moeon passed the FP16 prefill check. The FP32 prefill check missed by one choice. The two decode checks missed by six and nine choices. The two llama.cpp runs agreed with each other at 1,530 positions in each mode.
+Only the FP16 prefill comparison met the earlier target. The FP32 prefill comparison missed by one choice. The two decode comparisons missed by six and nine choices. The two llama.cpp runs agreed with each other at 1,530 positions in each mode.
 
 For **16 of 21** decode differences with the FP16 cache and **19 of 24** with the FP32 cache, FP64 chose moeon's token. In each comparison FP64 chose llama.cpp's token four times and a third token once. Even fixing every disagreement where moeon missed the FP64 winner would leave too many differences to pass. In prefill, FP64 chose moeon's token on 12 of 15 and 13 of 16 disagreements respectively.
 
-There is a limit to how closely any engine can match both calculations on these decode inputs. The FP32 cache run and FP64 disagree at 28 positions. An engine that differs from that llama.cpp run at most 15 times must differ from FP64 at least 13 times. That leaves **at most 1,523 FP64 matches**. moeon already has 1,523. One more FP64 match would put the 99% llama.cpp goal out of reach on this sample. We keep reporting both results and give mathematical accuracy priority.
+There is a limit to how closely any engine can match both calculations on these decode inputs. The FP32 cache run and FP64 disagree at 28 positions. An engine that differs from that llama.cpp run at most 15 times must differ from FP64 at least 13 times. That leaves **at most 1,523 FP64 matches**. moeon already has 1,523. One more FP64 match would put 99% llama.cpp agreement out of reach on this sample.
 
 ### Closeness to the FP64 calculation
 
@@ -63,7 +80,7 @@ We also repeated the [FP64 reference](#cpu-reference) with a different rule for 
 
 ## Accuracy with the FP32 profile
 
-The [optional FP32 build](#using-the-fp32-profile) came closer to the independent FP64 calculation on all seven texts, measured by mean KL in each mode. We kept the four original texts separate from the three additional ones. The [full results](results/am4-fp32.json) include each document, the alternative attention tie rule and the paired measurements. See the [timing comparison](performance.md#fp32-timing-on-am4) for the cost of processing prompts and generating replies.
+The [FP32 verification build](#using-the-fp32-profile) came closer to the independent FP64 calculation on all seven texts, measured by mean KL in each mode. We kept the four original texts separate from the three additional ones. The [full results](results/am4-fp32.json) include each document, the alternative attention tie rule and the paired measurements. See the [timing comparison](performance.md#fp32-timing-on-am4) for the cost of processing prompts and generating replies.
 
 | Texts | Mode | Profile | Same first choice as FP64 | Mean KL in nats | Total variation | Loss change in nats/token |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
@@ -78,7 +95,7 @@ The [optional FP32 build](#using-the-fp32-profile) came closer to the independen
 
 On the four original texts, mean KL fell by 94.1% in decode and 96.4% in prefill. The improvement varied across positions. Of 14 changed decode choices, 12 moved to the FP64 winner, one moved away and one switched from one incorrect choice to another. All seven changed prefill choices moved to the FP64 winner. On the additional texts, mean KL fell by 97.7% and 92.5%. Twelve decode choices and eight prefill choices moved to the FP64 winner. None moved away. Changing the reference tie rule left all first choices unchanged.
 
-One position in the JSON file, at context length 3,984, accounted for 49.7% of the optional build's total KL in decode and 70.9% in prefill on the original texts. Both modes chose the FP64 winner there. Across positions, the largest score gap between the FP64 winner and the token selected in decode grew from 0.149 to 0.156 despite fewer misses.
+One position in the JSON file, at context length 3,984, accounted for 49.7% of the FP32 build's total KL in decode and 70.9% in prefill on the original texts. Both modes chose the FP64 winner there. Across positions, the largest score gap between the FP64 winner and the token selected in decode grew from 0.149 to 0.156 despite fewer misses.
 
 We dropped each document in turn and recomputed the reduction in mean KL on the remaining documents. The reduction ranged from 90.0% to 97.4% in decode and 93.7% to 99.4% in prefill on the original set. On the additional set it ranged from 95.9% to 99.3% in decode and 87.0% to 97.5% in prefill.
 
@@ -86,7 +103,7 @@ These measurements show closer arithmetic on this checkpoint. The paired changes
 
 ### Compatibility on the same histories
 
-These counts compare the most likely token with llama.cpp using each KV cache setting. The 99% agreement goal allows 15 differences on the original set and 11 on the additional set. The optional profile missed that goal in every column.
+These counts compare the most likely token with llama.cpp using each KV cache setting. The earlier compatibility test allowed 15 differences on the original set and 11 on the additional set. The FP32 profile exceeded those counts in every column, even though it passed both FP64 numerical checks on each set and in each mode.
 
 | Texts | Profile | FP16 KV, decode | FP32 KV, decode | FP16 KV, prefill | FP32 KV, prefill |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -95,7 +112,7 @@ These counts compare the most likely token with llama.cpp using each KV cache se
 | Additional three, 1,152 positions | Standard | 1,121 | 1,122 | 1,126 | 1,134 |
 | Additional three, 1,152 positions | FP32 | 1,125 | 1,124 | 1,128 | 1,132 |
 
-On the original four texts, when the optional build and llama.cpp disagreed in decode, FP64 chose moeon's token in 24 of 25 cases with the FP16 cache and 27 of 28 with the FP32 cache. It chose llama.cpp's token once in each comparison. In prefill it chose moeon's token at all 16 disagreements with the FP16 cache and all 17 with the FP32 cache. On the additional three texts, FP64 chose moeon's token on every disagreement in all four comparisons.
+On the original four texts, when the FP32 build and llama.cpp disagreed in decode, FP64 chose moeon's token in 24 of 25 cases with the FP16 cache and 27 of 28 with the FP32 cache. It chose llama.cpp's token once in each comparison. In prefill it chose moeon's token at all 16 disagreements with the FP16 cache and all 17 with the FP32 cache. On the additional three texts, FP64 chose moeon's token on every disagreement in all four comparisons.
 
 The [same limit on agreement](#compatibility-with-llamacpp) applies to the additional texts. The llama.cpp FP32 cache decode run differed from FP64 at 28 positions. Passing the 11-difference limit would require missing at least 17 FP64 choices. Even the standard build missed only 12.
 
@@ -103,7 +120,7 @@ The [same limit on agreement](#compatibility-with-llamacpp) applies to the addit
 
 We used the [same scoring protocol](#inputs-and-execution) on a synthetic English narrative (960 inputs), `README.md` (2,304) and `crates/moeon-core/src/engine.rs` (8,192). The repository files came from `6909c4a`. The English text is unpublished. We scored the final 384 inputs per text and kept one extra label. The llama.cpp batch limit for the 8,192-input prefill was 8,192. Its microbatch stayed at 512. The 8K decode prefix used two chunks.
 
-Both moeon builds started with 4,648 permanent expert slots. The optional build changes the space available for temporary experts. Its changes in precision and placement are measured together. We also compared its smaller GPU launches with the original FP32 prototype. All 805,306,368 scores on the four original texts and all 105,906,176 on the separate 404-position decode replay were bit-identical. On that replay the optional build matched all 404 FP64 winners. Its mean KL was 0.0000373 ± 0.0000077 nats, down from 0.0008255 ± 0.0000968 for standard. It matched 400 choices from llama.cpp with FP16 KV and 399 with FP32 KV.
+Both moeon builds started with 4,648 permanent expert slots. The FP32 build changes the space available for temporary experts. Its changes in precision and placement are measured together. We also compared its smaller GPU launches with the original FP32 prototype. All 805,306,368 scores on the four original texts and all 105,906,176 on the separate 404-position decode replay were bit-identical. On that replay the FP32 build matched all 404 FP64 winners. Its mean KL was 0.0000373 ± 0.0000077 nats, down from 0.0008255 ± 0.0000968 for standard. It matched 400 choices from llama.cpp with FP16 KV and 399 with FP32 KV.
 
 Running the public scoring tool again on `gguf.rs` decode and `docs/agents.md` prefill reproduced all 201,326,592 FP32 scores from the measurement build bit for bit. The release builds also passed exact workspace checks at both 4K and 16K. Each profile reproduced 60,030,976 scores and 592 draft proposals when borrowing temporary expert storage.
 
@@ -113,24 +130,21 @@ The [activation check](../examples/activations.rs) found that the largest distan
 
 The [smoke test](../examples/smoke.rs) isolates checkpoint restoration from changes in batch size. With sparse experts enabled, a 17-token prompt in one pass uses the `column_down` reduction. Splitting it anywhere puts both parts at or below 16 rows, where each output combines eight partial sums. In the standard build the largest score difference between the one-pass and split runs was 0.00009251. In the FP32 build it was 0.00000763. The winning token stayed the same in these tests.
 
-With fixed GPU placement, both releases matched the independent split exactly at all 16 cut positions, including after appending a different continuation to the parent. With the original row layout, the standard build also matched the unsplit prompt bit for bit. Keep batch boundaries and placement identical when [testing a speed change](../README.md#precision-rule).
+With fixed GPU placement, both releases matched the independent split exactly at all 16 cut positions, including after appending a different continuation to the parent. With the original row layout, the standard build also matched the unsplit prompt bit for bit. Keep batch boundaries and placement identical when [testing a speed change](../README.md#accuracy-first).
 
 ## Using the FP32 profile
 
-Both builds read the same quantized weights. The default uses a 16-bit KV cache and FP16 inputs for large matrix tiles. The optional `fp32` build keeps attention keys, values and sparse index keys in FP32. It uses FP32 vector operations in place of FP16 matrix tiles for prefill. Two changes to the GPU activation functions reduce rounding error in the soft clamp near zero and preserve small positive outputs of the recurrent softplus for negative inputs.
+Both builds read the same quantized weights. The default uses a 16-bit KV cache and FP16 inputs for large matrix tiles. The `fp32` verification build keeps attention keys, values and sparse index keys in FP32. It uses FP32 vector operations in place of FP16 matrix tiles for prefill. Two changes to the GPU activation functions reduce rounding error in the soft clamp near zero and preserve small positive outputs of the recurrent softplus for negative inputs.
 
-Use this build when comparing the deployed model with a higher-precision calculation. It can change scores and generated text. Processing a long prompt takes considerably longer. KV storage doubles from 10 to 20 KiB per token for the target, or from 11.25 to 22.5 KiB with the draft. The FP32 build also omits temporary storage for FP16 panels. These changes can affect placement even with the same `--hot` setting.
+Reserve this build for development and verification. Production uses the standard build. FP32 can change scores and generated text. Processing a long prompt takes considerably longer. KV storage doubles from 10 to 20 KiB per token for the target, or from 11.25 to 22.5 KiB with the draft. The FP32 build also omits temporary storage for FP16 panels. These changes can affect placement even with the same `--hot` setting.
 
-Build into a separate directory so you can switch between both binaries. Set the [model paths](../README.md#getting-started-for-ai-agents) first.
+Build the verification tool in a separate directory to keep the production binary unchanged. Set the [model paths](../README.md#getting-started-for-ai-agents) first.
 
 ```sh
-cargo build --locked --release --features fp32 --target-dir target/fp32 \
-    --bin moeon --example precision
-MOEON_BIN=target/fp32/release/moeon MOEON_HOT=166 MOEON_JUNCTION_C=72 \
-    sh examples/am4-xtx.sh
+cargo build --locked --release --features fp32 --target-dir target/fp32 --example precision
 ```
 
-Check `precision_profile` in `/health`, `/stats` or the model benchmark JSON. The values are `standard` and `fp32`. The example above uses a conservative GPU temperature target for the longer work intervals. The engine splits long FP32 projections and attention into groups of up to 512 rows and checks temperature between groups. For long batches it processes up to 1,024 expert jobs at a time.
+The [FP32 timing runs](performance.md#fp32-timing-on-am4) used `MOEON_JUNCTION_C=72`. The engine splits long FP32 projections and attention into groups of up to 512 rows and checks temperature between groups. For long batches it processes up to 1,024 expert jobs at a time.
 
 To [replay a text](#replaying-a-text), use `tool=target/fp32/release/examples/precision` for the FP32 captures. Use separate files for each build. Compare both sets of scores against a single [CPU FP64 reference](#cpu-reference) with [`--baseline`](#checking-disagreements-against-a-third-calculation). For future speed changes, require bitwise agreement within the same profile.
 
@@ -241,7 +255,14 @@ For an external reference, save the same positions in the same vocabulary order 
     --rows "$work/positions.csv"
 ```
 
-Repeat the four input options together for each extra document. Use `--check-agreement` separately against each llama.cpp capture to require at least 99% top-1 agreement. For a speed change, replay identical settings against the unchanged moeon build and use `--exact` to require identical bits for every score. Also check the draft and live behavior under the [precision rule](../README.md#precision-rule).
+For the [numerical checks](#accuracy-requirements), supply the CPU FP64 output as `--reference`. The example below checks one text. To evaluate a complete set, repeat the four input options together for every document in that set, in one command per mode. The tool pools all positions in a command. It cannot infer the reference engine, input set or mode from raw files.
+
+```sh
+"$tool" compare --check-accuracy --ids "$work/test.ids" --from 2688 \
+    --reference "$work/reference.bin" --candidate "$work/decode.bin"
+```
+
+`--check-accuracy` checks the top-1 count and mean KL. `--check-agreement` checks only the 99% top-1 threshold and can reproduce the historical llama.cpp comparison. Neither checks statistical support for a change in loss. For a speed change, replay identical settings against the unchanged moeon build and use `--exact` to require identical bits for every score. Also check the draft and live behavior under the [accuracy rule](../README.md#accuracy-first).
 
 ### Checking disagreements against a third calculation
 
@@ -255,4 +276,4 @@ Supply an optional `--baseline` per document to compare two engines with the sam
 
 The paired changes subtract the baseline's error from the candidate's error at each position before computing the mean and standard error. A negative change in KL or total variation means the candidate was closer to the reference on average. A negative change in loss means it assigned more probability to the observed next tokens on a log scale. The CSV includes each engine’s metrics against the reference.
 
-`--check-agreement` and `--exact` always compare the candidate with the reference. To apply the 99% compatibility check to llama.cpp, put its scores in `--reference`.
+All three checks compare `--candidate` with `--reference`. Supplying `--baseline` adds paired measurements without changing the checks.

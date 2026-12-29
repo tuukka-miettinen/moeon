@@ -136,9 +136,33 @@ struct Compare {
     /// Fail if more than 1% of candidate choices differ from the reference.
     #[arg(long)]
     check_agreement: bool,
+    /// Check the MXFP4 numerical limits against an FP64 reference for one set
+    /// and mode (top-1 >= 99%, mean KL <= 0.0005 nats). Review loss separately.
+    #[arg(long)]
+    check_accuracy: bool,
     /// Fail on any bit difference between candidate and reference, including signed zero.
     #[arg(long)]
     exact: bool,
+}
+
+impl Compare {
+    fn check(&self, summary: &Summary) -> Result<()> {
+        ensure!(
+            !self.exact || summary.different_scores == 0,
+            "logits differ"
+        );
+        if self.check_agreement || self.check_accuracy {
+            ensure!(summary.within_one_percent(), "agreement below 99%");
+        }
+        if self.check_accuracy {
+            ensure!(
+                summary.kl.value <= 0.0005,
+                "mean KL {} exceeds 0.0005 nats",
+                summary.kl.value
+            );
+        }
+        Ok(())
+    }
 }
 
 fn read_ids(path: &Path) -> Result<Vec<u32>> {
@@ -193,6 +217,7 @@ fn compare(args: Compare) -> Result<()> {
     );
     let mut rows = args
         .rows
+        .as_ref()
         .map(File::create_new)
         .transpose()?
         .map(BufWriter::new);
@@ -294,15 +319,7 @@ fn compare(args: Compare) -> Result<()> {
         describe("Change in total variation", &changes.tv);
         describe("Change in NLL in nats/token", &changes.nll_change);
     }
-    ensure!(
-        !args.exact || summary.different_scores == 0,
-        "logits differ"
-    );
-    ensure!(
-        !args.check_agreement || summary.within_one_percent(),
-        "agreement below 99%"
-    );
-    Ok(())
+    args.check(&summary)
 }
 
 fn main() -> Result<()> {
@@ -337,6 +354,44 @@ mod tests {
     #[test]
     fn command_line_is_consistent() {
         Options::command().debug_assert();
+    }
+
+    #[test]
+    fn accuracy_checks_both_limits_before_rounding() -> Result<()> {
+        let Action::Compare(mut args) = Options::try_parse_from([
+            "precision",
+            "compare",
+            "--check-accuracy",
+            "--ids",
+            "ids",
+            "--from",
+            "0",
+            "--reference",
+            "reference",
+            "--candidate",
+            "candidate",
+        ])?
+        .action
+        else {
+            unreachable!()
+        };
+        let mut s = Summary::default();
+        s.kl.n = 1152;
+        s.matches = 1140;
+        s.kl.value = 0.0005;
+        assert!(args.check(&s).is_err());
+        s.matches += 1;
+        args.check(&s)?;
+        s.kl.value = s.kl.value.next_up();
+        assert!(args.check(&s).is_err());
+
+        args.check_accuracy = false;
+        args.check_agreement = true;
+        args.check(&s)?;
+        s.different_scores = 1;
+        args.exact = true;
+        assert!(args.check(&s).is_err());
+        Ok(())
     }
 
     #[test]

@@ -2,21 +2,32 @@
 
 **Our goal is the highest possible mathematical accuracy at maximum speed.**
 
-[Getting started](#getting-started-for-ai-agents) · [Pi and Hermes](docs/agents.md) · [How it works](docs/design.md) · [Optimizations](docs/optimizations.md) · [Benchmarks](docs/performance.md) · [MIT](LICENSE)
+[Getting started](#getting-started-for-ai-agents) · [Pi and Hermes](docs/agents.md) · [How it works](docs/design.md) · [Accuracy](#accuracy-first) · [Optimizations](docs/optimizations.md) · [Benchmarks](docs/performance.md) · [MIT](LICENSE)
 
 A Rust inference engine for coding agents, tuned for **AMD Socket AM4, DDR4 and one Radeon RX 7900 XTX**. The first model is [NemoChonk Nano 95B A7B](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview). The goal is to keep Pi and Hermes responsive when one agent is reading a long file and another is waiting for a tool.
 
 **0.0.1 · in development.** The full 40-block model runs locally. The real-weight smoke test checks greedy generation, packed sessions, prefix restoration and retrieval beyond 2,048 tokens. [Use Pi or Hermes](docs/agents.md) through a local Chat Completions endpoint.
 
-## Precision rule
+<a id="precision-rule"></a>
 
-**Never trade precision or correctness for speed.** Every performance change, including an opt-in setting, must preserve the model’s output. If a faster path changes a score or a greedy token, reject it and look for a speedup elsewhere.
+## Accuracy first
 
-Before merging, replay identical token IDs on the same hardware with the same checkpoint, settings and starting state. Compare the full next-token scores (logits) bit for bit against the unchanged moeon build through prefill and decode. Require zero greedy token differences and repeat the end-to-end checks for the affected paths. A correct answer on a few prompts alone cannot establish numerical equivalence.
+**Never trade precision or correctness for speed.** Evaluate the weights stored in the model file as faithfully as possible. Keep one production inference path. Use higher-precision builds for development and verification.
 
-We also [check agreement with llama.cpp](docs/performance.md#precision-checks-on-am4). We aim for at least 99% of greedy choices to agree on identical histories with each of its FP16 and FP32 KV cache settings. Investigate disagreements with a higher-precision calculation before changing the math. The bit-for-bit rule still applies to every speed optimization.
+Compare against an [independent FP64 calculation](docs/precision.md#cpu-reference) using the same quantized weights, token histories and scored positions. Apply these limits separately to prefill and decode on each [NemoChonk MXFP4 evaluation set](docs/precision.md#accuracy-requirements). Validate new models and quantizations independently.
 
-The [optional FP32 build](docs/precision.md#using-the-fp32-profile) keeps activations and attention history in FP32 while using the original quantized weights. It [came closer to the independent FP64 calculation](docs/precision.md#accuracy-with-the-fp32-profile) on our test inputs. It doubles KV storage and can change generated text. On the [fixed 4K replay](docs/performance.md#fp32-timing-on-am4) at a 72 °C junction target, it took 8.73 seconds to read the prompt versus 1.28 seconds for standard. The standard build remains the default.
+| Metric | Required | Aspirational |
+| --- | ---: | ---: |
+| Top-1 token agreement with FP64 | ≥ 99% | ≥ 99.5% |
+| Mean KL divergence from FP64 | ≤ 0.0005 nats | ≤ 0.0001 nats |
+| Statistically supported increase in next-token loss | None | None |
+| Numerical changes from speed optimizations | Zero | Zero |
+
+- **Speed changes** must preserve every FP32 logit bit for bit, every greedy choice and every draft proposal. This includes optional settings. Before merging, replay both builds on the same hardware with identical inputs, settings, placement and starting state. Repeat affected end-to-end checks. Reject any speedup that changes the output.
+- **Numerical corrections** require independent evidence of better accuracy. Test multiple texts, context lengths and batch sizes. Measure the performance cost separately. Never tune for specific prompts, tokens or expected answers.
+- **Report the evidence.** Publish reproducible accuracy and performance results with the quantization, settings, sample sizes, uncertainty, regressions and missed thresholds. Use llama.cpp and Pyroclast comparisons to investigate differences. Agreement with another engine alone cannot establish correctness.
+
+The [standard build](docs/precision.md#accuracy-requirements) met both numerical limits in three of four checks. Decode on the additional texts matched 1,140 of 1,152 FP64 choices, one short of the required 1,141.
 
 ## Why AM4
 

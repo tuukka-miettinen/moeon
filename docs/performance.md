@@ -44,11 +44,11 @@ Across all nine individual replies, moeon generated 138.9 tok/s after the first 
 
 ### Precision checks on AM4
 
-The [four-text comparison](precision.md#four-fixed-texts-on-am4) covers 1,536 positions in each of prefill and decode. Against an independent FP64 calculation, moeon matched 1,528 first choices in prefill and 1,523 in decode. Against llama.cpp it met the 99% goal in one of four comparisons. The [accuracy testing guide](precision.md#replaying-a-text) explains how to record and compare the scores.
+The [four-text comparison](precision.md#four-fixed-texts-on-am4) covers 1,536 positions in each of prefill and decode. Against an independent FP64 calculation, moeon matched 1,528 first choices in prefill and 1,523 in decode. Both modes met the [FP64 agreement and KL limits](precision.md#accuracy-requirements). On the additional three texts, decode missed the required 1,141 matches by one. The llama.cpp and Pyroclast results below measure compatibility. The [accuracy testing guide](precision.md#replaying-a-text) explains how to record and compare the scores.
 
 To check agreement with the upstream build above, we fed both engines the same 4,499 token IDs from a record summary and a recorded continuation. Each engine processed 4,095 tokens together and then one token at a time. We saved all 262,144 scores after each step, starting at a context length of 4,096. We bypassed chat formatting, sampling and speculation. Forcing the same history prevents one disagreement from changing the inputs at later positions.
 
-The highest-scoring tokens agreed at 400 of 404 positions (99.0%). At all four disagreements the same two tokens traded first and second place. This measures agreement on one sequence. To decide which scores are closer to the model computation, compare both with an independent implementation using the same decoded weights and higher-precision arithmetic. For a performance change within moeon, the [precision rule](../README.md#precision-rule) requires an exact match against the unchanged build.
+The highest-scoring tokens agreed at 400 of 404 positions (99.0%). At all four disagreements the same two tokens traded first and second place. This measures agreement on one sequence. To decide which scores are closer to the model computation, compare both with an independent implementation using the same decoded weights and higher-precision arithmetic. For a performance change within moeon, the [precision rule](../README.md#accuracy-first) requires an exact match against the unchanged build.
 
 For a second comparison we replayed the same IDs in llama.cpp `b13762` on the eight-core AVX2 CPU backend with Flash Attention enabled and weight repacking disabled. We changed only the requested key and value cache types. Both runs used the same quantized GGUF weights. The mixed CPU/GPU moeon replay used 4,648 resident slots (`--hot 166`). The saved scores from `6909c4a` match the earlier moeon replay bit for bit.
 
@@ -57,7 +57,7 @@ For a second comparison we replayed the same IDs in llama.cpp `b13762` on the ei
 | moeon | 401/404 (99.26%) | 399/404 (98.76%) | 1.284% / 1.428% |
 | Pyroclast 0.6.3, original capture | 401/404 (99.26%) | 400/404 (99.01%) | 1.501% / 1.550% |
 
-The [99% agreement goal](../README.md#precision-rule) allows up to four different choices per column on this replay. The two llama.cpp runs differed on six positions. Pyroclast picked a different token at one position when we repeated the same launch settings. Probability distance is the mean total variation distance between next-token distributions, calculated over the entire vocabulary at each position. It measures how much probability mass moved, even when the winner stayed the same.
+For context, 99% agreement on this replay allows up to four different choices per column. The two llama.cpp runs differed on six positions. Pyroclast picked a different token at one position when we repeated the same launch settings. Probability distance is the mean total variation distance between next-token distributions, calculated over the entire vocabulary at each position. It measures how much probability mass moved, even when the winner stayed the same.
 
 A separate CPU evaluator decoded the GGUF weights and computed the first 16 predictions in FP64. Both moeon and Pyroclast agreed with all 16 winners. These short histories precede the 404 positions above and cannot settle their disagreements.
 
@@ -77,7 +77,7 @@ KL uses the FP64 distribution as the reference. The loss column subtracts the re
 
 ### FP32 timing on AM4
 
-The [optional FP32 build](precision.md#using-the-fp32-profile) came closer to the [FP64 calculation on seven texts](precision.md#accuracy-with-the-fp32-profile). Its largest cost was reading a prompt. The following measurements use the same release code at `dcca809`, a 16,384-token batch limit, the Q8_0 draft and the same AM4 hardware as above. Both builds used a 72 °C junction target and 85 °C CPU target. The launcher normally leaves the GPU target at 79 °C. The separate three-round HTTP suite used an explicit 84 °C setting. Compare rates within each table.
+The [FP32 verification build](precision.md#using-the-fp32-profile) came closer to the [FP64 calculation on seven texts](precision.md#accuracy-with-the-fp32-profile). Its largest cost was reading a prompt. The following measurements use the same release code at `dcca809`, a 16,384-token batch limit, the Q8_0 draft and the same AM4 hardware as above. Both builds used a 72 °C junction target and 85 °C CPU target. The launcher normally leaves the GPU target at 79 °C. The separate three-round HTTP suite used an explicit 84 °C setting. Compare rates within each table.
 
 #### Fixed 4K replay
 
@@ -92,9 +92,9 @@ We alternated three runs of each profile, starting with FP32. We processed 4,096
 | Target pass excluding pauses | 13.265 ms | 13.523 ms |
 | Draft pass excluding pauses | 1.295 ms | 1.357 ms |
 
-The optional profile took 6.84 times as long to read the prompt. Active decode throughput fell by 1.7%. With cooling, it fell by 6.5%. The median decode pause increased from 0.993 s to 1.204 s over the 404 tokens.
+The FP32 profile took 6.84 times as long to read the prompt. Active decode throughput fell by 1.7%. With cooling, it fell by 6.5%. The median decode pause increased from 0.993 s to 1.204 s over the 404 tokens.
 
-At `--hot 174` both builds started with 4,872 permanent expert slots. Reserving 512 MiB left 4,808 for standard and 4,847 for FP32. The optional profile omits the FP16 panels and uses a larger KV cache. The numbers include any change in placement. After decode the standard build borrowed 538 temporary slots and the FP32 build borrowed 500. Fixed verification counts cannot predict how many proposed tokens the target will accept on a new reply.
+At `--hot 174` both builds started with 4,872 permanent expert slots. Reserving 512 MiB left 4,808 for standard and 4,847 for FP32. The FP32 profile omits the FP16 panels and uses a larger KV cache. The numbers include any change in placement. After decode the standard build borrowed 538 temporary slots and the FP32 build borrowed 500. Fixed verification counts cannot predict how many proposed tokens the target will accept on a new reply.
 
 #### Local HTTP comparison
 
@@ -417,7 +417,7 @@ Changing the placement also changes which experts run on the CPU. The top text t
 
 ### Rejected AM4 experiments
 
-We removed three optional settings under the [precision rule](../README.md#precision-rule). The AM4 launcher keeps its original settings. The linked measurements document the trials and are excluded from the current performance figures.
+We removed three optional settings under the [precision rule](../README.md#accuracy-first). The AM4 launcher keeps its original settings. The linked measurements document the trials and are excluded from the current performance figures.
 
 | Trial | Target choices changed in 3,015 fixed positions | What ruled it out |
 | --- | ---: | --- |
