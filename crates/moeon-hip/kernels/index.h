@@ -191,6 +191,102 @@ KERNEL void index_banks(Args a){choose_parallel<8>(a);}
 KERNEL void index_bank8(Args a){choose_parallel<8,8>(a);}
 KERNEL void index_bank32(Args a){choose_parallel<8,32>(a);}
 
+// Narrow the exact score threshold across independent parts of one query.
+// Use [threshold, needed, parts * 256 words] per query. Each
+// workgroup covers 32 strides of 256 scores. At most 4,096 scores
+// can belong to a given lane across all parts of a 1M-token row.
+// Packed 16-bit counts and per-lane scans therefore preserve the
+// exact order of index_choose even if every score is equal.
+template<int Stage> DEVICE void index_parts(Args a){
+    constexpr int Depth=32;
+    SHARED u32 counts[8][256];
+    const u32 t=gy(), g=gx(), col=tid(), length=a.n[0], pieces=a.n[1];
+    const Row r=a.at<Row>(1)[t];
+    const auto s=a.at<Sequence>(0)[r.sequence];
+    const u32 n=s.history+r.offset+1;
+    const auto keys=a.at<u32>(2)+(u64)t*length;
+    auto dst=a.at<u32>(3)+(u64)t*2048;
+    auto aux=a.at<u32>(4)+(u64)t*(2+pieces*256);
+    auto local=aux+2+256*g;
+    const u32 first=col+g*256*Depth;
+    if(n<=2048)return;
+    const u32 round=a.n[2];
+    const u32 threshold=(Stage==0&&round==0)?0:aux[0];
+    if constexpr(Stage==0){
+        #pragma unroll
+        for(int bank=0;bank<8;bank++)counts[bank][col]=0;
+        sync_lds();
+    }
+    const u32 shift=24-8*round;
+    const u32 mask=round==0?0:~0u<<(32-8*round);
+    u32 better=0,equal=0;
+    if constexpr(Stage==2){
+        const u32 off=local[col];
+        better=off&65535;equal=off>>16;
+    }
+    #pragma unroll
+    for(int i=0;i<Depth;i++){
+        const u32 j=first+i*256;
+        if(j>=n)continue;
+        const u32 v=keys[j];
+        if constexpr(Stage==0){
+            if((v&mask)==threshold)__atomic_fetch_add(counts[wave_id()]+((v>>shift)&255),1u,__ATOMIC_RELAXED);
+        }else if constexpr(Stage==1){
+            better+=v>threshold;equal+=v==threshold;
+        }else{
+            if(v>threshold)dst[better++]=j;
+            else if(v==threshold && equal<2048)dst[equal++]=j;
+        }
+    }
+    if constexpr(Stage==0){
+        sync_lds();
+        u32 total=0;
+        #pragma unroll
+        for(int i=0;i<8;i++)total+=counts[i][col];
+        local[col]=total;
+    }else if constexpr(Stage==1)local[col]=better|(equal<<16);
+}
+template<bool Offsets> DEVICE void index_merge(Args a){
+    SHARED u32 sums[8],ties[8];
+    const u32 t=gx(), pieces=a.n[1], round=a.n[2], col=tid();
+    const Row r=a.at<Row>(1)[t];
+    const auto s=a.at<Sequence>(0)[r.sequence];
+    if(s.history+r.offset+1<=2048)return;
+    auto aux=a.at<u32>(4)+(u64)t*(2+pieces*256);
+    auto p=aux+2+(Offsets?col:255-col);
+    const u32 need=(!Offsets && round==0)?2048:aux[1];
+    u32 total=0;
+    #pragma unroll 8
+    for(u32 g=0;g<pieces;g++)total+=p[256*g];
+    if constexpr(!Offsets){
+        const u32 threshold=round==0?0:aux[0];
+        // All waves must finish reading the old global header.
+        sync();
+        u32 before=earlier(total,sums);
+        if(before<need && before+total>=need){
+            aux[0]=threshold|((255-col)<<(24-8*round));
+            aux[1]=need-before;
+        }
+    }else{
+        // Scan across lanes, then within each lane in part order.
+        u32 base=earlier(total&65535,sums);
+        u32 tie=2048-need+earlier(total>>16,ties);
+        #pragma unroll 8
+        for(u32 g=0;g<pieces;g++){
+            const u32 here=p[256*g];
+            p[256*g]=base|((tie<2048?tie:2048)<<16);
+            base+=here&65535;
+            tie+=here>>16;
+        }
+    }
+}
+
+KERNEL WG256 void index_long_bins(Args a){index_parts<0>(a);}
+KERNEL WG256 void index_long_threshold(Args a){index_merge<false>(a);}
+KERNEL WG256 void index_long_counts(Args a){index_parts<1>(a);}
+KERNEL WG256 void index_long_offsets(Args a){index_merge<true>(a);}
+KERNEL WG256 void index_long_emit(Args a){index_parts<2>(a);}
+
 // Keep one query in registers for all four radix passes and emission.
 // Split each reference lane's strided walk into four consecutive pieces.
 // The score stride can be larger than the live range of this stripe.
@@ -366,8 +462,11 @@ KERNEL void index_pair_keys(Args a){key_block<12,2>(a);}
 
 // Pack the same four components that each lane of index_scores
 // accumulates in order. Fresh FP32 keys and cached keys share a layout.
-// The caller supplies one conversation and all its visible keys.
-KERNEL void index_pack(Args a){
+// With long histories, leave the old keys at their stored precision
+// and put the current FP32 keys in a separate buffer. Neither path
+// changes which values are used to compute any score.
+using IndexQuad=KvElement __attribute__((ext_vector_type(4)));
+template<bool Compact> DEVICE void pack_index(Args a){
     const u32 c=tid()%32,t=gx()*8+tid()/32;
     if(t<a.n[1]){
         const auto src=a.at(1)+t*512;
@@ -382,16 +481,28 @@ KERNEL void index_pack(Args a){
     if(t<a.n[2]){
         auto seq=a.at<Sequence>(0)[0];
         auto src=position(seq,a.n[0],t)+512;
+        if constexpr(Compact){
+            if(t<seq.history){
+                IndexQuad v;
+                #pragma unroll
+                for(int i=0;i<4;i++)v[i]=src[i*32+c];
+                a.at<IndexQuad>(3)[t*32+c]=v;
+                return;
+            }
+        }
         f4 v;
         #pragma unroll
         for(int i=0;i<4;i++)v[i]=index_key(a.p[4],seq,t,i*32+c,src);
-        a.at<f4>(3)[t*32+c]=v;
+        if constexpr(Compact)a.at<f4>(5)[(t-seq.history)*32+c]=v;
+        else a.at<f4>(3)[t*32+c]=v;
     }
 }
+KERNEL void index_pack(Args a){pack_index<false>(a);}
+KERNEL void index_pack_compact(Args a){pack_index<true>(a);}
 
 // Each group of eight lanes reuses three keys across ten queries.
 // a.n[0] includes any rows preceding this stripe in the same prompt.
-KERNEL WG128 void index_packed(Args a){
+template<bool Compact> DEVICE void packed_scores(Args a){
     constexpr int Rows=10, Keys=3, Threads=128;
     const u32 first=gy()*Rows, lane=tid()%8;
     const u32 start=a.n[0]+first+1;
@@ -402,9 +513,16 @@ KERNEL WG128 void index_packed(Args a){
     f4 keys[Keys][4];
     #pragma unroll
     for(int p=0;p<Keys;p++){
+        const u32 at=j+p<limit?j+p:j;
         #pragma unroll
         for(int g=0;g<4;g++){
-            keys[p][g]=a.at<f4>(1)[(j+p<limit?j+p:j)*32+g*8+lane];
+            const u32 c=g*8+lane;
+            if constexpr(Compact){
+                // a.n[3] is the history before the first stripe.
+                keys[p][g]=at<a.n[3]
+                    ? __builtin_convertvector(a.at<IndexQuad>(1)[at*32+c],f4)
+                    : a.at<f4>(4)[(at-a.n[3])*32+c];
+            }else keys[p][g]=a.at<f4>(1)[at*32+c];
         }
     }
     #pragma unroll
@@ -442,3 +560,5 @@ KERNEL WG128 void index_packed(Args a){
         }
     }
 }
+KERNEL WG128 void index_packed(Args a){packed_scores<false>(a);}
+KERNEL WG128 void index_packed_compact(Args a){packed_scores<true>(a);}

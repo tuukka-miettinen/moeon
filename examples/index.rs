@@ -26,8 +26,10 @@ fn main() -> Result<()> {
             })
             .collect::<Vec<_>>(),
     )?;
+    // Repeat the shuffled pages at long lengths. This also creates
+    // exact ties between distant positions for nonzero gate weights.
     let table = dev.upload(
-        &(0..LEN as u64 / 256)
+        &(0..4096_u64)
             .map(|i| pages.addr() + ((i * 13) % 512) * 256 * 640 * moeon_hip::KV_BYTES as u64)
             .collect::<Vec<_>>(),
     )?;
@@ -57,6 +59,10 @@ fn main() -> Result<()> {
         (8, 131071, false),
         (1, LEN, false),
         (3, LEN, true),
+        (3, 524289, false),
+        (3, 1048575, true),
+        (1, 1048576, false),
+        (12, 1048576, false),
         (5, 3281, true),
         (15, 32003, false),
         (16, 32768, false),
@@ -90,7 +96,10 @@ fn main() -> Result<()> {
         let scratch = dev.allocate(4 * count * len)?;
         let packed_queries = dev.allocate(4 * count * 512)?;
         let packed_keys = dev.allocate(4 * len * 128)?;
+        let current = dev.allocate(4 * count * 128)?;
         let dst = dev.allocate(4 * 2048 * count)?;
+        let parts = len.div_ceil(32 * 256);
+        let aux = dev.allocate(4 * count * (2 + 256 * parts))?;
         let mut times = std::collections::BTreeMap::<&str, Vec<u128>>::new();
 
         let mut reference = vec![];
@@ -102,12 +111,16 @@ fn main() -> Result<()> {
             ("index_four", 4, 1),
             ("index_pair_keys", 12, 2),
             ("index_packed", 10, 6),
+            ("index_packed_compact", 10, 6),
             ("index_choose", 0, 1),
             ("index_scan", 0, 1),
             ("index_banks", 0, 1),
             ("index_bank8", 0, 1),
             ("index_bank32", 0, 1),
         ];
+        if count <= 32 {
+            variants.push(("index_long", 0, 1));
+        }
         if let Some((_, name)) = [
             (4096, "index_cached4"),
             (8192, "index_cached8"),
@@ -131,11 +144,39 @@ fn main() -> Result<()> {
                 monitor.poll(&dev)?;
                 let grid = len.div_ceil(8 * cols);
                 let launch = || unsafe {
-                    if key == "index_packed" {
+                    if key == "index_long" {
+                        let ptrs = [
+                            seq.addr(),
+                            rows.addr(),
+                            scratch.addr(),
+                            dst.addr(),
+                            aux.addr(),
+                        ];
+                        let split = [parts as u32, count as u32, 1];
+                        let merge = [count as u32, 1, 1];
+                        for byte in 0..4 {
+                            let dims = [len as u32, parts as u32, byte];
+                            dev.run("index_long_bins", split, 256, Launch::args(&ptrs, &dims))?;
+                            dev.run(
+                                "index_long_threshold",
+                                merge,
+                                256,
+                                Launch::args(&ptrs, &dims),
+                            )?;
+                        }
+                        let dims = [len as u32, parts as u32];
+                        dev.run("index_long_counts", split, 256, Launch::args(&ptrs, &dims))?;
+                        dev.run("index_long_offsets", merge, 256, Launch::args(&ptrs, &dims))?;
+                        dev.run("index_long_emit", split, 256, Launch::args(&ptrs, &dims))
+                    } else if key.starts_with("index_packed") {
                         // Include packing all visible keys and queries.
                         // This example uses one sequence with shuffled pages.
                         dev.run(
-                            "index_pack",
+                            if key == "index_packed" {
+                                "index_pack"
+                            } else {
+                                "index_pack_compact"
+                            },
                             [len.div_ceil(8) as u32, 1, 1],
                             256,
                             Launch::args(
@@ -144,6 +185,8 @@ fn main() -> Result<()> {
                                     data.addr(),
                                     packed_queries.addr(),
                                     packed_keys.addr(),
+                                    0,
+                                    current.addr(),
                                 ],
                                 &[0, count as u32, len as u32],
                             ),
@@ -158,8 +201,14 @@ fn main() -> Result<()> {
                                     packed_keys.addr(),
                                     gate.addr(),
                                     scratch.addr(),
+                                    current.addr(),
                                 ],
-                                &[(len - count) as u32, count as u32, len as u32],
+                                &[
+                                    (len - count) as u32,
+                                    count as u32,
+                                    len as u32,
+                                    (len - count) as u32,
+                                ],
                             ),
                         )
                     } else if tile > 0 {
@@ -308,19 +357,36 @@ fn check_current(dev: &Device) -> Result<()> {
     let gate = dev.upload(&[[1_f32, 0., 0., 0.]; ROWS])?;
     let pq = dev.allocate(4 * ROWS * 512)?;
     let pk = dev.allocate(4 * N * 128)?;
+    let current = dev.allocate(4 * ROWS * 128)?;
     let scores = dev.allocate(4 * ROWS * N)?;
-    for kind in ["index_scores", "index_pair_keys", "index_packed"] {
+    for kind in [
+        "index_scores",
+        "index_pair_keys",
+        "index_packed",
+        "index_packed_compact",
+    ] {
         // SAFETY: N keys and ROWS queries, each backed by the arrays
         // above. The three leading fresh rows test the sequence offset.
         unsafe {
             dev.stream.zero(scores.addr(), scores.size())?;
-            if kind == "index_packed" {
+            if kind.starts_with("index_packed") {
                 dev.run(
-                    "index_pack",
+                    if kind == "index_packed" {
+                        "index_pack"
+                    } else {
+                        "index_pack_compact"
+                    },
                     [N.div_ceil(8) as u32, 1, 1],
                     256,
                     Launch::args(
-                        &[seq.addr(), q.addr(), pq.addr(), pk.addr(), fresh.addr()],
+                        &[
+                            seq.addr(),
+                            q.addr(),
+                            pq.addr(),
+                            pk.addr(),
+                            fresh.addr(),
+                            current.addr(),
+                        ],
                         &[0, ROWS as u32, N as u32],
                     ),
                 )?;
@@ -329,8 +395,14 @@ fn check_current(dev: &Device) -> Result<()> {
                     [N.div_ceil(48) as u32, ROWS.div_ceil(10) as u32, 1],
                     128,
                     Launch::args(
-                        &[pq.addr(), pk.addr(), gate.addr(), scores.addr()],
-                        &[HISTORY as u32, ROWS as u32, N as u32],
+                        &[
+                            pq.addr(),
+                            pk.addr(),
+                            gate.addr(),
+                            scores.addr(),
+                            current.addr(),
+                        ],
+                        &[HISTORY as u32, ROWS as u32, N as u32, HISTORY as u32],
                     ),
                 )?;
             } else {

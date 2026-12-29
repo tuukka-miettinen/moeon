@@ -1,6 +1,7 @@
 //! Compute and transfer streams per engine. Device resources never cross worker threads.
 mod draft;
 mod host;
+mod index;
 mod scratch;
 mod spill;
 mod tables;
@@ -1593,7 +1594,12 @@ impl Pass<'_> {
         // engine workspace. Grids use the bounded batch and sequence sizes.
         unsafe {
             let threads = match key {
-                "mqa_sum4" | "index_packed" | "filter_norm" | "column_prefill" | "column_split"
+                "mqa_sum4"
+                | "index_packed"
+                | "index_packed_compact"
+                | "filter_norm"
+                | "column_prefill"
+                | "column_split"
                 | "staged_pairs" => 128,
                 "routes_wave" => 32,
                 k if k.starts_with("index_cached") => 1024,
@@ -1625,6 +1631,7 @@ impl Pass<'_> {
                     | "index_scores"
                     | "index_pair_keys"
                     | "index_packed"
+                    | "index_packed_compact"
             ) || (moeon_hip::FP32
                 && matches!(
                     key,
@@ -2597,86 +2604,7 @@ impl Pass<'_> {
                 Some(space) => (space.scores, space.score_words, mq.idx),
                 None => (mq.scores, mq.score_words, 0),
             };
-            // x is dead after the index projections. Pack a single
-            // conversation once, then reuse the keys in every stripe.
-            let packed = self
-                .scratch
-                .index_keys(self.count, self.time)
-                .filter(|_| self.use_tiles && self.seq == 1 && self.count >= 256);
-            if let Some(keys) = packed {
-                self.run(
-                    "index_pack",
-                    self.time.div_ceil(8),
-                    1,
-                    &[self.tables.seq, mq.query, x, keys, fresh],
-                    &[m.index, self.count, self.time],
-                )?;
-            }
-            // The normalized query in y is dead. Keep only the selected
-            // positions there and stripe the scores by actual history.
-            // Tiled attention still needs the residuals of the fresh KV rows.
-            let mut stripe = score_words / self.time;
-            if b.quiet_wait {
-                // Keep a single sparse-index dispatch near or below the
-                // work of 4,096 inputs over 16,384 history positions.
-                stripe = stripe.min((64 << 20) / self.time);
-            }
-            for start in (0..self.count).step_by(stripe) {
-                let n = stripe.min(self.count - start);
-                let offset = |width: usize| (4 * width * start) as u64;
-                let rows = self.tables.rows + offset(2);
-                if let Some(keys) = packed {
-                    let history = self.time - self.count + start;
-                    self.run(
-                        "index_packed",
-                        (history + n).div_ceil(48),
-                        n.div_ceil(10),
-                        &[x + offset(512), keys, mq.proj + offset(4), scores],
-                        &[history, n, self.time],
-                    )?;
-                } else {
-                    // Only a consecutive run from one conversation can share
-                    // previous keys across queries. A stripe can start mid-page.
-                    let many = self.use_tiles && self.seq == 1 && n >= 4;
-                    let grid = self.time.div_ceil(if many { 16 } else { 8 }).min(1024);
-                    self.run(
-                        if many {
-                            "index_pair_keys"
-                        } else {
-                            "index_scores"
-                        },
-                        grid,
-                        if many { n.div_ceil(12) } else { n },
-                        &[
-                            self.tables.seq,
-                            rows,
-                            mq.query + offset(512),
-                            mq.proj + offset(4),
-                            scores,
-                            fresh,
-                        ],
-                        &[m.index, grid, self.time, n],
-                    )?;
-                }
-                // In one sequence, an early stripe can use a smaller
-                // selector. Keep the original stride between score rows.
-                let visible = if self.seq == 1 {
-                    self.time - self.count + start + n
-                } else {
-                    self.time
-                };
-                self.run(
-                    if self.use_tiles {
-                        index_selector(n, visible)
-                    } else {
-                        "index_choose"
-                    },
-                    n,
-                    1,
-                    &[self.tables.seq, rows, scores, b.y.addr() + offset(2048)],
-                    &[self.time],
-                )?;
-            }
+            self.select_keys(m, scores, score_words, fresh)?;
         }
         if let Some(space) = tiles {
             let z = space.scores;
