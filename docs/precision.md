@@ -111,6 +111,38 @@ OPENBLAS_NUM_THREADS=1 "$tool" reference --ids "$work/test.ids" \
     --reference "$work/reference.bin" --candidate "$work/decode.bin"
 ```
 
+### Comparing with llama.cpp on the CPU
+
+The optional [llama.cpp capture program](../examples/precision/llama-capture.c) uses the C API from build `b13762`. Compile it separately with matching headers and shared libraries. The test machine used the dynamically loaded Haswell CPU backend and eight threads. Use an idle host with enough RAM to read both shards. Each run loads the model once and uses only the supplied IDs. The two cache settings change K and V together.
+
+Set `LLAMA_SRC` to the matching llama.cpp source checkout and `LLAMA_LIB` to the directory containing the shared libraries and CPU backend. Continue from the Rust text example above.
+
+```sh
+cc -std=c17 -O2 -Wall -Wextra -fno-fast-math \
+    -I"$LLAMA_SRC/include" -I"$LLAMA_SRC/ggml/include" \
+    -L"$LLAMA_LIB" -Wl,-rpath,"$LLAMA_LIB" \
+    examples/precision/llama-capture.c -lllama -lggml -lggml-base -lm \
+    -o "$work/llama-capture"
+
+set -- "$MOEON_MODEL"/*-00001-of-00002.gguf
+for mode in decode prefill
+do
+    for cache in f16 f32
+    do
+        file="$work/llama-$mode-$cache.bin"
+        OMP_NUM_THREADS=8 OMP_DYNAMIC=FALSE "$work/llama-capture" \
+            "$LLAMA_LIB/libggml-cpu-haswell.so" "$1" "$work/test.ids" \
+            2688 3072 "$mode" "$cache" "$file"
+        "$tool" compare --ids "$work/test.ids" --from 2688 \
+            --reference "$file" --candidate "$work/$mode.bin"
+    done
+done
+```
+
+Check the log for the cache type, backend and Flash Attention setting. The optional last argument sets the microbatch size, which defaults to 512. Prefill takes up to 4,096 inputs in one submission. Decode feeds the unscored prefix in chunks of up to 4,096, followed by one input at a time. Use fresh output filenames when repeating a measurement.
+
+We checked this program on the Python input in both modes with both cache types. All four runs matched their original captures bit for bit, with 100,663,296 FP32 scores per run.
+
 ### Comparing captures
 
 For an external reference, save the same positions in the same vocabulary order as little-endian FP32 scores before applying softmax. The binary format has no header. Confirm the model, token sequence, start position and row count independently. The following example measures the effect of batching with the two files just generated.
