@@ -1,8 +1,8 @@
-// The six GDP projections share a 3072-wide input. Short batches benefit
-// from more independent waves. With eight inputs, four adjacent outputs
-// can share one activation load. All six heights are multiples of four.
+// The six GDP projections share a 3072-wide input. From four inputs on,
+// reuse each activation load across adjacent outputs. All six heights
+// are multiples of four, so a wave never straddles two projections.
 template<int Batch> DEVICE void project_gdp(Args a){
-    constexpr u32 Rows=Batch<=4?1:(Batch==8?4:2);
+    constexpr u32 Rows=Batch<=3?1:(Batch==8?4:2);
     u32 row=(gx()*8+wave_id())*Rows;
     u64 w,dst;
     u32 rows,stride;
@@ -22,7 +22,9 @@ template<int Batch> DEVICE void project_gdp(Args a){
     }
     a.p[0]=w;a.p[1]=a.p[6];a.p[2]=dst;
     a.n[0]=HIDDEN;a.n[1]=rows;a.n[2]=stride;a.n[3]=0;
-    constexpr int Steps=Batch<=2?8:(Batch<=4?6:2);
+    // At four inputs, unroll three steps for two outputs instead of six
+    // for one. Each lane still visits all 24 stripes in the same order.
+    constexpr int Steps=Batch<=2?8:(Batch==3?6:(Batch==4?3:2));
     q8_rows<Batch,Steps,Rows,1>(a,row);
 }
 KERNEL WG256 void gdp1(Args a){project_gdp<1>(a);}
