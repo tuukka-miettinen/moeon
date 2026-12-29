@@ -115,6 +115,39 @@ Across the two profiles, 13 of 24 streams had matching content digests, token co
 
 In a separate [cached prompt check](../tools/compare.py), all 24 choices within each build matched its first target-only result for that case. The six cases covered both target-only and speculative generation in alternating order. Their cached replies also agreed across the two profiles. These comparisons do not guarantee identical answers on other prompts.
 
+### Standard profile verification on AM4
+
+We repeated the [201-request suite](results/am4-dcca809.json) on the standard build at `dcca809`. The settings matched [the earlier run on `e487731`](results/am4-e487731.json), including `--hot 174`, 84 °C GPU junction and 85 °C CPU targets. The reply digests matched for all 26 sequential requests and all 24 concurrent streams, compared by round and client. The expert traffic counters also matched for every sequential request and each of the three bursts. Both runs had 4,550 permanent expert slots after these 50 requests and 4,615 after the full suite.
+
+| Median over three rounds | Short | 4K | 16K |
+| --- | ---: | ---: | ---: |
+| Generation, tok/s | 150.9 | 147.1 | 149.8 |
+| Prefill, tok/s | 257.4 | 5,023.5 | 5,087.9 |
+| First token | 191 ms | 842 ms | 3.250 s |
+
+Across all nine single replies, generation after the first token averaged 149.9 tok/s. Eight simultaneous clients reached a median of 293.95 tok/s combined with four seconds between bursts. The median wall times for the workflows with one, two and four clients were 1.19, 1.91 and 2.67 seconds. The run passed all 12 sanity checks, 126 workflow turns, 18 exact file rewrites and the Pi and Hermes tool checks. Cooling totaled 0.634 seconds across the suite. Peak temperatures were 86 °C GPU junction and 75.6 °C CPU, with 0 MiB of swap growth.
+
+#### Continuous load with eight clients
+
+On a fresh server we repeated the [timed eight-client replay](#repeatable-http-measurements) with no gaps between bursts and a 128-token cap per request. The [ten-minute run](results/am4-dcca809-sustained.json) completed 984 uncached requests in 123 bursts and returned 122,104 tokens in 601.73 seconds, **202.9 tok/s combined**. This includes prompt processing, cooling, client overhead and completion of the final burst. The prompts differ from the three-round suite above.
+
+Cooling accounted for 148.87 seconds (24.7%). Excluding those pauses gives 269.6 tok/s. The supervisor observed peaks of 87 °C GPU junction, 81.8 °C CPU and 1,585 GPU fan RPM with 0 MiB of swap growth. The engine recorded a CPU peak of 81.8 °C, below its 85 °C threshold. Its [cooling pauses](../crates/moeon-core/src/thermal.rs) were triggered by GPU readings. Each interval below ends at the completed burst closest to the minute boundary. Temperatures in the table come from samples about 0.1 seconds apart.
+
+| Minute | Tokens | Combined tok/s | Cooling, seconds | Peak CPU, °C | Peak GPU junction, °C |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 16,072 | 271.1 | 1.53 | 78.6 | 86 |
+| 2 | 14,632 | 243.6 | 6.16 | 80.0 | 85 |
+| 3 | 13,920 | 226.1 | 10.08 | 80.6 | 85 |
+| 4 | 12,896 | 211.8 | 13.04 | 81.0 | 85 |
+| 5 | 12,288 | 204.7 | 14.74 | 81.2 | 85 |
+| 6 | 11,664 | 193.8 | 16.45 | 81.8 | 85 |
+| 7 | 10,744 | 185.6 | 17.77 | 81.6 | 85 |
+| 8 | 11,056 | 175.3 | 21.64 | 81.5 | 85 |
+| 9 | 9,008 | 164.3 | 21.06 | 81.6 | 85 |
+| 10 | 9,824 | 153.7 | 26.41 | 80.5 | 85 |
+
+The first 85 bursts used the same prompts as the [earlier ten-minute run](#ten-minutes-with-eight-clients-on-1a92b98). Matching by run ID and client, 562 of 680 streams had the same content digest, length and finish reason. The number of permanent expert slots differed after every burst. The two runs also used different engine revisions and CPU temperature thresholds, so we cannot isolate the effect of any one change.
+
 ### Single-stream decode kernel optimizations on AM4
 
 Nine kernel and runtime commits (`bd14370` through `e487731`, plus `dd25cbb` updating [the head check](../examples/head.rs)) targeted single-stream decode latency on the AM4 host (Ryzen 7 5700X, 96 GiB DDR4-3200, RX 7900 XTX at 283 W, ROCm 7.1, Clang/LLD 21). The fixed-placement checks matched every saved score. [Live HTTP replies](#live-output-comparison) changed when the server had more memory available for experts.

@@ -96,22 +96,22 @@ The draft consumes about 1.68 GiB of extra VRAM plus one extra KV layer. Reduce 
 
 ### Standard mode on the RX 7900 XTX
 
-We ran [three rounds over HTTP on `e487731`](docs/results/am4-e487731.json) on a Ryzen 7 5700X with 96 GiB of DDR4-3200. The [AM4 launcher](examples/am4-xtx.sh) used the Uncensored MXFP4_MOE model, a local expert profile, a Q8_0 MTP head, a 16,384-token batch limit, `--hot 174` and an explicit `MOEON_JUNCTION_C=84`. The CPU pauses at 85 °C and resumes below 84 °C. The table shows medians including cooling. The first token can be a reasoning token.
+We ran [three rounds over HTTP on `dcca809`](docs/results/am4-dcca809.json) on a Ryzen 7 5700X with 96 GiB of DDR4-3200. The [AM4 launcher](examples/am4-xtx.sh) used the Uncensored MXFP4_MOE model, a local expert profile, a Q8_0 MTP head, a 16,384-token batch limit, `--hot 174` and an explicit `MOEON_JUNCTION_C=84`. The CPU pauses at 85 °C and resumes below 84 °C. The table shows medians including cooling. The first token can be a reasoning token.
 
 | Fresh input | Prefill | Time to first token | Generation |
 | --- | ---: | ---: | ---: |
-| 44 tokens | 256 tok/s | 193 ms | 153.5 tok/s |
-| 1,058 tokens of code | 1,976 tok/s | 538 ms | One token |
-| 4,096 tokens | 5,074 tok/s | 833 ms | 147.9 tok/s |
-| 16,360 tokens | 5,243 tok/s | 3.147 s | 149.9 tok/s |
+| 44 tokens | 257 tok/s | 191 ms | 150.9 tok/s |
+| 1,058 tokens of code | 1,967 tok/s | 540 ms | One token |
+| 4,096 tokens | 5,023 tok/s | 842 ms | 147.1 tok/s |
+| 16,360 tokens | 5,088 tok/s | 3.250 s | 149.8 tok/s |
 
-One client generated **150.4 tok/s** across the nine replies, counting tokens and time after the first token of each reply. Eight clients reached a median **289.8 tok/s combined** in three bursts with four seconds between them, including prompt processing and cooling. The CPU peaked at 69.6 °C during the suite. In a separate [three-minute replay](docs/performance.md#short-cooling-checks-on-ac3b408) without breaks on an earlier build, eight clients averaged 272.5 tok/s combined and the CPU peaked at 77.5 °C.
+One client generated **149.9 tok/s** across the nine replies, counting tokens and time after the first token of each reply. Eight clients reached a median **293.95 tok/s combined** in three bursts with four seconds between them. Each burst includes prompt processing and cooling. The [standard build](docs/performance.md#standard-profile-verification-on-am4) reproduced all 50 measured replies from [the previous run on `e487731`](docs/results/am4-e487731.json).
 
-An earlier [ten-minute run](docs/performance.md#ten-minutes-with-eight-clients-on-1a92b98) at a 75 °C CPU target averaged 138.6 tok/s combined and spent 49% of the time cooling. Ten-minute performance at the current 85 °C target remains unmeasured.
+With eight clients running [continuously for ten minutes](docs/performance.md#continuous-load-with-eight-clients), the server averaged **202.9 tok/s combined** over 984 uncached requests. This includes prompts and 148.9 seconds of cooling. The CPU peaked at 81.8 °C and the GPU junction at 87 °C. These prompts differ from the short bursts.
 
 [Pyroclast 0.6.3 on the same AM4 host](docs/performance.md#pyroclast-063-on-am4) reached 4,204 tok/s at 4K prefill, 4,516 tok/s at 16K and 133.9 tok/s across the nine single-client replies with eight slots. It processed the 1,058-token code prompt faster at 2,158 tok/s. The engines generated different replies and paced cooling differently. The [earlier 0.6.21 figures](docs/performance.md#comparing-the-previous-engine) came from a locally tuned fork.
 
-Two simulated agents completed 12 turns in a median of 1.91 seconds and four completed 24 turns in 2.66 seconds. All 126 workflow turns, 18 file rewrites and the [Pi and Hermes checks](docs/agents.md#client-and-workflow-checks) passed. Compared with `aa827b9`, more experts stayed in VRAM and some replies changed. See the [placement and output checks](docs/performance.md#live-output-comparison) for the limits of the speed comparison.
+Two simulated agents completed 12 turns in a median of 1.91 seconds and four completed 24 turns in 2.67 seconds. All 126 workflow turns, 18 file rewrites and the [Pi and Hermes checks](docs/agents.md#client-and-workflow-checks) passed. Compared with `aa827b9`, more experts stayed in VRAM and some replies changed. See the [placement and output checks](docs/performance.md#live-output-comparison) for the limits of the speed comparison.
 
 For full-file changes, [the edit benchmark](docs/performance.md#rewriting-a-file-through-a-tool) checks the exact proposed file, including whitespace. Run `python3 tools/edits.py` to compare source lookup on and off without writing files.
 
