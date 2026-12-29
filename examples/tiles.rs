@@ -12,6 +12,7 @@ fn main() -> Result<()> {
     let d = Device::open()?;
     let mut monitor = Monitor::new(&d.info.pci)?;
     check_split_panels(&w, &d, &mut monitor)?;
+    check_params(&w, &d, &mut monitor)?;
     let mut seed = 1234567u32;
     for (name, k, n) in [
         ("blk.0.ssm_alpha.weight", 3072, 24),
@@ -24,7 +25,7 @@ fn main() -> Result<()> {
     ] {
         let weight = d.upload(w.checked(name, Kind::Q8, &[k, n])?)?;
         let kernels: &[(&str, usize, usize)] = match n {
-            24 | 72 => &[("mat8", 8, 1), ("pack8", 8, 8), ("prefill_rates", 24, 12)],
+            24 | 72 => &[("mat8", 8, 1), ("pack8", 8, 8)],
             128 | 256 => &[("mat8", 8, 1), ("duo8", 16, 8), ("prefill_keys", 32, 12)],
             _ => &[
                 ("mat8", 8, 1),
@@ -406,6 +407,80 @@ fn check_split_panels(w: &Weights, dev: &Device, monitor: &mut Monitor) -> Resul
         let relative = (err / sq).sqrt();
         ensure!(relative < 0.000004, "{name} relative L2 {relative}");
         println!("{name} split panel relative L2 {relative:.7}");
+    }
+    Ok(())
+}
+
+// Compare the fused GDP parameters with independent scalar-in-token
+// projections, including a complete 9-token batch and every possible tail.
+fn check_params(w: &Weights, dev: &Device, monitor: &mut Monitor) -> Result<()> {
+    const D: usize = 3072;
+    const PAD: usize = 1044;
+    let a = dev.upload(w.checked("blk.0.ssm_alpha.weight", Kind::Q8, &[D, 24])?)?;
+    let b = dev.upload(w.checked("blk.0.ssm_beta.weight", Kind::Q8, &[D, 72])?)?;
+    let dt = dev.upload(w.checked("blk.0.ssm_dt.bias", Kind::F32, &[24])?)?;
+    let rate = dev.upload(w.checked("blk.0.ssm_a.weight", Kind::F32, &[24])?)?;
+    let mut seed = 1641u32;
+    let x = dev.upload(
+        &(0..D * PAD)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed as i32 as f32) * 4.656613e-10
+            })
+            .collect::<Vec<_>>(),
+    )?;
+    let out = dev.allocate(PAD * 96 * 4)?;
+    let alpha = out.addr();
+    let beta = out.addr() + (PAD * 24 * 4) as u64;
+    let mut expected = vec![0u32; PAD * 96];
+    let mut observed = vec![0u32; expected.len()];
+    for n in 1024u32..=1032 {
+        monitor.pace(dev, true)?;
+        // SAFETY: PAD covers every token, even in the final partial
+        // workgroup. Each projection has a separate padded destination.
+        unsafe {
+            dev.stream.zero(out.addr(), out.size())?;
+            for (w, y, cols) in [(a.addr(), alpha, 24), (b.addr(), beta, 72)] {
+                dev.run(
+                    "mat8",
+                    [cols / 8, n, 1],
+                    256,
+                    Launch::args(&[w, x.addr(), y], &[D as u32, cols, cols, 0, n]),
+                )?;
+            }
+            dev.run(
+                "delta_params",
+                [n, 1, 1],
+                256,
+                Launch::args(&[alpha, beta, dt.addr(), rate.addr()], &[]),
+            )?;
+        }
+        dev.sync()?;
+        out.read(0, &mut expected)?;
+        // SAFETY: the same inputs and padded destinations remain live.
+        unsafe {
+            dev.stream.zero(out.addr(), out.size())?;
+            dev.run(
+                "prefill_params",
+                [4, n.div_ceil(9), 1],
+                256,
+                Launch::args(
+                    &[
+                        a.addr(),
+                        x.addr(),
+                        alpha,
+                        b.addr(),
+                        beta,
+                        dt.addr(),
+                        rate.addr(),
+                    ],
+                    &[0, 0, 0, 0, n],
+                ),
+            )?;
+        }
+        dev.sync()?;
+        out.read(0, &mut observed)?;
+        ensure!(expected == observed, "GDP parameter mismatch at {n} rows");
     }
     Ok(())
 }

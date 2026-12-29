@@ -1686,24 +1686,15 @@ impl Pass<'_> {
                 &[width, height, stride, act as usize, n],
             );
         }
-        // The narrow GDP and MQA matrices can reuse a stripe across
-        // three or four adjacent rows. Wait for enough prompt rows to
-        // fill the GPU even on the 24-output projection.
-        if self.use_tiles && n >= 1024 && width == D && !act {
-            let tile = match height {
-                24 | 72 => Some(("prefill_rates", 24)),
-                128 | 256 => Some(("prefill_keys", 32)),
-                _ => None,
-            };
-            if let Some((key, rows)) = tile {
-                return self.run(
-                    key,
-                    height / rows,
-                    n.div_ceil(12),
-                    &[w.addr(), x, y],
-                    &[width, height, stride, 0, n],
-                );
-            }
+        // A wave shares activation loads across four adjacent MQA rows.
+        if self.use_tiles && n >= 1024 && width == D && !act && matches!(height, 128 | 256) {
+            return self.run(
+                "prefill_keys",
+                height / 32,
+                n.div_ceil(12),
+                &[w.addr(), x, y],
+                &[width, height, stride, 0, n],
+            );
         }
         // Single-row-per-wave decode for tall matrices (shared_up, dense_up).
         if self.use_tiles
@@ -1989,15 +1980,33 @@ impl Pass<'_> {
         } else {
             // These two small projections need the original x. Each
             // stripe then replaces D input channels with 1,536 results.
-            self.mat(&g.alpha, x, b.alpha.addr(), D, 24)?;
-            self.mat(&g.beta, x, b.beta.addr(), D, 72)?;
-            self.run(
-                "delta_params",
-                self.count,
-                1,
-                &[b.alpha.addr(), b.beta.addr(), g.dt.addr(), g.rate.addr()],
-                &[],
-            )?;
+            if self.use_tiles && self.count >= 1024 {
+                self.run(
+                    "prefill_params",
+                    4,
+                    self.count.div_ceil(9),
+                    &[
+                        g.alpha.addr(),
+                        x,
+                        b.alpha.addr(),
+                        g.beta.addr(),
+                        b.beta.addr(),
+                        g.dt.addr(),
+                        g.rate.addr(),
+                    ],
+                    &[0, 0, 0, 0, self.count],
+                )?;
+            } else {
+                self.mat(&g.alpha, x, b.alpha.addr(), D, 24)?;
+                self.mat(&g.beta, x, b.beta.addr(), D, 72)?;
+                self.run(
+                    "delta_params",
+                    self.count,
+                    1,
+                    &[b.alpha.addr(), b.beta.addr(), g.dt.addr(), g.rate.addr()],
+                    &[],
+                )?;
+            }
             let packed =
                 self.use_tiles && self.count >= 320 && b.panels.is_some() && !self.compensate;
             if packed {

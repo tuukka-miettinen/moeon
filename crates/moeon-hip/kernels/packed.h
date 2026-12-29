@@ -73,9 +73,33 @@ KERNEL WG256 void pack2(Args a){packed_q8<2>(a);}
 KERNEL WG256 void pack4(Args a){packed_q8<4>(a);}
 KERNEL WG256 void pack8(Args a){packed_q8<8>(a);}
 
+// Only the GDP rate projections consume the reduced values in place.
+template<int Batch,int Rows>
+DEVICE void store_params(Args a,u32 row,const float (&acc)[Rows][Batch]){
+    static_assert(Batch*Rows<=32);
+    const u32 lane=tid()&31;
+    const bool alpha=gx()==0;
+    float selected=0;
+    #pragma unroll
+    for(int r=0;r<Rows;r++){
+        #pragma unroll
+        for(int k=0;k<Batch;k++){
+            float y=reduce32(acc[r][k]);
+            if(lane==k*Rows+r)selected=y;
+        }
+    }
+    const u32 t=gy()*Batch+lane/Rows,i=row+lane%Rows;
+    if(lane>=Rows*Batch || t>=a.n[4])return;
+    asm("" : "+v"(selected)); // preserve the projection's FP32 rounding
+    if(alpha){
+        float x=selected+a.at(5)[i];
+        a.at(2)[t*24+i]=fast_exp(a.at(6)[i]*delta_softplus(x));
+    }else a.at(4)[t*72+i]=sigmoid(selected);
+}
+
 // Read an activation stripe once for several output rows. Each
 // accumulator keeps the same lane mapping and operation order as pack8.
-template<int Batch,int Steps,int Rows=2,int Spacing=8,bool WriteStreams=false,bool ReadNext=false,int DraftNorm=0>
+template<int Batch,int Steps,int Rows=2,int Spacing=8,bool WriteStreams=false,bool ReadNext=false,int DraftNorm=0,bool Params=false>
 DEVICE void q8_rows(Args a, u32 row=gx()*(8*Rows)+wave_id()){
     const u32 width=a.n[0],stride=a.n[2];
     const u32 first=gy()*Batch, lane=tid()&31, q=(lane&7)*4;
@@ -109,7 +133,9 @@ DEVICE void q8_rows(Args a, u32 row=gx()*(8*Rows)+wave_id()){
             }
         }
     }
-    if constexpr(WriteStreams){
+    if constexpr(Params){
+        store_params<Batch,Rows>(a,row,acc);
+    }else if constexpr(WriteStreams){
         float ys[Rows][Batch];
         #pragma unroll
         for(int r=0;r<Rows;r++){
@@ -538,15 +564,20 @@ KERNEL WG256 void q8_r1_2(Args a){q8_rows<2,4,1,1>(a,gx()*8+wave_id());}
 KERNEL WG256 void q8_r1_3(Args a){q8_rows<3,4,1,1>(a,gx()*8+wave_id());}
 KERNEL WG256 void q8_r1_4(Args a){q8_rows<4,8,1,1>(a,gx()*8+wave_id());}
 
-// Twelve tokens share each packet. Three rows per wave cover the
-// 24/72 GDP outputs without padding, four cover the 128/256 MQA outputs.
-// The dispatcher supplies whole groups of rows and q8_rows masks tokens.
-KERNEL WG256
-void prefill_rates(Args a){
+// Four workgroups cover alpha (24 outputs) and beta (72) together.
+// A wave computes 3 outputs for each of 9 tokens. Its first 27 lanes
+// apply the parameter transforms after the original FP32 reduction.
+KERNEL WG256 void prefill_params(Args a){
+    constexpr u32 Batch=9, Rows=3;
+    const bool alpha=gx()==0;
+    const u32 row=((alpha?0:gx()-1)*8+wave_id())*Rows;
+    if(!alpha)a.p[0]=a.p[3];
     a.n[0]=HIDDEN;
-    a.n[3]=0;
-    q8_rows<12,2,3,1>(a,(gx()*8+wave_id())*3);
+    q8_rows<Batch,2,Rows,1,false,false,0,true>(a,row);
 }
+
+// Twelve tokens share each packet. Four rows per wave cover the
+// 128/256 MQA outputs without padding. q8_rows masks the token tail.
 KERNEL WG256
 void prefill_keys(Args a){
     a.n[0]=HIDDEN;
