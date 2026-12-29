@@ -227,7 +227,7 @@ fn check_split_panels(w: &Weights, dev: &Device, monitor: &mut Monitor) -> Resul
             .collect();
         let x = dev.upload(&input)?;
         let wp = dev.allocate(4 * COLS * width)?;
-        let xp = dev.allocate(4 * ROWS.next_multiple_of(32) * width)?;
+        let xp = dev.allocate(4 * ROWS.next_multiple_of(64) * width)?;
         let empty = vec![0x7fc0_0000u32; (ROWS + 1) * stride];
         let dest = dev.upload(&empty)?;
         let run = || -> Result<Vec<u32>> {
@@ -241,7 +241,7 @@ fn check_split_panels(w: &Weights, dev: &Device, monitor: &mut Monitor) -> Resul
                         x.addr(),
                         xp.addr(),
                         ROWS,
-                        ROWS.next_multiple_of(32),
+                        ROWS.next_multiple_of(64),
                     ),
                 ] {
                     dev.run(
@@ -253,7 +253,7 @@ fn check_split_panels(w: &Weights, dev: &Device, monitor: &mut Monitor) -> Resul
                 }
                 dev.run(
                     "panel_split",
-                    [COLS.div_ceil(128) as u32, ROWS.div_ceil(64) as u32, 1],
+                    [COLS.div_ceil(128) as u32, ROWS.div_ceil(128) as u32, 1],
                     256,
                     Launch::args(
                         &[wp.addr(), xp.addr(), dest.addr()],
@@ -299,7 +299,7 @@ fn check_split_panels(w: &Weights, dev: &Device, monitor: &mut Monitor) -> Resul
         };
         let mut packed = vec![0u16; xp.size() / 2];
         xp.read(0, &mut packed)?;
-        for i in 0..ROWS.next_multiple_of(32) * width {
+        for i in 0..ROWS.next_multiple_of(64) * width {
             check(
                 &packed,
                 i / width,

@@ -1261,11 +1261,11 @@ fn vector_stripes(n: usize, mut run: impl FnMut(usize, usize) -> Result<()>) -> 
 }
 
 // The two half fragments occupy four bytes per entry. Use whole
-// 32-row groups so the last matrix tile can read padded input rows.
+// 64-row groups so the last wave can read padded input rows.
 fn split_stripes(bytes: usize, width: usize, height: usize, tokens: usize) -> (usize, usize) {
-    let capacity = bytes / (4 * width) / 32 * 32;
-    assert!(capacity >= 64 && width.is_multiple_of(32) && height.is_multiple_of(32));
-    let need = tokens.next_multiple_of(32);
+    let capacity = bytes / (4 * width) / 64 * 64;
+    assert!(capacity >= 128 && width.is_multiple_of(32) && height.is_multiple_of(32));
+    let need = tokens.next_multiple_of(64);
     // Fit the whole matrix or batch when possible. Otherwise split
     // the available space roughly in half between inputs and weights.
     let cols = if height + need <= capacity || height <= capacity / 2 {
@@ -1273,9 +1273,9 @@ fn split_stripes(bytes: usize, width: usize, height: usize, tokens: usize) -> (u
     } else if need < capacity / 2 {
         capacity - need
     } else {
-        capacity / 64 * 32
+        capacity / 128 * 64
     };
-    (cols, capacity - cols)
+    (cols, (capacity - cols) / 64 * 64)
 }
 
 // Each pair owns two adjacent jobs at the start of the dispatch.
@@ -1541,7 +1541,7 @@ impl Pass<'_> {
             self.run(
                 "panel_split_x",
                 grid,
-                count.next_multiple_of(32) / 8,
+                count.next_multiple_of(64) / 8,
                 &[x + (4 * first * width) as u64, inputs],
                 &[width, count],
             )?;
@@ -1559,7 +1559,7 @@ impl Pass<'_> {
                 self.run(
                     "panel_split",
                     rows.div_ceil(128),
-                    count.div_ceil(64),
+                    count.div_ceil(128),
                     &[weights, inputs, y + (4 * (first * stride + base)) as u64],
                     &[width, rows, stride, activate as usize, count],
                 )?;
@@ -3333,12 +3333,12 @@ mod tests {
                 (D, 768),
                 (768, D),
             ] {
-                for n in [1, 319, 320, batch - 1, batch] {
+                for n in [1, 64, 65, 319, 320, batch - 1, batch] {
                     let (columns, rows) = split_stripes(bytes, width, height, n);
                     assert!(columns > 0 && columns <= height && rows > 0);
-                    assert!(columns.is_multiple_of(32) && rows.is_multiple_of(32));
+                    assert!(columns.is_multiple_of(32) && rows.is_multiple_of(64));
                     assert!(4 * width * (columns + rows) <= bytes);
-                    if 4 * width * (height + n.next_multiple_of(32)) <= bytes {
+                    if 4 * width * (height + n.next_multiple_of(64)) <= bytes {
                         assert_eq!(columns, height);
                         assert!(rows >= n);
                     }

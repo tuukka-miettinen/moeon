@@ -139,14 +139,16 @@ KERNEL WG256 void panel_split_x(Args a){pack_split_panel<false>(a);}
 
 // Accumulate the two first-order corrections separately from the main
 // product. The omitted product of both residuals is second order.
+// Each wave covers 64 inputs and 32 output channels. Four waves
+// across and two down form a 128 by 128 workgroup tile.
 KERNEL WG256 void panel_split(Args a){
     const int lane=tid()&31, u=lane%16, wave=wave_id();
-    const int out=32*(gx()*4+wave%4), tok=32*(gy()*2+wave/4);
+    const int out=32*(gx()*4+wave%4), tok=64*(gy()*2+wave/4);
     int width=a.n[0],height=a.n[1],stride=a.n[2],rows=a.n[4];
     if(out>=height||tok>=rows)return;
     const auto x=a.at<h16>(1)+tok/16*width*2+u;
     const auto w=a.at<h16>(0)+out/16*width*2+u;
-    acc8 acc[2][2]={}, low[2][2]={};
+    acc8 acc[4][2]={}, low[4][2]={};
     for(int k=0;k<width;k+=32){
         #pragma unroll
         for(int p=0;p<2;p++){
@@ -157,7 +159,7 @@ KERNEL WG256 void panel_split(Args a){
                 d[j]=w[j*2*width+k*2+p*16+32];
             }
             #pragma unroll
-            for(int i=0;i<2;i++){
+            for(int i=0;i<4;i++){
                 h16 v=x[i*2*width+k*2+p*16];
                 h16 dx=x[i*2*width+k*2+p*16+32];
                 #pragma unroll
@@ -170,7 +172,7 @@ KERNEL WG256 void panel_split(Args a){
         }
     }
     #pragma unroll
-    for(int i=0;i<2;i++){
+    for(int i=0;i<4;i++){
         #pragma unroll
         for(int j=0;j<2;j++){
             #pragma unroll
