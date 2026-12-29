@@ -246,7 +246,7 @@ fn check_split_panels(w: &Weights, dev: &Device, monitor: &mut Monitor) -> Resul
                 ] {
                     dev.run(
                         key,
-                        [width.div_ceil(1024) as u32, padded as u32 / 8, 1],
+                        [width.div_ceil(64) as u32, padded as u32 / 16, 1],
                         256,
                         Launch::args(&[from, to], &[width as u32, n as u32]),
                     )?;

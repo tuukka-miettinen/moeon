@@ -46,9 +46,9 @@ fn main() -> Result<()> {
         seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
         (seed as i32 as f32) * 4.656613e-10
     };
-    // Dispatch cutoff, full 48-row tile and one live row in the last tile.
+    // Dispatch cutoff, full 32-row tile and one live row in the last tile.
     for rows in [2048usize, 2064, 2065] {
-        let padded = rows.next_multiple_of(48);
+        let padded = rows.next_multiple_of(32);
         let data: Vec<f32> = (0..3 * rows * D).map(|_| value()).collect();
         let x = d.upload(&data)?;
         let y = d.upload(&data)?;
@@ -110,8 +110,8 @@ fn main() -> Result<()> {
         )?;
         run(
             "panel_x",
-            D / 1024,
-            padded / 8,
+            D / 64,
+            padded / 16,
             &[reference.addr(), expected.addr()],
             &[D as u32, rows as u32],
         )?;

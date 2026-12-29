@@ -46,8 +46,8 @@ fn main() -> Result<()> {
                 d.run(
                     method,
                     [
-                        k.div_ceil(1024) as u32,
-                        (rows.next_multiple_of(96) / 8) as u32,
+                        k.div_ceil(64) as u32,
+                        (rows.next_multiple_of(96) / 16) as u32,
                         1,
                     ],
                     256,
@@ -62,7 +62,7 @@ fn main() -> Result<()> {
             ("tile42", 128, 128),
             ("panel22", 64, 128),
             ("panel33", 96, 192),
-            ("panel34", 384, 64),
+            ("panel24", 128, 128),
         ];
         let mut results = vec![vec![]; variants.len()];
         for round in 0..=9 {
@@ -126,8 +126,8 @@ fn main() -> Result<()> {
             }
         }
         if name.contains("ffn_up") {
-            let key = "panel_up34";
-            let padded = m.next_multiple_of(48);
+            let key = "panel_up24";
+            let padded = m.next_multiple_of(32);
             let compact = d.allocate(2 * padded * n)?;
             let mut expected = vec![0u16; padded * n];
             let mut actual = vec![0u16; padded * n];
@@ -137,7 +137,7 @@ fn main() -> Result<()> {
             unsafe {
                 d.run(
                     "panel_x",
-                    [n.div_ceil(1024) as u32, (padded / 8) as u32, 1],
+                    [n.div_ceil(64) as u32, (padded / 16) as u32, 1],
                     256,
                     Launch::args(&[dest.addr(), compact.addr()], &[n as u32, m as u32]),
                 )?;
@@ -148,7 +148,7 @@ fn main() -> Result<()> {
                 d.stream.zero(compact.addr(), compact.size())?;
                 d.run(
                     key,
-                    [(n / 64) as u32, m.div_ceil(384) as u32, 1],
+                    [(n / 128) as u32, m.div_ceil(128) as u32, 1],
                     256,
                     Launch::args(
                         &[wp.addr(), xp.addr(), compact.addr()],

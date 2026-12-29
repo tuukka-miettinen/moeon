@@ -353,6 +353,15 @@ impl Work {
         Scratch::new(self.arena.addr(), bytes, n)
     }
 
+    fn safe_y_rows(&self) -> usize {
+        let total = self.y.size() / (D * 4);
+        match self.lending {
+            Lending::None => total,
+            Lending::Shared => self.workspace.rows.min(total),
+            Lending::Decode => SHORT_ROWS.min(total),
+        }
+    }
+
     fn collect_spare_pairs(&mut self) {
         use moeon_router::LATENT;
         let slots = &mut self.workspace;
@@ -1243,7 +1252,7 @@ impl Engine {
 
 // Both FFN projections consume half fragments. The attention update
 // produces the up input, and the up pass produces the down input.
-const FFN_TILE_ROWS: usize = 48;
+const FFN_TILE_ROWS: usize = 32;
 
 // FP32 prefill reuses the vector kernels from decode. Limit the work
 // queued between temperature checks, keeping whole eight-row groups
@@ -1426,33 +1435,28 @@ impl Pass<'_> {
     ) -> Result<()> {
         let [width, height, stride] = shape;
         let temp = self.b.panels.as_ref().unwrap();
-        let vertical = (2048..=4096).contains(&width)
-            && height >= 2048
-            && height.is_multiple_of(64)
-            && n * height >= 8 * 1024 * 1024;
+        let wide = n >= 1024 && height >= 512 && height.is_multiple_of(64);
         let (key, cols, rows, align) = match op {
-            PanelOp::FfnUp => ("panel_up34", 64, 384, FFN_TILE_ROWS),
-            PanelOp::FfnDown => ("panel34", 64, 384, FFN_TILE_ROWS),
-            PanelOp::Projection { .. } if vertical => ("panel34", 64, 384, 48),
+            PanelOp::FfnUp => ("panel_up24", 128, 128, FFN_TILE_ROWS),
+            PanelOp::FfnDown => ("panel24", 128, 128, FFN_TILE_ROWS),
+            PanelOp::Projection { .. } if wide => ("panel24", 128, 128, 32),
             PanelOp::Projection { .. } => ("panel22", 128, 64, 32),
         };
         // Stripe at a multiple of the input tile. The two projections
         // may have different capacities but share all tile boundaries.
         let act = matches!(op, PanelOp::Projection { activate: true });
         let output_bytes = if matches!(op, PanelOp::FfnUp) { 2 } else { 4 };
-        assert!(
-            width.is_multiple_of(32) && height.is_multiple_of(if cols == 64 { 64 } else { 32 })
-        );
+        assert!(width.is_multiple_of(32) && height.is_multiple_of(32));
         let weights = 2 * width * height;
         assert!(temp.size() > weights);
         let cap = ((temp.size() - weights) / (2 * width)) / align * align;
         assert!(cap > 0);
         let xp = temp.addr() + weights as u64;
-        let xgrid = width.div_ceil(1024);
+        let xgrid = width.div_ceil(64);
         self.run(
             "panel_w",
             xgrid,
-            height / 8,
+            height / 16,
             &[w.addr(), temp.addr()],
             &[width, height],
         )?;
@@ -1464,7 +1468,7 @@ impl Pass<'_> {
                 self.run(
                     "panel_x",
                     xgrid,
-                    count.next_multiple_of(align) / 8,
+                    count.next_multiple_of(align) / 16,
                     &[x + (4 * start * width) as u64, xp],
                     &[width, count],
                 )?;
@@ -1537,13 +1541,13 @@ impl Pass<'_> {
         let (cols, tokens) = split_stripes(temp.size(), width, height, n);
         let weights = temp.addr();
         let inputs = weights + (4 * width * cols) as u64;
-        let grid = width.div_ceil(1024);
+        let grid = width.div_ceil(64);
         for first in (0..n).step_by(tokens) {
             let count = tokens.min(n - first);
             self.run(
                 "panel_split_x",
                 grid,
-                count.next_multiple_of(64) / 8,
+                count.next_multiple_of(64) / 16,
                 &[x + (4 * first * width) as u64, inputs],
                 &[width, count],
             )?;
@@ -1553,7 +1557,7 @@ impl Pass<'_> {
                     self.run(
                         "panel_split_w",
                         grid,
-                        rows / 8,
+                        rows / 16,
                         &[w.addr() + (34 * (width / 32) * base) as u64, weights],
                         &[width, rows],
                     )?;
@@ -1873,8 +1877,8 @@ impl Pass<'_> {
                 assert!(2 * padded * D <= 4 * self.count * D);
                 self.run(
                     "panel_x",
-                    D / 1024,
-                    padded / 8,
+                    D / 64,
+                    padded / 16,
                     &[x, b.y.addr()],
                     &[D, self.count],
                 )?;
@@ -1943,6 +1947,22 @@ impl Pass<'_> {
         packed: bool,
     ) -> Result<()> {
         let scratch = &self.scratch.gdp;
+        let split_packed = self.use_tiles
+            && self.compensate
+            && n >= 320
+            && self.b.panels.is_some()
+            && n.next_multiple_of(64) <= self.b.safe_y_rows();
+        if split_packed {
+            // Pack this stripe's FP32 inputs with residuals once into b.y,
+            // freeing the entire panel workspace for compensated weights.
+            self.run(
+                "panel_split_x",
+                D / 64,
+                n.next_multiple_of(64) / 16,
+                &[self.scratch.x + (4 * start * D) as u64, self.b.y.addr()],
+                &[D, n],
+            )?;
+        }
         let mut offset = 0;
         for (w, out, height, pitch) in [
             (&layer.q, scratch.raw, 3072, GDP_WIDTH),
@@ -1950,6 +1970,29 @@ impl Pass<'_> {
             (&layer.v, scratch.raw + 4 * 12288, 4608, GDP_WIDTH),
             (&g.gate, scratch.gate, 1536, 1536),
         ] {
+            if split_packed {
+                let workspace = self.b.panels.as_ref().unwrap();
+                let max_cols = (workspace.size() / (4 * D) / 64 * 64).min(height);
+                assert!(max_cols > 0);
+                for base in (0..height).step_by(max_cols) {
+                    let rows = max_cols.min(height - base);
+                    self.run(
+                        "panel_split_w",
+                        D / 64,
+                        rows / 16,
+                        &[w.addr() + (34 * (D / 32) * base) as u64, workspace.addr()],
+                        &[D, rows],
+                    )?;
+                    self.run(
+                        "panel_split",
+                        rows.div_ceil(128),
+                        n.div_ceil(64),
+                        &[workspace.addr(), self.b.y.addr(), out + (4 * base) as u64],
+                        &[D, rows, pitch, 0, n],
+                    )?;
+                }
+                continue;
+            }
             if !packed {
                 let x = self.scratch.x + (4 * start * D) as u64;
                 self.q8(w, x, out, [D, height, pitch], false, n)?;
@@ -1964,8 +2007,8 @@ impl Pass<'_> {
             if start == 0 {
                 self.run(
                     "panel_w",
-                    D / 1024,
-                    height / 8,
+                    D / 64,
+                    height / 16,
                     &[w.addr(), weights],
                     &[D, height],
                 )?;
@@ -1973,8 +2016,8 @@ impl Pass<'_> {
             if self.count > scratch.rows {
                 offset += bytes;
             }
-            let (key, cols, rows) = if height >= 2048 && self.count * height >= 8 * 1024 * 1024 {
-                ("panel34", 64, 384)
+            let (key, cols, rows) = if n >= 1024 {
+                ("panel24", 128, 128)
             } else {
                 ("panel22", 128, 64)
             };

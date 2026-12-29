@@ -1,36 +1,96 @@
 // Pack 16 consecutive rows across the same contraction interval.
 // A lane then reads one half16 vector per 16-wide operand and the
 // wave's 16 distinct lane addresses span exactly 512 contiguous bytes.
-template<bool Quantized> DEVICE void panels(Args a){
-    const int width=a.n[0], rows=a.n[1];
-    const int packet=32*gx()+tid()%32, r=8*gy()+tid()/32;
-    if(packet>=width/32)return;
+// Each workgroup covers 16 rows by two 32-element packets so each
+// half-wave writes one contiguous 128-byte cache line per fragment half.
+using h4=f16 __attribute__((ext_vector_type(4)));
+template<bool Quantized,bool Split> DEVICE void pack_panel(Args a){
+    const u32 width=a.n[0], rows=a.n[1];
+    const u32 t=tid();
+    const u32 packet=gx()*2+(t>>7);
+    const u32 npack=width/32;
+    if(packet>=npack)return;
+    const u32 lane=t&31;
+    const u32 side=lane>>4;
+    const u32 r_in_16=((t>>5)&3)*4+((lane>>2)&3);
+    const u32 c4=lane&3;
+    const u32 r=gy()*16+r_in_16;
+    const u32 mul=Split?2u:1u;
+    auto dst=a.at<h4>(1)+((u64)(r/16)*width*mul+(u64)(32*mul)*packet+side*16+r_in_16)*4+c4;
     if(r>=rows){
-        const auto out=a.at<h16>(1)+(r/16)*width+32*packet+r%16;
-        out[0]={};out[16]={};return;
+        *dst={};
+        if constexpr(Split)dst[32*4]={};
+        return;
     }
-    h16 x,y;
-    if(Quantized){
-        const auto src=a.at<u8>(0)+34*(r*(width/32)+packet);
-        x=qfragment(src,0); y=qfragment(src,1);
+    if constexpr(!Split && Quantized){
+        const auto src=a.at<u8>(0)+(u64)34*((u64)r*npack+packet);
+        const u32 code=load4(src+2+side*16+c4*4);
+        const f16 scale=*reinterpret_cast<const f16 GLOBAL*>(src);
+        h4 out;
+        #pragma unroll
+        for(int i=0;i<4;i++){
+            u8 q=(u8)(code>>(8*i));
+            u16 bits=(u16)(0x6400u|(q^128u));
+            f16 d=__builtin_bit_cast(f16,bits)-(f16)1152;
+            asm("" : "+v"(d));
+            out[i]=d*scale;
+        }
+        *dst=out;
     }else{
-        const auto src=a.at(0)+r*width+32*packet;
-        x=afragment(src); y=afragment(src+16);
+        f4 x;
+        if constexpr(Quantized){
+            const auto src=a.at<u8>(0)+(u64)34*((u64)r*npack+packet);
+            const u32 code=load4(src+2+side*16+c4*4);
+            const float scale=(float)*reinterpret_cast<const f16 GLOBAL*>(src);
+            // Both fragments must start from the same FP32 product,
+            // including the sign of a zero code times a negative scale.
+            #pragma unroll
+            for(int i=0;i<4;i++){
+                float v=(float)(signed char)(code>>(8*i))*scale;
+                asm("" : "+v"(v));
+                x[i]=v;
+            }
+        }else{
+            x=*reinterpret_cast<const f4 GLOBAL*>(a.at(0)+(u64)r*width+packet*32+side*16+c4*4);
+        }
+        h4 hi=__builtin_convertvector(x,h4);
+        *dst=hi;
+        if constexpr(Split){
+            f4 low=(x-__builtin_convertvector(hi,f4))*0x1p11f;
+            #pragma unroll
+            for(int i=0;i<4;i++){
+                // Keep the FP32 subtraction separate from the final half cast.
+                float v=low[i];
+                asm("" : "+v"(v));
+                low[i]=v;
+            }
+            dst[32*4]=__builtin_convertvector(low,h4);
+        }
     }
-    const auto out=a.at<h16>(1)+(r/16)*width+32*packet+r%16;
-    out[0]=x;out[16]=y;
 }
-KERNEL WG256 void panel_w(Args a){panels<true>(a);}
-KERNEL WG256 void panel_x(Args a){panels<false>(a);}
+KERNEL WG256 void panel_w(Args a){pack_panel<true,false>(a);}
+KERNEL WG256 void panel_x(Args a){pack_panel<false,false>(a);}
 
-template<int TM,int TN,int WX=4,bool Pack=false> DEVICE void product_panels(Args a){
+template<int TM,int TN,int WX=4,bool Pack=false,int Swizzle=0> DEVICE void product_panels(Args a){
     constexpr int WY=8/WX;
     int lane=tid()&31, u=lane%16, wave=wave_id();
-    int mt=(gy()*WY+wave/WX)*TM, nt=(gx()*WX+wave%WX)*TN;
     int width=a.n[0],height=a.n[1],stride=a.n[2],rows=a.n[4];
+    int bx=gx(), by=gy();
+    if constexpr(Swizzle>0){
+        const int gx_n=(height+(16*TN*WX-1))/(16*TN*WX);
+        const int gy_n=(rows+(16*TM*WY-1))/(16*TM*WY);
+        const int linear=by*gx_n+bx;
+        const int super_size=Swizzle*gy_n;
+        const int x0=(linear/super_size)*Swizzle;
+        const int rem=linear%super_size;
+        const int sw=(gx_n-x0<Swizzle)?(gx_n-x0):Swizzle;
+        by=rem/sw;
+        bx=x0+(rem%sw);
+    }
+    int mt=(by*WY+wave/WX)*TM, nt=(bx*WX+wave%WX)*TN;
     if(16*nt>=height||16*mt>=rows)return;
-    auto x=a.at<h16>(1)+mt*width+u;
-    auto w=a.at<h16>(0)+nt*width+u;
+    auto x=a.at<h16>(1)+(u64)mt*width+u;
+    auto w=a.at<h16>(0)+(u64)nt*width+u;
     acc8 acc[TM][TN]={};
     // Both operands use 32-element blocks.
     for(int k=0;k<width;k+=32){
@@ -38,10 +98,10 @@ template<int TM,int TN,int WX=4,bool Pack=false> DEVICE void product_panels(Args
         for(int p=0;p<2;p++){
             h16 b[TN];
             #pragma unroll
-            for(int j=0;j<TN;j++)b[j]=w[j*width+k+p*16];
+            for(int j=0;j<TN;j++)b[j]=w[(u64)j*width+k+p*16];
             #pragma unroll
             for(int i=0;i<TM;i++){
-                h16 v=x[i*width+k+p*16];
+                h16 v=x[(u64)i*width+k+p*16];
                 #pragma unroll
                 for(int j=0;j<TN;j++)acc[i][j]=product(v,b[j],acc[i][j]);
             }
@@ -62,27 +122,24 @@ template<int TM,int TN,int WX=4,bool Pack=false> DEVICE void product_panels(Args
                     float z=square_relu(y);
                     asm("" : "+v"(z)); // round the square before the f16 cast
                     int row=(mt+i)*height+16*(nt+j)+t%16;
-                    a.at<f16>(2)[16*row+u]=(f16)z;
-                }else if(t<rows&&r<height)a.at(2)[t*stride+r]=a.n[3]?square_relu(y):y;
+                    a.at<f16>(2)[(u64)16*row+u]=(f16)z;
+                }else if(t<rows&&r<height)a.at(2)[(u64)t*stride+r]=a.n[3]?square_relu(y):y;
             }
         }
     }
 }
 
-KERNEL WG256 void panel22(Args a){product_panels<2,2>(a);}
+KERNEL WG256 void panel22(Args a){product_panels<2,2,4,false,4>(a);}
 KERNEL WG256 void panel33(Args a){product_panels<3,3>(a);}
 
-// Stack all eight waves along the input-token axis. They read the same
-// 64 weight rows and write disjoint 48 by 64 output tiles.
-KERNEL WG256 void panel34(Args a){product_panels<3,4,1>(a);}
-KERNEL WG256 void panel_up34(Args a){product_panels<3,4,1,true>(a);}
+// 2x4 wave arrangement covering 128 inputs by 128 outputs with 4-column L2 swizzling.
+KERNEL WG256 void panel24(Args a){product_panels<2,4,2,false,4>(a);}
+KERNEL WG256 void panel_up24(Args a){product_panels<2,4,2,true,4>(a);}
 
-using codes16=signed char __attribute__((ext_vector_type(16)));
-DEVICE codes16 panel_codes(const u8 GLOBAL* p){
-    codes16 q;
-    __builtin_memcpy(&q,p,16);
-    return q;
-}
+// Keep the rounding error of each half as a second half scaled by 2^11.
+// Within each group of 16 rows, store the high fragments of a 32-wide
+// packet together, then its low fragments in the same order.
+// The Q8_0 scale times a signed byte is exactly representable in FP32.
 DEVICE vec16 panel_input(const float GLOBAL* p){
     vec16 x;
     __builtin_memcpy(&x,p,64);
@@ -102,45 +159,8 @@ DEVICE h16 split_tail(vec16 x,h16 hi){
     return __builtin_convertvector(low,h16);
 }
 
-// Keep the rounding error of each half as a second half scaled by 2^11.
-// Within each group of 16 rows, store the high fragments of a 32-wide
-// packet together, then its low fragments in the same order.
-// The Q8_0 scale times a signed byte is exactly representable in FP32.
-template<bool Quantized> DEVICE void pack_split_panel(Args a){
-    const int width=a.n[0], rows=a.n[1];
-    const int packet=32*gx()+tid()%32, r=8*gy()+tid()/32;
-    if(packet>=width/32)return;
-    const auto dst=a.at<h16>(1)+(r/16)*width*2+64*packet+r%16;
-    if(r>=rows){
-        dst[0]={};dst[16]={};dst[32]={};dst[48]={};
-        return;
-    }
-    #pragma unroll
-    for(int side=0;side<2;side++){
-        vec16 x;
-        if constexpr(Quantized){
-            const auto src=a.at<u8>(0)+34*(r*(width/32)+packet);
-            codes16 q=panel_codes(src+2+16*side);
-            float scale=(float)*reinterpret_cast<const f16 GLOBAL*>(src);
-            x=__builtin_convertvector(q,vec16)*scale;
-            // Both fragments must start from the same FP32 product,
-            // including the sign of a zero code times a negative scale.
-            #pragma unroll
-            for(int i=0;i<16;i++){
-                float v=x[i];
-                asm("" : "+v"(v));
-                x[i]=v;
-            }
-        }else{
-            x=panel_input(a.at(0)+r*width+32*packet+16*side);
-        }
-        h16 hi=__builtin_convertvector(x,h16);
-        dst[16*side]=hi;
-        dst[32+16*side]=split_tail(x,hi);
-    }
-}
-KERNEL WG256 void panel_split_w(Args a){pack_split_panel<true>(a);}
-KERNEL WG256 void panel_split_x(Args a){pack_split_panel<false>(a);}
+KERNEL WG256 void panel_split_w(Args a){pack_panel<true,true>(a);}
+KERNEL WG256 void panel_split_x(Args a){pack_panel<false,true>(a);}
 
 // Accumulate the two first-order corrections separately from the main
 // product. The omitted product of both residuals is second order.

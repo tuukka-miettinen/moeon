@@ -228,7 +228,7 @@ mod tests {
                 if n >= 2048 {
                     // The packed FFN stores all rows through the final
                     // tile. A dense activation is the widest case.
-                    assert!(next(s.temp, DENSE / 2 * n.next_multiple_of(48)) <= end);
+                    assert!(next(s.temp, DENSE / 2 * n.next_multiple_of(32)) <= end);
                 }
                 let m = &s.mqa;
                 assert_eq!(next(s.x, MQA_WIDTH * n), m.q);
