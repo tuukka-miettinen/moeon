@@ -1063,9 +1063,10 @@ impl Engine {
             }
             let last_layer = self.model.blocks.len();
             let can_fuse_decode = hook.is_none() && self.use_tiles && count <= 4;
-            let can_fuse_prefill =
-                hook.is_none() && self.use_tiles && count >= 320 && count <= b.safe_y_rows();
+            let can_fuse_prefill = self.use_tiles && count >= 320 && count <= b.safe_y_rows();
             let can_fuse_next = can_fuse_decode || can_fuse_prefill;
+            // Fused reads are valid only until we yield. On resume a nested
+            // pass may have reused x and y, so reread from the saved streams.
             let mut read_done = ReadState::None;
             let start = next;
             for i in start..last_layer {
