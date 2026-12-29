@@ -106,3 +106,4 @@ KERNEL void smoke(Args a){
 #include "short_gdp.h"
 #include "compact.h"
 #include "columns.h"
+#include "vision.h"

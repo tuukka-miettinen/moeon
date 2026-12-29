@@ -13,4 +13,5 @@ fp32 = []
 [dependencies]
 anyhow.workspace = true
 libloading.workspace = true
+memmap2.workspace = true
 bytemuck = "1"

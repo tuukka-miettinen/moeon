@@ -30,6 +30,9 @@ enum Cmd {
         model: String,
         #[arg(long)]
         model_dir: Option<PathBuf>,
+        /// BF16 NemoChonk vision projector. Overrides MOEON_MMPROJ.
+        #[arg(long, value_name = "FILE")]
+        mmproj: Option<PathBuf>,
         #[arg(long, default_value_t = 8080)]
         port: u16,
         #[arg(long, default_value = "127.0.0.1")]
@@ -108,6 +111,7 @@ fn main() -> Result<()> {
         Cmd::Serve {
             model,
             model_dir,
+            mmproj,
             host,
             port,
             slots,
@@ -132,6 +136,8 @@ fn main() -> Result<()> {
                         prefill,
                         kv_spill: kv.kv_spill,
                         kv_window: kv.kv_window,
+                        mmproj: mmproj
+                            .or_else(|| std::env::var_os("MOEON_MMPROJ").map(PathBuf::from)),
                     },
                     host,
                     port,
@@ -167,6 +173,7 @@ fn main() -> Result<()> {
                         prefill,
                         kv_spill: kv.kv_spill,
                         kv_window: kv.kv_window,
+                        mmproj: None,
                     },
                     prompt,
                     steps,

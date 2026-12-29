@@ -6,6 +6,8 @@ Read streaming events promptly. A stalled stream has a bounded queue. If 255 eve
 
 ## Pi
 
+If the server has [image input](setup.md#image-input) enabled, set `input` to `["text", "image"]` in the Pi model entry. Leave the text-only setting in place when `/health` reports `"vision": false`. Use the server's `max_ctx` for `contextWindow` if you raise `--context`. Reserve room for tool results and the reply.
+
 Merge the `providers.moeon` entry in [pi-models.json](../examples/pi-models.json) into your [Pi models configuration](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/models.md), normally `~/.pi/agent/models.json`. Preserve existing providers. Match the context limit to the server's `--context`. The string `local` satisfies clients that expect a key.
 
 For an isolated test with Pi 1.12.0, use a temporary agent directory from the repository root. This gives the model a single read tool and a harmless test file.
@@ -43,9 +45,13 @@ model:
   context_length: 65536
 ```
 
+When `/health` reports `"vision": true`, add `supports_vision: true` under `model` to send images directly to the local endpoint. The server accepts inline image data. Remote URLs and local paths are rejected.
+
 For a repeatable API check without any client-side tool execution, run `python3 tools/agents.py --clients 2 --rows 32`. It submits an ordinary file result and an escaped JSON result, checks the tool name, arguments and final answer, and prints JSON timings. Each request uses a synthetic marker. Specify `--marker` to replay the same pair on a fresh process.
 
 ### Client and workflow checks
+
+In a separate [vision check](results/am4-vision-spill.json), Pi used its read tool on a PNG and returned the exact label. Hermes used a different inline PNG in one Chat Completions call and returned its label. Both used isolated profiles on the same local server. We disabled tool search in the Hermes test profile to expose only one test function.
 
 We tested Pi 1.12.0 with a fresh agent directory, the read tool and one fixture file. It returned the requested phrase. We also tested Hermes Agent 1.1.1 with the 65,536-token configuration above. Its Python agent had one registered test function, tool search disabled and no memory or existing workspace context. It called the function with the expected ticket number and used its result in the next reply. These checks cover one tool each. Other client versions, plugins and full tool catalogs need separate validation.
 
@@ -85,11 +91,11 @@ The loop runs back to back. Run each command separately for the same cooling con
 ## Protocol
 
 - `GET /health`, `GET /stats`, `GET /status` and `GET /v1/models` are read-only. Stats omit prompt text.
-- `POST /v1/chat/completions` takes text messages and OpenAI function tools. Streaming uses server-sent events, a keep-alive every 15 seconds and a terminal `[DONE]`. Set `stream_options.include_usage` for token accounting.
+- `POST /v1/chat/completions` takes text messages, OpenAI function tools and [optional inline images](setup.md#image-input) in user or tool messages. Streaming uses server-sent events, a keep-alive every 15 seconds and a terminal `[DONE]`. Set `stream_options.include_usage` for token accounting.
 - `tool_choice` supports `auto`, `none`, `required` and a named function. Tools are limited to listed names. Arguments must parse as a JSON object. The caller must enforce argument schemas and approve sensitive actions.
 - The default is greedy with reasoning disabled. Supply `reasoning_effort` as `low`, `high` or `max` to enable thinking. Set `max_tokens` or `max_completion_tokens` with room for reasoning and the answer. A capped result reports `finish_reason: length`.
 - One scheduler accepts up to eight live sessions. Higher `priority` values between −100 and 100 enter the next free slot first. Each request retains its own sampling state. With [layer scheduling](performance.md#streaming-while-reading-another-prompt), a coding reply can continue during a long prefill. The `suspended` field counts temporarily paused requests, which remain included in `active`. The `interleaved_steps` counter tracks other passes completed during those pauses. The cache matches token histories across requests in the same process. [Intermediate checkpoints](performance.md#checkpoints-inside-prefill) can reuse part of a long prompt even when its last few lines change.
-- Sampled generation accepts `temperature`, `top_p`, `top_k`, `min_p` and `seed`. Only one choice per request is supported. Image messages, structured response schemas and the Responses API are outside the current scope.
+- Sampled generation accepts `temperature`, `top_p`, `top_k`, `min_p` and `seed`. Only one choice per request is supported. Structured response schemas and the Responses API are outside the current scope.
 
 ## Checking speculative output
 

@@ -1,6 +1,7 @@
 //! OpenAI Chat Completions for local coding agents. The server never
 //! executes a tool. It returns validated function call objects to the client.
 mod decode;
+mod image;
 pub mod prompt;
 mod sample;
 mod worker;
@@ -43,6 +44,7 @@ struct Shared {
     queue: mpsc::Sender<Job>,
     tok: Arc<Tokenizer>,
     text: Arc<Mutex<ToolCache>>,
+    album: Option<Arc<Mutex<image::Album>>>,
     status: Status,
     probe: Arc<Monitor>,
     precision_profile: &'static str,
@@ -123,7 +125,7 @@ async fn health(State(a): State<Shared>) -> Response {
         .as_u64()
         .unwrap_or((a.hot * 28) as u64);
     Json(json!({"status":"ok","engine":"moeon","version":VERSION,
-        "precision_profile":a.precision_profile,
+        "precision_profile":a.precision_profile,"vision":a.album.is_some(),
         "model":"nemochonk","max_ctx":a.context,"slots":a.slots,
         "vram_experts":capacity,"configured_experts":a.hot*28,"total_experts":512*28}))
     .into_response()
@@ -159,18 +161,7 @@ async fn chat(State(a): State<Shared>, Json(body): Json<Value>) -> Response {
             .as_secs(),
     };
     let c = a.clone();
-    let job = tokio::task::spawn_blocking(move || {
-        Job::parse(
-            &body,
-            id,
-            &c.tok,
-            &mut c.text.lock().unwrap(),
-            c.context,
-            tx,
-            permit,
-        )
-    })
-    .await;
+    let job = tokio::task::spawn_blocking(move || Job::parse(&body, id, &c, tx, permit)).await;
     let request = match job {
         Ok(Ok(request)) => request,
         Ok(Err(e)) => return error(StatusCode::BAD_REQUEST, &e.to_string()),
@@ -292,13 +283,14 @@ pub async fn serve(
                     engine.tokenizer.clone(),
                     engine.monitor.clone(),
                     engine.precision_profile(),
+                    engine.image_format(),
                 )));
                 let result = Worker::new(engine, slots, cache_mib << 20, host_mib << 20, shared)
                     .run(rx, profile_out.as_deref());
                 let _ = end.send(());
                 result
             })?;
-    let (tok, probe, precision_profile) = loaded
+    let (tok, probe, precision_profile, format) = loaded
         .await
         .context("GPU worker stopped during startup")??;
     let serial = SystemTime::now()
@@ -312,6 +304,7 @@ pub async fn serve(
         precision_profile,
         tok,
         text: Arc::new(Mutex::new(ToolCache::new(16 << 20))),
+        album: format.map(|f| Arc::new(Mutex::new(image::Album::new(f)))),
         context,
         hot,
         slots,

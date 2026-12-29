@@ -1,9 +1,11 @@
 //! Render model control tokens explicitly. Text from a user, file or
 //! tool is always encoded as ordinary bytes, even if it looks like a tag.
+use crate::image::{Picture, Placement, is_image};
 use anyhow::{Context, Result, bail, ensure};
 use moeon_cache::ToolCache;
 use moeon_core::token::*;
 use serde_json::{Value, json};
+use std::{collections::VecDeque, sync::Arc};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Choice {
@@ -16,11 +18,28 @@ pub enum Choice {
 #[derive(Debug)]
 pub struct Prompt {
     pub ids: Vec<u32>,
+    // Ordinary vocabulary tokens are the only ones sent to the target,
+    // draft, sampler and prompt lookup. The prefix cache must also match
+    // the exact image identity at the first embedding of every picture.
+    cache_ids: Option<Vec<u32>>,
+    pub(crate) images: Vec<Placement>,
     pub choice: Choice,
     pub names: Vec<String>,
     pub effort: Option<String>,
     pub reused_text_tokens: usize,
     pub sources: Vec<std::sync::Arc<[u32]>>,
+}
+
+impl Prompt {
+    pub(crate) fn cache_key(&self) -> &[u32] {
+        self.cache_ids.as_deref().unwrap_or(&self.ids)
+    }
+    pub(crate) fn push(&mut self, token: u32) {
+        self.ids.push(token);
+        if let Some(keys) = &mut self.cache_ids {
+            keys.push(token);
+        }
+    }
 }
 
 fn name(function: &Value) -> Result<&str> {
@@ -92,7 +111,7 @@ fn text(v: &Value) -> Result<String> {
                 part["type"].as_str(),
                 Some("text" | "input_text" | "output_text")
             ),
-            "only text messages are supported"
+            "expected a text part or a supported inline image"
         );
         out.push(part["text"].as_str().context("missing text")?);
     }
@@ -214,6 +233,16 @@ impl Writer<'_> {
 }
 
 pub fn render(body: &Value, codec: &Tokenizer, cache: &mut ToolCache) -> Result<Prompt> {
+    render_with_images(body, codec, cache, VecDeque::new())
+}
+
+pub(crate) fn render_with_images(
+    body: &Value,
+    codec: &Tokenizer,
+    cache: &mut ToolCache,
+    mut pictures: VecDeque<Arc<Picture>>,
+) -> Result<Prompt> {
+    let mut images = Vec::new();
     let messages = body["messages"].as_array().context("missing messages")?;
     let mut w = Writer {
         codec,
@@ -274,6 +303,53 @@ pub fn render(body: &Value, codec: &Tokenizer, cache: &mut ToolCache) -> Result<
         && std::env::var("MOEON_LOOKUP").as_deref() != Ok("0");
     let mut escaped_budget = if choice != Choice::None { 1 << 20 } else { 0 };
     for m in rest {
+        if let Some(parts) = m["content"]
+            .as_array()
+            .filter(|parts| parts.iter().any(is_image))
+        {
+            let (open, close) = match m["role"].as_str() {
+                Some("user") => (INST, END_INST),
+                Some("tool") => (RESULT, END_RESULT),
+                _ => bail!("images require a user or tool message"),
+            };
+            w.ids.push(open);
+            let mut plain = Vec::new();
+            for part in parts {
+                if is_image(part) {
+                    if !plain.is_empty() {
+                        w.put(&plain.join(
+                            "
+",
+                        ));
+                        plain.clear();
+                    }
+                    let picture = pictures
+                        .pop_front()
+                        .context("image input needs --mmproj FILE")?;
+                    let start = w.ids.len();
+                    w.ids.resize(start + picture.tokens, IMAGE);
+                    w.ids.push(END_IMAGE);
+                    images.push(Placement { start, picture });
+                } else {
+                    ensure!(
+                        matches!(
+                            part["type"].as_str(),
+                            Some("text" | "input_text" | "output_text")
+                        ),
+                        "unsupported message part"
+                    );
+                    plain.push(part["text"].as_str().context("missing text")?);
+                }
+            }
+            if !plain.is_empty() {
+                w.put(&plain.join(
+                    "
+",
+                ));
+            }
+            w.ids.push(close);
+            continue;
+        }
         let s = text(&m["content"])?;
         match m["role"].as_str() {
             Some("user") => w.block(INST, &s, END_INST),
@@ -333,8 +409,18 @@ pub fn render(body: &Value, codec: &Tokenizer, cache: &mut ToolCache) -> Result<
         Choice::Required => w.ids.push(CALL),
         _ => (),
     }
+    ensure!(pictures.is_empty(), "unplaced image");
+    let cache_ids = (!images.is_empty()).then(|| {
+        let mut keys = w.ids.clone();
+        for p in &images {
+            keys[p.start] = p.picture.key;
+        }
+        keys
+    });
     Ok(Prompt {
         ids: w.ids,
+        cache_ids,
+        images,
         choice,
         names,
         effort: effort.map(str::to_owned),

@@ -338,6 +338,7 @@ impl Model {
         per_layer: &[usize; 28],
         columns: bool,
         workers: usize,
+        headroom: usize,
     ) -> Result<Self> {
         let l = Loader {
             d,
@@ -381,7 +382,7 @@ impl Model {
                 l.block(i, &mut ng, &mut nm, &mut banks)
                     .with_context(|| format!("loading block {i}"))?,
             );
-            w.release_experts(i);
+            w.release_block(i, headroom);
             if i % 5 == 4 {
                 eprintln!(
                     "loaded {:2}/40 blocks in {:.1}s",

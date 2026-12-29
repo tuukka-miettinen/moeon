@@ -24,6 +24,8 @@ sh examples/am4-xtx.sh --port 8080
 
 Connect to `http://127.0.0.1:8080/v1` with model `nemochonk`. Keep the API on loopback because it has no authentication. See the setup guide for a [test request](docs/setup.md#start-the-server), the [optional draft head](docs/setup.md#optional-multi-token-prediction) and [cooling for long prompts](docs/setup.md#troubleshooting).
 
+For screenshots, load the [BF16 vision projector](docs/setup.md#image-input). For long sessions, raise `--context` up to 1,048,576 positions and optionally [move older KV pages into RAM](docs/setup.md#keeping-older-live-kv-pages-in-ram).
+
 <a id="precision-rule"></a>
 
 ## Accuracy first

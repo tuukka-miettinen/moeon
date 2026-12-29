@@ -87,7 +87,7 @@ impl State {
             if pages.iter().any(|page| page.data.is_pinned()) {
                 continue;
             }
-            let block = dev.mapped(bytes)?;
+            let block = dev.registered(bytes)?;
             // Publish all pointers together. The old device allocations
             // must outlive the last copy, including on an enqueue error.
             for (i, p) in pages.iter().enumerate() {

@@ -1,11 +1,11 @@
 mod history;
 use crate::{
     decode::Decoder,
-    prompt::{Prompt, render},
+    prompt::{Prompt, render_with_images},
 };
 use anyhow::{Context, Result, ensure};
 use history::History;
-use moeon_cache::{Boundary, Lookup, ToolCache, boundaries};
+use moeon_cache::{Boundary, Lookup, boundaries};
 use moeon_core::{
     engine::Scores,
     engine::{BetweenLayers, Engine, Input, MAX_PROPOSALS},
@@ -100,9 +100,7 @@ impl Job {
     pub fn parse(
         b: &Value,
         id: u64,
-        codec: &Tokenizer,
-        cache: &mut ToolCache,
-        limit: usize,
+        server: &crate::Shared,
         tx: mpsc::Sender<Packet>,
         permit: OwnedSemaphorePermit,
     ) -> Result<Self> {
@@ -115,7 +113,10 @@ impl Job {
             b["response_format"].is_null() || b["response_format"]["type"] == "text",
             "only text responses and function calling are supported"
         );
-        let p = render(b, codec, cache)?;
+        let images = crate::image::collect(b, server.album.as_deref())?;
+        let codec = &server.tok;
+        let limit = server.context;
+        let p = render_with_images(b, codec, &mut server.text.lock().unwrap(), images)?;
         ensure!(
             p.ids.len() < limit,
             "{} prompt tokens exceed the context window of {limit}",
@@ -232,7 +233,7 @@ impl Lane {
     }
     fn advance(&mut self, tokenizer: &Tokenizer, logits: &Scores) -> Result<()> {
         let token = self.job.decoder.sample(logits)?;
-        self.job.prompt.ids.push(token);
+        self.job.prompt.push(token);
         let chunk = self.job.decoder.accept(token, tokenizer)?;
         self.emit(chunk)?;
         self.first.get_or_insert_with(Instant::now);
@@ -245,9 +246,19 @@ impl Lane {
             let first = self.first.unwrap();
             let ms = |b: Instant, a: Instant| b.duration_since(a).as_secs_f64() * 1000.;
             let n = self.job.decoder.count;
-            let usage = json!({"prompt_tokens":self.input_len,"completion_tokens":n,
+            let mut usage = json!({"prompt_tokens":self.input_len,"completion_tokens":n,
                 "total_tokens":self.input_len+n,"prompt_tokens_details":{"cached_tokens":self.cache_hit},
                 "completion_tokens_details":{"reasoning_tokens":self.job.decoder.reason_count}});
+            if !self.job.prompt.images.is_empty() {
+                let rows: usize = self
+                    .job
+                    .prompt
+                    .images
+                    .iter()
+                    .map(|p| p.picture.tokens + 1)
+                    .sum();
+                usage["prompt_tokens_details"]["image_tokens"] = rows.into();
+            }
             let timings = json!({"prompt_n":self.input_len-self.cache_hit,"cache_n":self.cache_hit,"predicted_n":n,
                 "prompt_ms":ms(first,self.started),"predicted_ms":ms(end,first),
                 "queue_ms":ms(self.started,self.job.submitted),"cached_text_n":self.job.prompt.reused_text_tokens});
@@ -311,6 +322,7 @@ struct Queue {
     hits: usize,
     captures: usize,
     admissions: usize,
+    image_projections: usize,
 }
 impl Worker {
     pub fn new(
@@ -337,6 +349,7 @@ impl Worker {
                 hits: 0,
                 captures: 0,
                 admissions: 0,
+                image_projections: 0,
             },
         }
     }
@@ -368,6 +381,8 @@ impl Queue {
             "prefix_hits":self.hits,"prefix_captures":self.captures,"requests":self.admissions,"speculation":self.spec,"mtp":model.has_draft(),"mtp_vocab":model.draft_vocabulary(),"mtp_adaptive":adaptive_enabled(),"traffic":model.traffic,
             "fan_rpm":model.monitor.rpm,"peak_fan_rpm":model.monitor.peak_rpm,"sensors":model.monitor.sensors(),"cpu_sensor":model.monitor.cpu,"thermal_pause_s":model.monitor.paused.as_secs_f64(),
             "sessions":self.active.iter().map(Lane::status).chain(self.held.iter().cloned()).collect::<Vec<_>>()});
+        s["vision"] = model.image_format().is_some().into();
+        s["image_projections"] = self.image_projections.into();
         s["kv_spill_gib"] = model.config().kv_spill.into();
         s["kv_window"] = model.config().kv_window.into();
         s["kv_spill_bytes"] = pinned.into();
@@ -395,7 +410,10 @@ impl Queue {
         } else {
             Vec::new()
         };
-        let (state, cache_hit, logits) = self.cache.start(model, &p.ids, job.gpu_only)?;
+        let (state, cache_hit, logits) = self.cache.start(model, p.cache_key(), job.gpu_only)?;
+        for image in &p.images {
+            self.image_projections += usize::from(image.prepare(model, cache_hit)?);
+        }
         self.hits += usize::from(cache_hit > 0);
         marks.retain(|(n, _)| *n > cache_hit);
         self.admissions += 1;
@@ -440,8 +458,12 @@ impl Queue {
                     state: lane.state,
                     logits: None,
                 };
-                self.cache
-                    .remember(model, &lane.job.prompt.ids[..n], Boundary::Tail, saved);
+                self.cache.remember(
+                    model,
+                    &lane.job.prompt.cache_key()[..n],
+                    Boundary::Tail,
+                    saved,
+                );
             }
         }
         self.pending.retain(|j| !j.sink.is_closed());
@@ -652,7 +674,7 @@ impl Queue {
     }
     fn next_short(&self) -> Option<usize> {
         self.pending.iter().position(|j| {
-            let ids = &j.prompt.ids;
+            let ids = j.prompt.cache_key();
             ids.len() < LONG_INPUT || ids.len() - self.cache.matched(ids, j.gpu_only) < LONG_INPUT
         })
     }
@@ -768,7 +790,7 @@ impl Queue {
                     .priority
                     .cmp(&a.job.priority)
                     .then_with(|| a.input_len.cmp(&b.input_len))
-                    .then_with(|| a.job.prompt.ids.cmp(&b.job.prompt.ids))
+                    .then_with(|| a.job.prompt.cache_key().cmp(b.job.prompt.cache_key()))
             });
         }
         let per = if n == decodes {
@@ -790,6 +812,8 @@ impl Queue {
             .count();
         let capture = interior > 0
             && model.reserve((384 << 20) + model.verification_growth() + interior * STATE_BYTES)?;
+        let mut embeddings = Vec::new();
+        let mut packed = 0;
         let mut cuts = Vec::with_capacity(n);
         for l in lanes.iter_mut() {
             let ids = &l.job.prompt.ids;
@@ -810,6 +834,14 @@ impl Queue {
             } else {
                 l.marks.retain(|&(cut, _)| cut >= end);
             }
+            if l.first.is_none() {
+                for image in &l.job.prompt.images {
+                    if let Some(span) = image.slice(pos, end, packed)? {
+                        embeddings.push(span);
+                    }
+                }
+            }
+            packed += end - pos;
             cuts.push(relative);
             batch.push(Input {
                 state: &mut l.state,
@@ -823,9 +855,9 @@ impl Queue {
                 rx,
                 since: Instant::now(),
             };
-            model.forward_interleaved(&mut batch, &cuts, Some(&mut window))?
-        } else if cuts.iter().any(|&v| v > 0) {
-            model.forward_marked(&mut batch, &cuts)?
+            model.forward_with_embeddings(&mut batch, &cuts, Some(&mut window), &embeddings)?
+        } else if !embeddings.is_empty() || cuts.iter().any(|&v| v > 0) {
+            model.forward_with_embeddings(&mut batch, &cuts, None, &embeddings)?
         } else {
             (model.forward_scores(&mut batch, greedy)?, Vec::new())
         };
@@ -835,7 +867,7 @@ impl Queue {
         self.max_packed = self.max_packed.max(n);
         for lane in lanes.iter_mut() {
             let pos = lane.state.len();
-            let ids = &lane.job.prompt.ids;
+            let ids = lane.job.prompt.cache_key();
             if let Some(Some(state)) = saved.next() {
                 let (cut, kind) = lane.marks.remove(0);
                 ensure!(
@@ -897,7 +929,7 @@ impl Queue {
                         // Already queued time counts against the entire window.
                         if self.slots > 1
                             && j.priority == 0
-                            && self.cache.matched(&j.prompt.ids, j.gpu_only) == 0
+                            && self.cache.matched(j.prompt.cache_key(), j.gpu_only) == 0
                         {
                             j.gather(&rx, self.slots);
                         }

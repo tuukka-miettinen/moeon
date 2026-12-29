@@ -52,6 +52,40 @@ Use `http://127.0.0.1:8080/v1` with model `nemochonk`. See [Pi and Hermes](agent
 
 The default context limit is **65,536 tokens per conversation**, including the formatted prompt and reply. Set `--context` up to 1,048,576 to change it. The AM4 launcher's 16,384-token batch is the largest chunk processed at once. Longer prompts use several chunks. At a million tokens (1,048,576), the KV cache alone needs 10 GiB or 11.25 GiB with the draft head. Pages grow on demand and share VRAM with other conversations and experts. As the cache grows the server can release GPU expert slots, which can slow generation.
 
+### Image input
+
+Put the separate **NemoChonk Nano 95B A7B Preview BF16** Pixtral projector outside the two-shard model directory. Set `MOEON_MMPROJ` to its path or pass `--mmproj` to the server. The flag takes precedence. Without a projector the server remains text-only.
+
+```sh
+sh examples/am4-xtx.sh --mmproj /path/to/mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf
+```
+
+Check for `"vision": true` in `/health`. The projector adds about 3.2 GiB of pinned system RAM. GPU weight and activation buffers are temporary. Decoded image data and embeddings share a separate 256 MiB cache. The server checks the original compressed bytes for an exact match and keeps different images separate in the prefix cache. `/stats` counts fresh encodings in `image_projections`.
+
+Send a user or tool message with an array of content parts. For example, from a second terminal run
+
+```sh
+python3 - screenshot.png <<'PY'
+import base64, json, pathlib, sys, urllib.request
+data = base64.b64encode(pathlib.Path(sys.argv[1]).read_bytes()).decode()
+parts = [{"type": "image_url", "image_url": {"url": "data:image/png;base64," + data}},
+         {"type": "text", "text": "Transcribe the error message in this screenshot."}]
+body = {"model": "nemochonk", "messages": [{"role": "user", "content": parts}], "max_tokens": 256}
+req = urllib.request.Request("http://127.0.0.1:8080/v1/chat/completions",
+                             json.dumps(body).encode(), {"Content-Type": "application/json"})
+with urllib.request.urlopen(req) as response:
+    print(json.load(response)["choices"][0]["message"]["content"])
+PY
+```
+
+Use inline PNG, JPEG or WebP data. The server never fetches a remote URL or opens a client-supplied filename. Each file can contain up to 10 MiB of compressed data and 16,777,216 pixels, with at most 16,384 pixels per side. The whole JSON body must fit in 16 MiB. A request can contain up to 16 images and 8,192 image positions, including end markers. The longest side is scaled down to at most 1,540 pixels. A square image at this limit takes 3,080 positions including row breaks and the end marker.
+
+The response includes these positions in `usage.prompt_tokens` and reports them separately in `usage.prompt_tokens_details.image_tokens`. For streaming, set `stream_options.include_usage` to true.
+
+Run `python3 tools/vision.py --full` on an idle server with at least two slots and prefix caching. It checks inline input validation, picture identity, repeated prompts, simultaneous requests and the largest image grid. With the optional MTP head it also compares a two-picture response at draft depths zero and three.
+
+The preprocessing and model layout follow the [MIT-licensed Pyroclast reference](../third_party/Pyroclast-LICENSE).
+
 ### Keeping older live KV pages in RAM
 
 For long conversations on a machine with spare system RAM, try

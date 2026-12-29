@@ -15,6 +15,7 @@ const MAX_ARRAY: usize = 1 << 20;
 pub enum Kind {
     F32,
     F16,
+    Bf16,
     Q8,
     Mx4,
 }
@@ -25,6 +26,7 @@ impl Kind {
             0 => Self::F32,
             1 => Self::F16,
             8 => Self::Q8,
+            30 => Self::Bf16,
             39 => Self::Mx4,
             _ => bail!("unsupported GGML type {t}"),
         })
@@ -33,7 +35,7 @@ impl Kind {
     pub fn bytes(self, count: usize) -> Result<usize> {
         let (block, stride) = match self {
             Self::F32 => (1, 4),
-            Self::F16 => (1, 2),
+            Self::F16 | Self::Bf16 => (1, 2),
             Self::Q8 => (32, 34),
             Self::Mx4 => (32, 17),
         };
@@ -83,7 +85,12 @@ impl<'a> Cursor<'a> {
             let text = self.string()?;
             if matches!(
                 name,
-                "general.architecture" | "general.name" | "tokenizer.ggml.pre"
+                "general.architecture"
+                    | "general.name"
+                    | "general.type"
+                    | "tokenizer.ggml.pre"
+                    | "clip.projector_type"
+                    | "clip.vision.image_resize_algo"
             ) {
                 meta.text.insert(name.to_owned(), text.to_owned());
             }
@@ -102,6 +109,14 @@ impl<'a> Cursor<'a> {
                         meta.tokens.push(s.to_owned());
                     }
                 }
+            } else if matches!(name, "clip.vision.image_mean" | "clip.vision.image_std") {
+                ensure!(item == 6 && n == 3, "invalid RGB statistics");
+                let mut rgb = [0.; 3];
+                for v in &mut rgb {
+                    *v = f32::from_bits(self.u32()?);
+                    ensure!(v.is_finite(), "non-finite RGB statistics");
+                }
+                meta.rgb.insert(name.to_owned(), rgb);
             } else {
                 self.take(width(item)? * n)?;
             }
@@ -130,6 +145,7 @@ fn width(kind: u32) -> Result<usize> {
 pub struct Metadata {
     pub numbers: BTreeMap<String, u64>,
     pub text: BTreeMap<String, String>,
+    pub(crate) rgb: BTreeMap<String, [f32; 3]>,
     pub tokens: Vec<String>,
 }
 
@@ -353,15 +369,32 @@ impl Weights {
         Ok(w)
     }
 
+    /// An unsplit sidecar follows the same tensor bounds as the main shards.
+    pub(crate) fn single(path: &Path) -> Result<Self> {
+        let handle = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        // SAFETY: auxiliary weights have the same immutable lifetime as the target.
+        let file = unsafe { Mmap::map(&handle)? };
+        let h = parse(&file, 0)?;
+        let mut tensors = BTreeMap::new();
+        for (name, t) in h.tensors {
+            ensure!(tensors.insert(name, t).is_none(), "duplicate GGUF tensor");
+        }
+        Ok(Self {
+            files: vec![file],
+            shards: vec![handle],
+            copied: Default::default(),
+            meta: h.meta,
+            tensors,
+        })
+    }
+
     /// One extra NemoChonk prediction block in a separate, unsplit GGUF.
     /// The two large Q8 vocab matrices are shared only after a byte check.
     pub(crate) fn draft(path: &Path, target: &Self) -> Result<Self> {
-        let handle = File::open(path)?;
-        // SAFETY: the draft has the same read-only lifetime as other weights.
-        let file = unsafe { Mmap::map(&handle)? };
-        let h = parse(&file, 0)?;
+        let draft = Self::single(path)?;
         ensure!(
-            h.meta
+            draft
+                .meta
                 .text
                 .get("general.architecture")
                 .is_some_and(|s| s == "nemochonk"),
@@ -378,23 +411,12 @@ impl Weights {
             ("attention.indexer.top_k", 2048),
             ("vocab_size", 262144),
         ] {
-            h.meta.require(&format!("nemochonk.{k}"), v)?;
+            draft.meta.require(&format!("nemochonk.{k}"), v)?;
         }
         ensure!(
-            h.meta.tokens == target.meta.tokens,
+            draft.meta.tokens == target.meta.tokens,
             "draft tokenizer mismatch"
         );
-        let mut tensors = BTreeMap::new();
-        for (name, t) in h.tensors {
-            ensure!(tensors.insert(name, t).is_none(), "duplicate draft tensor");
-        }
-        let draft = Self {
-            files: vec![file],
-            shards: vec![handle],
-            copied: Default::default(),
-            meta: h.meta,
-            tensors,
-        };
         for name in ["token_embd.weight", "output.weight"] {
             let matrix = draft.checked(name, Kind::Q8, &[3072, 262144])?;
             ensure!(
@@ -420,27 +442,58 @@ impl Weights {
         }
     }
 
+    /// Once the projector has been repacked in RAM, the process will
+    /// never read that file again. Give up its duplicate file-cache pages
+    /// before the large expert allocations start.
+    pub(crate) fn release_sidecar(self) {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            drop(self.files);
+            for file in self.shards {
+                // SAFETY: advisory only, using the original read-only handle.
+                let _ = unsafe {
+                    libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED)
+                };
+            }
+        }
+    }
+
     /// Keep a small pool of free pages while building the pinned banks.
-    /// Drop only previously consumed expert data, and only under pressure.
+    /// Drop only previously consumed weights, and only under pressure.
     /// The kernel may ignore this hint. The file contents never change.
-    pub(crate) fn release_experts(&mut self, block: usize) {
+    pub(crate) fn release_block(&mut self, block: usize, headroom: usize) {
         self.release_window();
         #[cfg(target_os = "linux")]
         {
             use std::os::fd::AsRawFd;
-            for side in ["up", "down"] {
-                let Some(t) = self
-                    .tensors
-                    .get(&format!("blk.{block}.ffn_{side}_exps.weight"))
-                else {
+            // With large optional host stores include dense tensors, too.
+            // Embedding and output weights were uploaded before block 0.
+            if block == 0 && headroom > 0 {
+                for name in ["token_embd.weight", "output.weight"] {
+                    let t = &self.tensors[name];
+                    self.copied.push_back((t.shard, t.offset, t.size));
+                }
+            }
+            let prefix = format!("blk.{block}.");
+            for (name, t) in self.tensors.range(prefix.clone()..) {
+                if !name.starts_with(&prefix) {
+                    break;
+                }
+                if headroom == 0
+                    && !matches!(
+                        &name[prefix.len()..],
+                        "ffn_up_exps.weight" | "ffn_down_exps.weight"
+                    )
+                {
                     continue;
-                };
+                }
                 self.copied.push_back((t.shard, t.offset, t.size));
             }
             let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") else {
                 return;
             };
-            let mut shortfall = cache_shortfall(&meminfo);
+            let mut shortfall = cache_shortfall(&meminfo, headroom);
             while shortfall > 0
                 && let Some((i, offset, size)) = self.copied.pop_front()
             {
@@ -461,7 +514,7 @@ impl Weights {
             }
         }
         #[cfg(not(target_os = "linux"))]
-        let _ = block;
+        let _ = (block, headroom);
     }
 
     pub fn bytes(&self) -> usize {
@@ -490,7 +543,7 @@ impl Weights {
 }
 
 #[cfg(target_os = "linux")]
-fn cache_shortfall(info: &str) -> usize {
+fn cache_shortfall(info: &str, headroom: usize) -> usize {
     let Some(free) = info
         .lines()
         .find(|line| line.starts_with("MemFree:"))
@@ -499,7 +552,9 @@ fn cache_shortfall(info: &str) -> usize {
     else {
         return 0;
     };
-    (6usize << 30).saturating_sub(free.saturating_mul(1024))
+    (6usize << 30)
+        .saturating_add(headroom)
+        .saturating_sub(free.saturating_mul(1024))
 }
 
 #[cfg(test)]
@@ -509,13 +564,14 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn use_only_free_pages_to_estimate_loader_pressure() {
         assert_eq!(
-            cache_shortfall("MemFree: 5242880 kB\nMemAvailable: 65000000 kB"),
+            cache_shortfall("MemFree: 5242880 kB\nMemAvailable: 65000000 kB", 0),
             1usize << 30
         );
-        assert_eq!(cache_shortfall("MemFree: 6291456 kB"), 0);
-        assert_eq!(cache_shortfall("MemFree: 67108864 kB"), 0);
-        assert_eq!(cache_shortfall("MemFree: unavailable"), 0);
-        assert_eq!(cache_shortfall("MemAvailable: 12345 kB"), 0);
+        assert_eq!(cache_shortfall("MemFree: 6291456 kB", 0), 0);
+        assert_eq!(cache_shortfall("MemFree: 67108864 kB", 0), 0);
+        assert_eq!(cache_shortfall("MemFree: 6291456 kB", 4 << 30), 4 << 30);
+        assert_eq!(cache_shortfall("MemFree: unavailable", 0), 0);
+        assert_eq!(cache_shortfall("MemAvailable: 12345 kB", 0), 0);
     }
 
     #[test]

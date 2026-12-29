@@ -67,6 +67,8 @@ runtime! {
     hipFree(Handle)->Code;
     hipHostMalloc(*mut Handle,usize,u32)->Code;
     hipHostFree(Handle)->Code;
+    hipHostRegister(Handle,usize,u32)->Code;
+    hipHostUnregister(Handle)->Code;
     hipHostGetDevicePointer(*mut Handle,Handle,u32)->Code;
     hipMemcpy(Handle,*const c_void,usize,c_int)->Code;
     hipMemcpyAsync(Handle,*const c_void,usize,c_int,Handle)->Code;
@@ -252,6 +254,7 @@ pub struct Host {
     cpu: Handle,
     gpu: Handle,
     bytes: usize,
+    backing: Option<memmap2::MmapMut>,
 }
 
 impl Drop for Stream {
@@ -278,8 +281,14 @@ impl Drop for Buffer {
 }
 impl Drop for Host {
     fn drop(&mut self) {
+        // SAFETY: the owner keeps the allocation alive through the last
+        // command. Registered memory is unmapped only after deregistration.
         unsafe {
-            (self.rt.hipHostFree)(self.cpu);
+            if self.backing.is_some() {
+                (self.rt.hipHostUnregister)(self.cpu);
+            } else {
+                (self.rt.hipHostFree)(self.cpu);
+            }
         }
     }
 }
@@ -358,10 +367,36 @@ impl Device {
             cpu,
             gpu: ptr::null_mut(),
             bytes,
+            backing: None,
         };
         self.rt.check(
             unsafe { (self.rt.hipHostGetDevicePointer)(&mut h.gpu, cpu, 0) },
             "map pinned RAM",
+        )?;
+        Ok(h)
+    }
+    /// Register private, page-aligned RAM for large, optional host stores.
+    /// This keeps their backing separate from the driver's shared mappings.
+    pub fn registered(&self, bytes: usize) -> Result<Host> {
+        ensure!(bytes > 0, "empty host allocation");
+        let mut backing = memmap2::MmapMut::map_anon(bytes)?;
+        let cpu = backing.as_mut_ptr().cast();
+        // SAFETY: the mapping is exclusively owned by Host through
+        // hipHostUnregister, including if mapping the GPU address fails.
+        self.rt.check(
+            unsafe { (self.rt.hipHostRegister)(cpu, bytes, 2) },
+            "register host RAM",
+        )?;
+        let mut h = Host {
+            rt: self.rt.clone(),
+            cpu,
+            gpu: ptr::null_mut(),
+            bytes,
+            backing: Some(backing),
+        };
+        self.rt.check(
+            unsafe { (self.rt.hipHostGetDevicePointer)(&mut h.gpu, cpu, 0) },
+            "map registered RAM",
         )?;
         Ok(h)
     }

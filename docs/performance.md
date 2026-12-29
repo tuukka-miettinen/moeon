@@ -18,6 +18,14 @@ The [AM4 worker setting](../crates/moeon-core/src/engine/host/am4.rs) counts dis
 
 The AM4 launcher also enables [faster cache adaptation for six to eight clients](#expert-placement-with-six-to-eight-clients) and [CPU experts above 4K](#cpu-experts-above-4k). It sets `MOEON_LONG_PREFILL_CPU_ROWS` to the value of `MOEON_PREFILL_CPU_ROWS` (384 by default) unless you specify a separate limit. The setting applies to the number of tokens in a single packed forward pass. Individual conversations can be shorter. The binary and the AVX2 launcher default to zero for both `MOEON_BUSY_CACHE` and the long-prompt limit.
 
+### Image prompts and draft verification
+
+The [AM4 image checks](results/am4-vision-spill.json) use the BF16 projector, fast prefill, a 65,536-position context, Q8_0 MTP and a one-block live KV window with a 1 GiB spill budget. Each image timing is one server-side observation. Queue time is separate. The first 224 × 224 image took 350 ms to the first token. A different image of the same size took 285 ms. Repeating the original prompt reused all 89 positions and took 0.17 ms. A 1,700 × 1,700 input, scaled to the maximum grid, took 5.17 s including text prefill. The encoder streams weights into two temporary buffers and can keep the worker busy during a large image.
+
+The [vision test](../tools/vision.py) compared a two-image coding reply at MTP depths zero and three. The replies matched, with 54 out of 121 proposed tokens accepted. In another request, two pictures separated by job logs appeared in the correct order in the answer after 32,839 prompt positions. The server had moved 315 MiB of KV into RAM and staged 400 MiB back for wide prefills. A cached replay with drafting produced the same 35 tokens. A separate [resident versus streamed check](../examples/spill.rs) matched 2,097,152 FP32 scores and three proposals, including a rejected suffix across a page boundary.
+
+On four **cached** coding prompts with source lookup disabled, [draft.py](../tools/draft.py) checked depths zero through four and automatic depth. All six responses per prompt had the same content and finish reason. Automatic depth accepted 292 out of 405 proposals. Pooled throughput after the first token was 190.0 tok/s with automatic depth and 113.1 tok/s at depth zero. These short histories exercise different workloads from the fresh 4K and 16K HTTP replays.
+
 ### AM4 prefill and generation
 
 The timings below for `4da23cd` use the arithmetic now selected by `--prefill accurate`. The current default is [fast prefill](setup.md#choosing-a-prefill-profile).

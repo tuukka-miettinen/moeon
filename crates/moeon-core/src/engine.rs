@@ -5,6 +5,7 @@ mod scratch;
 mod spill;
 mod tables;
 mod trace;
+mod vision;
 use crate::{
     gguf::Weights,
     model::*,
@@ -17,6 +18,7 @@ use moeon_hip::{Buffer, Device, Fence, Host, Launch, Stream};
 use scratch::Scratch;
 use std::{path::Path, sync::Arc};
 use tables::Tables;
+pub use vision::{Embedding, ImageFormat, Patches};
 
 /// Prompt arithmetic stays fixed for the lifetime of an engine and its caches.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -74,6 +76,8 @@ pub struct Config {
     pub kv_spill: usize,
     /// Number of recent 4096-token blocks kept on the GPU per sequence.
     pub kv_window: usize,
+    /// Optional BF16 Pixtral projector for image inputs.
+    pub mmproj: Option<std::path::PathBuf>,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -84,6 +88,7 @@ impl Default for Config {
             prefill: None,
             kv_spill: 0,
             kv_window: 8,
+            mmproj: None,
         }
     }
 }
@@ -136,6 +141,7 @@ pub struct Engine {
     buf: Work,
     config: Config,
     spill: Option<Spill>,
+    projector: Option<vision::Projector>,
     pub tokenizer: Arc<Tokenizer>,
     pub traffic: Traffic,
     pub monitor: crate::thermal::Monitor,
@@ -491,6 +497,15 @@ impl Engine {
         let dev = Device::open()?;
         dev.check()?;
         let monitor = crate::thermal::Monitor::new(&dev.info.pci)?;
+        let projector = config
+            .mmproj
+            .as_deref()
+            .map(|path| vision::Projector::open(&dev, path))
+            .transpose()
+            .context("loading NemoChonk image projector")?;
+        if projector.is_some() {
+            eprintln!("Loaded BF16 Pixtral projector for image input");
+        }
         let buf = Work::new(&dev, &config)?;
         if moeon_hip::FP32 {
             eprintln!("FP32 activations and KV cache, original GGUF weight formats");
@@ -530,7 +545,11 @@ impl Engine {
         } else {
             1
         };
-        let mut model = Model::load(&dev, &mut w, &per_layer, buf.columns, workers)?;
+        // Leave extra free pages for the live KV budget and the image
+        // encoder. Otherwise the OS may swap out applications while the
+        // loader has both mapped and packed copies of the weights.
+        let headroom = (config.kv_spill.min(256) + 4 * usize::from(projector.is_some())) << 30;
+        let mut model = Model::load(&dev, &mut w, &per_layer, buf.columns, workers, headroom)?;
         if buf.columns {
             eprintln!("sparse MXFP4 down projections enabled for CPU and GPU");
         }
@@ -559,6 +578,7 @@ impl Engine {
         );
         Ok(Self {
             instance: std::rc::Rc::new(()),
+            projector,
             spill: (config.kv_spill > 0)
                 .then(|| Spill::new(config.kv_spill << 30, config.kv_window * SPILL_BLOCK)),
             dev,
@@ -812,7 +832,7 @@ impl Engine {
     /// Run one packed forward pass. Returns logits only for the inputs
     /// requesting a prediction, in the same order as the batch.
     pub fn forward(&mut self, batch: &mut [Input<'_>]) -> Result<Vec<Vec<f32>>> {
-        self.execute(batch, Output::Last, false, &[], None)?
+        self.execute(batch, Output::Last, false, &[], None, &[])?
             .into_iter()
             .map(|row| match row {
                 Scores::All(v) => Ok(v),
@@ -821,7 +841,7 @@ impl Engine {
             .collect()
     }
     pub fn forward_scores(&mut self, batch: &mut [Input<'_>], greedy: bool) -> Result<Vec<Scores>> {
-        self.execute(batch, Output::Last, greedy, &[], None)
+        self.execute(batch, Output::Last, greedy, &[], None, &[])
     }
 
     /// Evaluate a single prompt with the usual prefill kernels. For each
@@ -844,7 +864,7 @@ impl Engine {
             from,
             emit: &mut emit,
         };
-        self.execute(&mut [input], output, false, &[], None)?;
+        self.execute(&mut [input], output, false, &[], None, &[])?;
         Ok(())
     }
 
@@ -867,6 +887,18 @@ impl Engine {
         cuts: &[usize],
         hook: Option<&mut dyn BetweenLayers>,
     ) -> Result<(Vec<Scores>, Vec<Option<State>>)> {
+        self.forward_with_embeddings(batch, cuts, hook, &[])
+    }
+
+    /// Like forward_interleaved, with sorted image spans in packed row order.
+    /// The caller retains ordinary placeholder IDs for draft conditioning.
+    pub fn forward_with_embeddings(
+        &mut self,
+        batch: &mut [Input<'_>],
+        cuts: &[usize],
+        hook: Option<&mut dyn BetweenLayers>,
+        embeddings: &[Embedding<'_>],
+    ) -> Result<(Vec<Scores>, Vec<Option<State>>)> {
         ensure!(
             cuts.len() == batch.len() && batch.len() <= MAX_PROPOSALS,
             "one checkpoint position required per lane"
@@ -881,7 +913,7 @@ impl Engine {
         if save {
             self.ensure_undo()?;
         }
-        let output = self.execute(batch, Output::Last, false, cuts, hook)?;
+        let output = self.execute(batch, Output::Last, false, cuts, hook, embeddings)?;
         let mut saved = Vec::with_capacity(batch.len());
         for (i, (input, &cut)) in batch.iter().zip(cuts).enumerate() {
             let snapshot = if cut == 0 {
@@ -1004,7 +1036,7 @@ impl Engine {
         ensure!(extra <= MAX_PROPOSALS, "too many verification rows");
         self.ensure_undo()?;
         let mut logits = self
-            .execute(batch, Output::Verify, greedy, &[], None)?
+            .execute(batch, Output::Verify, greedy, &[], None, &[])?
             .into_iter();
         let mut start = 0;
         let mut trials = Vec::with_capacity(batch.len());
@@ -1032,6 +1064,7 @@ impl Engine {
         greedy: bool,
         cuts: &[usize],
         mut hook: Option<&mut dyn BetweenLayers>,
+        embeddings: &[Embedding<'_>],
     ) -> Result<Vec<Scores>> {
         let verify = matches!(output, Output::Verify);
         ensure!(
@@ -1104,6 +1137,23 @@ impl Engine {
             }
         }
         let count = inputs.len();
+        let mut end = 0;
+        for span in embeddings {
+            ensure!(
+                !span.data.is_empty()
+                    && span.data.len().is_multiple_of(D)
+                    && (end..=count).contains(&span.offset)
+                    && span.data.len() / D <= count - span.offset,
+                "invalid image span"
+            );
+            end = span.offset + span.data.len() / D;
+            ensure!(
+                inputs[span.offset..end]
+                    .iter()
+                    .all(|&id| id == crate::token::IMAGE),
+                "missing image placeholders"
+            );
+        }
         let needs_head = !last.is_empty()
             || self.model.draft.is_some()
             || matches!(output, Output::Prompt { .. });
@@ -1182,6 +1232,26 @@ impl Engine {
                     &[self.model.embed.addr(), pass.tables.ids, b.streams.addr()],
                     &[],
                 )?;
+                for span in embeddings {
+                    // The newly active part of y is free until the first block.
+                    // Copy only the slice of this image covered by the batch.
+                    ensure!(
+                        count <= b.safe_y_rows(),
+                        "image data overlaps borrowed workspace"
+                    );
+                    let offset = span.offset * D * 4;
+                    b.y.write(offset, span.data)?;
+                    pass.run(
+                        "vision_insert",
+                        D / 256,
+                        span.data.len() / D,
+                        &[
+                            b.y.addr() + offset as u64,
+                            b.streams.addr() + (3 * offset) as u64,
+                        ],
+                        &[],
+                    )?;
+                }
                 pass.tick("embed")?;
             }
             let last_layer = self.model.blocks.len();
