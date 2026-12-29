@@ -6,22 +6,134 @@ The [AM4 results](performance.md#precision-checks-on-am4) use the same two NemoC
 
 ## Accuracy requirements
 
-The [accuracy rule](../README.md#accuracy-first) requires at least 99% top-1 agreement with FP64 and mean KL(FP64 ‖ moeon) at most 0.0005 nats. Apply both limits before rounding. Pool the positions within each fixed set of texts and check prefill and decode separately. Combining all seven texts would hide the decode miss on the additional set.
+The [accuracy rule](../README.md#accuracy-first) requires at least 99% top-1 agreement with FP64 and mean KL(FP64 ‖ moeon) at most 0.0005 nats. Apply both limits before rounding, separately for decode and prefill on each fixed set. Check the change in loss on the same labels.
 
-| Standard build | FP64 matches | Minimum matches | Mean KL in nats | Numerical checks |
-| --- | ---: | ---: | ---: | --- |
-| Original four, decode | 1,523 / 1,536 | 1,521 | 0.0003751 | Pass |
-| Original four, prefill | 1,528 / 1,536 | 1,521 | 0.0004282 | Pass |
-| Additional three, decode | 1,140 / 1,152 | 1,141 | 0.0003914 | **Miss by one choice** |
-| Additional three, prefill | 1,143 / 1,152 | 1,141 | 0.0004264 | Pass |
+The standard build at [`77b46d1`](results/am4-77b46d1-accuracy.json) met the top-1 and KL limits in both modes on all six sets. A [loss increase on four held-out texts](#checking-the-loss-increase) prompted a separate 12-text follow-up. The previous build (`aa3a5ea`) missed the [additional decode](#additional-inputs-and-checks) limit by one choice. The [speed measurements](performance.md#accuracy-and-speed-on-am4) show the cost of the new arithmetic.
 
-The [additional inputs](#additional-inputs-and-checks) had 12 decode disagreements against a limit of 11. Two occurred in the narrative, six in the README and four in the Rust source. The [full measurements](#accuracy-with-the-fp32-profile) include uncertainty and loss on the observed next tokens.
+| Texts and mode | Earlier matches | New matches | Top-1 | Earlier KL | New KL ± SE | Loss change ± SE |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Original, decode | 1,523 | 1,536/1,536 | 100.00% | 0.0003751 | 0.0000567 ± 0.0000133 | +0.000586 ± 0.000965 |
+| Original, prefill | 1,528 | 1,535/1,536 | 99.93% | 0.0004282 | 0.0000084 ± 0.0000014 | +0.001716 ± 0.001017 |
+| Additional, decode | 1,140 | 1,149/1,152 | 99.74% | 0.0003914 | 0.0000610 ± 0.0000074 | −0.000845 ± 0.001179 |
+| Additional, prefill | 1,143 | 1,148/1,152 | 99.65% | 0.0004264 | 0.0000634 ± 0.0000076 | −0.000725 ± 0.001118 |
+| Cross-check, decode | 1,528 | 1,530/1,536 | 99.61% | 0.0004616 | 0.0001517 ± 0.0000162 | +0.000337 ± 0.001022 |
+| Cross-check, prefill | 1,524 | 1,533/1,536 | 99.80% | 0.0004895 | 0.0001236 ± 0.0000152 | −0.000626 ± 0.000810 |
+| Secondary, decode | 1,140 | 1,150/1,152 | 99.83% | 0.0005016 | 0.0000197 ± 0.0000034 | −0.002331 ± 0.001155 |
+| Secondary, prefill | 1,146 | 1,152/1,152 | 100.00% | 0.0003702 | 0.0000071 ± 0.0000015 | −0.001077 ± 0.001026 |
+| Held out, decode | 1,526 | 1,535/1,536 | 99.93% | 0.0003687 | 0.0000467 ± 0.0000074 | +0.001635 ± 0.000729 |
+| Held out, prefill | 1,525 | 1,535/1,536 | 99.93% | 0.0004565 | 0.0000325 ± 0.0000063 | +0.001700 ± 0.000812 |
+| Follow-up, decode | 4,588 | 4,598/4,608 | 99.78% | 0.0002848 | 0.0000709 ± 0.0000083 | +0.000054 ± 0.000422 |
+| Follow-up, prefill | 4,589 | 4,600/4,608 | 99.83% | 0.0002951 | 0.0000329 ± 0.0000042 | +0.000195 ± 0.000414 |
 
-The separate [404-position diagnostic](performance.md#precision-checks-on-am4) illustrates why we check both metrics. Standard decode matched 401 choices (99.26%) but exceeded the KL limit at 0.000825 nats.
+Across all 30 texts, decode matched 11,498/11,520 (99.81%) with mean KL 0.0000705 nats and prefill matched 11,503/11,520 (99.85%) with mean KL 0.0000422 nats. The limits apply to each row above. The cross-check cleared the required KL limit in both modes but missed the aspirational 0.0001 nats.
+
+Mean KL compares the probabilities of all 262,144 possible next tokens at each position. Zero means identical distributions. On the follow-up, decode KL fell from 0.000285 to 0.000071 nats, leaving about a quarter of the earlier gap to FP64. Prefill KL fell from 0.000295 to 0.000033 nats, leaving about a ninth. These reductions describe the distance to FP64. Answer quality requires separate tests. A single close race can change the winning token even at low KL. The reference uses the same quantized weights, so differences here measure inference arithmetic.
+
+Loss change measures the new build minus `aa3a5ea` on the observed next tokens, in nats per token. A positive value means the new build assigned less probability on a log scale. The standard errors above treat positions as independent. Nearby positions share context, so the [results file](results/am4-77b46d1-accuracy.json) also reports uncertainty for blocks of adjacent positions and for whole documents, loss relative to FP64 and total variation.
+
+Each text contributes its last 384 positions with known next tokens. All calculations saw the same token histories, without sampling or speculation. Decode reads the prefix together, then consumes one input at a time. Prefill reads the entire text at once. We kept the AM4 workers, 16,384-token batch limit, expert profile, Q8_0 draft weights and 4,648 permanent expert slots (`--hot 166`) fixed. The [live service](performance.md#accuracy-and-speed-on-am4) uses a different placement and can speculate.
+
+We kept the [original four texts](#inputs-and-execution) and [additional three](#additional-inputs-and-checks) separate. The cross-check guided development. The secondary set first tested an earlier correction. We froze four more texts and selected the arithmetic before scoring them. A further 12 texts test the loss increase described below. The files below come from `aa3a5ea` or, for the three library READMEs, the corresponding package archives pinned by that revision’s `Cargo.lock`. We used the [public CPU reference](#cpu-reference) for these files. Its mathematics is independent of the inference kernels and it shares the GGUF reader with the engine. We reused the earlier reference files on the two original sets and the separate replay. The moeon and llama.cpp tokenizers agreed on the complete files. Include one BOS token and keep one extra ID as the last label.
+
+| Set | Text | Inputs including BOS |
+| --- | --- | ---: |
+| Cross-check | `docs/design.md` | 1,024 |
+| Cross-check | `tools/edits.py` | 1,408 |
+| Cross-check | `docs/optimizations.md` | 2,560 |
+| Cross-check | `crates/moeon-serve/src/worker.rs` | 5,120 |
+| Secondary | `tools/agents.py` | 896 |
+| Secondary | `docs/performance.md` | 1,280 |
+| Secondary | `crates/moeon-serve/src/prompt.rs` | 2,048 |
+| Held out | `tools/draft.py` | 960 |
+| Held out | `docs/precision.md` | 1,920 |
+| Held out | `crates/moeon-serve/src/decode.rs` | 3,072 |
+| Held out | `docs/results/agent-edits.json` | 4,608 |
+| Follow-up | `tools/compare.py` | 960 |
+| Follow-up | `tools/interleave.py` | 960 |
+| Follow-up | `tools/sampling.py` | 960 |
+| Follow-up | `serde_json-1.0.157/README.md` | 1,920 |
+| Follow-up | `tracing-0.1.45/README.md` | 1,920 |
+| Follow-up | `unicode-ident-1.0.27/README.md` | 1,920 |
+| Follow-up | `crates/moeon-core/src/thermal.rs` | 3,072 |
+| Follow-up | `crates/moeon-core/src/engine/draft.rs` | 3,072 |
+| Follow-up | `crates/moeon-core/src/residency.rs` | 3,072 |
+| Follow-up | `docs/results/am4-pressure.json` | 4,608 |
+| Follow-up | `docs/results/expert-transfers.json` | 4,608 |
+| Follow-up | `docs/results/am4-adaptive.json` | 4,608 |
+
+Mean KL fell by 67–98% across the twelve comparisons. The reduction persisted when we dropped any one document from each set. Mean KL fell in 58 of 60 individual document comparisons. It rose on `docs/optimizations.md` in decode (0.0003749 to 0.0004450) and `docs/results/am4-adaptive.json` in decode (0.0001197 to 0.0001274).
+
+The original prefill set warrants caution. All four texts had small positive loss changes. The increase was 1.80 standard errors using 64-position blocks, 2.24 using 128-position blocks and 2.33 using four whole texts. There are only four document means here. A 95% t interval using those four observations spans -0.000631 to +0.004063 nats per token. On that set, loss relative to FP64 moved from −0.001369 ± 0.001026 to +0.000347 ± 0.000175 nats per token.
+
+Across the first 18 texts, before the follow-up, loss changed by +0.000039 ± 0.000479 nats per token in decode and +0.000320 ± 0.000443 in prefill. Here the standard errors describe variation between texts. This pooled summary can hide an increase within a set. We report the follow-up separately.
+
+### Checking the loss increase
+
+All four held-out texts showed higher next-token loss in both modes. Decode loss rose by **+0.001635** nats per token and prefill loss by **+0.001700**. Both increases exceed two standard errors over positions and over 64-position blocks. Treating whole texts as observations, the 95% interval excludes zero in decode and includes it in prefill.
+
+On those same texts, the old build also predicted the observed tokens better than the FP64 calculation. In decode the earlier build's loss was −0.001515 nats per token relative to FP64. The new build's was +0.000120. In prefill those figures were −0.001594 and +0.000107. Closer agreement with FP64 can thus mean higher loss on particular texts.
+
+We kept the arithmetic fixed and selected 12 more texts before calculating their scores. Each original input length has three new texts of the same kind. The follow-up tests whether the increase repeats. We flagged an increase if it reached two standard errors using any of three measurements, over positions, consecutive 64-position blocks within texts, or whole texts. The last column gives 95% t intervals on the document means with three or eleven degrees of freedom. These are pointwise intervals and the documents may share subject matter.
+
+| Texts | Mode | Change in loss | SE by position | SE by block | SE by document | 95% interval by document |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Held out | Decode | +0.001635 | 0.000729 | 0.000724 | 0.000413 | +0.000320 to +0.002950 |
+| Held out | Prefill | +0.001700 | 0.000812 | 0.000674 | 0.000571 | −0.000116 to +0.003517 |
+| Follow-up | Decode | +0.000054 | 0.000422 | 0.000523 | 0.000494 | −0.001034 to +0.001142 |
+| Follow-up | Prefill | +0.000195 | 0.000414 | 0.000385 | 0.000353 | −0.000581 to +0.000971 |
+
+We independently recomputed all 12,288 paired loss differences on these 16 texts using a separate implementation of the log normalizer. Each engine's loss difference from FP64 agreed to within 1.1e-14 nats per token.
+
+The loss increase did not reach the warning threshold in the follow-up. Both document intervals have upper endpoints below the increases measured on the four held-out texts. The four-text decode result still fails the loss requirement for that set. The follow-up cannot establish equal loss or better answers in general.
+
+### The 4K diagnostic
+
+The separate [404-position decode replay](performance.md#precision-checks-on-am4) matched **404/404 (100.00%)** against 401 previously. Mean KL fell from 0.0008255 to **0.0000453 ± 0.0000092 nats**. The paired loss change was −0.000592 ± 0.001145 nats per token over the 403 available labels. The 20 largest KL contributions made up 73.6% of the total. The new build matched FP64 at 20 of those positions. The [FP32 verification build](#additional-inputs-and-checks) matched all 404 choices with a mean KL of 0.0000373.
+
+### What changed in the standard build
+
+Small errors can enter the recurrent state or change which ten experts a later layer selects. We reduced rounding in the following parts of GPU prefill.
+
+- The [large Q8_0 projections](../crates/moeon-hip/kernels/panels.h) in blocks 0 to 19 keep the rounding residuals of the weights and inputs when using packed panels. Panels require at least 320 input rows, 512 output channels and room for the packed operands. We also limit the main matrix accumulator to 256 products before adding the partial sum in FP32.
+- [Grouped MXFP4 experts](../crates/moeon-hip/kernels/expert_tiles.h) in those blocks preserve the residuals of the inputs and the intermediate activations. Two FP16 fragments per element fit in the existing FP32 workspace. The panel stripe holds half as many rows.
+- [Tiled attention](../crates/moeon-hip/kernels/mqa_tiles.h) in all MQA layers retains the residuals of queries, probabilities and newly projected keys and values. The scaled probabilities keep small terms representable. Residuals for the current inputs occupy temporary space at the end of the score buffer. Earlier positions still use the stored 16-bit KV cache.
+- The [attention index](../crates/moeon-hip/kernels/index.h) ranks the current batch using freshly normalized FP32 keys during tiled attention. It reads older keys from the cache. This matters when scores near the 2,048-position cutoff are very close.
+
+For the compensated products, an operand splits into a leading FP16 value and its residual scaled by 2,048 and rounded to FP16. For two split operands, the GPU accumulates the main product and the two first-order corrections in FP32. It omits the product of the residuals. This leaves a small rounding error compared with a full FP32 matrix product. The permanent KV cache and checkpoint weights are unchanged. A one-token decode can change because its starting state came from the prompt.
+
+The standard build also uses the verification build's corrected soft clamp and recurrent softplus. The soft clamp avoids subtracting two nearly equal values near zero. The softplus retains small positive decay terms when adding them to one would erase them.
+
+We also checked the individual operations against CPU calculations.
+
+- The [Q8_0 test](../examples/tiles.rs) checked all packed fragments and padding for three projections. The relative L2 errors against FP64 were 0.0000008 for the query projection, 0.0000014 for the activated up projection and 0.0000008 for the down projection.
+- The [grouped expert test](../crates/moeon-core/examples/columns.rs) reduced relative L2 error from 0.0002593 to 0.00000161 over 71 sampled rows. All 71 improved. Across the two GPU layouts, all 1,941,504 output values matched bit for bit.
+- The [attention test](../examples/attention.rs) combined fresh rows and previously cached values in two conversations. Relative L2 error against FP64 was 0.00000062. An isolated softmax retained all 32,976 probabilities that would have rounded to zero in unscaled FP16. The [index test](../examples/index.rs) distinguishes current keys that round to the same FP16 value near the 2,048-position cutoff.
+
+### Batch size and expert placement
+
+We repeated a subset of the checks using a smaller batch limit and then the [service placement](performance.md#am4-profile). Each run started with an empty conversation. Changing the batch limit changes the workspace available for temporary experts. Changing the requested number of permanent GPU experts can move work between CPU and GPU. Neither comparison is a speed-only change.
+
+| Batch limit | Requested experts per layer | Test | FP64 matches | Mean KL ± SE | Files bitwise identical to main run | Different choices from main run |
+| ---: | ---: | --- | ---: | ---: | ---: | ---: |
+| 4,096 | 166 | Original, decode | 1,536/1,536 | 0.0000557 ± 0.0000133 | 0/4 | 0 |
+| 4,096 | 166 | Original, prefill | 1,535/1,536 | 0.0000084 ± 0.0000014 | 4/4 | 0 |
+| 16,384 | 174 | Original, decode | 1,535/1,536 | 0.0000575 ± 0.0000133 | 0/4 | 1 |
+| 16,384 | 174 | Original, prefill | 1,535/1,536 | 0.0000062 ± 0.0000016 | 0/4 | 0 |
+| 16,384 | 174 | Additional, decode | 1,150/1,152 | 0.0000576 ± 0.0000073 | 0/3 | 1 |
+| 16,384 | 174 | Additional, prefill | 1,148/1,152 | 0.0000623 ± 0.0000074 | 0/3 | 0 |
+| 16,384 | 174 | 4K replay, decode | 404/404 | 0.0000443 ± 0.0000091 | 0/1 | 0 |
+
+All seven comparisons met the top-1 and KL limits. Each file contains all scores for one text and mode. The lower batch limit preserved every first choice. With `--hot 174`, two of 3,092 decode choices changed across these tests. One moved to the FP64 winner on the additional set and one moved away on the original set. Exact comparisons for a speed change must use the same batch limit and placement on each build. Keep separate fixtures for different settings.
+
+### Agreement with other engines
+
+On the original four texts, decode agreed with llama.cpp on 1,511 of 1,536 choices with FP16 KV and 1,508 with FP32 KV. Pyroclast 0.6.3 and the new build agreed on 1,524 choices. The new build matched the FP64 choice at every disagreement on this set. The [full results](results/am4-77b46d1-accuracy.json) include both modes and the additional llama.cpp comparisons.
 
 Use [`compare --check-accuracy`](#comparing-captures) for the two numerical checks. Review next-token loss separately. For a numerical correction, use [paired differences](#checking-disagreements-against-a-third-calculation) against the unchanged build on the same labels. Investigate any increase and reject a statistically supported regression. Account for shared context when interpreting uncertainty. For a speed change, require [bit-for-bit agreement](../README.md#accuracy-first) even when both builds meet the numerical limits.
 
 ## Four fixed texts on AM4
+
+This section records the earlier comparison using `aec25bf`. See [the current results](#accuracy-requirements) for the updated standard build.
 
 We recorded 384 predictions per document, each with a known next token. Every engine received exactly the same history at each position. The [per-document results](results/am4-precision.json) include the token sequence digests, test settings, and counts for each comparison. The earlier [404-position decode replay](performance.md#precision-checks-on-am4) is a separate test.
 
@@ -39,7 +151,7 @@ Only the FP16 prefill comparison met the earlier target. The FP32 prefill compar
 
 For **16 of 21** decode differences with the FP16 cache and **19 of 24** with the FP32 cache, FP64 chose moeon's token. In each comparison FP64 chose llama.cpp's token four times and a third token once. Even fixing every disagreement where moeon missed the FP64 winner would leave too many differences to pass. In prefill, FP64 chose moeon's token on 12 of 15 and 13 of 16 disagreements respectively.
 
-There is a limit to how closely any engine can match both calculations on these decode inputs. The FP32 cache run and FP64 disagree at 28 positions. An engine that differs from that llama.cpp run at most 15 times must differ from FP64 at least 13 times. That leaves **at most 1,523 FP64 matches**. moeon already has 1,523. One more FP64 match would put 99% llama.cpp agreement out of reach on this sample.
+There is a limit to how closely any engine can match both calculations on these decode inputs. The FP32 cache run and FP64 disagree at 28 positions. An engine that differs from that llama.cpp run at most 15 times must differ from FP64 at least 13 times. That leaves **at most 1,523 FP64 matches**. The earlier build had 1,523. One more FP64 match would put 99% llama.cpp agreement out of reach on this sample.
 
 ### Closeness to the FP64 calculation
 
@@ -80,6 +192,8 @@ We also repeated the [FP64 reference](#cpu-reference) with a different rule for 
 
 ## Accuracy with the FP32 profile
 
+The standard column in this comparison uses the earlier arithmetic at `dcca809`. The [current standard build](#accuracy-requirements) includes the activation corrections and compensates for rounding in early projections.
+
 The [FP32 verification build](#using-the-fp32-profile) came closer to the independent FP64 calculation on all seven texts, measured by mean KL in each mode. We kept the four original texts separate from the three additional ones. The [full results](results/am4-fp32.json) include each document, the alternative attention tie rule and the paired measurements. See the [timing comparison](performance.md#fp32-timing-on-am4) for the cost of processing prompts and generating replies.
 
 | Texts | Mode | Profile | Same first choice as FP64 | Mean KL in nats | Total variation | Loss change in nats/token |
@@ -114,7 +228,7 @@ These counts compare the most likely token with llama.cpp using each KV cache se
 
 On the original four texts, when the FP32 build and llama.cpp disagreed in decode, FP64 chose moeon's token in 24 of 25 cases with the FP16 cache and 27 of 28 with the FP32 cache. It chose llama.cpp's token once in each comparison. In prefill it chose moeon's token at all 16 disagreements with the FP16 cache and all 17 with the FP32 cache. On the additional three texts, FP64 chose moeon's token on every disagreement in all four comparisons.
 
-The [same limit on agreement](#compatibility-with-llamacpp) applies to the additional texts. The llama.cpp FP32 cache decode run differed from FP64 at 28 positions. Passing the 11-difference limit would require missing at least 17 FP64 choices. Even the standard build missed only 12.
+The [same limit on agreement](#compatibility-with-llamacpp) applies to the additional texts. The llama.cpp FP32 cache decode run differed from FP64 at 28 positions. Passing the 11-difference limit would require missing at least 17 FP64 choices. The earlier standard build missed only 12.
 
 ### Additional inputs and checks
 
@@ -124,7 +238,7 @@ Both moeon builds started with 4,648 permanent expert slots. The FP32 build chan
 
 Running the public scoring tool again on `gguf.rs` decode and `docs/agents.md` prefill reproduced all 201,326,592 FP32 scores from the measurement build bit for bit. The release builds also passed exact workspace checks at both 4K and 16K. Each profile reproduced 60,030,976 scores and 592 draft proposals when borrowing temporary expert storage.
 
-The [activation check](../examples/activations.rs) found that the largest distance from the FP64 result rounded to FP32 fell from 345 to 4 representable steps for the soft-clamped square. Across the synthetic sweep, the standard softplus rounded 125,866 positive results to zero. The FP32 version preserved all of them. These inputs deliberately include very negative numbers.
+The [activation check](../examples/activations.rs) found that the largest distance from the FP64 result rounded to FP32 fell from 345 to 4 representable steps for the soft-clamped square. Across the synthetic sweep, the earlier standard softplus rounded 125,866 positive results to zero. The FP32 version preserved all of them. These inputs deliberately include very negative numbers.
 
 ### Comparing different batch sizes
 
@@ -134,7 +248,7 @@ With fixed GPU placement, both releases matched the independent split exactly at
 
 ## Using the FP32 profile
 
-Both builds read the same quantized weights. The default uses a 16-bit KV cache and FP16 inputs for large matrix tiles. The `fp32` verification build keeps attention keys, values and sparse index keys in FP32. It uses FP32 vector operations in place of FP16 matrix tiles for prefill. Two changes to the GPU activation functions reduce rounding error in the soft clamp near zero and preserve small positive outputs of the recurrent softplus for negative inputs.
+Both builds read the same quantized weights. The default uses a 16-bit KV cache and FP16 operands for large matrix tiles. The [compensated projections](#what-changed-in-the-standard-build) use a second FP16 value per operand. The `fp32` verification build keeps attention keys, values and sparse index keys in FP32. It uses FP32 vector operations in place of FP16 matrix tiles for prefill. Both profiles now reduce rounding error in the soft clamp near zero and preserve small positive outputs of the recurrent softplus for negative inputs.
 
 Reserve this build for development and verification. Production uses the standard build. FP32 can change scores and generated text. Processing a long prompt takes considerably longer. KV storage doubles from 10 to 20 KiB per token for the target, or from 11.25 to 22.5 KiB with the draft. The FP32 build also omits temporary storage for FP16 panels. These changes can affect placement even with the same `--hot` setting.
 
@@ -178,7 +292,7 @@ The default settings are `--hot 166 --batch 16384`. Keep both settings, the chec
 
 The replay uses synthetic code and fixed token histories. It processes prompts of 47, 321 and 4,097 tokens, verifies groups of one to four inputs, rolls back uncommitted inputs and exercises the compact greedy head. A batch limit of 4,096 shortens the last prompt by one token. A final eight-lane pass checks packed prefill and single-token decode. Draft outputs never determine which tokens the target sees.
 
-The 49 MiB file records the input IDs, key settings, 49 full vocabulary rows, three compact greedy choices and their score tables, and 30 proposals when the draft is enabled. The check fails on any changed bit, including the sign of zero, or on missing or trailing data. On the AM4 host the replay took about three seconds after loading the model. The full command took about 39 seconds with an up-to-date release binary.
+The 49 MiB file records the input IDs, key settings, 49 full vocabulary rows, three compact greedy choices and their score tables, and 30 proposals when the draft is enabled. The check fails on any changed bit, including the sign of zero, or on missing or trailing data. On the AM4 host at `77b46d1` the replay took 3.24 seconds after loading the model. The release executable took 39.09 seconds including loading and cleanup. Building a new binary takes additional time.
 
 Before merging a speed change, repeat [exact comparisons](#comparing-captures) on the affected workloads, including longer contexts, other placements and live requests where relevant. A numerical correction needs fresh [independent evidence](#cpu-reference) before it can become the trusted baseline.
 
@@ -229,7 +343,7 @@ The `reference` command implements a separate forward pass for the 40-block Nemo
 
 After 2,048 inputs, the attention index chooses 2,048 positions for each query. Several keys can score exactly zero when all four rectified dot products vanish. If that tie spans the cutoff, more than one selection satisfies the ranking. The reference reports how often this happens in each layer. To isolate the effect of this choice, repeat the reference run with `--index-ties lane` and a different output file. This breaks ties in the GPU selector's order, first by the zero-based position modulo 256 and then by position. All calculations stay in FP64. The main tables use the default `--index-ties position`.
 
-We checked this command against the standalone FP64 evaluator used for the tables above. On the Python and Rust texts they agreed on all 768 first choices. Across 201,326,592 saved FP32 scores, 73 differed, by at most 4.77 × 10⁻⁷. The longer text exercises sparse attention beyond 2,048 tokens.
+We checked this command against the standalone FP64 evaluator used for the original comparison. On the Python and Rust texts they agreed on all 768 first choices. Across 201,326,592 saved FP32 scores, 73 differed, by at most 4.77 × 10⁻⁷. The longer text exercises sparse attention beyond 2,048 tokens.
 
 On Linux this command needs the LP64 version of OpenBLAS (`libopenblas.so.0`). It uses eight Rust workers and one BLAS thread per worker. The server and other precision commands do not load OpenBLAS. For a CPU-only build, set `MOEON_CPU_ONLY=1` when building the example and skip the GPU capture step. Use an idle machine with enough memory for the model and intermediate rows. Monitor CPU temperature and available memory. A long reference run can take several minutes.
 

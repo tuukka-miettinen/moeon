@@ -1,0 +1,5038 @@
+{
+  "engine_revision": "77b46d1",
+  "baseline_revision": "aa3a5ea",
+  "model": "NemoChonk Nano 95B A7B Preview Uncensored MXFP4_MOE",
+  "host": "Ryzen 7 5700X, 96 GiB DDR4-3200, Radeon RX 7900 XTX at 283 W",
+  "protocol": {
+    "metric": "Agreement and KL(FP64 || candidate) against an independent CPU calculation on the quantized weights. Only the saved vocabulary scores were rounded to FP32. We reused the earlier reference files on the two original sets and the 404-position replay. The remaining sets use the public CPU reference command, which shares the GGUF reader with the engine.",
+    "execution": "Standard profile, 4648 permanent expert slots (--hot 166), AM4 host workers, 16384 token batch limit. Q8_0 MTP loaded. No speculative verification or sampling. The GPU cooling target for the release captures was 73 C up to 4,096 inputs and 67 C above that.",
+    "input": "One BOS, fixed token histories. Consume the prefix together, then one input per pass for decode. Prefill consumes the full text in one pass. Each scored input predicts the following ID. Digests refer to the ID files with one terminating newline.",
+    "sets": "The original and additional texts are the two fixed evaluation sets. Four more repository texts form a cross-check. Three other files were held out for the first correction and used again for validation. A further four texts were frozen separately and first scored after selecting the new arithmetic. The four held-out texts prompted an additional paired-loss check with 12 new files, fixed before scoring. Report the two sets separately. The earlier 404-position replay stays separate.",
+    "checks": "At least 99% top-1 agreement and mean KL at most 0.0005 nats per set and mode, before rounding. Review observed loss separately.",
+    "metrics": "KL in nats, total variation in [0,1], change in observed next-token loss in nats/token. Each metric is [mean, standard error over positions]. The sample shares context within texts.",
+    "paired": "Candidate minus unchanged build on the same labels. Better and lost count moves to and from the FP64 winner. A smaller KL is closer to FP64. A negative change in loss assigns more probability to the observed next tokens on a log scale.",
+    "nll_change_se_by_block": "Descriptive standard errors of paired loss differences after averaging adjacent positions in nonoverlapping blocks within each text. Block size 384 treats one whole text as one observation.",
+    "drop_one_kl_reduction_percent": "Remove one whole document at a time in input order. Recompute 100 times (1 - candidate mean KL / baseline mean KL) on the other documents.",
+    "kl_quantiles": "Median, 95th and 99th percentiles and maximum, using zero-based index floor(q * (n - 1)).",
+    "compatibility": "Diagnostic top-1 comparisons using the same histories. FP16 and FP32 describe the KV cache of llama.cpp b13762. Pyroclast 0.6.3 was only measured on the original set. The fp64_chose_* counts cover disagreements with the candidate. See am4-precision.json and am4-fp32.json."
+  },
+  "original": {
+    "inputs": {
+      "py": {
+        "source": "tools/workflow.py",
+        "revision": "6909c4a",
+        "inputs": 1024,
+        "skip": 640,
+        "id_sha256": "1fe8685e6f95b513ce721d842e4a63c5b79350ade47ff249262021b9da0bee31"
+      },
+      "guide": {
+        "source": "docs/agents.md",
+        "revision": "6909c4a",
+        "inputs": 1792,
+        "skip": 1408,
+        "id_sha256": "1ee4c75d40c270bac81df8e5033be44f9ca51d362ea496a3023d003e75058b6a"
+      },
+      "rust": {
+        "source": "crates/moeon-core/src/gguf.rs",
+        "revision": "6909c4a",
+        "inputs": 3072,
+        "skip": 2688,
+        "id_sha256": "18b45bf77c2b0ef1d0b272291871f1ce58529b381769a29f83b9d4cdba9a0b8f"
+      },
+      "json": {
+        "source": "docs/results/am4-pyroclast-063.json",
+        "revision": "6909c4a",
+        "inputs": 4096,
+        "skip": 3712,
+        "id_sha256": "79adcfef1246232790315deb8f5f3527c46e55b0fed7a474a623da2749294cc0"
+      }
+    },
+    "decode": {
+      "n": 1536,
+      "match": 1536,
+      "kl": [
+        5.67259983e-05,
+        1.329422891e-05
+      ],
+      "tv": [
+        0.001069620129,
+        9.788782675e-05
+      ],
+      "nll_change": [
+        0.0005007085364,
+        0.0004805431207
+      ],
+      "paired": {
+        "better": 13,
+        "lost": 0,
+        "kl": [
+          -0.0003184121325,
+          3.368124344e-05
+        ],
+        "tv": [
+          -0.003799474305,
+          0.0002071033375
+        ],
+        "nll_change": [
+          0.000585678435,
+          0.0009652958083
+        ],
+        "both_missed_changed": 0,
+        "nll_change_se_by_block": {
+          "16": 0.0009587097142,
+          "32": 0.00099902836,
+          "64": 0.0010268566,
+          "96": 0.001012175683,
+          "128": 0.0009174147289,
+          "384": 0.000726361951
+        },
+        "total_top1_changes": 13,
+        "lower_kl_positions": 1323
+      },
+      "n_labels": 1536,
+      "top1_percent": 100.0,
+      "meets_numerical": true,
+      "drop_one_kl_reduction_percent": [
+        79.77251954,
+        75.38339949,
+        96.72119325,
+        84.3851135
+      ],
+      "smaller_kl_documents": 4,
+      "baseline": {
+        "n": 1536,
+        "match": 1523,
+        "kl": [
+          0.0003751381307,
+          3.465515e-05
+        ],
+        "tv": [
+          0.004869094433,
+          0.0002296572861
+        ],
+        "nll_change": [
+          -8.496989868e-05,
+          0.0008817986812
+        ],
+        "kl_quantiles": [
+          9.164387855e-06,
+          0.001706257301,
+          0.005324176821,
+          0.03580632978
+        ]
+      },
+      "minimum_matches": 1521,
+      "kl_quantiles": [
+        1.588169075e-07,
+        0.0001798268494,
+        0.0009252103284,
+        0.01677510698
+      ],
+      "compatibility": {
+        "llama_cpp_f16": {
+          "same_top1": 1511,
+          "baseline_same_top1": 1515,
+          "third_party_matches_fp64": 1511,
+          "fp64_chose_engine": 25,
+          "fp64_chose_third_party": 0,
+          "fp64_chose_neither": 0
+        },
+        "llama_cpp_f32": {
+          "same_top1": 1508,
+          "baseline_same_top1": 1512,
+          "third_party_matches_fp64": 1508,
+          "fp64_chose_engine": 28,
+          "fp64_chose_third_party": 0,
+          "fp64_chose_neither": 0
+        },
+        "pyroclast": {
+          "same_top1": 1524,
+          "baseline_same_top1": 1522,
+          "third_party_matches_fp64": 1524,
+          "fp64_chose_engine": 12,
+          "fp64_chose_third_party": 0,
+          "fp64_chose_neither": 0
+        }
+      },
+      "texts": {
+        "py": {
+          "n": 384,
+          "match": 384,
+          "kl": [
+            1.660652226e-05,
+            3.766828143e-06
+          ],
+          "tv": [
+            0.0006867953064,
+            8.747180481e-05
+          ],
+          "nll_change": [
+            0.001267072857,
+            0.001582356376
+          ],
+          "baseline": {
+            "n": 384,
+            "match": 381,
+            "kl": [
+              0.0004608903106,
+              5.244964003e-05
+            ],
+            "tv": [
+              0.005806611667,
+              0.0004752567344
+            ],
+            "nll_change": [
+              -0.0007102553707,
+              0.001872684637
+            ]
+          },
+          "paired": {
+            "better": 3,
+            "lost": 0,
+            "kl": [
+              -0.0004442837883,
+              5.156458268e-05
+            ],
+            "tv": [
+              -0.005119816361,
+              0.0004415395697
+            ],
+            "nll_change": [
+              0.001977328228,
+              0.002245835012
+            ],
+            "lower_kl_positions": 373
+          }
+        },
+        "guide": {
+          "n": 384,
+          "match": 384,
+          "kl": [
+            7.921869307e-06,
+            2.279869171e-06
+          ],
+          "tv": [
+            0.0005748625806,
+            6.06858228e-05
+          ],
+          "nll_change": [
+            0.0007791543798,
+            0.0005649237107
+          ],
+          "baseline": {
+            "n": 384,
+            "match": 380,
+            "kl": [
+              0.0006109815858,
+              5.968715257e-05
+            ],
+            "tv": [
+              0.008868368353,
+              0.0004836997709
+            ],
+            "nll_change": [
+              -0.0008332238423,
+              0.002650633453
+            ]
+          },
+          "paired": {
+            "better": 4,
+            "lost": 0,
+            "kl": [
+              -0.0006030597165,
+              5.961928816e-05
+            ],
+            "tv": [
+              -0.008293505773,
+              0.0004716552061
+            ],
+            "nll_change": [
+              0.001612378222,
+              0.002645492093
+            ],
+            "lower_kl_positions": 382
+          }
+        },
+        "rust": {
+          "n": 384,
+          "match": 384,
+          "kl": [
+            0.0001869693716,
+            5.21775811e-05
+          ],
+          "tv": [
+            0.002514449326,
+            0.0003525624535
+          ],
+          "nll_change": [
+            0.0002655348562,
+            0.0009050554765
+          ],
+          "baseline": {
+            "n": 384,
+            "match": 381,
+            "kl": [
+              0.000282590483,
+              6.151618399e-05
+            ],
+            "tv": [
+              0.003446437002,
+              0.0004291872045
+            ],
+            "nll_change": [
+              0.001345217172,
+              0.001249246309
+            ]
+          },
+          "paired": {
+            "better": 3,
+            "lost": 0,
+            "kl": [
+              -9.562111135e-05,
+              5.993816836e-05
+            ],
+            "tv": [
+              -0.0009319876757,
+              0.0003153884099
+            ],
+            "nll_change": [
+              -0.001079682316,
+              0.00159070939
+            ],
+            "lower_kl_positions": 253
+          }
+        },
+        "json": {
+          "n": 384,
+          "match": 384,
+          "kl": [
+            1.540622998e-05,
+            5.680239155e-06
+          ],
+          "tv": [
+            0.0005023733012,
+            0.000103275845
+          ],
+          "nll_change": [
+            -0.0003089279478,
+            0.0002372224093
+          ],
+          "baseline": {
+            "n": 384,
+            "match": 381,
+            "kl": [
+              0.0001460901436,
+              9.397748819e-05
+            ],
+            "tv": [
+              0.00135496071,
+              0.0003462847106
+            ],
+            "nll_change": [
+              -0.0001416175535,
+              0.0006034995347
+            ]
+          },
+          "paired": {
+            "better": 3,
+            "lost": 0,
+            "kl": [
+              -0.0001306839136,
+              8.891501836e-05
+            ],
+            "tv": [
+              -0.0008525874093,
+              0.0002632501621
+            ],
+            "nll_change": [
+              -0.0001673103943,
+              0.0005904577296
+            ],
+            "lower_kl_positions": 315
+          }
+        }
+      }
+    },
+    "prefill": {
+      "n": 1536,
+      "match": 1535,
+      "kl": [
+        8.431841306e-06,
+        1.387020813e-06
+      ],
+      "tv": [
+        0.0004827723427,
+        3.557105129e-05
+      ],
+      "nll_change": [
+        0.0003468842391,
+        0.0001749368422
+      ],
+      "paired": {
+        "better": 7,
+        "lost": 0,
+        "kl": [
+          -0.0004197509745,
+          4.514804015e-05
+        ],
+        "tv": [
+          -0.004746018082,
+          0.0002321900887
+        ],
+        "nll_change": [
+          0.001715667647,
+          0.001016833135
+        ],
+        "both_missed_changed": 0,
+        "nll_change_se_by_block": {
+          "16": 0.0008922770946,
+          "32": 0.0008823069896,
+          "64": 0.0009545128661,
+          "96": 0.0008534087153,
+          "128": 0.0007650183859,
+          "384": 0.0007374568867
+        },
+        "total_top1_changes": 7,
+        "lower_kl_positions": 1504
+      },
+      "n_labels": 1536,
+      "top1_percent": 99.93489583,
+      "meets_numerical": true,
+      "drop_one_kl_reduction_percent": [
+        97.98563625,
+        98.18430304,
+        97.80066237,
+        98.17636091
+      ],
+      "smaller_kl_documents": 4,
+      "baseline": {
+        "n": 1536,
+        "match": 1528,
+        "kl": [
+          0.0004281828158,
+          4.551888313e-05
+        ],
+        "tv": [
+          0.005228790424,
+          0.0002461577716
+        ],
+        "nll_change": [
+          -0.001368783408,
+          0.001026277571
+        ],
+        "kl_quantiles": [
+          1.059523603e-05,
+          0.002038367435,
+          0.004484236429,
+          0.05196031262
+        ]
+      },
+      "minimum_matches": 1521,
+      "kl_quantiles": [
+        6.865741246e-08,
+        1.81395827e-05,
+        0.0001932809951,
+        0.001096237244
+      ],
+      "compatibility": {
+        "llama_cpp_f16": {
+          "same_top1": 1520,
+          "baseline_same_top1": 1521,
+          "third_party_matches_fp64": 1519,
+          "fp64_chose_engine": 16,
+          "fp64_chose_third_party": 0,
+          "fp64_chose_neither": 0
+        },
+        "llama_cpp_f32": {
+          "same_top1": 1519,
+          "baseline_same_top1": 1520,
+          "third_party_matches_fp64": 1518,
+          "fp64_chose_engine": 17,
+          "fp64_chose_third_party": 0,
+          "fp64_chose_neither": 0
+        },
+        "pyroclast": {
+          "same_top1": 1528,
+          "baseline_same_top1": 1527,
+          "third_party_matches_fp64": 1527,
+          "fp64_chose_engine": 8,
+          "fp64_chose_third_party": 0,
+          "fp64_chose_neither": 0
+        }
+      },
+      "texts": {
+        "py": {
+          "n": 384,
+          "match": 384,
+          "kl": [
+            8.179331763e-06,
+            2.989896665e-06
+          ],
+          "tv": [
+            0.0004689869978,
+            7.54233789e-05
+          ],
+          "nll_change": [
+            0.0001348437012,
+            0.0002026473822
+          ],
+          "baseline": {
+            "n": 384,
+            "match": 383,
+            "kl": [
+              0.0004444383109,
+              4.865480228e-05
+            ],
+            "tv": [
+              0.005777860848,
+              0.000481031558
+            ],
+            "nll_change": [
+              -0.003401006658,
+              0.002220039143
+            ]
+          },
+          "paired": {
+            "better": 1,
+            "lost": 0,
+            "kl": [
+              -0.0004362589791,
+              4.829424535e-05
+            ],
+            "tv": [
+              -0.00530887385,
+              0.0004563435722
+            ],
+            "nll_change": [
+              0.00353585036,
+              0.002176657865
+            ],
+            "lower_kl_positions": 379
+          }
+        },
+        "guide": {
+          "n": 384,
+          "match": 384,
+          "kl": [
+            1.573087744e-05,
+            3.993979623e-06
+          ],
+          "tv": [
+            0.0008638074592,
+            9.152886972e-05
+          ],
+          "nll_change": [
+            0.0009910516294,
+            0.0006188998559
+          ],
+          "baseline": {
+            "n": 384,
+            "match": 383,
+            "kl": [
+              0.0007215698418,
+              7.276949514e-05
+            ],
+            "tv": [
+              0.009812862683,
+              0.0005041345761
+            ],
+            "nll_change": [
+              -0.001069204729,
+              0.002523046002
+            ]
+          },
+          "paired": {
+            "better": 1,
+            "lost": 0,
+            "kl": [
+              -0.0007058389644,
+              7.273185246e-05
+            ],
+            "tv": [
+              -0.008949055224,
+              0.0004928369225
+            ],
+            "nll_change": [
+              0.002060256358,
+              0.002502152842
+            ],
+            "lower_kl_positions": 379
+          }
+        },
+        "rust": {
+          "n": 384,
+          "match": 384,
+          "kl": [
+            3.639248664e-06,
+            1.163043295e-06
+          ],
+          "tv": [
+            0.0002747812665,
+            3.763786752e-05
+          ],
+          "nll_change": [
+            0.000180678449,
+            0.0002028512917
+          ],
+          "baseline": {
+            "n": 384,
+            "match": 380,
+            "kl": [
+              0.0003446777099,
+              8.072268821e-05
+            ],
+            "tv": [
+              0.003846886496,
+              0.0004560286525
+            ],
+            "nll_change": [
+              0.000160253664,
+              0.001919429625
+            ]
+          },
+          "paired": {
+            "better": 4,
+            "lost": 0,
+            "kl": [
+              -0.0003410384612,
+              8.055866842e-05
+            ],
+            "tv": [
+              -0.003572105229,
+              0.0004349275905
+            ],
+            "nll_change": [
+              2.042478503e-05,
+              0.001966674903
+            ],
+            "lower_kl_positions": 379
+          }
+        },
+        "json": {
+          "n": 384,
+          "match": 383,
+          "kl": [
+            6.177907358e-06,
+            2.094033379e-06
+          ],
+          "tv": [
+            0.0003235136474,
+            6.513723444e-05
+          ],
+          "nll_change": [
+            8.096317667e-05,
+            0.0001545833215
+          ],
+          "baseline": {
+            "n": 384,
+            "match": 382,
+            "kl": [
+              0.0002020454006,
+              0.0001366031415
+            ],
+            "tv": [
+              0.001477551671,
+              0.000424866366
+            ],
+            "nll_change": [
+              -0.00116517591,
+              0.001374465463
+            ]
+          },
+          "paired": {
+            "better": 1,
+            "lost": 0,
+            "kl": [
+              -0.0001958674932,
+              0.0001349221248
+            ],
+            "tv": [
+              -0.001154038024,
+              0.0003738293583
+            ],
+            "nll_change": [
+              0.001246139086,
+              0.001300819485
+            ],
+            "lower_kl_positions": 367
+          }
+        }
+      }
+    }
+  },
+  "additional": {
+    "inputs": {
+      "ferry": {
+        "source": "Unpublished synthetic English narrative",
+        "revision": null,
+        "inputs": 960,
+        "skip": 576,
+        "id_sha256": "5879361b6d3e4aef62f10bd505eab4bb63f480696fc0fa9ce55321e10313d2d2"
+      },
+      "start": {
+        "source": "README.md",
+        "revision": "6909c4a",
+        "inputs": 2304,
+        "skip": 1920,
+        "id_sha256": "f2805210f09ddb18879032f0a5889d54186e429784d1bb72a5e54e91c8fffd03"
+      },
+      "long": {
+        "source": "crates/moeon-core/src/engine.rs",
+        "revision": "6909c4a",
+        "inputs": 8192,
+        "skip": 7808,
+        "id_sha256": "0e2eb46808fbfc6a139b1a45978c05a1ab6829c7b0ea5f16bf354dd0ef014d2b"
+      }
+    },
+    "decode": {
+      "n": 1152,
+      "match": 1149,
+      "kl": [
+        6.095322482e-05,
+        7.421356945e-06
+      ],
+      "tv": [
+        0.001687289263,
+        0.0001075848676
+      ],
+      "nll_change": [
+        -0.0006081432564,
+        0.0003136430743
+      ],
+      "paired": {
+        "better": 10,
+        "lost": 1,
+        "kl": [
+          -0.0003304382291,
+          3.789986885e-05
+        ],
+        "tv": [
+          -0.003945274395,
+          0.0002129222724
+        ],
+        "nll_change": [
+          -0.000844632285,
+          0.001178577705
+        ],
+        "both_missed_changed": 0,
+        "nll_change_se_by_block": {
+          "16": 0.0009871853816,
+          "32": 0.0009054586253,
+          "64": 0.000848918204,
+          "96": 0.001123108223,
+          "128": 0.001039337873,
+          "384": 0.001223589383
+        },
+        "total_top1_changes": 11,
+        "lower_kl_positions": 1063
+      },
+      "n_labels": 1152,
+      "top1_percent": 99.73958333,
+      "meets_numerical": true,
+      "drop_one_kl_reduction_percent": [
+        84.39019575,
+        83.07440208,
+        85.72765274
+      ],
+      "smaller_kl_documents": 3,
+      "baseline": {
+        "n": 1152,
+        "match": 1140,
+        "kl": [
+          0.000391391454,
+          3.974617602e-05
+        ],
+        "tv": [
+          0.005632563658,
+          0.0002520814446
+        ],
+        "nll_change": [
+          0.0002364890285,
+          0.001145585485
+        ],
+        "kl_quantiles": [
+          3.739071605e-05,
+          0.00160418451,
+          0.00444383253,
+          0.02790094834
+        ]
+      },
+      "minimum_matches": 1141,
+      "kl_quantiles": [
+        9.908978436e-07,
+        0.0003066765914,
+        0.001235185288,
+        0.004137117171
+      ],
+      "compatibility": {
+        "llama_cpp_f16": {
+          "same_top1": 1126,
+          "baseline_same_top1": 1121,
+          "third_party_matches_fp64": 1125,
+          "fp64_chose_engine": 25,
+          "fp64_chose_third_party": 1,
+          "fp64_chose_neither": 0
+        },
+        "llama_cpp_f32": {
+          "same_top1": 1125,
+          "baseline_same_top1": 1122,
+          "third_party_matches_fp64": 1124,
+          "fp64_chose_engine": 26,
+          "fp64_chose_third_party": 1,
+          "fp64_chose_neither": 0
+        }
+      },
+      "texts": {
+        "ferry": {
+          "n": 384,
+          "match": 384,
+          "kl": [
+            1.978394077e-05,
+            8.14707004e-06
+          ],
+          "tv": [
+            0.000653006694,
+            0.0001177465636
+          ],
+          "nll_change": [
+            -0.0004208471134,
+            0.0002803252731
+          ],
+          "baseline": {
+            "n": 384,
+            "match": 382,
+            "kl": [
+              0.0001294736657,
+              3.056031682e-05
+            ],
+            "tv": [
+              0.003355320648,
+              0.0002417637394
+            ],
+            "nll_change": [
+              -0.002000059469,
+              0.001476921103
+            ]
+          },
+          "paired": {
+            "better": 2,
+            "lost": 0,
+            "kl": [
+              -0.0001096897249,
+              3.090394303e-05
+            ],
+            "tv": [
+              -0.002702313954,
+              0.0002454868978
+            ],
+            "nll_change": [
+              0.001579212356,
+              0.001487375196
+            ],
+            "lower_kl_positions": 367
+          }
+        },
+        "start": {
+          "n": 384,
+          "match": 383,
+          "kl": [
+            7.707707953e-05,
+            1.751853224e-05
+          ],
+          "tv": [
+            0.00192229536,
+            0.0002018535889
+          ],
+          "nll_change": [
+            3.298364054e-05,
+            0.0006462889953
+          ],
+          "baseline": {
+            "n": 384,
+            "match": 378,
+            "kl": [
+              0.0005491884948,
+              6.498008936e-05
+            ],
+            "tv": [
+              0.007938161194,
+              0.0004630290287
+            ],
+            "nll_change": [
+              0.002381507086,
+              0.001904775719
+            ]
+          },
+          "paired": {
+            "better": 5,
+            "lost": 0,
+            "kl": [
+              -0.0004721114153,
+              6.083932639e-05
+            ],
+            "tv": [
+              -0.006015865834,
+              0.0004031453138
+            ],
+            "nll_change": [
+              -0.002348523445,
+              0.002050692844
+            ],
+            "lower_kl_positions": 366
+          }
+        },
+        "long": {
+          "n": 384,
+          "match": 382,
+          "kl": [
+            8.599865415e-05,
+            1.079518448e-05
+          ],
+          "tv": [
+            0.002486565735,
+            0.0002124558347
+          ],
+          "nll_change": [
+            -0.001436566296,
+            0.0006226238624
+          ],
+          "baseline": {
+            "n": 384,
+            "match": 380,
+            "kl": [
+              0.0004955122014,
+              9.388182168e-05
+            ],
+            "tv": [
+              0.005604209131,
+              0.0005221435895
+            ],
+            "nll_change": [
+              0.0003280194693,
+              0.002448936928
+            ]
+          },
+          "paired": {
+            "better": 3,
+            "lost": 1,
+            "kl": [
+              -0.0004095135472,
+              8.99870093e-05
+            ],
+            "tv": [
+              -0.003117643396,
+              0.0004110072151
+            ],
+            "nll_change": [
+              -0.001764585766,
+              0.002466189097
+            ],
+            "lower_kl_positions": 330
+          }
+        }
+      }
+    },
+    "prefill": {
+      "n": 1152,
+      "match": 1148,
+      "kl": [
+        6.343229373e-05,
+        7.559018077e-06
+      ],
+      "tv": [
+        0.001796150548,
+        0.0001108831203
+      ],
+      "nll_change": [
+        -0.000543659418,
+        0.0003393391928
+      ],
+      "paired": {
+        "better": 7,
+        "lost": 2,
+        "kl": [
+          -0.0003629726918,
+          3.503709558e-05
+        ],
+        "tv": [
+          -0.004428570703,
+          0.0002199437065
+        ],
+        "nll_change": [
+          -0.0007254584281,
+          0.00111803554
+        ],
+        "both_missed_changed": 0,
+        "nll_change_se_by_block": {
+          "16": 0.0008363557659,
+          "32": 0.0007073813164,
+          "64": 0.0006301454663,
+          "96": 0.0005180769426,
+          "128": 0.0005399504503,
+          "384": 0.000564640259
+        },
+        "total_top1_changes": 9,
+        "lower_kl_positions": 1067
+      },
+      "n_labels": 1152,
+      "top1_percent": 99.65277778,
+      "meets_numerical": true,
+      "drop_one_kl_reduction_percent": [
+        83.78388921,
+        83.21208434,
+        88.40214157
+      ],
+      "smaller_kl_documents": 3,
+      "baseline": {
+        "n": 1152,
+        "match": 1143,
+        "kl": [
+          0.0004264049855,
+          3.671814286e-05
+        ],
+        "tv": [
+          0.006224721251,
+          0.0002570710701
+        ],
+        "nll_change": [
+          0.0001817990101,
+          0.001118926959
+        ],
+        "kl_quantiles": [
+          6.091273538e-05,
+          0.001972072881,
+          0.005008678825,
+          0.02617664378
+        ]
+      },
+      "minimum_matches": 1141,
+      "kl_quantiles": [
+        1.485705899e-06,
+        0.0003134933597,
+        0.001309106628,
+        0.004046350684
+      ],
+      "compatibility": {
+        "llama_cpp_f16": {
+          "same_top1": 1131,
+          "baseline_same_top1": 1126,
+          "third_party_matches_fp64": 1127,
+          "fp64_chose_engine": 21,
+          "fp64_chose_third_party": 0,
+          "fp64_chose_neither": 0
+        },
+        "llama_cpp_f32": {
+          "same_top1": 1133,
+          "baseline_same_top1": 1134,
+          "third_party_matches_fp64": 1131,
+          "fp64_chose_engine": 18,
+          "fp64_chose_third_party": 1,
+          "fp64_chose_neither": 0
+        }
+      },
+      "texts": {
+        "ferry": {
+          "n": 384,
+          "match": 384,
+          "kl": [
+            2.779654721e-05,
+            8.701170907e-06
+          ],
+          "tv": [
+            0.001010554085,
+            0.0001376470539
+          ],
+          "nll_change": [
+            -0.0004511626517,
+            0.0003684785125
+          ],
+          "baseline": {
+            "n": 384,
+            "match": 382,
+            "kl": [
+              0.0002771230488,
+              4.009076393e-05
+            ],
+            "tv": [
+              0.005504484419,
+              0.0003485452277
+            ],
+            "nll_change": [
+              -0.0006922187856,
+              0.001646921396
+            ]
+          },
+          "paired": {
+            "better": 2,
+            "lost": 0,
+            "kl": [
+              -0.0002493265016,
+              3.870680066e-05
+            ],
+            "tv": [
+              -0.004493930334,
+              0.0003155786812
+            ],
+            "nll_change": [
+              0.0002410561339,
+              0.001609992005
+            ],
+            "lower_kl_positions": 374
+          }
+        },
+        "start": {
+          "n": 384,
+          "match": 382,
+          "kl": [
+            6.870212021e-05,
+            1.672301536e-05
+          ],
+          "tv": [
+            0.001801444478,
+            0.0001939239417
+          ],
+          "nll_change": [
+            -0.0002794584362,
+            0.0006274326309
+          ],
+          "baseline": {
+            "n": 384,
+            "match": 381,
+            "kl": [
+              0.0005549156246,
+              5.519711955e-05
+            ],
+            "tv": [
+              0.007842084376,
+              0.0004748998889
+            ],
+            "nll_change": [
+              0.001435066592,
+              0.00188624574
+            ]
+          },
+          "paired": {
+            "better": 2,
+            "lost": 1,
+            "kl": [
+              -0.0004862135044,
+              5.250475446e-05
+            ],
+            "tv": [
+              -0.006040639898,
+              0.0004304018406
+            ],
+            "nll_change": [
+              -0.001714525028,
+              0.001941219382
+            ],
+            "lower_kl_positions": 364
+          }
+        },
+        "long": {
+          "n": 384,
+          "match": 382,
+          "kl": [
+            9.379821376e-05,
+            1.240880976e-05
+          ],
+          "tv": [
+            0.00257645308,
+            0.0002260393699
+          ],
+          "nll_change": [
+            -0.0009003571662,
+            0.0007128666154
+          ],
+          "baseline": {
+            "n": 384,
+            "match": 380,
+            "kl": [
+              0.0004471762832,
+              8.601567044e-05
+            ],
+            "tv": [
+              0.005327594958,
+              0.0004883704264
+            ],
+            "nll_change": [
+              -0.0001974507763,
+              0.002238492183
+            ]
+          },
+          "paired": {
+            "better": 3,
+            "lost": 1,
+            "kl": [
+              -0.0003533780694,
+              8.209159482e-05
+            ],
+            "tv": [
+              -0.002751141878,
+              0.0003703460501
+            ],
+            "nll_change": [
+              -0.0007029063898,
+              0.002214545559
+            ],
+            "lower_kl_positions": 329
+          }
+        }
+      }
+    }
+  },
+  "cross_check": {
+    "inputs": {
+      "design": {
+        "source": "docs/design.md",
+        "revision": "aa3a5ea",
+        "inputs": 1024,
+        "skip": 640,
+        "id_sha256": "2581d91c984ce9a2c857791352c27da69f41a3d1e8320aa838f4b41008c626aa"
+      },
+      "edits": {
+        "source": "tools/edits.py",
+        "revision": "aa3a5ea",
+        "inputs": 1408,
+        "skip": 1024,
+        "id_sha256": "062cf141edc94af7ab1a0d5400d9cea8fb7b541bdeb219b8a5248af779e2a321"
+      },
+      "opts": {
+        "source": "docs/optimizations.md",
+        "revision": "aa3a5ea",
+        "inputs": 2560,
+        "skip": 2176,
+        "id_sha256": "09187547be0948360b1d7463de466555dcbdf693810ef491acd599cc45887d1f"
+      },
+      "worker": {
+        "source": "crates/moeon-serve/src/worker.rs",
+        "revision": "aa3a5ea",
+        "inputs": 5120,
+        "skip": 4736,
+        "id_sha256": "f6202b22e924ebf232436a2bddab86a9cab6b2b73843ca0e2f8ed287b28a7eed"
+      }
+    },
+    "decode": {
+      "n": 1536,
+      "match": 1530,
+      "kl": [
+        0.0001516954962,
+        1.622752338e-05
+      ],
+      "tv": [
+        0.00255788646,
+        0.0001344953478
+      ],
+      "nll_change": [
+        -0.0001942856372,
+        0.0004885214712
+      ],
+      "paired": {
+        "better": 6,
+        "lost": 4,
+        "kl": [
+          -0.0003098883756,
+          2.853504453e-05
+        ],
+        "tv": [
+          -0.00419572687,
+          0.0002127957788
+        ],
+        "nll_change": [
+          0.0003373468547,
+          0.001021993955
+        ],
+        "both_missed_changed": 0,
+        "nll_change_se_by_block": {
+          "16": 0.0008807581479,
+          "32": 0.0008380034904,
+          "64": 0.0009131389236,
+          "96": 0.000947330511,
+          "128": 0.0009105088195,
+          "384": 0.001128476974
+        },
+        "total_top1_changes": 10,
+        "lower_kl_positions": 1325
+      },
+      "n_labels": 1536,
+      "top1_percent": 99.609375,
+      "meets_numerical": true,
+      "drop_one_kl_reduction_percent": [
+        52.10912372,
+        62.25110342,
+        89.00376931,
+        61.47724722
+      ],
+      "smaller_kl_documents": 3,
+      "baseline": {
+        "n": 1536,
+        "match": 1528,
+        "kl": [
+          0.0004615838718,
+          2.615104235e-05
+        ],
+        "tv": [
+          0.00675361333,
+          0.0002216128423
+        ],
+        "nll_change": [
+          -0.0005316324918,
+          0.0009503740031
+        ],
+        "kl_quantiles": [
+          0.0001045773537,
+          0.002168107424,
+          0.004493296748,
+          0.0157054261
+        ]
+      },
+      "minimum_matches": 1521,
+      "kl_quantiles": [
+        2.078579834e-06,
+        0.0007530702504,
+        0.002469571041,
+        0.01307372749
+      ],
+      "texts": {
+        "design": {
+          "n": 384,
+          "match": 382,
+          "kl": [
+            8.168672719e-05,
+            2.317320403e-05
+          ],
+          "tv": [
+            0.001792268464,
+            0.0002197886265
+          ],
+          "nll_change": [
+            -0.0005135487468,
+            0.0006857252909
+          ],
+          "baseline": {
+            "n": 384,
+            "match": 381,
+            "kl": [
+              0.0007498943726,
+              6.109670767e-05
+            ],
+            "tv": [
+              0.01061033119,
+              0.0004823883332
+            ],
+            "nll_change": [
+              -0.002230977238,
+              0.002232472679
+            ]
+          },
+          "paired": {
+            "better": 2,
+            "lost": 1,
+            "kl": [
+              -0.0006682076454,
+              6.143673127e-05
+            ],
+            "tv": [
+              -0.00881806273,
+              0.0004872371068
+            ],
+            "nll_change": [
+              0.001717428491,
+              0.002224893142
+            ],
+            "lower_kl_positions": 369
+          }
+        },
+        "edits": {
+          "n": 384,
+          "match": 384,
+          "kl": [
+            6.46897947e-05,
+            1.597053623e-05
+          ],
+          "tv": [
+            0.001595672411,
+            0.0001902277482
+          ],
+          "nll_change": [
+            -2.874236852e-05,
+            0.000520393464
+          ],
+          "baseline": {
+            "n": 384,
+            "match": 383,
+            "kl": [
+              0.0004102877102,
+              5.994987396e-05
+            ],
+            "tv": [
+              0.004958107487,
+              0.0004770106588
+            ],
+            "nll_change": [
+              0.0001512205037,
+              0.001826424994
+            ]
+          },
+          "paired": {
+            "better": 1,
+            "lost": 0,
+            "kl": [
+              -0.0003455979155,
+              5.601781988e-05
+            ],
+            "tv": [
+              -0.003362435076,
+              0.0003983919975
+            ],
+            "nll_change": [
+              -0.0001799628722,
+              0.001809434066
+            ],
+            "lower_kl_positions": 349
+          }
+        },
+        "opts": {
+          "n": 384,
+          "match": 380,
+          "kl": [
+            0.0004449796203,
+            5.567041882e-05
+          ],
+          "tv": [
+            0.006221188131,
+            0.0003847669454
+          ],
+          "nll_change": [
+            -0.0005515664284,
+            0.001679705994
+          ],
+          "baseline": {
+            "n": 384,
+            "match": 380,
+            "kl": [
+              0.0003749006918,
+              3.123285582e-05
+            ],
+            "tv": [
+              0.007008131539,
+              0.0003542547184
+            ],
+            "nll_change": [
+              0.002066071394,
+              0.001649483965
+            ]
+          },
+          "paired": {
+            "better": 3,
+            "lost": 3,
+            "kl": [
+              7.007892851e-05,
+              5.581884934e-05
+            ],
+            "tv": [
+              -0.0007869434072,
+              0.000347501962
+            ],
+            "nll_change": [
+              -0.002617637822,
+              0.002205729348
+            ],
+            "lower_kl_positions": 233
+          }
+        },
+        "worker": {
+          "n": 384,
+          "match": 384,
+          "kl": [
+            1.542584269e-05,
+            4.968915281e-06
+          ],
+          "tv": [
+            0.0006224168333,
+            9.318941466e-05
+          ],
+          "nll_change": [
+            0.0003167149951,
+            0.0005119917168
+          ],
+          "baseline": {
+            "n": 384,
+            "match": 384,
+            "kl": [
+              0.0003112527126,
+              4.856589639e-05
+            ],
+            "tv": [
+              0.004437883101,
+              0.0003744014359
+            ],
+            "nll_change": [
+              -0.002112844627,
+              0.001845591169
+            ]
+          },
+          "paired": {
+            "better": 0,
+            "lost": 0,
+            "kl": [
+              -0.0002958268699,
+              4.80546215e-05
+            ],
+            "tv": [
+              -0.003815466268,
+              0.0003474799856
+            ],
+            "nll_change": [
+              0.002429559622,
+              0.001901296564
+            ],
+            "lower_kl_positions": 374
+          }
+        }
+      }
+    },
+    "prefill": {
+      "n": 1536,
+      "match": 1533,
+      "kl": [
+        0.0001236318889,
+        1.52476481e-05
+      ],
+      "tv": [
+        0.002088742804,
+        0.0001211956721
+      ],
+      "nll_change": [
+        -0.0002521726648,
+        0.0004453392658
+      ],
+      "paired": {
+        "better": 9,
+        "lost": 0,
+        "kl": [
+          -0.0003658861607,
+          2.040459825e-05
+        ],
+        "tv": [
+          -0.00506645016,
+          0.0001917129466
+        ],
+        "nll_change": [
+          -0.0006255990206,
+          0.0008095021142
+        ],
+        "both_missed_changed": 0,
+        "nll_change_se_by_block": {
+          "16": 0.0007783279993,
+          "32": 0.0007422252103,
+          "64": 0.0006762573451,
+          "96": 0.0006764242409,
+          "128": 0.000752506532,
+          "384": 0.0009467216982
+        },
+        "total_top1_changes": 9,
+        "lower_kl_positions": 1435
+      },
+      "n_labels": 1536,
+      "top1_percent": 99.8046875,
+      "meets_numerical": true,
+      "drop_one_kl_reduction_percent": [
+        62.66081284,
+        70.81728787,
+        95.36830281,
+        71.47150958
+      ],
+      "smaller_kl_documents": 4,
+      "baseline": {
+        "n": 1536,
+        "match": 1524,
+        "kl": [
+          0.0004895180496,
+          2.508155885e-05
+        ],
+        "tv": [
+          0.007155192964,
+          0.0002225892364
+        ],
+        "nll_change": [
+          0.0003734263557,
+          0.0008803528069
+        ],
+        "kl_quantiles": [
+          0.0001093394953,
+          0.002213109245,
+          0.004645562389,
+          0.0124832154
+        ]
+      },
+      "minimum_matches": 1521,
+      "kl_quantiles": [
+        1.209302437e-06,
+        0.0006058108454,
+        0.002321027483,
+        0.01308290272
+      ],
+      "texts": {
+        "design": {
+          "n": 384,
+          "match": 384,
+          "kl": [
+            2.992496186e-05,
+            1.042404078e-05
+          ],
+          "tv": [
+            0.001232466498,
+            0.0001289079209
+          ],
+          "nll_change": [
+            -0.0005795304771,
+            0.0003771098942
+          ],
+          "baseline": {
+            "n": 384,
+            "match": 380,
+            "kl": [
+              0.0007137960664,
+              4.992840138e-05
+            ],
+            "tv": [
+              0.01100848658,
+              0.0004429595288
+            ],
+            "nll_change": [
+              0.002074104803,
+              0.002229743967
+            ]
+          },
+          "paired": {
+            "better": 4,
+            "lost": 0,
+            "kl": [
+              -0.0006838711046,
+              4.995474142e-05
+            ],
+            "tv": [
+              -0.00977602008,
+              0.0004263791899
+            ],
+            "nll_change": [
+              -0.00265363528,
+              0.002260339235
+            ],
+            "lower_kl_positions": 380
+          }
+        },
+        "edits": {
+          "n": 384,
+          "match": 384,
+          "kl": [
+            2.433364553e-05,
+            1.492306276e-05
+          ],
+          "tv": [
+            0.0005622795301,
+            0.0001259774884
+          ],
+          "nll_change": [
+            4.942145145e-05,
+            0.0001699876018
+          ],
+          "baseline": {
+            "n": 384,
+            "match": 382,
+            "kl": [
+              0.0003468651663,
+              4.482379643e-05
+            ],
+            "tv": [
+              0.004723942922,
+              0.000431395192
+            ],
+            "nll_change": [
+              0.0006826451554,
+              0.001364327091
+            ]
+          },
+          "paired": {
+            "better": 2,
+            "lost": 0,
+            "kl": [
+              -0.0003225315208,
+              4.014145684e-05
+            ],
+            "tv": [
+              -0.004161663392,
+              0.000384767685
+            ],
+            "nll_change": [
+              -0.000633223704,
+              0.001349656791
+            ],
+            "lower_kl_positions": 379
+          }
+        },
+        "opts": {
+          "n": 384,
+          "match": 381,
+          "kl": [
+            0.0004339754136,
+            5.52119779e-05
+          ],
+          "tv": [
+            0.006118652458,
+            0.0003770644261
+          ],
+          "nll_change": [
+            -0.001035097517,
+            0.001671636952
+          ],
+          "baseline": {
+            "n": 384,
+            "match": 379,
+            "kl": [
+              0.0006507297793,
+              6.111050481e-05
+            ],
+            "tv": [
+              0.008773428823,
+              0.0004472958833
+            ],
+            "nll_change": [
+              8.436490756e-05,
+              0.002075046596
+            ]
+          },
+          "paired": {
+            "better": 2,
+            "lost": 0,
+            "kl": [
+              -0.0002167543658,
+              2.816481363e-05
+            ],
+            "tv": [
+              -0.002654776365,
+              0.0002630953889
+            ],
+            "nll_change": [
+              -0.001119462424,
+              0.001435155527
+            ],
+            "lower_kl_positions": 298
+          }
+        },
+        "worker": {
+          "n": 384,
+          "match": 384,
+          "kl": [
+            6.293534678e-06,
+            3.365352503e-06
+          ],
+          "tv": [
+            0.0004415727308,
+            5.765937949e-05
+          ],
+          "nll_change": [
+            0.000556515883,
+            0.0004584145311
+          ],
+          "baseline": {
+            "n": 384,
+            "match": 383,
+            "kl": [
+              0.0002466811865,
+              3.797711129e-05
+            ],
+            "tv": [
+              0.004114913533,
+              0.0003559879062
+            ],
+            "nll_change": [
+              -0.001347409443,
+              0.001126899912
+            ]
+          },
+          "paired": {
+            "better": 1,
+            "lost": 0,
+            "kl": [
+              -0.0002403876518,
+              3.750243235e-05
+            ],
+            "tv": [
+              -0.003673340802,
+              0.0003314314276
+            ],
+            "nll_change": [
+              0.001903925326,
+              0.001219331753
+            ],
+            "lower_kl_positions": 378
+          }
+        }
+      }
+    }
+  },
+  "secondary_check": {
+    "inputs": {
+      "agents": {
+        "source": "tools/agents.py",
+        "revision": "aa3a5ea",
+        "inputs": 896,
+        "skip": 512,
+        "id_sha256": "651b1c5619190e9481f424ed829dc6ebd742005fd9e62873977b4ce3a6481ed5"
+      },
+      "benchdoc": {
+        "source": "docs/performance.md",
+        "revision": "aa3a5ea",
+        "inputs": 1280,
+        "skip": 896,
+        "id_sha256": "4daf8067facfb2ef24c97a2bc7744d2f24a8ec440e6d2307566c0cd256d68937"
+      },
+      "serve_prompt": {
+        "source": "crates/moeon-serve/src/prompt.rs",
+        "revision": "aa3a5ea",
+        "inputs": 2048,
+        "skip": 1664,
+        "id_sha256": "5e03c352e89af9d828277034c31071b0873c022a1f120639937d8191e251e699"
+      }
+    },
+    "decode": {
+      "n": 1152,
+      "match": 1150,
+      "kl": [
+        1.969221909e-05,
+        3.389953576e-06
+      ],
+      "tv": [
+        0.0007698658159,
+        6.062193863e-05
+      ],
+      "nll_change": [
+        -4.521716003e-05,
+        0.0001985596677
+      ],
+      "paired": {
+        "better": 10,
+        "lost": 0,
+        "kl": [
+          -0.0004818780094,
+          7.437569557e-05
+        ],
+        "tv": [
+          -0.004891130936,
+          0.0002901404944
+        ],
+        "nll_change": [
+          -0.00233123694,
+          0.001155358215
+        ],
+        "both_missed_changed": 0,
+        "nll_change_se_by_block": {
+          "16": 0.001347216619,
+          "32": 0.001351387559,
+          "64": 0.001251800829,
+          "96": 0.001240629974,
+          "128": 0.001659776931,
+          "384": 0.001047516108
+        },
+        "total_top1_changes": 10,
+        "lower_kl_positions": 1122
+      },
+      "n_labels": 1152,
+      "top1_percent": 99.82638889,
+      "meets_numerical": true,
+      "drop_one_kl_reduction_percent": [
+        95.21135563,
+        97.31368327,
+        95.90606941
+      ],
+      "smaller_kl_documents": 3,
+      "baseline": {
+        "n": 1152,
+        "match": 1140,
+        "kl": [
+          0.0005015702285,
+          7.458987277e-05
+        ],
+        "tv": [
+          0.005660996752,
+          0.0003075359019
+        ],
+        "nll_change": [
+          0.00228601978,
+          0.001145397507
+        ],
+        "kl_quantiles": [
+          2.420940671e-05,
+          0.002042625706,
+          0.005657362306,
+          0.06730261954
+        ]
+      },
+      "minimum_matches": 1141,
+      "kl_quantiles": [
+        1.981915412e-07,
+        6.329154842e-05,
+        0.0004177649153,
+        0.002070785127
+      ],
+      "texts": {
+        "agents": {
+          "n": 384,
+          "match": 384,
+          "kl": [
+            1.41737217e-05,
+            4.663045315e-06
+          ],
+          "tv": [
+            0.0006801926046,
+            9.186902378e-05
+          ],
+          "nll_change": [
+            0.0002251747202,
+            0.0003471228138
+          ],
+          "baseline": {
+            "n": 384,
+            "match": 381,
+            "kl": [
+              0.0005670144995,
+              0.0001074591317
+            ],
+            "tv": [
+              0.006210675631,
+              0.0005155061789
+            ],
+            "nll_change": [
+              0.002365011582,
+              0.001710631812
+            ]
+          },
+          "paired": {
+            "better": 3,
+            "lost": 0,
+            "kl": [
+              -0.0005528407778,
+              0.0001072657838
+            ],
+            "tv": [
+              -0.005530483026,
+              0.0004930027139
+            ],
+            "nll_change": [
+              -0.002139836861,
+              0.001800197657
+            ],
+            "lower_kl_positions": 374
+          }
+        },
+        "benchdoc": {
+          "n": 384,
+          "match": 382,
+          "kl": [
+            3.700653437e-05,
+            8.754109104e-06
+          ],
+          "tv": [
+            0.001202471597,
+            0.0001399092918
+          ],
+          "nll_change": [
+            -0.0005207941601,
+            0.0004394984465
+          ],
+          "baseline": {
+            "n": 384,
+            "match": 376,
+            "kl": [
+              0.0006831350815,
+              0.0001851006591
+            ],
+            "tv": [
+              0.007045408234,
+              0.0006325400596
+            ],
+            "nll_change": [
+              0.003712906362,
+              0.002727954952
+            ]
+          },
+          "paired": {
+            "better": 6,
+            "lost": 0,
+            "kl": [
+              -0.0006461285472,
+              0.0001845290188
+            ],
+            "tv": [
+              -0.005842936637,
+              0.0005897375613
+            ],
+            "nll_change": [
+              -0.004233700522,
+              0.00270499927
+            ],
+            "lower_kl_positions": 379
+          }
+        },
+        "serve_prompt": {
+          "n": 384,
+          "match": 384,
+          "kl": [
+            7.896401204e-06,
+            2.000535048e-06
+          ],
+          "tv": [
+            0.0004269332463,
+            6.558605715e-05
+          ],
+          "nll_change": [
+            0.0001599679597,
+            0.0002022538835
+          ],
+          "baseline": {
+            "n": 384,
+            "match": 383,
+            "kl": [
+              0.0002545611044,
+              6.398220586e-05
+            ],
+            "tv": [
+              0.003726906391,
+              0.0004138516165
+            ],
+            "nll_change": [
+              0.0007801413975,
+              0.001203627475
+            ]
+          },
+          "paired": {
+            "better": 1,
+            "lost": 0,
+            "kl": [
+              -0.0002466647032,
+              6.393284776e-05
+            ],
+            "tv": [
+              -0.003299973145,
+              0.0003975766736
+            ],
+            "nll_change": [
+              -0.0006201734377,
+              0.001208164885
+            ],
+            "lower_kl_positions": 369
+          }
+        }
+      }
+    },
+    "prefill": {
+      "n": 1152,
+      "match": 1152,
+      "kl": [
+        7.145631643e-06,
+        1.464944408e-06
+      ],
+      "tv": [
+        0.000488198163,
+        3.586847904e-05
+      ],
+      "nll_change": [
+        -0.0001300774276,
+        9.978302299e-05
+      ],
+      "paired": {
+        "better": 6,
+        "lost": 0,
+        "kl": [
+          -0.0003630698693,
+          3.330173714e-05
+        ],
+        "tv": [
+          -0.004596193331,
+          0.0002379254157
+        ],
+        "nll_change": [
+          -0.001076860637,
+          0.001025873175
+        ],
+        "both_missed_changed": 0,
+        "nll_change_se_by_block": {
+          "16": 0.0009905661549,
+          "32": 0.001125265901,
+          "64": 0.001084136455,
+          "96": 0.001345377992,
+          "128": 0.001328574299,
+          "384": 0.001214278628
+        },
+        "total_top1_changes": 6,
+        "lower_kl_positions": 1129
+      },
+      "n_labels": 1152,
+      "top1_percent": 100.0,
+      "meets_numerical": true,
+      "drop_one_kl_reduction_percent": [
+        97.68932247,
+        98.3314697,
+        98.20558484
+      ],
+      "smaller_kl_documents": 3,
+      "baseline": {
+        "n": 1152,
+        "match": 1146,
+        "kl": [
+          0.0003702155009,
+          3.3464653e-05
+        ],
+        "tv": [
+          0.005084391494,
+          0.0002509409296
+        ],
+        "nll_change": [
+          0.0009467832098,
+          0.001024255973
+        ],
+        "kl_quantiles": [
+          2.536149048e-05,
+          0.001810558015,
+          0.005231999597,
+          0.01882597533
+        ]
+      },
+      "minimum_matches": 1141,
+      "kl_quantiles": [
+        1.819656504e-07,
+        1.971874363e-05,
+        0.0001383401024,
+        0.001238521885
+      ],
+      "texts": {
+        "agents": {
+          "n": 384,
+          "match": 384,
+          "kl": [
+            3.923812938e-06,
+            9.378524458e-07
+          ],
+          "tv": [
+            0.000411260362,
+            4.370742304e-05
+          ],
+          "nll_change": [
+            -4.268494944e-05,
+            0.0001900379419
+          ],
+          "baseline": {
+            "n": 384,
+            "match": 382,
+            "kl": [
+              0.0003527267242,
+              4.544425844e-05
+            ],
+            "tv": [
+              0.005213628437,
+              0.000421210719
+            ],
+            "nll_change": [
+              -0.001158083824,
+              0.001551880502
+            ]
+          },
+          "paired": {
+            "better": 2,
+            "lost": 0,
+            "kl": [
+              -0.0003488029113,
+              4.535414048e-05
+            ],
+            "tv": [
+              -0.004802368075,
+              0.0004042214238
+            ],
+            "nll_change": [
+              0.001115398875,
+              0.001541073449
+            ],
+            "lower_kl_positions": 377
+          }
+        },
+        "benchdoc": {
+          "n": 384,
+          "match": 384,
+          "kl": [
+            9.530676598e-06,
+            3.486669169e-06
+          ],
+          "tv": [
+            0.0005735752789,
+            7.048753941e-05
+          ],
+          "nll_change": [
+            -0.0003310988616,
+            0.0001790740058
+          ],
+          "baseline": {
+            "n": 384,
+            "match": 380,
+            "kl": [
+              0.000397071308,
+              5.317132337e-05
+            ],
+            "tv": [
+              0.005771279439,
+              0.0004293006987
+            ],
+            "nll_change": [
+              0.002746831549,
+              0.002240717256
+            ]
+          },
+          "paired": {
+            "better": 4,
+            "lost": 0,
+            "kl": [
+              -0.0003875406314,
+              5.27775435e-05
+            ],
+            "tv": [
+              -0.00519770416,
+              0.000406975537
+            ],
+            "nll_change": [
+              -0.003077930411,
+              0.00225941882
+            ],
+            "lower_kl_positions": 377
+          }
+        },
+        "serve_prompt": {
+          "n": 384,
+          "match": 384,
+          "kl": [
+            7.982405394e-06,
+            2.503590845e-06
+          ],
+          "tv": [
+            0.0004797588482,
+            6.845129279e-05
+          ],
+          "nll_change": [
+            -1.644847185e-05,
+            0.0001463720063
+          ],
+          "baseline": {
+            "n": 384,
+            "match": 384,
+            "kl": [
+              0.0003608484706,
+              7.211941359e-05
+            ],
+            "tv": [
+              0.004268266604,
+              0.0004505513581
+            ],
+            "nll_change": [
+              0.001251601905,
+              0.001417363887
+            ]
+          },
+          "paired": {
+            "better": 0,
+            "lost": 0,
+            "kl": [
+              -0.0003528660652,
+              7.178851424e-05
+            ],
+            "tv": [
+              -0.003788507756,
+              0.0004225876799
+            ],
+            "nll_change": [
+              -0.001268050376,
+              0.001408988753
+            ],
+            "lower_kl_positions": 375
+          }
+        }
+      }
+    }
+  },
+  "independent_check": {
+    "inputs": {
+      "draftpy": {
+        "source": "tools/draft.py",
+        "revision": "aa3a5ea",
+        "inputs": 960,
+        "skip": 576,
+        "id_sha256": "6650a80d16ceb983d90263da646e1feb4ba11a308e5146aafadbd9f7a4527ca2"
+      },
+      "precisiondoc": {
+        "source": "docs/precision.md",
+        "revision": "aa3a5ea",
+        "inputs": 1920,
+        "skip": 1536,
+        "id_sha256": "db5a0c282b88f9e7ce5ad150a6f448e3023dc418f742341598f5bc3edc27bf89"
+      },
+      "decodefile": {
+        "source": "crates/moeon-serve/src/decode.rs",
+        "revision": "aa3a5ea",
+        "inputs": 3072,
+        "skip": 2688,
+        "id_sha256": "45927a398694cc36820911d45a81a1005447b1fc935b1763d6d5f59fc4fc4f3b"
+      },
+      "editsdata": {
+        "source": "docs/results/agent-edits.json",
+        "revision": "aa3a5ea",
+        "inputs": 4608,
+        "skip": 4224,
+        "id_sha256": "bcaf23a39fbf919746c3ba50748f0329acb2ae1dfe9c5ca04bfb031a2097281c"
+      }
+    },
+    "decode": {
+      "n": 1536,
+      "match": 1535,
+      "kl": [
+        4.668015141e-05,
+        7.350474561e-06
+      ],
+      "tv": [
+        0.001091071449,
+        8.555507761e-05
+      ],
+      "nll_change": [
+        0.0001199192979,
+        0.0002290564035
+      ],
+      "paired": {
+        "better": 10,
+        "lost": 1,
+        "kl": [
+          -0.0003220342092,
+          3.278917167e-05
+        ],
+        "tv": [
+          -0.003435279687,
+          0.000198297291
+        ],
+        "nll_change": [
+          0.001634829149,
+          0.0007291655949
+        ],
+        "both_missed_changed": 0,
+        "nll_change_se_by_block": {
+          "16": 0.0007568532314,
+          "32": 0.0007017958366,
+          "64": 0.0007239858039,
+          "96": 0.0005692997521,
+          "128": 0.0007067337235,
+          "384": 0.0004132784891
+        },
+        "total_top1_changes": 11,
+        "lower_kl_positions": 1380
+      },
+      "n_labels": 1536,
+      "top1_percent": 99.93489583,
+      "meets_numerical": true,
+      "drop_one_kl_reduction_percent": [
+        89.24964183,
+        78.80882116,
+        92.62640524,
+        86.63978793
+      ],
+      "smaller_kl_documents": 4,
+      "baseline": {
+        "n": 1536,
+        "match": 1526,
+        "kl": [
+          0.0003687143606,
+          3.368393802e-05
+        ],
+        "tv": [
+          0.004526351136,
+          0.0002256665524
+        ],
+        "nll_change": [
+          -0.001514909851,
+          0.0007438475639
+        ],
+        "kl_quantiles": [
+          4.744434723e-06,
+          0.001947504683,
+          0.004975754703,
+          0.032142146
+        ]
+      },
+      "minimum_matches": 1521,
+      "kl_quantiles": [
+        1.993793721e-07,
+        0.0001324777035,
+        0.0009030561679,
+        0.006517138529
+      ],
+      "texts": {
+        "draftpy": {
+          "n": 384,
+          "match": 383,
+          "kl": [
+            7.195791706e-05,
+            1.744106257e-05
+          ],
+          "tv": [
+            0.001727764362,
+            0.0002112624604
+          ],
+          "nll_change": [
+            0.0006337368267,
+            0.0004805821564
+          ],
+          "baseline": {
+            "n": 384,
+            "match": 379,
+            "kl": [
+              0.0004073331163,
+              5.114325207e-05
+            ],
+            "tv": [
+              0.005252921945,
+              0.0004652982627
+            ],
+            "nll_change": [
+              -0.001474546871,
+              0.001725919243
+            ]
+          },
+          "paired": {
+            "better": 5,
+            "lost": 1,
+            "kl": [
+              -0.0003353751993,
+              4.676320852e-05
+            ],
+            "tv": [
+              -0.003525157583,
+              0.0003851855613
+            ],
+            "nll_change": [
+              0.002108283697,
+              0.001664291111
+            ],
+            "lower_kl_positions": 345
+          }
+        },
+        "precisiondoc": {
+          "n": 384,
+          "match": 384,
+          "kl": [
+            5.010371796e-06,
+            2.087180289e-06
+          ],
+          "tv": [
+            0.0003602893404,
+            4.674386162e-05
+          ],
+          "nll_change": [
+            6.21810381e-05,
+            0.0001394483909
+          ],
+          "baseline": {
+            "n": 384,
+            "match": 380,
+            "kl": [
+              0.0006173769065,
+              6.098724378e-05
+            ],
+            "tv": [
+              0.007883434185,
+              0.0005098726148
+            ],
+            "nll_change": [
+              -0.001926272256,
+              0.002037933779
+            ]
+          },
+          "paired": {
+            "better": 4,
+            "lost": 0,
+            "kl": [
+              -0.0006123665347,
+              6.093274719e-05
+            ],
+            "tv": [
+              -0.007523144844,
+              0.000498819877
+            ],
+            "nll_change": [
+              0.001988453295,
+              0.002025483502
+            ],
+            "lower_kl_positions": 384
+          }
+        },
+        "decodefile": {
+          "n": 384,
+          "match": 384,
+          "kl": [
+            0.0001001844929,
+            2.294428838e-05
+          ],
+          "tv": [
+            0.001967838245,
+            0.0002373358399
+          ],
+          "nll_change": [
+            -0.000245042227,
+            0.0007516144638
+          ],
+          "baseline": {
+            "n": 384,
+            "match": 384,
+            "kl": [
+              0.0003012628047,
+              6.314112684e-05
+            ],
+            "tv": [
+              0.003850316241,
+              0.0004055790086
+            ],
+            "nll_change": [
+              -0.002290452919,
+              0.001241413033
+            ]
+          },
+          "paired": {
+            "better": 0,
+            "lost": 0,
+            "kl": [
+              -0.0002010783118,
+              6.141214962e-05
+            ],
+            "tv": [
+              -0.001882477997,
+              0.0003034919699
+            ],
+            "nll_change": [
+              0.002045410692,
+              0.001218384367
+            ],
+            "lower_kl_positions": 303
+          }
+        },
+        "editsdata": {
+          "n": 384,
+          "match": 384,
+          "kl": [
+            9.567823896e-06,
+            3.728883841e-06
+          ],
+          "tv": [
+            0.0003083938473,
+            9.021988706e-05
+          ],
+          "nll_change": [
+            2.880155395e-05,
+            0.0001572145311
+          ],
+          "baseline": {
+            "n": 384,
+            "match": 383,
+            "kl": [
+              0.0001488846148,
+              8.697126819e-05
+            ],
+            "tv": [
+              0.001118732174,
+              0.0003363325153
+            ],
+            "nll_change": [
+              -0.000368367357,
+              0.0004379004829
+            ]
+          },
+          "paired": {
+            "better": 1,
+            "lost": 0,
+            "kl": [
+              -0.0001393167909,
+              8.496348578e-05
+            ],
+            "tv": [
+              -0.0008103383263,
+              0.0002704562182
+            ],
+            "nll_change": [
+              0.000397168911,
+              0.0004016437512
+            ],
+            "lower_kl_positions": 348
+          }
+        }
+      }
+    },
+    "prefill": {
+      "n": 1536,
+      "match": 1535,
+      "kl": [
+        3.245022891e-05,
+        6.349538904e-06
+      ],
+      "tv": [
+        0.0008378777398,
+        7.165950734e-05
+      ],
+      "nll_change": [
+        0.000106895558,
+        0.0002233091085
+      ],
+      "paired": {
+        "better": 10,
+        "lost": 0,
+        "kl": [
+          -0.0004240325663,
+          3.419954219e-05
+        ],
+        "tv": [
+          -0.004276590517,
+          0.0002262487293
+        ],
+        "nll_change": [
+          0.001700470285,
+          0.0008115504128
+        ],
+        "both_missed_changed": 0,
+        "nll_change_se_by_block": {
+          "16": 0.0009171587471,
+          "32": 0.0007429876981,
+          "64": 0.0006742659676,
+          "96": 0.0007613797931,
+          "128": 0.0007478239271,
+          "384": 0.0005708874396
+        },
+        "total_top1_changes": 10,
+        "lower_kl_positions": 1449
+      },
+      "n_labels": 1536,
+      "top1_percent": 99.93489583,
+      "meets_numerical": true,
+      "drop_one_kl_reduction_percent": [
+        91.31945117,
+        88.53457931,
+        97.9623499,
+        92.66138826
+      ],
+      "smaller_kl_documents": 4,
+      "baseline": {
+        "n": 1536,
+        "match": 1525,
+        "kl": [
+          0.0004564827952,
+          3.541524237e-05
+        ],
+        "tv": [
+          0.005114468257,
+          0.000253280456
+        ],
+        "nll_change": [
+          -0.001593574727,
+          0.0008098243042
+        ],
+        "kl_quantiles": [
+          5.504451958e-06,
+          0.002365505002,
+          0.006639575457,
+          0.01980176792
+        ]
+      },
+      "minimum_matches": 1521,
+      "kl_quantiles": [
+        1.190628893e-07,
+        7.951302828e-05,
+        0.0008272434214,
+        0.006757656135
+      ],
+      "texts": {
+        "draftpy": {
+          "n": 384,
+          "match": 384,
+          "kl": [
+            1.567419856e-05,
+            6.414327299e-06
+          ],
+          "tv": [
+            0.0006174338784,
+            0.0001040624585
+          ],
+          "nll_change": [
+            0.0005447685768,
+            0.0003548566024
+          ],
+          "baseline": {
+            "n": 384,
+            "match": 381,
+            "kl": [
+              0.0005111903807,
+              6.699515859e-05
+            ],
+            "tv": [
+              0.005713337808,
+              0.0005049128841
+            ],
+            "nll_change": [
+              -0.002773592709,
+              0.001998233747
+            ]
+          },
+          "paired": {
+            "better": 3,
+            "lost": 0,
+            "kl": [
+              -0.0004955161821,
+              6.630878751e-05
+            ],
+            "tv": [
+              -0.00509590393,
+              0.0004716281727
+            ],
+            "nll_change": [
+              0.003318361286,
+              0.002031827159
+            ],
+            "lower_kl_positions": 378
+          }
+        },
+        "precisiondoc": {
+          "n": 384,
+          "match": 384,
+          "kl": [
+            4.882229396e-06,
+            1.029801751e-06
+          ],
+          "tv": [
+            0.000552992917,
+            4.770913423e-05
+          ],
+          "nll_change": [
+            -2.016642139e-05,
+            0.0001714283767
+          ],
+          "baseline": {
+            "n": 384,
+            "match": 380,
+            "kl": [
+              0.0007364056445,
+              7.883070085e-05
+            ],
+            "tv": [
+              0.008723698311,
+              0.000574300045
+            ],
+            "nll_change": [
+              -0.001698510066,
+              0.002039418772
+            ]
+          },
+          "paired": {
+            "better": 4,
+            "lost": 0,
+            "kl": [
+              -0.0007315234151,
+              7.861771308e-05
+            ],
+            "tv": [
+              -0.008170705394,
+              0.0005507008473
+            ],
+            "nll_change": [
+              0.001678343644,
+              0.002027467861
+            ],
+            "lower_kl_positions": 382
+          }
+        },
+        "decodefile": {
+          "n": 384,
+          "match": 384,
+          "kl": [
+            0.0001008957942,
+            2.360117163e-05
+          ],
+          "tv": [
+            0.001956638125,
+            0.0002383988442
+          ],
+          "nll_change": [
+            -0.0003398202492,
+            0.0007559534418
+          ],
+          "baseline": {
+            "n": 384,
+            "match": 383,
+            "kl": [
+              0.000407379419,
+              6.048082802e-05
+            ],
+            "tv": [
+              0.00466863562,
+              0.0004817797782
+            ],
+            "nll_change": [
+              -0.001143270074,
+              0.001297574385
+            ]
+          },
+          "paired": {
+            "better": 1,
+            "lost": 0,
+            "kl": [
+              -0.0003064836247,
+              5.56088675e-05
+            ],
+            "tv": [
+              -0.002711997495,
+              0.000361999186
+            ],
+            "nll_change": [
+              0.0008034498244,
+              0.001342719964
+            ],
+            "lower_kl_positions": 320
+          }
+        },
+        "editsdata": {
+          "n": 384,
+          "match": 383,
+          "kl": [
+            8.348693474e-06,
+            5.535562897e-06
+          ],
+          "tv": [
+            0.0002244460391,
+            8.828276571e-05
+          ],
+          "nll_change": [
+            0.0002428003259,
+            0.0002674793784
+          ],
+          "baseline": {
+            "n": 384,
+            "match": 381,
+            "kl": [
+              0.0001709557367,
+              7.290410657e-05
+            ],
+            "tv": [
+              0.001352201288,
+              0.0003730038981
+            ],
+            "nll_change": [
+              -0.0007589260585,
+              0.0008195823185
+            ]
+          },
+          "paired": {
+            "better": 2,
+            "lost": 0,
+            "kl": [
+              -0.0001626070432,
+              6.786536993e-05
+            ],
+            "tv": [
+              -0.001127755249,
+              0.0003004101709
+            ],
+            "nll_change": [
+              0.001001726384,
+              0.0007116212466
+            ],
+            "lower_kl_positions": 369
+          }
+        }
+      }
+    }
+  },
+  "replication_check": {
+    "inputs": {
+      "comparepy": {
+        "source": "tools/compare.py",
+        "revision": "aa3a5ea",
+        "inputs": 960,
+        "skip": 576,
+        "id_sha256": "cc70f62bda1e7733f43d85f4a91a55d005845de6b23a136adbb39d9a3f218703"
+      },
+      "interpy": {
+        "source": "tools/interleave.py",
+        "revision": "aa3a5ea",
+        "inputs": 960,
+        "skip": 576,
+        "id_sha256": "818a018680c5dec897ee9366a4cae3961a21dd21fa82c03e08f01a547cc0b9e5"
+      },
+      "samplepy": {
+        "source": "tools/sampling.py",
+        "revision": "aa3a5ea",
+        "inputs": 960,
+        "skip": 576,
+        "id_sha256": "a11cc60bc07a98550fcbc206406257611d45351a1d152e78ff8a123f62f938bf"
+      },
+      "serdedoc": {
+        "source": "serde_json-1.0.157/README.md",
+        "revision": "Cargo.lock at aa3a5ea",
+        "inputs": 1920,
+        "skip": 1536,
+        "id_sha256": "fc664b06de41a34b16b8011087340404e2b35183c14a821d95e17ca669fdef13"
+      },
+      "tracedoc": {
+        "source": "tracing-0.1.45/README.md",
+        "revision": "Cargo.lock at aa3a5ea",
+        "inputs": 1920,
+        "skip": 1536,
+        "id_sha256": "ac4cff1286263c4150866f51462805ba5d2395949a981f32480c2a7a77506a17"
+      },
+      "unicodedoc": {
+        "source": "unicode-ident-1.0.27/README.md",
+        "revision": "Cargo.lock at aa3a5ea",
+        "inputs": 1920,
+        "skip": 1536,
+        "id_sha256": "8b2d79e8b4fb223b4b2f299856318cd0d89ea2121c193582a43e7d03c2bc41b1"
+      },
+      "thermrs": {
+        "source": "crates/moeon-core/src/thermal.rs",
+        "revision": "aa3a5ea",
+        "inputs": 3072,
+        "skip": 2688,
+        "id_sha256": "ee56678285c3c372ff3e928dbcc16c100f39a11791c37e7007b31d657c24b980"
+      },
+      "draftrs": {
+        "source": "crates/moeon-core/src/engine/draft.rs",
+        "revision": "aa3a5ea",
+        "inputs": 3072,
+        "skip": 2688,
+        "id_sha256": "3c5e9e7b51c8cb25333f7f28e6650c109a107b1f2544ee08ca2686a369d58653"
+      },
+      "bankrs": {
+        "source": "crates/moeon-core/src/residency.rs",
+        "revision": "aa3a5ea",
+        "inputs": 3072,
+        "skip": 2688,
+        "id_sha256": "ef32b2be0db286be5d1d577a55bd25fd0c67c48090a7a3deed17741503df0e86"
+      },
+      "pressurejson": {
+        "source": "docs/results/am4-pressure.json",
+        "revision": "aa3a5ea",
+        "inputs": 4608,
+        "skip": 4224,
+        "id_sha256": "1e385b588aee7feac1a1547b9fa508b6023ef1e2abe689e5fa0d304d0be3d563"
+      },
+      "transferjson": {
+        "source": "docs/results/expert-transfers.json",
+        "revision": "aa3a5ea",
+        "inputs": 4608,
+        "skip": 4224,
+        "id_sha256": "07339c1ae8f940c8d2fe61dd4e98c9f5048baae5078fae2bd9ab8c35c7e10d03"
+      },
+      "adaptivejson": {
+        "source": "docs/results/am4-adaptive.json",
+        "revision": "aa3a5ea",
+        "inputs": 4608,
+        "skip": 4224,
+        "id_sha256": "76a29042343b70a8cd6e3e448874c61316dddddf9aa112aa7b1520d7b0014cb2"
+      }
+    },
+    "decode": {
+      "n": 4608,
+      "match": 4598,
+      "kl": [
+        7.094665527e-05,
+        8.281551447e-06
+      ],
+      "tv": [
+        0.001366395256,
+        5.964976292e-05
+      ],
+      "nll_change": [
+        2.949912365e-05,
+        0.0002035367605
+      ],
+      "paired": {
+        "better": 16,
+        "lost": 6,
+        "kl": [
+          -0.0002138270671,
+          3.367517037e-05
+        ],
+        "tv": [
+          -0.002307199991,
+          0.0001084834383
+        ],
+        "nll_change": [
+          5.393569324e-05,
+          0.0004223529618
+        ],
+        "both_missed_changed": 1,
+        "nll_change_se_by_block": {
+          "16": 0.0004562881561,
+          "32": 0.0004813047486,
+          "64": 0.000522525476,
+          "96": 0.0005127953568,
+          "128": 0.0005142959309,
+          "384": 0.0004942922761
+        },
+        "total_top1_changes": 23,
+        "lower_kl_positions": 4037
+      },
+      "n_labels": 4608,
+      "top1_percent": 99.78298611,
+      "meets_numerical": true,
+      "drop_one_kl_reduction_percent": [
+        72.88314114,
+        75.01536821,
+        74.81929351,
+        70.88417448,
+        74.17926514,
+        77.89533078,
+        73.92909094,
+        74.51453054,
+        80.39461993,
+        73.22026948,
+        74.59464469,
+        78.04492766
+      ],
+      "smaller_kl_documents": 11,
+      "baseline": {
+        "n": 4608,
+        "match": 4588,
+        "kl": [
+          0.0002847737223,
+          3.361727704e-05
+        ],
+        "tv": [
+          0.003673595247,
+          0.0001234669566
+        ],
+        "nll_change": [
+          -2.443656959e-05,
+          0.000432067078
+        ],
+        "kl_quantiles": [
+          5.125953807e-06,
+          0.001310257699,
+          0.003653229068,
+          0.1363393424
+        ]
+      },
+      "minimum_matches": 4562,
+      "kl_quantiles": [
+        2.350202947e-07,
+        0.0002185406587,
+        0.001224695808,
+        0.01947343507
+      ],
+      "texts": {
+        "comparepy": {
+          "n": 384,
+          "match": 384,
+          "kl": [
+            1.69069169e-05,
+            5.402146975e-06
+          ],
+          "tv": [
+            0.0005473610558,
+            9.16740292e-05
+          ],
+          "nll_change": [
+            -0.0001378516043,
+            0.0001979640813
+          ],
+          "baseline": {
+            "n": 384,
+            "match": 381,
+            "kl": [
+              0.0003400368547,
+              3.819931481e-05
+            ],
+            "tv": [
+              0.004989393967,
+              0.0003939386799
+            ],
+            "nll_change": [
+              0.001669768281,
+              0.001712141146
+            ]
+          },
+          "paired": {
+            "better": 3,
+            "lost": 0,
+            "kl": [
+              -0.0003231299378,
+              3.700469247e-05
+            ],
+            "tv": [
+              -0.004442032912,
+              0.0003622790207
+            ],
+            "nll_change": [
+              -0.001807619886,
+              0.001710177304
+            ],
+            "lower_kl_positions": 376
+          }
+        },
+        "interpy": {
+          "n": 384,
+          "match": 382,
+          "kl": [
+            3.080589197e-05,
+            5.586688147e-06
+          ],
+          "tv": [
+            0.001132950729,
+            0.0001262885208
+          ],
+          "nll_change": [
+            -0.0003358635784,
+            0.0005597508414
+          ],
+          "baseline": {
+            "n": 384,
+            "match": 384,
+            "kl": [
+              0.0001330498704,
+              1.794732739e-05
+            ],
+            "tv": [
+              0.003020118712,
+              0.0002605471189
+            ],
+            "nll_change": [
+              0.0007468179262,
+              0.0008618255469
+            ]
+          },
+          "paired": {
+            "better": 0,
+            "lost": 2,
+            "kl": [
+              -0.0001022439784,
+              1.680901619e-05
+            ],
+            "tv": [
+              -0.001887167983,
+              0.000209606652
+            ],
+            "nll_change": [
+              -0.001082681505,
+              0.0008942604329
+            ],
+            "lower_kl_positions": 342
+          }
+        },
+        "samplepy": {
+          "n": 384,
+          "match": 381,
+          "kl": [
+            4.70725825e-05,
+            8.746492403e-06
+          ],
+          "tv": [
+            0.001457571996,
+            0.0001594660537
+          ],
+          "nll_change": [
+            0.000299006089,
+            0.0005077337009
+          ],
+          "baseline": {
+            "n": 384,
+            "match": 381,
+            "kl": [
+              0.0002232230518,
+              2.95652894e-05
+            ],
+            "tv": [
+              0.003718006109,
+              0.000335032475
+            ],
+            "nll_change": [
+              -0.002638810632,
+              0.001315254654
+            ]
+          },
+          "paired": {
+            "better": 3,
+            "lost": 3,
+            "kl": [
+              -0.0001761504693,
+              2.742735392e-05
+            ],
+            "tv": [
+              -0.002260434112,
+              0.0002715483711
+            ],
+            "nll_change": [
+              0.002937816721,
+              0.001425213048
+            ],
+            "lower_kl_positions": 330
+          }
+        },
+        "serdedoc": {
+          "n": 384,
+          "match": 384,
+          "kl": [
+            9.216365339e-05,
+            5.255535218e-05
+          ],
+          "tv": [
+            0.0009182409034,
+            0.0001913571982
+          ],
+          "nll_change": [
+            -0.0008228210348,
+            0.0005930165041
+          ],
+          "baseline": {
+            "n": 384,
+            "match": 382,
+            "kl": [
+              0.0008097810294,
+              0.000376252631
+            ],
+            "tv": [
+              0.004298039784,
+              0.0008497856356
+            ],
+            "nll_change": [
+              -0.003760318054,
+              0.002503029634
+            ]
+          },
+          "paired": {
+            "better": 2,
+            "lost": 0,
+            "kl": [
+              -0.000717617376,
+              0.0003773174886
+            ],
+            "tv": [
+              -0.003379798881,
+              0.0008027635094
+            ],
+            "nll_change": [
+              0.002937497019,
+              0.00229638103
+            ],
+            "lower_kl_positions": 348
+          }
+        },
+        "tracedoc": {
+          "n": 384,
+          "match": 384,
+          "kl": [
+            2.331892968e-05,
+            8.861817674e-06
+          ],
+          "tv": [
+            0.0009229828212,
+            0.0001323840286
+          ],
+          "nll_change": [
+            0.0001230274919,
+            0.0003576148797
+          ],
+          "baseline": {
+            "n": 384,
+            "match": 382,
+            "kl": [
+              0.0002104009837,
+              3.716272297e-05
+            ],
+            "tv": [
+              0.003995441642,
+              0.0003225054167
+            ],
+            "nll_change": [
+              -0.0005422931264,
+              0.001184817572
+            ]
+          },
+          "paired": {
+            "better": 2,
+            "lost": 0,
+            "kl": [
+              -0.000187082054,
+              3.765029979e-05
+            ],
+            "tv": [
+              -0.00307245882,
+              0.0003120191909
+            ],
+            "nll_change": [
+              0.0006653206183,
+              0.001204423874
+            ],
+            "lower_kl_positions": 365
+          }
+        },
+        "unicodedoc": {
+          "n": 384,
+          "match": 384,
+          "kl": [
+            0.0001674145428,
+            3.110235093e-05
+          ],
+          "tv": [
+            0.003439010232,
+            0.0002757796707
+          ],
+          "nll_change": [
+            -0.0008634649346,
+            0.001010709967
+          ],
+          "baseline": {
+            "n": 384,
+            "match": 383,
+            "kl": [
+              0.0003231631789,
+              3.282446702e-05
+            ],
+            "tv": [
+              0.005982744532,
+              0.0003848678343
+            ],
+            "nll_change": [
+              0.0005778886613,
+              0.001470201263
+            ]
+          },
+          "paired": {
+            "better": 1,
+            "lost": 0,
+            "kl": [
+              -0.0001557486361,
+              3.735319624e-05
+            ],
+            "tv": [
+              -0.002543734299,
+              0.0003395969463
+            ],
+            "nll_change": [
+              -0.001441353596,
+              0.001462939402
+            ],
+            "lower_kl_positions": 303
+          }
+        },
+        "thermrs": {
+          "n": 384,
+          "match": 384,
+          "kl": [
+            1.67717903e-05,
+            3.934228433e-06
+          ],
+          "tv": [
+            0.0007296755912,
+            0.0001050059579
+          ],
+          "nll_change": [
+            -4.55458467e-05,
+            0.0004793690961
+          ],
+          "baseline": {
+            "n": 384,
+            "match": 383,
+            "kl": [
+              0.0002160611469,
+              5.115351901e-05
+            ],
+            "tv": [
+              0.002941653806,
+              0.0003834299622
+            ],
+            "nll_change": [
+              0.001088269481,
+              0.00185458843
+            ]
+          },
+          "paired": {
+            "better": 1,
+            "lost": 0,
+            "kl": [
+              -0.0001992893566,
+              5.042012057e-05
+            ],
+            "tv": [
+              -0.002211978215,
+              0.0003445400955
+            ],
+            "nll_change": [
+              -0.001133815328,
+              0.001745908015
+            ],
+            "lower_kl_positions": 342
+          }
+        },
+        "draftrs": {
+          "n": 384,
+          "match": 383,
+          "kl": [
+            5.148194405e-05,
+            1.360373338e-05
+          ],
+          "tv": [
+            0.001231400589,
+            0.0001763766867
+          ],
+          "nll_change": [
+            0.000489766623,
+            0.0006175950738
+          ],
+          "baseline": {
+            "n": 384,
+            "match": 383,
+            "kl": [
+              0.0002787200821,
+              5.995752134e-05
+            ],
+            "tv": [
+              0.003118128488,
+              0.0004001339883
+            ],
+            "nll_change": [
+              0.001296863623,
+              0.00124410325
+            ]
+          },
+          "paired": {
+            "better": 0,
+            "lost": 0,
+            "kl": [
+              -0.000227238138,
+              5.580448433e-05
+            ],
+            "tv": [
+              -0.001886727899,
+              0.0003265232327
+            ],
+            "nll_change": [
+              -0.0008070969996,
+              0.001229693919
+            ],
+            "lower_kl_positions": 342
+          }
+        },
+        "bankrs": {
+          "n": 384,
+          "match": 381,
+          "kl": [
+            0.0002525242947,
+            4.571127228e-05
+          ],
+          "tv": [
+            0.003855794747,
+            0.00039182935
+          ],
+          "nll_change": [
+            0.0004826556131,
+            0.001419839986
+          ],
+          "baseline": {
+            "n": 384,
+            "match": 382,
+            "kl": [
+              0.0003628395802,
+              4.787292283e-05
+            ],
+            "tv": [
+              0.005112123891,
+              0.0004526500858
+            ],
+            "nll_change": [
+              0.001238449409,
+              0.001769242458
+            ]
+          },
+          "paired": {
+            "better": 0,
+            "lost": 1,
+            "kl": [
+              -0.0001103152856,
+              3.167025688e-05
+            ],
+            "tv": [
+              -0.001256329143,
+              0.0002408158167
+            ],
+            "nll_change": [
+              -0.0007557937958,
+              0.001651641687
+            ],
+            "lower_kl_positions": 281
+          }
+        },
+        "pressurejson": {
+          "n": 384,
+          "match": 384,
+          "kl": [
+            2.237340562e-05,
+            5.668609097e-06
+          ],
+          "tv": [
+            0.0008441463914,
+            0.0001059753738
+          ],
+          "nll_change": [
+            0.000133537073,
+            0.0002569045186
+          ],
+          "baseline": {
+            "n": 384,
+            "match": 381,
+            "kl": [
+              0.0003217103601,
+              7.596449434e-05
+            ],
+            "tv": [
+              0.003854406516,
+              0.0004362891982
+            ],
+            "nll_change": [
+              -0.001894193316,
+              0.001317126954
+            ]
+          },
+          "paired": {
+            "better": 3,
+            "lost": 0,
+            "kl": [
+              -0.0002993369545,
+              7.558704254e-05
+            ],
+            "tv": [
+              -0.003010260124,
+              0.0003935906376
+            ],
+            "nll_change": [
+              0.002027730389,
+              0.001332053367
+            ],
+            "lower_kl_positions": 365
+          }
+        },
+        "transferjson": {
+          "n": 384,
+          "match": 383,
+          "kl": [
+            3.142713608e-06,
+            1.361566071e-06
+          ],
+          "tv": [
+            0.0002341882273,
+            3.500447069e-05
+          ],
+          "nll_change": [
+            -3.266292475e-05,
+            6.637974723e-05
+          ],
+          "baseline": {
+            "n": 384,
+            "match": 383,
+            "kl": [
+              7.855100695e-05,
+              1.538946031e-05
+            ],
+            "tv": [
+              0.001421909692,
+              0.0002174609347
+            ],
+            "nll_change": [
+              0.001137572645,
+              0.0006236821207
+            ]
+          },
+          "paired": {
+            "better": 0,
+            "lost": 0,
+            "kl": [
+              -7.540829334e-05,
+              1.519606222e-05
+            ],
+            "tv": [
+              -0.001187721465,
+              0.0001980100453
+            ],
+            "nll_change": [
+              -0.00117023557,
+              0.0006131141515
+            ],
+            "lower_kl_positions": 359
+          }
+        },
+        "adaptivejson": {
+          "n": 384,
+          "match": 384,
+          "kl": [
+            0.0001273831977,
+            5.886355964e-05
+          ],
+          "tv": [
+            0.001083419783,
+            0.0002996109302
+          ],
+          "nll_change": [
+            0.001064206517,
+            0.001078090822
+          ],
+          "baseline": {
+            "n": 384,
+            "match": 383,
+            "kl": [
+              0.0001197475229,
+              3.010304134e-05
+            ],
+            "tv": [
+              0.001631175824,
+              0.0002974660549
+            ],
+            "nll_change": [
+              0.0007867462673,
+              0.001174484408
+            ]
+          },
+          "paired": {
+            "better": 1,
+            "lost": 0,
+            "kl": [
+              7.635674775e-06,
+              5.033160359e-05
+            ],
+            "tv": [
+              -0.0005477560413,
+              0.0002867294026
+            ],
+            "nll_change": [
+              0.0002774602502,
+              0.001267245983
+            ],
+            "lower_kl_positions": 284
+          }
+        }
+      }
+    },
+    "prefill": {
+      "n": 4608,
+      "match": 4600,
+      "kl": [
+        3.291991984e-05,
+        4.240310982e-06
+      ],
+      "tv": [
+        0.0007987744105,
+        4.352027216e-05
+      ],
+      "nll_change": [
+        0.0001313724759,
+        0.0001352312021
+      ],
+      "paired": {
+        "better": 14,
+        "lost": 3,
+        "kl": [
+          -0.000262189053,
+          1.817121057e-05
+        ],
+        "tv": [
+          -0.003036599842,
+          0.0001077096244
+        ],
+        "nll_change": [
+          0.0001950249853,
+          0.0004137842485
+        ],
+        "both_missed_changed": 0,
+        "nll_change_se_by_block": {
+          "16": 0.0004131572701,
+          "32": 0.0003815755206,
+          "64": 0.0003849740122,
+          "96": 0.0004070204264,
+          "128": 0.0003787550705,
+          "384": 0.0003526674621
+        },
+        "total_top1_changes": 17,
+        "lower_kl_positions": 4296
+      },
+      "n_labels": 4608,
+      "top1_percent": 99.82638889,
+      "meets_numerical": true,
+      "drop_one_kl_reduction_percent": [
+        88.00585628,
+        88.66850074,
+        88.2320524,
+        88.05857605,
+        88.23993121,
+        88.19661436,
+        88.95764078,
+        87.23897363,
+        95.27384204,
+        88.1683575,
+        88.83267658,
+        88.28201161
+      ],
+      "smaller_kl_documents": 12,
+      "baseline": {
+        "n": 4608,
+        "match": 4589,
+        "kl": [
+          0.0002951089729,
+          1.86624206e-05
+        ],
+        "tv": [
+          0.003835374253,
+          0.0001198336964
+        ],
+        "nll_change": [
+          -6.365250944e-05,
+          0.0004222823425
+        ],
+        "kl_quantiles": [
+          5.016239671e-06,
+          0.001409000987,
+          0.004381610374,
+          0.03670124452
+        ]
+      },
+      "minimum_matches": 4562,
+      "kl_quantiles": [
+        9.918242332e-08,
+        6.732052877e-05,
+        0.0007554694477,
+        0.007719496144
+      ],
+      "texts": {
+        "comparepy": {
+          "n": 384,
+          "match": 383,
+          "kl": [
+            8.135207859e-06,
+            2.401577452e-06
+          ],
+          "tv": [
+            0.0005403650144,
+            6.18407151e-05
+          ],
+          "nll_change": [
+            0.0001229140018,
+            0.0002553321276
+          ],
+          "baseline": {
+            "n": 384,
+            "match": 382,
+            "kl": [
+              0.0003155348366,
+              3.811678141e-05
+            ],
+            "tv": [
+              0.00495295374,
+              0.0003857749226
+            ],
+            "nll_change": [
+              -0.0003610907572,
+              0.001469600193
+            ]
+          },
+          "paired": {
+            "better": 1,
+            "lost": 0,
+            "kl": [
+              -0.0003073996287,
+              3.775100918e-05
+            ],
+            "tv": [
+              -0.004412588726,
+              0.0003562482529
+            ],
+            "nll_change": [
+              0.0004840047591,
+              0.001437054421
+            ],
+            "lower_kl_positions": 376
+          }
+        },
+        "interpy": {
+          "n": 384,
+          "match": 383,
+          "kl": [
+            1.08515637e-05,
+            4.152679534e-06
+          ],
+          "tv": [
+            0.0004974253513,
+            8.525232332e-05
+          ],
+          "nll_change": [
+            0.0003095612322,
+            0.0002581714074
+          ],
+          "baseline": {
+            "n": 384,
+            "match": 382,
+            "kl": [
+              0.00015086952,
+              2.845742783e-05
+            ],
+            "tv": [
+              0.003019098641,
+              0.000303977475
+            ],
+            "nll_change": [
+              0.0002930563488,
+              0.001182326876
+            ]
+          },
+          "paired": {
+            "better": 1,
+            "lost": 0,
+            "kl": [
+              -0.0001400179563,
+              2.843469944e-05
+            ],
+            "tv": [
+              -0.002521673289,
+              0.0002883186165
+            ],
+            "nll_change": [
+              1.650488343e-05,
+              0.001177223558
+            ],
+            "lower_kl_positions": 373
+          }
+        },
+        "samplepy": {
+          "n": 384,
+          "match": 383,
+          "kl": [
+            6.944485447e-06,
+            1.646982856e-06
+          ],
+          "tv": [
+            0.0004986210698,
+            6.364575721e-05
+          ],
+          "nll_change": [
+            -0.0002392173895,
+            0.0001862103926
+          ],
+          "baseline": {
+            "n": 384,
+            "match": 381,
+            "kl": [
+              0.0002434126991,
+              3.108447582e-05
+            ],
+            "tv": [
+              0.003639679025,
+              0.000335803306
+            ],
+            "nll_change": [
+              -0.002384304344,
+              0.001130435333
+            ]
+          },
+          "paired": {
+            "better": 2,
+            "lost": 0,
+            "kl": [
+              -0.0002364682137,
+              3.057342415e-05
+            ],
+            "tv": [
+              -0.003141057955,
+              0.0003028196624
+            ],
+            "nll_change": [
+              0.002145086954,
+              0.001111469255
+            ],
+            "lower_kl_positions": 380
+          }
+        },
+        "serdedoc": {
+          "n": 384,
+          "match": 384,
+          "kl": [
+            3.703549253e-05,
+            1.578425647e-05
+          ],
+          "tv": [
+            0.0007087006247,
+            0.0001642694049
+          ],
+          "nll_change": [
+            0.0006581853264,
+            0.0003713920421
+          ],
+          "baseline": {
+            "n": 384,
+            "match": 383,
+            "kl": [
+              0.0005433105599,
+              0.0001447012841
+            ],
+            "tv": [
+              0.004083036213,
+              0.0006410844519
+            ],
+            "nll_change": [
+              -5.347355722e-05,
+              0.001725661228
+            ]
+          },
+          "paired": {
+            "better": 1,
+            "lost": 0,
+            "kl": [
+              -0.0005062750674,
+              0.0001434926219
+            ],
+            "tv": [
+              -0.003374335589,
+              0.0006093662656
+            ],
+            "nll_change": [
+              0.0007116588836,
+              0.001859027893
+            ],
+            "lower_kl_positions": 339
+          }
+        },
+        "tracedoc": {
+          "n": 384,
+          "match": 384,
+          "kl": [
+            1.445738744e-05,
+            6.265885918e-06
+          ],
+          "tv": [
+            0.0006176707497,
+            0.000113614029
+          ],
+          "nll_change": [
+            -6.290689333e-05,
+            0.0002520747244
+          ],
+          "baseline": {
+            "n": 384,
+            "match": 383,
+            "kl": [
+              0.0003050880797,
+              5.59179431e-05
+            ],
+            "tv": [
+              0.004633635141,
+              0.0004122371197
+            ],
+            "nll_change": [
+              -0.0001856530454,
+              0.001525455836
+            ]
+          },
+          "paired": {
+            "better": 1,
+            "lost": 0,
+            "kl": [
+              -0.0002906306922,
+              5.601367239e-05
+            ],
+            "tv": [
+              -0.004015964392,
+              0.0003995121787
+            ],
+            "nll_change": [
+              0.0001227461521,
+              0.001540657677
+            ],
+            "lower_kl_positions": 377
+          }
+        },
+        "unicodedoc": {
+          "n": 384,
+          "match": 384,
+          "kl": [
+            1.204846355e-05,
+            3.414293522e-06
+          ],
+          "tv": [
+            0.0006672213477,
+            8.720880326e-05
+          ],
+          "nll_change": [
+            6.516321679e-06,
+            0.0002744734834
+          ],
+          "baseline": {
+            "n": 384,
+            "match": 384,
+            "kl": [
+              0.0002965558203,
+              2.906804245e-05
+            ],
+            "tv": [
+              0.005775742193,
+              0.000355373148
+            ],
+            "nll_change": [
+              -0.0001818828596,
+              0.001410143907
+            ]
+          },
+          "paired": {
+            "better": 0,
+            "lost": 0,
+            "kl": [
+              -0.0002845073567,
+              2.868039555e-05
+            ],
+            "tv": [
+              -0.005108520845,
+              0.0003344382413
+            ],
+            "nll_change": [
+              0.0001883991813,
+              0.00136312721
+            ],
+            "lower_kl_positions": 377
+          }
+        },
+        "thermrs": {
+          "n": 384,
+          "match": 384,
+          "kl": [
+            2.990359748e-05,
+            1.166179626e-05
+          ],
+          "tv": [
+            0.0007954229658,
+            0.0001322267337
+          ],
+          "nll_change": [
+            -0.0001469159112,
+            0.0004819579236
+          ],
+          "baseline": {
+            "n": 384,
+            "match": 383,
+            "kl": [
+              0.0002346280659,
+              4.726350882e-05
+            ],
+            "tv": [
+              0.003205351454,
+              0.0003901234009
+            ],
+            "nll_change": [
+              0.0006862599537,
+              0.001942388072
+            ]
+          },
+          "paired": {
+            "better": 1,
+            "lost": 0,
+            "kl": [
+              -0.0002047244684,
+              4.272685072e-05
+            ],
+            "tv": [
+              -0.002409928488,
+              0.0003187339767
+            ],
+            "nll_change": [
+              -0.0008331758649,
+              0.001806501032
+            ],
+            "lower_kl_positions": 342
+          }
+        },
+        "draftrs": {
+          "n": 384,
+          "match": 384,
+          "kl": [
+            5.54562219e-06,
+            1.295920168e-06
+          ],
+          "tv": [
+            0.0004144287335,
+            5.659478208e-05
+          ],
+          "nll_change": [
+            0.0001955943246,
+            0.0002264381516
+          ],
+          "baseline": {
+            "n": 384,
+            "match": 383,
+            "kl": [
+              0.0004890969465,
+              9.568868434e-05
+            ],
+            "tv": [
+              0.004217602446,
+              0.0004884386669
+            ],
+            "nll_change": [
+              0.001489040392,
+              0.001446347317
+            ]
+          },
+          "paired": {
+            "better": 1,
+            "lost": 0,
+            "kl": [
+              -0.0004835513243,
+              9.512433409e-05
+            ],
+            "tv": [
+              -0.003803173713,
+              0.000450427889
+            ],
+            "nll_change": [
+              -0.001293446068,
+              0.00141397332
+            ],
+            "lower_kl_positions": 376
+          }
+        },
+        "bankrs": {
+          "n": 384,
+          "match": 381,
+          "kl": [
+            0.0002452094413,
+            4.428565463e-05
+          ],
+          "tv": [
+            0.003802131781,
+            0.0003879850796
+          ],
+          "nll_change": [
+            0.000651816548,
+            0.001348131009
+          ],
+          "baseline": {
+            "n": 384,
+            "match": 382,
+            "kl": [
+              0.0003710878471,
+              5.583991343e-05
+            ],
+            "tv": [
+              0.004999680062,
+              0.0004622786977
+            ],
+            "nll_change": [
+              0.0009109564551,
+              0.001790565706
+            ]
+          },
+          "paired": {
+            "better": 1,
+            "lost": 2,
+            "kl": [
+              -0.0001258784058,
+              3.903657208e-05
+            ],
+            "tv": [
+              -0.001197548281,
+              0.0002682194746
+            ],
+            "nll_change": [
+              -0.0002591399071,
+              0.001621964779
+            ],
+            "lower_kl_positions": 267
+          }
+        },
+        "pressurejson": {
+          "n": 384,
+          "match": 384,
+          "kl": [
+            1.479191922e-05,
+            5.429511534e-06
+          ],
+          "tv": [
+            0.000537518129,
+            8.749101304e-05
+          ],
+          "nll_change": [
+            0.00010405054,
+            0.0002324970827
+          ],
+          "baseline": {
+            "n": 384,
+            "match": 382,
+            "kl": [
+              0.0003274925271,
+              5.966945466e-05
+            ],
+            "tv": [
+              0.004007078449,
+              0.000424657815
+            ],
+            "nll_change": [
+              -0.002524055996,
+              0.001499260284
+            ]
+          },
+          "paired": {
+            "better": 2,
+            "lost": 0,
+            "kl": [
+              -0.0003127006079,
+              5.927164957e-05
+            ],
+            "tv": [
+              -0.00346956032,
+              0.0003934556701
+            ],
+            "nll_change": [
+              0.002628106536,
+              0.001448386461
+            ],
+            "lower_kl_positions": 376
+          }
+        },
+        "transferjson": {
+          "n": 384,
+          "match": 382,
+          "kl": [
+            9.414464245e-06,
+            3.096027398e-06
+          ],
+          "tv": [
+            0.0004142715743,
+            6.826403426e-05
+          ],
+          "nll_change": [
+            -6.72068495e-05,
+            0.0001863866401
+          ],
+          "baseline": {
+            "n": 384,
+            "match": 381,
+            "kl": [
+              8.815637575e-05,
+              1.942201724e-05
+            ],
+            "tv": [
+              0.001561593169,
+              0.0002423920419
+            ],
+            "nll_change": [
+              0.001391234879,
+              0.0006716256259
+            ]
+          },
+          "paired": {
+            "better": 2,
+            "lost": 1,
+            "kl": [
+              -7.87419115e-05,
+              1.851910147e-05
+            ],
+            "tv": [
+              -0.001147321594,
+              0.0001972115356
+            ],
+            "nll_change": [
+              -0.001458441729,
+              0.0006979162534
+            ],
+            "lower_kl_positions": 333
+          }
+        },
+        "adaptivejson": {
+          "n": 384,
+          "match": 384,
+          "kl": [
+            7.013931115e-07,
+            4.854840892e-07
+          ],
+          "tv": [
+            9.151558501e-05,
+            2.469546562e-05
+          ],
+          "nll_change": [
+            4.407845917e-05,
+            6.487350326e-05
+          ],
+          "baseline": {
+            "n": 384,
+            "match": 383,
+            "kl": [
+              0.0001760743967,
+              5.648157898e-05
+            ],
+            "tv": [
+              0.001929040497,
+              0.0003510888775
+            ],
+            "nll_change": [
+              0.0001560824172,
+              0.001339688632
+            ]
+          },
+          "paired": {
+            "better": 1,
+            "lost": 0,
+            "kl": [
+              -0.0001753730036,
+              5.64313212e-05
+            ],
+            "tv": [
+              -0.001837524912,
+              0.000339591188
+            ],
+            "nll_change": [
+              -0.0001120039581,
+              0.001348678117
+            ],
+            "lower_kl_positions": 380
+          }
+        }
+      }
+    }
+  },
+  "diagnostic_4k": {
+    "inputs": {
+      "orig": {
+        "inputs": 4499,
+        "skip": 4095,
+        "id_sha256": "2e6e927271d31de945465be10208b5e912eb6023ca05736a71d7b5a5688e9a87",
+        "source": "Fixed 4K replay with one fewer loss label than predictions"
+      }
+    },
+    "decode": {
+      "n": 404,
+      "match": 404,
+      "kl": [
+        4.530973321e-05,
+        9.176190704e-06
+      ],
+      "tv": [
+        0.00144902979,
+        0.0001568424328
+      ],
+      "nll_change": [
+        -0.0004486518102,
+        0.0002266778284
+      ],
+      "paired": {
+        "better": 3,
+        "lost": 0,
+        "kl": [
+          -0.000780156451,
+          9.436559611e-05
+        ],
+        "tv": [
+          -0.006420406247,
+          0.0005770042956
+        ],
+        "nll_change": [
+          -0.0005920590449,
+          0.001144934704
+        ],
+        "both_missed_changed": 0,
+        "total_top1_changes": 3,
+        "lower_kl_positions": 384
+      },
+      "n_labels": 403,
+      "top1_percent": 100.0,
+      "meets_numerical": true,
+      "baseline": {
+        "n": 404,
+        "match": 401,
+        "kl": [
+          0.0008254661842,
+          9.681917898e-05
+        ],
+        "tv": [
+          0.007869436038,
+          0.0006455866828
+        ],
+        "nll_change": [
+          0.0001434072346,
+          0.001155280148
+        ],
+        "kl_quantiles": [
+          3.411041744e-05,
+          0.004449278802,
+          0.009107302551,
+          0.01577495265
+        ]
+      },
+      "minimum_matches": 400,
+      "kl_quantiles": [
+        6.207551314e-07,
+        0.0001730835992,
+        0.0007596013489,
+        0.002012951009
+      ]
+    },
+    "kl_concentration": {
+      "protocol": "Sort the 404 standard-build KL contributions from largest to smallest. Describe the first 20 only after scoring the complete diagnostic. The same 404 predictions from the FP32 verification build are compared with the same FP64 reference.",
+      "positions": 20,
+      "fraction_of_total": 0.7356228268,
+      "matched": 20,
+      "fp32_revision": "dcca809",
+      "fp32_lower_kl": 247,
+      "fp32_matches": 404,
+      "fp32_mean_kl": 3.726799432e-05
+    }
+  },
+  "paired_by_document": {
+    "protocol": "Each of 18 texts supplies the mean paired change on its final 384 labels. Treat these 18 means as observations for the descriptive standard error. Exclude the separate diagnostic. This summary does not decide the numerical checks.",
+    "decode": {
+      "documents": 18,
+      "positions": 6912,
+      "positive_loss_changes": 9,
+      "nll_change": [
+        3.910055988e-05,
+        0.0004788457711
+      ],
+      "matches": 6900,
+      "mean_kl": 7.013016197e-05
+    },
+    "prefill": {
+      "documents": 18,
+      "positions": 6912,
+      "positive_loss_changes": 11,
+      "nll_change": [
+        0.0003197332472,
+        0.0004430869715
+      ],
+      "matches": 6903,
+      "mean_kl": 4.832164515e-05
+    }
+  },
+  "first_correction": {
+    "protocol": "Early Q8_0 and activation corrections only. The development executable used 32 input rows per wave. Its 29 captures before the held-out texts matched the public 64-row build (5e43d3d) bit for bit. The final four texts were also run on this intermediate arithmetic after freezing the final correction.",
+    "original": {
+      "decode": {
+        "n": 1536,
+        "match": 1529,
+        "kl": [
+          0.0002686200543,
+          3.410432826e-05
+        ],
+        "tv": [
+          0.003891368833,
+          0.0001971037407
+        ],
+        "n_labels": 1536,
+        "nll_change": [
+          -7.195341472e-05,
+          0.0007616041118
+        ],
+        "meets_numerical": true
+      },
+      "prefill": {
+        "n": 1536,
+        "match": 1526,
+        "kl": [
+          0.0002529761866,
+          1.914919092e-05
+        ],
+        "tv": [
+          0.003987956139,
+          0.0001869184407
+        ],
+        "n_labels": 1536,
+        "nll_change": [
+          -0.00036192425,
+          0.0007950070281
+        ],
+        "meets_numerical": true
+      }
+    },
+    "additional": {
+      "decode": {
+        "n": 1152,
+        "match": 1143,
+        "kl": [
+          0.0002630262545,
+          2.028947101e-05
+        ],
+        "tv": [
+          0.004991468973,
+          0.0001985018356
+        ],
+        "n_labels": 1152,
+        "nll_change": [
+          -0.0005731647279,
+          0.0008063244596
+        ],
+        "meets_numerical": true
+      },
+      "prefill": {
+        "n": 1152,
+        "match": 1145,
+        "kl": [
+          0.0002410402021,
+          1.746588068e-05
+        ],
+        "tv": [
+          0.004766442917,
+          0.0001897144894
+        ],
+        "n_labels": 1152,
+        "nll_change": [
+          0.0009621924804,
+          0.0008028358332
+        ],
+        "meets_numerical": true
+      }
+    },
+    "cross_check": {
+      "decode": {
+        "n": 1536,
+        "match": 1526,
+        "kl": [
+          0.0003734202568,
+          2.302962554e-05
+        ],
+        "tv": [
+          0.005822904941,
+          0.000201057789
+        ],
+        "n_labels": 1536,
+        "nll_change": [
+          0.0009844433388,
+          0.0008118392966
+        ],
+        "meets_numerical": true
+      },
+      "prefill": {
+        "n": 1536,
+        "match": 1525,
+        "kl": [
+          0.0003193982165,
+          1.742285718e-05
+        ],
+        "tv": [
+          0.005649824922,
+          0.0001851290898
+        ],
+        "n_labels": 1536,
+        "nll_change": [
+          0.0005910286885,
+          0.0006818811539
+        ],
+        "meets_numerical": true
+      }
+    },
+    "secondary_check": {
+      "decode": {
+        "n": 1152,
+        "match": 1145,
+        "kl": [
+          0.0002102410039,
+          1.965532462e-05
+        ],
+        "tv": [
+          0.003714689838,
+          0.0001942204855
+        ],
+        "n_labels": 1152,
+        "nll_change": [
+          0.0005593858302,
+          0.0007695911423
+        ],
+        "meets_numerical": true
+      },
+      "prefill": {
+        "n": 1152,
+        "match": 1145,
+        "kl": [
+          0.0002716652888,
+          3.937416821e-05
+        ],
+        "tv": [
+          0.004125042245,
+          0.0002229805723
+        ],
+        "n_labels": 1152,
+        "nll_change": [
+          0.0008927113714,
+          0.0008616244171
+        ],
+        "meets_numerical": true
+      }
+    },
+    "independent_check": {
+      "decode": {
+        "n": 1536,
+        "match": 1524,
+        "kl": [
+          0.0003500282223,
+          3.566568969e-05
+        ],
+        "tv": [
+          0.004340940953,
+          0.0002281662681
+        ],
+        "n_labels": 1536,
+        "nll_change": [
+          -0.001594322933,
+          0.0007513806167
+        ],
+        "meets_numerical": true
+      },
+      "prefill": {
+        "n": 1536,
+        "match": 1521,
+        "kl": [
+          0.0004169232628,
+          4.644832923e-05
+        ],
+        "tv": [
+          0.004595388228,
+          0.0002449843986
+        ],
+        "n_labels": 1536,
+        "nll_change": [
+          -0.001566773868,
+          0.0007788045557
+        ],
+        "meets_numerical": true
+      }
+    },
+    "diagnostic_4k": {
+      "decode": {
+        "n": 404,
+        "match": 400,
+        "kl": [
+          0.0007609724177,
+          0.0001206563919
+        ],
+        "tv": [
+          0.006925274932,
+          0.0006465247426
+        ],
+        "n_labels": 403,
+        "nll_change": [
+          0.001318297768,
+          0.001038523595
+        ],
+        "meets_numerical": false
+      }
+    }
+  },
+  "loss_investigation": {
+    "design": "Use the unchanged frozen correction and original engine. Twelve more files, three per type and length of the initial independent texts. Use 384 observed next tokens per text in each mode. Evaluate the complete set once. Retain all texts and keep the original warning separate. No more arithmetic selection using these data.",
+    "checks": "Require >99% FP64 first choices and mean KL at most 0.0005 nats per mode on the new set. Report paired change in loss versus the original build, loss relative to FP64, positional and contiguous 64-token block SE and SE across the 12 documents. Treat an increase >=2 SE under any of those three views as a replication warning. Give document-level 95% t intervals on 11 df. Disclose all increases and warn if the initial effect cannot be excluded. Do not equate lack of replication with equivalence.",
+    "units": "Nats per observed next token. SE by position, fixed contiguous blocks of 64 within texts and whole texts. The t intervals treat document means as independent, with three and eleven degrees of freedom respectively. The two-SE flag applies to positive changes only. The original effect here is the observed point estimate. The population effect is unknown.",
+    "decode": {
+      "held_out": {
+        "documents": 4,
+        "positions": 1536,
+        "baseline_minus_fp64": {
+          "mean": -0.001514909851,
+          "position_se": 0.0007438475639,
+          "block_64_se": 0.0006030673143,
+          "document_se": 0.000417020677,
+          "interval_95_documents": [
+            -0.002842055764,
+            -0.0001877639382
+          ],
+          "positive_documents": 0,
+          "two_se_warning": false
+        },
+        "candidate_minus_fp64": {
+          "mean": 0.0001199192979,
+          "position_se": 0.0002290564035,
+          "block_64_se": 0.0003835286093,
+          "document_se": 0.0001845809482,
+          "interval_95_documents": [
+            -0.0004674996588,
+            0.0007073382547
+          ],
+          "positive_documents": 3,
+          "two_se_warning": false
+        },
+        "candidate_minus_baseline": {
+          "mean": 0.001634829149,
+          "position_se": 0.0007291655949,
+          "block_64_se": 0.0007239858039,
+          "document_se": 0.0004132784891,
+          "interval_95_documents": [
+            0.0003195925482,
+            0.002950065749
+          ],
+          "positive_documents": 4,
+          "two_se_warning": true
+        },
+        "independent_logsumexp_check": {
+          "n": 1536,
+          "worst_abs_error": 8.881727446e-15,
+          "reference": 0.7803139402,
+          "baseline": 0.7787990303,
+          "candidate": 0.7804338595
+        }
+      },
+      "follow_up": {
+        "documents": 12,
+        "positions": 4608,
+        "baseline_minus_fp64": {
+          "mean": -2.443656959e-05,
+          "position_se": 0.000432067078,
+          "block_64_se": 0.0005191564625,
+          "document_se": 0.0005147152797,
+          "interval_95_documents": [
+            -0.001157317262,
+            0.001108444123
+          ],
+          "positive_documents": 8,
+          "two_se_warning": false
+        },
+        "candidate_minus_fp64": {
+          "mean": 2.949912365e-05,
+          "position_se": 0.0002035367605,
+          "block_64_se": 0.0001921771324,
+          "document_se": 0.0001575101805,
+          "interval_95_documents": [
+            -0.0003171784463,
+            0.0003761766936
+          ],
+          "positive_documents": 6,
+          "two_se_warning": false
+        },
+        "candidate_minus_baseline": {
+          "mean": 5.393569324e-05,
+          "position_se": 0.0004223529618,
+          "block_64_se": 0.000522525476,
+          "document_se": 0.0004942922761,
+          "interval_95_documents": [
+            -0.001033994271,
+            0.001141865658
+          ],
+          "positive_documents": 5,
+          "two_se_warning": false
+        },
+        "independent_logsumexp_check": {
+          "n": 4608,
+          "worst_abs_error": 1.0436085e-14,
+          "reference": 0.7311634652,
+          "baseline": 0.7311390286,
+          "candidate": 0.7311929643
+        },
+        "initial_point_estimate_above_upper_endpoint": true
+      }
+    },
+    "prefill": {
+      "held_out": {
+        "documents": 4,
+        "positions": 1536,
+        "baseline_minus_fp64": {
+          "mean": -0.001593574727,
+          "position_se": 0.0008098243042,
+          "block_64_se": 0.0006416472718,
+          "document_se": 0.0004380702516,
+          "interval_95_documents": [
+            -0.00298770978,
+            -0.0001994396731
+          ],
+          "positive_documents": 0,
+          "two_se_warning": false
+        },
+        "candidate_minus_fp64": {
+          "mean": 0.000106895558,
+          "position_se": 0.0002233091085,
+          "block_64_se": 0.0003056805219,
+          "document_se": 0.0001883929063,
+          "interval_95_documents": [
+            -0.0004926547505,
+            0.0007064458665
+          ],
+          "positive_documents": 2,
+          "two_se_warning": false
+        },
+        "candidate_minus_baseline": {
+          "mean": 0.001700470285,
+          "position_se": 0.0008115504128,
+          "block_64_se": 0.0006742659676,
+          "document_se": 0.0005708874396,
+          "interval_95_documents": [
+            -0.0001163483381,
+            0.003517288908
+          ],
+          "positive_documents": 4,
+          "two_se_warning": true
+        },
+        "independent_logsumexp_check": {
+          "n": 1536,
+          "worst_abs_error": 8.658858678e-15,
+          "reference": 0.7803139402,
+          "baseline": 0.7787203655,
+          "candidate": 0.7804208357
+        }
+      },
+      "follow_up": {
+        "documents": 12,
+        "positions": 4608,
+        "baseline_minus_fp64": {
+          "mean": -6.365250944e-05,
+          "position_se": 0.0004222823425,
+          "block_64_se": 0.0003878575945,
+          "document_se": 0.0003669257466,
+          "interval_95_documents": [
+            -0.0008712506326,
+            0.0007439456138
+          ],
+          "positive_documents": 6,
+          "two_se_warning": false
+        },
+        "candidate_minus_fp64": {
+          "mean": 0.0001313724759,
+          "position_se": 0.0001352312021,
+          "block_64_se": 8.675360735e-05,
+          "document_se": 8.258404009e-05,
+          "interval_95_documents": [
+            -5.039377084e-05,
+            0.0003131387226
+          ],
+          "positive_documents": 8,
+          "two_se_warning": false
+        },
+        "candidate_minus_baseline": {
+          "mean": 0.0001950249853,
+          "position_se": 0.0004137842485,
+          "block_64_se": 0.0003849740122,
+          "document_se": 0.0003526674621,
+          "interval_95_documents": [
+            -0.0005811908653,
+            0.0009712408359
+          ],
+          "positive_documents": 7,
+          "two_se_warning": false
+        },
+        "independent_logsumexp_check": {
+          "n": 4608,
+          "worst_abs_error": 9.547915682e-15,
+          "reference": 0.7311634652,
+          "baseline": 0.7310998127,
+          "candidate": 0.7312948377
+        },
+        "initial_point_estimate_above_upper_endpoint": true
+      }
+    }
+  },
+  "alternate_settings": {
+    "protocol": "The same release executable and references as the primary run. Each capture starts with a fresh engine. Vary only the batch limit or the requested permanent expert count. Compare top-1 and KL with FP64, and the changed rows with the main configuration. Each entry contains results for the whole set. The 8192-input text is only included with a 16384 token batch limit.",
+    "configs": [
+      {
+        "batch_limit": 4096,
+        "hot": 166,
+        "results": [
+          {
+            "group": "original",
+            "mode": "decode",
+            "n": 1536,
+            "n_labels": 1536,
+            "match": 1536,
+            "kl": [
+              5.572429994e-05,
+              1.329044489e-05
+            ],
+            "tv": [
+              0.001027614641,
+              9.745217024e-05
+            ],
+            "nll_change": [
+              0.0004581072406,
+              0.0004799717557
+            ],
+            "top1_percent": 100.0,
+            "meets_numerical": true,
+            "paired_loss_vs_main": [
+              -4.260129581e-05,
+              3.207035022e-05
+            ],
+            "same_logits_files": 0,
+            "files": 4,
+            "changed_choices_vs_main": 0
+          },
+          {
+            "group": "original",
+            "mode": "prefill",
+            "n": 1536,
+            "n_labels": 1536,
+            "match": 1535,
+            "kl": [
+              8.431841306e-06,
+              1.387020813e-06
+            ],
+            "tv": [
+              0.0004827723427,
+              3.557105129e-05
+            ],
+            "nll_change": [
+              0.0003468842391,
+              0.0001749368422
+            ],
+            "top1_percent": 99.93489583,
+            "meets_numerical": true,
+            "paired_loss_vs_main": [
+              0.0,
+              0.0
+            ],
+            "same_logits_files": 4,
+            "files": 4,
+            "changed_choices_vs_main": 0
+          }
+        ]
+      },
+      {
+        "batch_limit": 16384,
+        "hot": 174,
+        "results": [
+          {
+            "group": "original",
+            "mode": "decode",
+            "n": 1536,
+            "n_labels": 1536,
+            "match": 1535,
+            "kl": [
+              5.752270541e-05,
+              1.333731579e-05
+            ],
+            "tv": [
+              0.001094087505,
+              9.800081051e-05
+            ],
+            "nll_change": [
+              0.000568520849,
+              0.0004991596732
+            ],
+            "top1_percent": 99.93489583,
+            "meets_numerical": true,
+            "paired_loss_vs_main": [
+              6.781231262e-05,
+              0.0001410869365
+            ],
+            "same_logits_files": 0,
+            "files": 4,
+            "changed_choices_vs_main": 1
+          },
+          {
+            "group": "original",
+            "mode": "prefill",
+            "n": 1536,
+            "n_labels": 1536,
+            "match": 1535,
+            "kl": [
+              6.216304416e-06,
+              1.611098528e-06
+            ],
+            "tv": [
+              0.0003879724088,
+              3.147553929e-05
+            ],
+            "nll_change": [
+              4.721191756e-05,
+              9.658354108e-05
+            ],
+            "top1_percent": 99.93489583,
+            "meets_numerical": true,
+            "paired_loss_vs_main": [
+              -0.0002996723215,
+              0.0001586886185
+            ],
+            "same_logits_files": 0,
+            "files": 4,
+            "changed_choices_vs_main": 0
+          },
+          {
+            "group": "additional",
+            "mode": "decode",
+            "n": 1152,
+            "n_labels": 1152,
+            "match": 1150,
+            "kl": [
+              5.762279699e-05,
+              7.314176579e-06
+            ],
+            "tv": [
+              0.001646405221,
+              0.0001044563655
+            ],
+            "nll_change": [
+              -0.0005507873521,
+              0.0003113780063
+            ],
+            "top1_percent": 99.82638889,
+            "meets_numerical": true,
+            "paired_loss_vs_main": [
+              5.73559043e-05,
+              9.379014831e-05
+            ],
+            "same_logits_files": 0,
+            "files": 3,
+            "changed_choices_vs_main": 1
+          },
+          {
+            "group": "additional",
+            "mode": "prefill",
+            "n": 1152,
+            "n_labels": 1152,
+            "match": 1148,
+            "kl": [
+              6.229097304e-05,
+              7.363426383e-06
+            ],
+            "tv": [
+              0.001791533263,
+              0.0001086009923
+            ],
+            "nll_change": [
+              -0.000358361902,
+              0.0003398045827
+            ],
+            "top1_percent": 99.65277778,
+            "meets_numerical": true,
+            "paired_loss_vs_main": [
+              0.000185297516,
+              0.0001011295126
+            ],
+            "same_logits_files": 0,
+            "files": 3,
+            "changed_choices_vs_main": 0
+          },
+          {
+            "group": "diagnostic_4k",
+            "mode": "decode",
+            "n": 404,
+            "n_labels": 403,
+            "match": 404,
+            "kl": [
+              4.430173281e-05,
+              9.102477418e-06
+            ],
+            "tv": [
+              0.001428302049,
+              0.0001570013116
+            ],
+            "nll_change": [
+              -0.0003599969716,
+              0.0002279639596
+            ],
+            "top1_percent": 100.0,
+            "meets_numerical": true,
+            "paired_loss_vs_main": [
+              8.865483861e-05,
+              5.378909742e-05
+            ],
+            "same_logits_files": 0,
+            "files": 1,
+            "changed_choices_vs_main": 0
+          }
+        ]
+      }
+    ]
+  }
+}

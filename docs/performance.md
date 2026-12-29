@@ -2,7 +2,7 @@
 
 moeon 0.0.1 is under development. The main question is how long a coding agent waits for the next usable answer. A raw matrix rate, a fixed-history replay and a generated tool call measure different things.
 
-For AM4 and a dedicated RX 7900 XTX, start with [the AM4 profile](#am4-profile). Older entries preserve the settings used for each measurement.
+For AM4 and a dedicated RX 7900 XTX, start with [the AM4 profile](#am4-profile). See [accuracy and speed on AM4](#accuracy-and-speed-on-am4) for the latest standard build. Older entries preserve the settings used for each measurement.
 
 ## AM4 profile
 
@@ -42,9 +42,85 @@ moeon paces work inside the engine, with extra headroom on long prompts. The ext
 
 Across all nine individual replies, moeon generated 138.9 tok/s after the first token of each reply. Pyroclast generated 133.9, 136.5 and 136.7 tok/s in the table’s order. Both eight-slot Pyroclast runs and the moeon run passed all 12 correctness checks. The one-slot test only measured speed. The completed Pyroclast runs peaked at 85, 87 and 88 °C junction with no increase in swap use.
 
+### Accuracy and speed on AM4
+
+The [standard build at `77b46d1`](results/am4-77b46d1-accuracy.json) met the [top-1 and KL limits](precision.md#accuracy-requirements) on six sets in both modes. Decode matched 1,536/1,536 (100.00%) first choices on the original set, 1,149/1,152 (99.74%) on the additional set and 1,535/1,536 (99.93%) on the held-out texts. See the [paired loss analysis](precision.md#checking-the-loss-increase) for the increase on the four held-out texts and the 12-text follow-up. The earlier standard build missed the additional decode threshold by one choice. On the separate 404-position diagnostic, matches rose from 401 to 404 and mean KL fell from 0.0008255 to 0.0000453 nats.
+
+The [corrections](precision.md#what-changed-in-the-standard-build) change scores and can change generated text. The first step improved GPU activations and retained rounding residuals for early Q8_0 projections. The final step shortened the Q8_0 partial sums, retained more precision in grouped MXFP4 experts and attention, and used current FP32 keys for the sparse attention index. The engine keeps a 16-bit KV cache.
+
+We ran the public [precision tool](precision.md#replaying-a-text) with a fresh engine for each of 61 captures. All 6,145,703,936 FP32 scores matched the prototype we selected before scoring the held-out texts. Tests of 321- and 4,097-token inputs matched another 33,554,432 FP32 scores across both modes. For the separate long-context comparison, the GPU guard stopped a mixed run at 89 °C with a 76 °C junction target. Rerunning from scratch at a 66 °C target, mixed CPU/GPU and GPU-only repeats on the final build reproduced all 29,884,416 FP32 logits, 300 draft proposals and the recorded expert traffic.
+
+A [quick replay](precision.md#quick-check-for-performance-changes) matched 12,845,056 FP32 logits, three greedy choices and 30 draft proposals in 39.09 seconds including loading and cleanup. The same check rejected a baseline saved before the final numerical correction.
+
+We also ran the [workspace checks](../examples/workspace.rs) with batch limits of 4,096 and 16,384. Across both, temporary expert storage preserved 60,030,976 FP32 scores and 592 draft proposals. The [long smoke test](../examples/smoke.rs) retrieved the requested value after 2,425 input tokens and restored all 16 split positions bit for bit. Batch shape still matters. Running a prompt alone versus packed or split changed individual scores by up to 0.00022125 or 0.00012112, respectively. The [cached HTTP comparison](../tools/compare.py) matched all 24 replies with and without speculation.
+
+#### Identical input replay
+
+The [replay results](results/am4-77b46d1-replay.json) include three runs of each build, rotating their order across rounds. Each consumes the same 4,096 prompt tokens, then replays 193 fixed steps with 521 target rows and 404 committed tokens. We kept the AM4 workers, Q8_0 MTP, `--hot 174`, 16K batch limit, 512 MiB reserve, default 79 °C junction target and 85 °C CPU target fixed. The drafter runs at each step. The replay fixes the target inputs and how many tokens to keep, so changes in answer length cannot explain the timing differences. Wall times include cooling. Active times exclude engine pauses.
+
+| Median | Earlier `aa3a5ea` | First correction `5e43d3d` | Final `77b46d1` | Final vs earlier |
+| --- | ---: | ---: | ---: | ---: |
+| Prompt, ms | 934.6 | 1,339.9 | 1,846.8 | +97.6% |
+| Prompt, tok/s | 4,382.4 | 3,056.9 | 2,217.8 | −49.4% |
+| Active prompt, tok/s | 5,234.2 | 3,776.4 | 2,638.0 | −49.6% |
+| Generation, tok/s | 149.23 | 142.68 | 139.62 | −6.4% |
+| Active generation, tok/s | 150.67 | 150.54 | 150.42 | −0.2% |
+| Active target pass, ms | 12.650 | 12.658 | 12.673 | +0.2% |
+| Active draft token, ms | 1.231 | 1.245 | 1.239 | +0.6% |
+
+The active prefill change from the first correction to the final one was −30.1%. The corresponding change in active generation was −0.1%. These differences cover three runs per build on one machine.
+
+The active decode ranges overlapped. On `aa3a5ea` we measured 150.23–151.25 tok/s, and on `77b46d1` we measured 150.06–150.54 tok/s. With cooling included the ranges were 149.03–150.53 and 133.17–141.01 tok/s. Retain the cooling time when estimating how long a user waits.
+
+#### Where prefill time went
+
+We also collected [diagnostic timings](results/am4-77b46d1-replay.json) on the same 4,096 tokens at a 78 °C GPU target. With `MOEON_TRACE=1` the intervals ending in `panel_split` accounted for 811.1 ms of GPU stream time. An interval includes work since the previous timestamp. Some of that work is packing or waiting.
+
+A separate run with `MOEON_PROFILE_MIN=320` synchronized after individual launches. The compensated products (`panel_split`) took 763.5 ms. Packing inputs (`panel_split_x`) took 26.7 ms and packing weights (`panel_split_w`) took 18.5 ms. The two compensated expert kernels `staged_split_up` and `column_split` took 88.1 and 83.9 ms. These are single measurements with extra synchronization. Use them to prioritize experiments, then measure the complete prompt again with both timers off.
+
+#### Checking a speed change in isolation
+
+Between `2d62641` and `5e43d3d` the early Q8_0 projection tile grew from 32 to 64 input rows per wave with the same accumulation order. The two shapes matched bit for bit across 29,884,416 FP32 scores and 300 draft proposals in mixed CPU/GPU and GPU-only runs. The CPU job and expert copy counts also matched. This comparison predates the final corrections.
+
+| GPU target | Active prefill, 32 → 64 rows | Prefill including cooling, 32 → 64 rows | Active generation, 32 → 64 rows |
+| --- | ---: | ---: | ---: |
+| 80 °C | 3,758.7 → 3,830.0 tok/s | 3,480.8 → 3,145.0 tok/s | 150.7 → 150.6 tok/s |
+| 84 °C | 3,734.4 → 3,824.3 tok/s | 3,734.4 → 3,808.0 tok/s | 150.5 → 150.6 tok/s |
+
+The larger tile increased active prefill throughput. With cooling included, prefill slowed at the 80 °C target and sped up at the earlier 84 °C target. Each cell compares medians of three runs.
+
+
+#### Live HTTP results
+
+We ran the full [201-request suite](results/am4-77b46d1.json) on both builds with the [AM4 settings](#am4-profile), an 85 °C CPU target and an explicit **70 °C GPU junction target**. The first attempt on `77b46d1` at 84 °C returned no timings or text on the first 16K request. The supervisor observed 88 °C and did not trip. The cause was not recorded. At 78 °C the supervisor stopped the second 16K request at 89 °C. Both incomplete attempts are excluded. We kept the engine and supervisor limits unchanged and lowered the GPU target only for these tests.
+
+The [older 84 °C results](#standard-profile-verification-on-am4) use less cooling. The engine starts cooling large prompts three degrees below the configured junction target, or earlier when the fans are idle. Use the paired measurements below to judge the change. The two builds spent 48.19 and 52.62 seconds cooling across their respective suites. The medians include cooling. Pooled generation divides all tokens after the first token of each of the nine single replies by the corresponding total decode time. Eight clients ran in three bursts with four seconds between them.
+
+| Metric | `dcca809` rerun | `77b46d1` | Change |
+| --- | ---: | ---: | ---: |
+| 44 tokens, prefill, tok/s | 256.5 | 250.7 | −2.2% |
+| 44 tokens, first token, ms | 193.5 | 196.7 | +1.7% |
+| 44 tokens, generation, tok/s | 91.2 | 93.7 | +2.8% |
+| 1,058 tokens of code, prefill, tok/s | 1,681.1 | 1,279.4 | −23.9% |
+| 1,058 tokens of code, first token, ms | 631.4 | 829.2 | +31.3% |
+| 4,096 tokens, prefill, tok/s | 2,900.1 | 1,633.7 | −43.7% |
+| 4,096 tokens, first token, ms | 1,445.6 | 2,532.2 | +75.2% |
+| 4,096 tokens, generation, tok/s | 85.6 | 86.3 | +0.8% |
+| 16,360 tokens, prefill, tok/s | 2,852.5 | 1,792.6 | −37.2% |
+| 16,360 tokens, first token, ms | 5,810.2 | 9,197.7 | +58.3% |
+| 16,360 tokens, generation, tok/s | 79.4 | 77.2 | −2.8% |
+| Pooled generation, tok/s | 86.10 | 85.52 | −0.7% |
+| Eight clients combined, tok/s | 191.96 | 188.83 | −1.6% |
+
+The reply digests matched `dcca809` in 20 of 26 sequential requests and 14 of 24 concurrent streams. Different replies can change expert traffic, draft acceptance and time spent decoding. Permanent expert slots stood at 4,550 after the first 50 requests and 4,615 after the full suite.
+
+All 12 sanity checks, 126 workflow turns, 18 exact rewrites and the Pi and Hermes tool calls passed. Median workflow times with one, two and four clients were 1.72, 3.04 and 4.80 seconds. For `77b46d1` the supervisor recorded peaks of 88 °C GPU junction and 67.1 °C CPU, with 0 MiB of swap growth.
+
+In a separate [HTTP replay](#repeatable-http-measurements), we started the same `77b46d1` server twice with the 70 °C GPU target. Two rounds per start, a 128-token limit and a four-second pause produced 24 uncached requests per run. All request and reply digests, token counts and finish reasons matched. Median 4K generation still varied from 100.1 to 96.2 tok/s. Repeat small timing gains before drawing conclusions.
+
 ### Precision checks on AM4
 
-The [four-text comparison](precision.md#four-fixed-texts-on-am4) covers 1,536 positions in each of prefill and decode. Against an independent FP64 calculation, moeon matched 1,528 first choices in prefill and 1,523 in decode. Both modes met the [FP64 agreement and KL limits](precision.md#accuracy-requirements). On the additional three texts, decode missed the required 1,141 matches by one. The llama.cpp and Pyroclast results below measure compatibility. The [accuracy testing guide](precision.md#replaying-a-text) explains how to record and compare the scores.
+The following measurements and the [original four-text comparison](precision.md#four-fixed-texts-on-am4) predate the correction above. They distinguish agreement with llama.cpp and Pyroclast from agreement with the independent CPU calculation. The [accuracy testing guide](precision.md#replaying-a-text) explains how to record and compare the scores.
 
 To check agreement with the upstream build above, we fed both engines the same 4,499 token IDs from a record summary and a recorded continuation. Each engine processed 4,095 tokens together and then one token at a time. We saved all 262,144 scores after each step, starting at a context length of 4,096. We bypassed chat formatting, sampling and speculation. Forcing the same history prevents one disagreement from changing the inputs at later positions.
 
