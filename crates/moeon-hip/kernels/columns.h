@@ -138,23 +138,20 @@ template<int Rows> DEVICE h16 unturn(const u32* tile,int row,f16 scale,int side)
     Word4 d;
     #pragma unroll
     for(int i=0;i<4;i++)d[i]=mx_high(src[i]>>((row&8)>>1));
-    bytes16 hi=__builtin_bit_cast(bytes16,d),lo={};
-    auto pairs=__builtin_shufflevector(lo,hi,0,16,1,17,2,18,3,19,4,20,5,21,6,22,7,23,
-                                        8,24,9,25,10,26,11,27,12,28,13,29,14,30,15,31);
-    return __builtin_bit_cast(h16,pairs)*scale;
+    return mx_unpack_hi_bytes(d,scale);
 }
-template<int TM,bool Split=false> DEVICE void column_group(Args a,Group group){
+template<int TM,int TN=2,bool Split=false> DEVICE void column_group(Args a,Group group,u32 (*buf)[512]){
     static_assert(!Split||TM<=4);
     constexpr int parts=Split?2:1;
-    // Paired groups split each 128-row stripe in half. Both workgroups
-    // consume two separate 64-token panels and keep eight accumulators.
-    constexpr int width=4096, height=768, TN=TM==8?1:2;
+    // Paired non-split groups process all 128 output rows of the stripe across
+    // both 64-token panels in one workgroup (TM=8, TN=2), keeping all 128
+    // threads active in load_columns/turn and halving activation reads.
+    constexpr int width=4096, height=768;
     constexpr int Rows=64*TN;
-    const int first=(gy()&1)*(128-Rows);
+    const int first=(TN==1)?((gy()&1)*64):0;
     constexpr int blocks=width/32, bytes=128*17;
     const int lane=tid()&31, u=lane%16;
     const int out=first+gx()*128+16*TN*wave_id();
-    SHARED __attribute__((aligned(16))) u32 buf[2][4*Rows];
     const auto tasks=a.at<Task>(0)+group.first;
     const auto w=global_ptr<const u8>(tasks[0].down)+gx()*blocks*bytes;
     const int base=group.first-a.n[0];
@@ -170,24 +167,31 @@ template<int TM,bool Split=false> DEVICE void column_group(Args a,Group group){
     #pragma unroll 1
     for(int block=0;block<blocks;block++){
         // Alternating tiles let us write while other waves finish
-        // reading the previous tile. One barrier publishes all 128
-        // lanes and protects the tile that will be reused next.
+        // reading the previous tile. An LDS-only barrier avoids
+        // invalidating the CU L1 cache on every contraction step.
         auto tile=buf[block&1];
         turn<Rows>(next,tile);
-        sync();
+        sync_lds();
         // Wrap the unused final prefetch inside this stripe.
         next=load_columns<Rows>(w+first/2+((block+1)%blocks)*bytes);
         if constexpr(TM==8){
-            // Each wave computes one 16-row output tile. Decode it once
-            // and stream both groups of four input tiles through it.
-            const int local=out%128+u;
-            f16 scale=(f16)mxscale(w[block*bytes+local]);
-            h16 lo=unturn<Rows>(tile,local-first,scale,0);
-            h16 hi=unturn<Rows>(tile,local-first,scale,1);
+            h16 v0[8],v1[8];
             #pragma unroll
-            for(int i=0;i<TM;i++){
-                acc[i][0]=product(packed[i][2*block*64],lo,acc[i][0]);
-                acc[i][0]=product(packed[i][(2*block+1)*64],hi,acc[i][0]);
+            for(int i=0;i<8;i++){
+                v0[i]=packed[i][2*block*64];
+                v1[i]=packed[i][(2*block+1)*64];
+            }
+            #pragma unroll
+            for(int j=0;j<TN;j++){
+                const int local=(out+16*j+u)%128;
+                f16 scale=(f16)mxscale(w[block*bytes+local]);
+                h16 lo=unturn<Rows>(tile,local-first,scale,0);
+                h16 hi=unturn<Rows>(tile,local-first,scale,1);
+                #pragma unroll
+                for(int i=0;i<8;i++){
+                    acc[i][j]=product(v0[i],lo,acc[i][j]);
+                    acc[i][j]=product(v1[i],hi,acc[i][j]);
+                }
             }
             continue;
         }
@@ -235,12 +239,16 @@ template<int TM,bool Split=false> DEVICE void column_group(Args a,Group group){
     }
 }
 template<bool Split> DEVICE void column_job(Args a){
+    SHARED __attribute__((aligned(16))) u32 buf[2][512];
     auto group=a.at<Group>(3)[gy()];
-    if(!Split&&paired_groups<false>(a,group))column_group<8>(a,group);
-    else if(group.count>48)column_group<4,Split>(a,group);
-    else if(group.count>32)column_group<3,Split>(a,group);
-    else if(group.count>16)column_group<2,Split>(a,group);
-    else column_group<1,Split>(a,group);
+    if(!Split&&paired_groups<false>(a,group)){
+        if(gy()&1)return;
+        column_group<8,2,false>(a,group,buf);
+    }
+    else if(group.count>48)column_group<4,2,Split>(a,group,buf);
+    else if(group.count>32)column_group<3,2,Split>(a,group,buf);
+    else if(group.count>16)column_group<2,2,Split>(a,group,buf);
+    else column_group<1,2,Split>(a,group,buf);
 }
 KERNEL WG128 void column_prefill(Args a){column_job<false>(a);}
 KERNEL WG128 void column_split(Args a){column_job<true>(a);}

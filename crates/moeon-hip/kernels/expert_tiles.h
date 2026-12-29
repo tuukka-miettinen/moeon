@@ -1,19 +1,46 @@
 // MXFP4 E2M1 magnitudes in the high byte of binary16. These numbers
 // represent twice the stored magnitude because mxscale includes 0.5.
+using u32x8 = u32 __attribute__((ext_vector_type(8)));
 DEVICE u32 mx_high(u32 q){
     u32 v=__builtin_amdgcn_perm(0x4a484644u,0x42403c00u,q&0x07070707u);
     return v|((q&0x08080808u)<<4);
 }
-DEVICE h16 mx_fragment(const u8 GLOBAL* packet,int half){
-    using words=u32 __attribute__((ext_vector_type(4)));
-    words q,d;
-    __builtin_memcpy(&q,packet+1,16);
+DEVICE u32 mx_high_hi(u32 q){
+    u32 v=__builtin_amdgcn_perm(0x4a484644u,0x42403c00u,(q>>4)&0x07070707u);
+    return v|(q&0x80808080u);
+}
+DEVICE h16 mx_unpack_hi_bytes(Word4 d,f16 scale){
+    u32x8 p;
     #pragma unroll
-    for(int i=0;i<4;i++)d[i]=mx_high(q[i]>>(half*4));
-    bytes16 hi=__builtin_bit_cast(bytes16,d),lo={};
-    auto pairs=__builtin_shufflevector(lo,hi,0,16,1,17,2,18,3,19,4,20,5,21,6,22,7,23,
-                                        8,24,9,25,10,26,11,27,12,28,13,29,14,30,15,31);
-    return __builtin_bit_cast(h16,pairs)*(f16)mxscale(*packet);
+    for(int i=0;i<4;i++){
+        p[2*i]=__builtin_amdgcn_perm(d[i],0u,0x05000400u);
+        p[2*i+1]=__builtin_amdgcn_perm(d[i],0u,0x07000600u);
+    }
+    return __builtin_bit_cast(h16,p)*scale;
+}
+DEVICE h16 mx_fragment(const u8 GLOBAL* packet,int half){
+    Word4 q,d;
+    __builtin_memcpy(&q,packet+1,16);
+    if(half){
+        #pragma unroll
+        for(int i=0;i<4;i++)d[i]=mx_high_hi(q[i]);
+    }else{
+        #pragma unroll
+        for(int i=0;i<4;i++)d[i]=mx_high(q[i]);
+    }
+    return mx_unpack_hi_bytes(d,(f16)mxscale(*packet));
+}
+DEVICE void mx_fragment_pair(const u8 GLOBAL* packet,h16& lo,h16& hi){
+    Word4 q,d0,d1;
+    __builtin_memcpy(&q,packet+1,16);
+    f16 scale=(f16)mxscale(*packet);
+    #pragma unroll
+    for(int i=0;i<4;i++){
+        d0[i]=mx_high(q[i]);
+        d1[i]=mx_high_hi(q[i]);
+    }
+    lo=mx_unpack_hi_bytes(d0,scale);
+    hi=mx_unpack_hi_bytes(d1,scale);
 }
 struct Group{u32 first,count;};
 template<bool Up,int TN> DEVICE void expert_tile(Args a){
@@ -100,7 +127,8 @@ DEVICE void expert_panel(Args a,Group group,int first=0){
         for(int j=0;j<TN;j++){
             int r=out+16*j+u;
             auto p=w+(r*(width/32)+k/32)*17;
-            h16 lo=mx_fragment(p,0),hi=mx_fragment(p,1);
+            h16 lo,hi;
+            mx_fragment_pair(p,lo,hi);
             #pragma unroll
             for(int i=0;i<TM;i++){
                 acc[i][j]=product(v[i][0],lo,acc[i][j]);
@@ -171,26 +199,40 @@ KERNEL void spread_down(Args a){
 
 // Group the 16-wide fragments by contraction index, then by token.
 // In a split panel the leading values of all tokens are followed by
-// their scaled residuals. The up projection writes the same layout.
+// their scaled residuals. Each wave covers eight consecutive tokens
+// (4 lanes per token) so each 64B input load and 256B output store is coalesced.
 template<bool Split> DEVICE void pack_expert_inputs(Args a){
     auto g=a.at<Group>(3)[gy()];
-    int t=8*gx()+tid()/32, pair=tid()%32;
-    if(t>=g.count||pair>=24)return;
+    const u32 lane=tid()&31u;
+    const u32 t=wave_id()*8u+(lane>>2);
+    if(t>=g.count)return;
+    const u32 c4=lane&3u;
     const auto tasks=a.at<Task>(0)+g.first;
-    int base=g.first-a.n[0];
-    const auto input=a.at(1)+tasks[t].input*768+pair*32;
-    constexpr int parts=Split?2:1;
-    auto packed=a.at<h16>(2)+base*48*parts+t+pair*2*parts*g.count;
+    const u32 base=g.first-a.n[0];
+    const float GLOBAL* input=a.at(1)+(u64)tasks[t].input*768u+gx()*96u+c4*4u;
+    constexpr u32 parts=Split?2u:1u;
+    const u32 chunk0=gx()*6u;
+    h4 GLOBAL* dst=a.at<h4>(2)+((u64)base*48u*parts+(u64)chunk0*parts*g.count+t)*4u+c4;
     #pragma unroll
-    for(int i=0;i<2;i++){
-        vec16 x=panel_input(input+16*i);
-        h16 h=__builtin_convertvector(x,h16);
-        packed[i*parts*g.count]=h;
-        if constexpr(Split)packed[(2*i+1)*g.count]=split_tail(x,h);
+    for(u32 p=0;p<6u;p++){
+        f4 x=*reinterpret_cast<const f4 GLOBAL*>(input+p*16u);
+        h4 hi=__builtin_convertvector(x,h4);
+        dst[(u64)p*parts*g.count*4u]=hi;
+        if constexpr(Split){
+            f4 low=(x-__builtin_convertvector(hi,f4))*0x1p11f;
+            #pragma unroll
+            for(int i=0;i<4;i++){
+                // Keep the FP32 subtraction separate from the final half cast.
+                float v=low[i];
+                asm("" : "+v"(v));
+                low[i]=v;
+            }
+            dst[((u64)p*2u+1u)*g.count*4u]=__builtin_convertvector(low,h4);
+        }
     }
 }
-KERNEL void pack_expert(Args a){pack_expert_inputs<false>(a);}
-KERNEL void pack_expert_split(Args a){pack_expert_inputs<true>(a);}
+KERNEL WG256 void pack_expert(Args a){pack_expert_inputs<false>(a);}
+KERNEL WG256 void pack_expert_split(Args a){pack_expert_inputs<true>(a);}
 
 // One wave covers up to 64 tokens and 32 output features.
 // Both projections reuse the same half-fragment layout.
@@ -233,7 +275,8 @@ DEVICE void paired_panel_up(Args a,Group left){
     #pragma unroll 1
     for(int k=0;k<24;k++){
         auto packet=w+((tile*16+u)*24+k)*17;
-        h16 lo=mx_fragment(packet,0),hi=mx_fragment(packet,1);
+        h16 lo,hi;
+        mx_fragment_pair(packet,lo,hi);
         const auto src=x+k*128;
         #pragma unroll
         for(int side=0;side<2;side++){

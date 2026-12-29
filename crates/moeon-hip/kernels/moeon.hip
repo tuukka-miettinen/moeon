@@ -29,6 +29,9 @@ DEVICE unsigned gx() {return __builtin_amdgcn_workgroup_id_x();}
 DEVICE unsigned gy() {return __builtin_amdgcn_workgroup_id_y();}
 DEVICE unsigned gz() {return __builtin_amdgcn_workgroup_id_z();}
 DEVICE void sync() {__builtin_amdgcn_fence(__ATOMIC_RELEASE,"workgroup");__builtin_amdgcn_s_barrier();__builtin_amdgcn_fence(__ATOMIC_ACQUIRE,"workgroup");}
+// Workgroup barrier for kernels that only communicate through LDS (SHARED).
+// Avoids global L1 invalidation (buffer_gl0_inv) inside tight loops.
+DEVICE void sync_lds() {__builtin_amdgcn_fence(__ATOMIC_RELEASE,"workgroup","local");__builtin_amdgcn_s_barrier();__builtin_amdgcn_fence(__ATOMIC_ACQUIRE,"workgroup","local");}
 DEVICE float fma(float a,float b,float c){return __builtin_fmaf(a,b,c);}
 DEVICE float invsqrt(float x){return __builtin_amdgcn_rsqf(x);}
 DEVICE float fast_exp(float x){return __builtin_exp2f(x*1.4426950408889634f);}
