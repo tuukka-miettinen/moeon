@@ -7,16 +7,19 @@ use std::{
     rc::{Rc, Weak},
 };
 mod archive;
+mod spill;
 pub use archive::Archived;
 use archive::HostPage;
+use spill::Storage;
+pub(crate) use spill::{BLOCK as SPILL_BLOCK, Spill};
 
 struct Page {
-    data: Rc<Buffer>,
+    data: Rc<Storage>,
     offset: usize,
     host: RefCell<Weak<HostPage>>,
 }
 impl Page {
-    fn new(data: Rc<Buffer>, offset: usize) -> Rc<Self> {
+    fn new(data: Rc<Storage>, offset: usize) -> Rc<Self> {
         Rc::new(Self {
             data,
             offset,
@@ -27,7 +30,7 @@ impl Page {
         let mut pages = Vec::with_capacity(count);
         while count != 0 {
             let group = count.min(group_size(bytes));
-            let data = Rc::new(dev.allocate(group * bytes)?);
+            let data = Rc::new(Storage::Device(dev.allocate(group * bytes)?));
             for i in 0..group {
                 pages.push(Self::new(data.clone(), i * bytes));
             }
@@ -97,8 +100,9 @@ impl State {
         STATE_BYTES + self.page_bytes * self.pages.len()
     }
 
-    /// One entry per live GPU allocation, even if a checkpoint references
-    /// only some of its pages. Sizes exclude any driver alignment overhead.
+    /// Charge each allocation once, even if a checkpoint references only
+    /// some of its pages. Include live pinned blocks so retaining a prefix
+    /// cannot keep an unaccounted portion of the spill budget in use.
     pub fn allocations(&self) -> impl Iterator<Item = (u64, usize)> + '_ {
         let mut seen = std::collections::HashSet::new();
         self.pages.iter().filter_map(move |p| {
@@ -188,12 +192,19 @@ impl State {
         );
         if !self.seen.is_multiple_of(PAGE) {
             let i = self.seen / PAGE;
-            if Rc::strong_count(&self.pages[i]) > 1 {
-                let fresh = Page::new(Rc::new(dev.allocate(self.page_bytes)?), 0);
-                // SAFETY: copy from the old page while its other owner is alive.
+            // A shorter snapshot can end inside an otherwise sealed block.
+            // Never append to an immutable page in mapped host memory.
+            if self.pages[i].data.is_pinned() || Rc::strong_count(&self.pages[i]) > 1 {
+                let fresh = Page::new(Rc::new(Storage::Device(dev.allocate(self.page_bytes)?)), 0);
+                // SAFETY: both pages hold page_bytes. A shared device page
+                // has another owner. A shortened branch may be the final
+                // owner of a pinned block, so drain before replacing it.
                 unsafe {
                     dev.stream
                         .copy(fresh.addr(), self.pages[i].addr(), self.page_bytes)?;
+                }
+                if self.pages[i].data.is_pinned() {
+                    dev.stream.rest()?;
                 }
                 self.pages[i] = fresh;
             } else if let Some(mirror) = self.pages[i].host.take().upgrade() {

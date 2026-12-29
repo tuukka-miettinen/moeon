@@ -349,9 +349,10 @@ impl Queue {
         let n = self.active.len() + self.held.len();
         let (host_entries, host_bytes) = self.cache.ram_usage();
         let (permanent, borrowed) = model.expert_slots();
+        let (pinned, written) = model.kv_spill_bytes();
         let (small, bulk) = model.cpu_workers();
         let (rows, long_rows) = model.cpu_prefill_limits();
-        let s = json!({"active":n,"queued":self.pending.len(),"running":n,
+        let mut s = json!({"active":n,"queued":self.pending.len(),"running":n,
             "precision_profile":model.precision_profile(),
             "cpu_workers":small,"bulk_cpu_workers":bulk,
             "cpu_pacing":model.monitor.cpu_pacing(),
@@ -367,6 +368,11 @@ impl Queue {
             "prefix_hits":self.hits,"prefix_captures":self.captures,"requests":self.admissions,"speculation":self.spec,"mtp":model.has_draft(),"mtp_vocab":model.draft_vocabulary(),"mtp_adaptive":adaptive_enabled(),"traffic":model.traffic,
             "fan_rpm":model.monitor.rpm,"peak_fan_rpm":model.monitor.peak_rpm,"sensors":model.monitor.sensors(),"cpu_sensor":model.monitor.cpu,"thermal_pause_s":model.monitor.paused.as_secs_f64(),
             "sessions":self.active.iter().map(Lane::status).chain(self.held.iter().cloned()).collect::<Vec<_>>()});
+        s["kv_spill_gib"] = model.config().kv_spill.into();
+        s["kv_window"] = model.config().kv_window.into();
+        s["kv_spill_bytes"] = pinned.into();
+        s["kv_spill_written_bytes"] = written.into();
+        s["kv_staged_bytes"] = model.kv_staged_bytes().into();
         *self.status.lock().unwrap() = s;
     }
     fn admit(&mut self, model: &mut Engine, mut job: Job) -> Result<()> {

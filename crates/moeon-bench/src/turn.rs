@@ -226,6 +226,7 @@ pub fn bench(dir: &Path, c: Config, prefill: usize, steps: usize, clients: &[usi
     let (rows, long_rows) = e.cpu_prefill_limits();
     let report = json!({"version":env!("CARGO_PKG_VERSION"),"model":"nemochonk","quant":"MXFP4_MOE",
         "precision_profile":e.precision_profile(),
+        "kv_spill_gib":c.kv_spill,"kv_window":c.kv_window,"kv_spill_written_bytes":e.kv_spill_bytes().1,
         "scope":"model only, synchronized logits and CPU argmax, forced continuation, warm expert cache shared across client counts",
         "gpu":e.device_info().name,"load_s":load,"batch":c.batch,"resident_experts_per_layer":c.hot,"context":c.context,
         "cpu_workers": workers,"bulk_cpu_workers":bulk,"cpu_sensor":e.monitor.cpu,

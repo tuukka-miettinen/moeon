@@ -13,6 +13,16 @@ struct Cli {
     cmd: Cmd,
 }
 
+#[derive(clap::Args)]
+struct KvOptions {
+    /// Host RAM budget in GiB for older live KV pages, shared across slots.
+    #[arg(long, default_value_t = 0, value_name = "GIB")]
+    kv_spill: usize,
+    /// Recent 4096-token blocks kept on the GPU per chat when spilling.
+    #[arg(long, default_value_t = 8, value_name = "BLOCKS")]
+    kv_window: usize,
+}
+
 #[derive(Subcommand)]
 enum Cmd {
     /// Serve OpenAI-compatible Chat Completions to Pi and Hermes.
@@ -40,6 +50,8 @@ enum Cmd {
         /// Prompt arithmetic. Overrides MOEON_PREFILL (default fast).
         #[arg(long, value_name = "fast|accurate")]
         prefill: Option<Prefill>,
+        #[command(flatten)]
+        kv: KvOptions,
     },
     /// Replay fixed model inputs or verify an isolated layer with --layer.
     Bench {
@@ -63,6 +75,8 @@ enum Cmd {
         /// Prompt arithmetic. Overrides MOEON_PREFILL (default fast).
         #[arg(long, value_name = "fast|accurate", conflicts_with = "layer")]
         prefill: Option<Prefill>,
+        #[command(flatten)]
+        kv: KvOptions,
         #[arg(long, default_value_t = 20)]
         iterations: u32,
     },
@@ -101,6 +115,7 @@ fn main() -> Result<()> {
             context,
             hot,
             prefill,
+            kv,
             cache_mib,
             profile_out,
         } => {
@@ -115,6 +130,8 @@ fn main() -> Result<()> {
                         context,
                         hot,
                         prefill,
+                        kv_spill: kv.kv_spill,
+                        kv_window: kv.kv_window,
                     },
                     host,
                     port,
@@ -132,6 +149,7 @@ fn main() -> Result<()> {
             context,
             hot,
             prefill,
+            kv,
             prompt,
             steps,
             clients,
@@ -147,6 +165,8 @@ fn main() -> Result<()> {
                         context,
                         hot,
                         prefill,
+                        kv_spill: kv.kv_spill,
+                        kv_window: kv.kv_window,
                     },
                     prompt,
                     steps,

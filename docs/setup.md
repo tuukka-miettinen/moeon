@@ -52,6 +52,22 @@ Use `http://127.0.0.1:8080/v1` with model `nemochonk`. See [Pi and Hermes](agent
 
 The default context limit is **65,536 tokens per conversation**, including the formatted prompt and reply. Set `--context` up to 1,048,576 to change it. The AM4 launcher's 16,384-token batch is the largest chunk processed at once. Longer prompts use several chunks. At a million tokens (1,048,576), the KV cache alone needs 10 GiB or 11.25 GiB with the draft head. Pages grow on demand and share VRAM with other conversations and experts. As the cache grows the server can release GPU expert slots, which can slow generation.
 
+### Keeping older live KV pages in RAM
+
+For long conversations on a machine with spare system RAM, try
+
+```sh
+sh examples/am4-xtx.sh --context 1048576 --kv-spill 12 --kv-window 8
+```
+
+`--kv-spill` sets a shared budget in GiB of **page-locked host RAM**. The default is zero. `--kv-window` counts blocks of 4,096 tokens per live conversation. The default keeps at least eight recent blocks on the GPU. At the start of each pass the engine can move complete older blocks into the remaining budget. If the budget fills, later blocks stay in VRAM. Reserve space for the model, the operating system, your other applications and any inactive prefix cache before choosing this budget.
+
+The engine copies KV bytes without converting them. A wide prefill can stage one attention layer at a time into two temporary GPU buffers. While one is in use, the next one loads. Small batches read the mapped pages over PCIe directly. This trades PCIe traffic for more room in VRAM. It can slow generation, particularly when the conversation is long. `MOEON_HOST_CACHE_MIB` separately controls storage of inactive prefixes.
+
+`/stats` reports the current shared allocation in `kv_spill_bytes`, cumulative writes to RAM in `kv_spill_written_bytes` and cumulative layer copies back to VRAM in `kv_staged_bytes`. Snapshots can retain blocks after a request ends. Direct mapped reads are excluded from the staging counter.
+
+To exercise the full window on a local server with the settings above, run `python3 tools/replay.py --cases 1m --require-cold --tokens 128 --rounds 1`. This opt-in case reserves the final 128 positions for the reply. It can take much longer than a 16K prompt.
+
 ### Choosing a prefill profile
 
 The server starts in `fast` mode by default. Choose `accurate` to keep the previous prompt arithmetic and reduce rounding error on long inputs.

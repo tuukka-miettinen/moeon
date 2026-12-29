@@ -7,10 +7,19 @@ import unittest
 from argparse import Namespace
 from unittest.mock import patch
 
-from replay import measure, run_series, summarize, sustained, usage
+from replay import CASES, DEFAULT_CASES, EXPECTED, measure, prompt, run_series, summarize, sustained, usage
 
 
 class DigestTest(unittest.TestCase):
+    def test_long_context_is_opt_in_and_cannot_reuse_a_shorter_marker(self):
+        self.assertIn("1m", CASES)
+        self.assertNotIn("1m", DEFAULT_CASES)
+        self.assertEqual(EXPECTED["1m"] + 128, 1 << 20)
+        long = prompt("1m", 7)
+        self.assertEqual(long.count("\njob "), 80645)
+        for case in ("4k", "16k"):
+            self.assertNotEqual(long.partition("\n")[0], prompt(case, 7).partition("\n")[0])
+
     @patch("replay.urllib.request.urlopen")
     def test_hashes_actual_body_and_visible_answer_across_chunks(self, urlopen):
         args = Namespace(base="http://example.invalid", tokens=3, mtp_depth=None, no_lookup=False)

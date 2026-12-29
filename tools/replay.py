@@ -17,8 +17,10 @@ import threading
 import time
 import urllib.request
 
-CASES = ("short", "code", "4k", "16k", "clients")
-EXPECTED = {"short": 44, "code": 1058, "4k": 4096, "16k": 16360}
+DEFAULT_CASES = ("short", "code", "4k", "16k", "clients")
+# Keep the long run opt-in. The formatted prompt leaves 128 tokens for a reply.
+CASES = DEFAULT_CASES + ("1m",)
+EXPECTED = {"short": 44, "code": 1058, "4k": 4096, "16k": 16360, "1m": 1048576 - 128}
 
 TASKS = (
     "Implement an iterator over neighboring items in Python. Include type hints and tests.",
@@ -34,9 +36,9 @@ TASKS = (
 
 def prompt(case, run, index=0):
     """Fixed-width run and client IDs avoid accidentally replaying a cached tail."""
-    # Both log prompts start with the same 311 records. A shared
-    # marker used to let the long case restore the 4k checkpoint.
-    tag = 16 if case == "16k" else index
+    # All log prompts start with the same 311 records. Use distinct
+    # markers so a longer request cannot restore a shorter checkpoint.
+    tag = {"16k": 16, "1m": 99}.get(case, index)
     marker = f"Run {run:08d} client {tag:02d}\n"
     if case == "clients":
         return marker + TASKS[index]
@@ -45,9 +47,11 @@ def prompt(case, run, index=0):
     if case == "code":
         rows = "\n".join(f"const SLOT_{i:03d}: usize = {i:03d};" for i in range(103))
         return marker + rows + "\nSuggest a Rust refactor and write its tests. Include an executable example."
-    rows = 311 if case == "4k" else 1254
+    rows = {"4k": 311, "16k": 1254, "1m": 80645}[case]
     data = "\n".join(f"job {i:06d} queue {i % 5} state ready runtime {i % 100:02d}" for i in range(rows))
-    return marker + data + "\nWrite Python code that groups these jobs by queue, computes mean runtime and looks up a job by ID. Include one test. Use type hints." + ("" if case == "4k" else " Include an executable example.")
+    suffix = {"4k": "", "16k": " Include an executable example.",
+              "1m": " Include an executable example. Explain your design choices."}
+    return marker + data + "\nWrite Python code that groups these jobs by queue, computes mean runtime and looks up a job by ID. Include one test. Use type hints." + suffix[case]
 
 
 def get(base, path):
@@ -91,7 +95,7 @@ def measure(args, case, run, index, gate):
     done = False
     gate.wait(timeout=20)
     start = time.monotonic()
-    with urllib.request.urlopen(req, timeout=600) as response:
+    with urllib.request.urlopen(req, timeout=14400 if case == "1m" else 600) as response:
         for line in response:
             if not line.startswith(b"data:"):
                 continue
@@ -243,7 +247,8 @@ def sustained(rows):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", default="http://127.0.0.1:8080")
-    parser.add_argument("--cases", choices=CASES, nargs="+")
+    parser.add_argument("--cases", choices=CASES, nargs="+",
+                        help="1m requires --context 1048576 and is excluded by default")
     length = parser.add_mutually_exclusive_group()
     length.add_argument("--rounds", type=int)
     length.add_argument("--duration-s", type=int,
@@ -265,7 +270,7 @@ def main():
             parser.error("--duration-s needs positive seconds, only the clients case and zero pause")
         args.cases, args.pause = ["clients"], 0
     else:
-        args.cases = args.cases or CASES
+        args.cases = args.cases or DEFAULT_CASES
         args.rounds = 1 if args.rounds is None else args.rounds
         args.pause = 1 if args.pause is None else args.pause
         if not 1 <= args.rounds <= 100:
@@ -276,6 +281,8 @@ def main():
     health = get(args.base, "/health")
     if health.get("engine") != "moeon":
         parser.error("expected a moeon endpoint")
+    if "1m" in args.cases and health.get("max_ctx", 0) < 1048576:
+        parser.error("1m needs a server started with --context 1048576")
     opts = vars(args).copy()
     opts.pop("base")
     with concurrent.futures.ThreadPoolExecutor(args.clients) as pool:

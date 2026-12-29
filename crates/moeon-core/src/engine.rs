@@ -2,13 +2,14 @@
 mod draft;
 mod host;
 mod scratch;
+mod spill;
 mod tables;
 mod trace;
 use crate::{
     gguf::Weights,
     model::*,
     residency::{PAIR, Plan, Staging, Traffic},
-    state::{MAX_CONTEXT, MAX_SEQUENCES, STATE_BYTES, State},
+    state::{MAX_CONTEXT, MAX_SEQUENCES, SPILL_BLOCK, STATE_BYTES, Spill, State},
     token::Tokenizer,
 };
 use anyhow::{Context, Result, ensure};
@@ -69,6 +70,10 @@ pub struct Config {
     pub hot: usize,
     /// If omitted, read MOEON_PREFILL at startup, defaulting to fast.
     pub prefill: Option<Prefill>,
+    /// Maximum GiB of pinned host memory for older live KV pages.
+    pub kv_spill: usize,
+    /// Number of recent 4096-token blocks kept on the GPU per sequence.
+    pub kv_window: usize,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -77,6 +82,8 @@ impl Default for Config {
             context: 65536,
             hot: 144,
             prefill: None,
+            kv_spill: 0,
+            kv_window: 8,
         }
     }
 }
@@ -100,6 +107,11 @@ impl Config {
             "invalid context length"
         );
         ensure!(self.hot <= 192, "too many resident experts");
+        ensure!(self.kv_spill <= usize::MAX >> 30, "KV spill size overflow");
+        ensure!(
+            (1..=MAX_CONTEXT / SPILL_BLOCK).contains(&self.kv_window),
+            "kv-window must be 1..256"
+        );
         Ok(())
     }
 }
@@ -123,6 +135,7 @@ pub struct Engine {
     model: Model,
     buf: Work,
     config: Config,
+    spill: Option<Spill>,
     pub tokenizer: Arc<Tokenizer>,
     pub traffic: Traffic,
     pub monitor: crate::thermal::Monitor,
@@ -546,6 +559,8 @@ impl Engine {
         );
         Ok(Self {
             instance: std::rc::Rc::new(()),
+            spill: (config.kv_spill > 0)
+                .then(|| Spill::new(config.kv_spill << 30, config.kv_window * SPILL_BLOCK)),
             dev,
             model,
             buf,
@@ -620,6 +635,17 @@ impl Engine {
     }
     pub fn config(&self) -> &Config {
         &self.config
+    }
+    /// Current pinned live KV bytes and cumulative bytes moved to RAM.
+    pub fn kv_spill_bytes(&self) -> (usize, usize) {
+        self.spill
+            .as_ref()
+            .map_or((0, 0), |pool| (pool.used(), pool.written))
+    }
+    /// Bytes of old KV staged into VRAM for wide batches. Direct reads
+    /// on the GPU do not require a separate transfer into scratch.
+    pub fn kv_staged_bytes(&self) -> usize {
+        self.spill.as_ref().map_or(0, |pool| pool.staged)
     }
     pub fn device_info(&self) -> &moeon_hip::Info {
         &self.dev.info
@@ -1033,6 +1059,7 @@ impl Engine {
         let mut inputs = vec![];
         let mut seq = vec![];
         let mut pages = vec![];
+        let mut pinned = vec![];
         let mut rows = vec![];
         let mut last = vec![];
         for (i, item) in batch.iter_mut().enumerate() {
@@ -1043,8 +1070,14 @@ impl Engine {
                 "token outside vocabulary"
             );
             let s = &mut item.state;
+            if let Some(pool) = &mut self.spill {
+                s.spill(d, pool)?;
+            }
             s.prepare(d, n, c.context, self.model.draft.is_some())?;
             let table = b.tables.addr() + (pages.len() * 8) as u64;
+            if self.spill.is_some() {
+                pinned.extend(s.pinned_pages().map(|j| pages.len() + j));
+            }
             pages.extend(s.page_ids());
             seq.push([
                 s.memory.addr(),
@@ -1082,6 +1115,20 @@ impl Engine {
         let mut spare = Spare::default();
         let has_marks = cuts.iter().any(|&v| v > 0);
         loop {
+            // Only wide prefills reuse a spilled layer enough to stage it.
+            // At high occupancy, fall back to direct mapped reads.
+            let first = if !pinned.is_empty() && count >= 32 {
+                self.model.blocks[next..]
+                    .iter()
+                    .find_map(|block| match &block.attention {
+                        Attention::Sparse(m) => Some(m.index),
+                        _ => None,
+                    })
+            } else {
+                None
+            };
+            let stage = first.is_some()
+                && self.reserve(spill::Streamed::bytes(pages.len(), pinned.len()) + (160 << 20))?;
             // Recheck on resume, before touching any workspace bytes.
             if self.buf.decode_cache {
                 let ws = &self.buf.workspace;
@@ -1095,6 +1142,11 @@ impl Engine {
             }
             let d = &self.dev;
             let b = &self.buf;
+            let mut staging = if let Some(layer) = first.filter(|_| stage) {
+                Some(spill::Streamed::new(d, &pages, &pinned, layer)?)
+            } else {
+                None
+            };
             // A nested pass uses the same allocation. Restore our own
             // page pointers and row descriptors after each interruption.
             // SAFETY: previous pass or between_layers synced d.stream before
@@ -1168,6 +1220,14 @@ impl Engine {
                 } else {
                     None
                 };
+                let staged = if let (Some(kv), Attention::Sparse(m)) =
+                    (&mut staging, &self.model.blocks[i].attention)
+                {
+                    kv.begin(m.index, b.tables.addr())?;
+                    Some((kv, m.index))
+                } else {
+                    None
+                };
                 read_done = pass
                     .layer(
                         &mut self.model.blocks[i],
@@ -1176,11 +1236,24 @@ impl Engine {
                         next_read,
                     )
                     .with_context(|| format!("running block {i}"))?;
+                if let Some((kv, layer)) = staged {
+                    kv.end(layer)?;
+                    self.spill.as_mut().unwrap().staged += kv.layer_bytes();
+                }
                 next = i + 1;
                 if next < last_layer && hook.as_mut().is_some_and(|h| h.ready()) {
                     break;
                 }
             }
+            if staging.is_some() {
+                // SAFETY: restore the original page pointers for the draft
+                // layer before the two temporary slices leave scope.
+                unsafe {
+                    d.stream
+                        .copy(b.tables.addr(), b.tables_host.addr(), pages.len() * 8)?;
+                }
+            }
+            drop(staging);
             if next < last_layer {
                 drop(pass);
                 if !self.between_layers(&mut spare, has_marks, *hook.as_mut().unwrap())? {

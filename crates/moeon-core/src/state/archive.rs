@@ -6,8 +6,24 @@ use super::{Device, Page, Rc, RefCell, Result, STATE_BYTES, State, Weak, ensure}
 use moeon_hip::Host;
 
 pub(super) struct HostPage {
-    data: Host,
+    data: Saved,
     pub(super) device: RefCell<Weak<Page>>,
+}
+
+// A live spill block already contains the exact immutable bytes. Share
+// that block instead of copying pinned memory to a second host cache.
+enum Saved {
+    Copy(Host),
+    Shared(Rc<Page>),
+}
+
+impl Saved {
+    fn addr(&self) -> u64 {
+        match self {
+            Self::Copy(data) => data.addr(),
+            Self::Shared(page) => page.addr(),
+        }
+    }
 }
 
 pub struct Archived {
@@ -46,8 +62,13 @@ impl Archived {
             let saved = if let Some(other) = existing {
                 other
             } else {
-                let data = dev.mapped(source.page_bytes)?;
-                copies.push((data.addr(), page.addr(), source.page_bytes));
+                let data = if page.data.is_pinned() {
+                    Saved::Shared(page.clone())
+                } else {
+                    let data = dev.mapped(source.page_bytes)?;
+                    copies.push((data.addr(), page.addr(), source.page_bytes));
+                    Saved::Copy(data)
+                };
                 let saved = Rc::new(HostPage {
                     data,
                     device: RefCell::new(Rc::downgrade(page)),
