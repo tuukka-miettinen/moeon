@@ -1129,7 +1129,7 @@ These changes built on `4ed57ca` and passed `examples/verify` with exact scores 
 
 The [three recorded rounds](results/standard-mxfp4.json) on [7325042](https://github.com/tuukka-miettinen/moeon/commit/7325042) used the same executable source, Uncensored MXFP4_MOE weights, Q8_0 MTP head, expert profile and test inputs as the [adaptive quiet run](#quiet-mxfp4-with-adaptive-drafting). This time the server used its normal pacing. The power limit and fan curve were unchanged. Normal mode also changes how the CPU waits for GPU work, so the difference covers both effects.
 
-To repeat the configuration on a free GPU, follow the [setup guide](../README.md#getting-started-for-ai-agents) and set `MOEON_MODEL`, `MOEON_MTP` and `MOEON_EXPERT_PROFILE` to your own files. The Ryzen 7 5700X host had 96 GiB DDR4-3200 and ROCm 7.1. Use a target CPU compatible with your own host when building.
+To repeat the configuration on a free GPU, follow the [setup guide](setup.md) and set `MOEON_MODEL`, `MOEON_MTP` and `MOEON_EXPERT_PROFILE` to your own files. The Ryzen 7 5700X host had 96 GiB DDR4-3200 and ROCm 7.1. Use a target CPU compatible with your own host when building.
 
 ```sh
 RUSTFLAGS="-C target-cpu=znver3" cargo build --release --locked
@@ -1174,7 +1174,7 @@ For context, the [historical Pyroclast runs](#comparing-the-previous-engine) aft
 
 ## Quiet MXFP4 baseline
 
-[Three recorded rounds](results/quiet-mxfp4.json) on [79c05f0](https://github.com/tuukka-miettinen/moeon/commit/79c05f0) used a Radeon RX 7900 XTX, Ryzen 7 5700X, 96 GiB DDR4-3200 and ROCm 7.1. The server used the Uncensored MXFP4_MOE checkpoint, a matching Q8_0 MTP file, a local [routing profile](#build-a-local-expert-profile), eight slots and a 65,536-token context. To try the same settings on a free GPU, set `MOEON_MODEL`, `MOEON_MTP` and `MOEON_EXPERT_PROFILE` to your own model directory and files as described in the [setup guide](../README.md#getting-started-for-ai-agents).
+[Three recorded rounds](results/quiet-mxfp4.json) on [79c05f0](https://github.com/tuukka-miettinen/moeon/commit/79c05f0) used a Radeon RX 7900 XTX, Ryzen 7 5700X, 96 GiB DDR4-3200 and ROCm 7.1. The server used the Uncensored MXFP4_MOE checkpoint, a matching Q8_0 MTP file, a local [routing profile](#build-a-local-expert-profile), eight slots and a 65,536-token context. To try the same settings on a free GPU, set `MOEON_MODEL`, `MOEON_MTP` and `MOEON_EXPERT_PROFILE` to your own model directory and files as described in the [setup guide](setup.md).
 
 ```sh
 RUSTFLAGS="-C target-cpu=znver3" cargo build --release --locked

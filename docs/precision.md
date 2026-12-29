@@ -6,7 +6,20 @@ The [AM4 results](performance.md#precision-checks-on-am4) use the same two NemoC
 
 ## Accuracy requirements
 
-The [accuracy rule](../README.md#accuracy-first) requires at least 99% top-1 agreement with FP64 and mean KL(FP64 ‖ moeon) at most 0.0005 nats. Apply both limits before rounding, separately for decode and prefill on each fixed set. Check the change in loss on the same labels.
+The [accuracy rule](../README.md#accuracy-first) applies to one production inference path. Reserve higher-precision builds for verification. Compare the same quantized weights, token histories and scored positions. Apply the NemoChonk MXFP4 limits before rounding, separately for decode and prefill on each fixed set. Validate other models and quantizations independently.
+
+| Metric | Required | Goal |
+| --- | ---: | ---: |
+| Top-1 agreement with FP64 | ≥ 99% | ≥ 99.5% |
+| Mean KL(FP64 ‖ moeon) | ≤ 0.0005 nats | ≤ 0.0001 nats |
+| [Paired loss change](#loss-limit-for-numerical-corrections) for a numerical correction | ≤ +0.002 nats/token | ≤ 0 |
+| Changed logit bits, greedy choices or proposals from an optimization | 0 | 0 |
+
+For speed changes, including optional settings, [replay both builds](optimizations.md#between-optimizations) on the same hardware with identical inputs, settings, expert placement and starting state. Repeat affected end-to-end checks. Reject any optimization that changes the output.
+
+For numerical corrections, require independent evidence of better accuracy. Measure the cost across context lengths and batch sizes. Never tune for specific prompts, tokens or expected answers. Publish the quantization, settings, sample sizes, uncertainty, regressions and missed thresholds alongside reproducible results.
+
+### Results on 30 texts
 
 The standard build at [`77b46d1`](results/am4-77b46d1-accuracy.json) met the top-1 and KL limits in both modes on all six sets. A [loss increase on four held-out texts](#checking-the-loss-increase) prompted a separate 12-text follow-up. The previous build (`aa3a5ea`) missed the [additional decode](#additional-inputs-and-checks) limit by one choice. The [speed measurements](performance.md#accuracy-and-speed-on-am4) show the cost of the new arithmetic.
 
@@ -264,7 +277,7 @@ Both builds read the same quantized weights. The default uses a 16-bit KV cache 
 
 Reserve this build for development and verification. Production uses the standard build. FP32 can change scores and generated text. Processing a long prompt takes considerably longer. KV storage doubles from 10 to 20 KiB per token for the target, or from 11.25 to 22.5 KiB with the draft. The FP32 build also omits temporary storage for FP16 panels. These changes can affect placement even with the same `--hot` setting.
 
-Build the verification tool in a separate directory to keep the production binary unchanged. Set the [model paths](../README.md#getting-started-for-ai-agents) first.
+Build the verification tool in a separate directory to keep the production binary unchanged. Set the [model paths](setup.md#build-and-verify) first.
 
 ```sh
 cargo build --locked --release --features fp32 --target-dir target/fp32 --example precision

@@ -1,0 +1,59 @@
+# Set up moeon on AM4
+
+The [quick start](../README.md#quick-start) assumes an idle RX 7900 XTX and a local copy of the model. Run the server, smoke test and standalone benchmarks one at a time.
+
+## Requirements
+
+- Linux x86-64, a 24 GiB RX 7900 XTX (gfx1100) visible to HIP, and at least 50 GiB of available host RAM. The AM4 profile uses AVX2, FMA and F16C. The test machine has a Ryzen 7 5700X and 96 GiB of DDR4-3200.
+- Access to `/dev/kfd`, the GPU render node, AMD GPU temperature sensors and the Ryzen `k10temp` sensor.
+- Rust 1.90 or later with Cargo, HIP, and Clang and LLD with AMDGPU support. We tested ROCm 7.1 and Clang/LLD 21. If detection fails, set `MOEON_CLANG`, `MOEON_LLD` and `MOEON_HIP` to the compiler, linker and `libamdhip64` library paths.
+- Both GGUF shards of **NemoChonk Nano 95B A7B Preview Uncensored MXFP4_MOE** in one directory. Keep other weights elsewhere. Review the model license and keep weights and private prompts outside Git. [GSQ-RCO IQ3_S](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF) is planned.
+
+## Build and verify
+
+```sh
+git clone https://github.com/tuukka-miettinen/moeon.git
+cd moeon
+export MOEON_MODEL=/path/to/nemochonk
+cargo build --release --locked
+target/release/moeon devices --check
+target/release/moeon inspect nemochonk
+cargo run --release --locked --example smoke -- --long
+```
+
+The smoke test checks generation, packed sessions, prefix restoration and retrieval beyond 2,048 tokens. For CPU tests after fetching the locked dependencies, run `MOEON_CPU_ONLY=1 cargo test --workspace --locked --offline`.
+
+## Optional multi-token prediction
+
+To use speculative decoding with the Q8_0 draft head, set this before launching the server. Keep `MOEON_MODEL` pointed at the original shards.
+
+```sh
+export MOEON_MTP=/path/to/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf
+```
+
+The separate GGUF needs the 41-block layout with the prediction layer at block 40. The loader checks its tokenizer and both shared vocabulary matrices. Allow about 1.68 GiB of extra VRAM plus one extra KV layer. The target model verifies proposals. Unset `MOEON_MTP` to use source lookup alone.
+
+## Start the server
+
+```sh
+sh examples/am4-xtx.sh --port 8080
+```
+
+Keep the API on loopback because it has no authentication. After loading, try a request from a second terminal.
+
+```sh
+curl -fsS http://127.0.0.1:8080/health
+curl -fsS http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"nemochonk","messages":[{"role":"user","content":"What is 2+2?"}]}'
+```
+
+Use `http://127.0.0.1:8080/v1` with model `nemochonk`. The default context limit is 65,536 tokens per session. See [Pi and Hermes](agents.md) for client configuration and tool checks.
+
+## Troubleshooting
+
+- **Low VRAM.** Try `MOEON_HOT=160 sh examples/am4-xtx.sh` to keep fewer experts on the GPU. Changing [placement](performance.md#am4-profile) can affect replies. You can also [profile your workload](performance.md#build-a-local-expert-profile).
+- **Cooling pauses.** The [AM4 profile](performance.md#cpu-pacing-with-the-standard-gpu-settings) pauses at 85 °C CPU and resumes below 84 °C once the GPU has cooled. A 90 °C CPU reading stops inference. Monitor temperatures independently.
+- **Long prompts.** Two [16K test runs](performance.md#live-http-results) at higher GPU targets were incomplete. The full suite completed with `MOEON_JUNCTION_C=70 sh examples/am4-xtx.sh` on the test host. This setting adds cooling time.
+
+For performance work, follow the [tuning checklist](optimizations.md#between-optimizations) and [repeatable HTTP measurements](performance.md#repeatable-http-measurements).

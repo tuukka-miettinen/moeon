@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regenerate the README's 32 x 16 expert plot from a real layer check."""
+"""Regenerate the design guide's 32 x 16 expert plot from a real layer check."""
 import json
 from pathlib import Path
 

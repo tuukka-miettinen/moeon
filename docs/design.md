@@ -22,6 +22,12 @@ moeon runs one model on one AMD GPU. Pi or Hermes owns the tools, checks the arg
 5. **Choose and verify.** Source lookup can propose pieces of a file or tool result. The optional MTP layer can propose tokens when lookup has no match. The target model verifies proposals with the request's sampler and token constraints. On disagreement, the engine keeps the verified input prefix and uses the target's choice for the next step. No proposal can call a tool on its own.
 6. **Stream the result.** A bounded channel keeps a stalled client from blocking other agents. The server sends a finish reason and timing fields. Streaming clients request token counts with `stream_options.include_usage`. A tool response can reuse the resulting history on the next turn.
 
+## Which experts run
+
+[![Three measured sets of ten activated experts in block 3](figures/routing.svg)](results/first-layer.json)
+
+Each panel shows the 512 experts in block 3 for one input token. The ten orange squares mark the experts selected for that token. Run `python3 tools/routing_art.py` to recreate the plot from the [recorded routes](results/first-layer.json).
+
 ## What fits where
 
 The initial 49.72 GiB Uncensored MXFP4_MOE checkpoint is larger than the 24 GiB GPU. moeon keeps the original packed experts in host memory. The default hot cache budgets an average of 144 expert pairs per routed layer. A local histogram can distribute slots unevenly and seed the cache, which continues to adapt to the live workload. The router caps the contribution of a long prompt to keep it from dominating decode placement. Under memory pressure, the runtime can release expert slots for conversation state. With [workspace reuse](performance.md#using-idle-prefill-memory-for-decoding) enabled, the engine also keeps experts in idle prefill buffers between small batches.
@@ -33,7 +39,7 @@ Two settings address different types of reuse. `--cache-mib` sets the device bud
 ## How to verify a change
 
 - Run `cargo test --workspace --locked` for the CPU tests. Test changed kernels on the GPU against their reference implementations with uneven shapes and partial groups.
-- Run the [real-model smoke test](../README.md#getting-started-for-ai-agents) before starting a server. Measure fresh, cached and interleaved calls separately.
+- Run the [real-model smoke test](setup.md#build-and-verify) before starting a server. Measure fresh, cached and interleaved calls separately.
 - Use [the agent checks](agents.md#client-and-workflow-checks) to validate function names, structured arguments and final answers. A repeated output hash measures text agreement. A tool test checks that the result works.
 - Report input and output lengths, CPU settings, draft configuration, the number of simultaneous clients, cooling pauses and peak temperatures with the [benchmarks](performance.md). Keep the power and fan settings unchanged between runs.
 
