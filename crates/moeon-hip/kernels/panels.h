@@ -3,7 +3,6 @@
 // wave's 16 distinct lane addresses span exactly 512 contiguous bytes.
 // Each workgroup covers 16 rows by two 32-element packets so each
 // half-wave writes one contiguous 128-byte cache line per fragment half.
-using h4=f16 __attribute__((ext_vector_type(4)));
 template<bool Quantized,bool Split> DEVICE void pack_panel(Args a){
     const u32 width=a.n[0], rows=a.n[1];
     const u32 t=tid();
@@ -31,14 +30,7 @@ template<bool Quantized,bool Split> DEVICE void pack_panel(Args a){
         u32 scale_bits=*reinterpret_cast<const u16 GLOBAL*>(src);
         asm("" : "+v"(scale_bits));
         const f16 scale=__builtin_bit_cast(f16,(u16)scale_bits);
-        // Insert each biased byte into a half mantissa, then subtract
-        // the bias exactly before multiplying (including signed zero).
-        const u32 flip=code^0x80808080u;
-        const u32 lo=__builtin_amdgcn_perm(0x64646464u,flip,0x04010400u);
-        const u32 hi=__builtin_amdgcn_perm(0x64646464u,flip,0x04030402u);
-        h4 d=__builtin_bit_cast(h4,((u64)hi<<32)|lo)-(f16)1152;
-        asm("" : "+v"(d));
-        *dst=d*scale;
+        *dst=q8_bytes(code)*scale;
     }else{
         f4 x;
         if constexpr(Quantized){

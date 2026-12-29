@@ -1,3 +1,17 @@
+using h4=f16 __attribute__((ext_vector_type(4)));
+
+// Bias signed bytes into [1024, 1279] in the binary16 mantissa.
+// The subtraction is exact for every byte, including zero. The head
+// widens the integers back to FP32 before using the original dot order.
+DEVICE h4 q8_bytes(u32 code){
+    const u32 flip=code^0x80808080u;
+    const u32 lo=__builtin_amdgcn_perm(0x64646464u,flip,0x04010400u);
+    const u32 hi=__builtin_amdgcn_perm(0x64646464u,flip,0x04030402u);
+    h4 d=__builtin_bit_cast(h4,((u64)hi<<32)|lo)-(f16)1152;
+    asm("" : "+v"(d));
+    return d;
+}
+
 // Reuse a Q8 weight tile across short multi-agent batches. Keeping the
 // per-row dot order identical to mat8 also makes packed replay testable.
 template<int Batch,int Steps=1> DEVICE void packed_row(Args a,u32 row){
@@ -596,8 +610,12 @@ template<int Batch,int Rows,int Unroll=1> DEVICE void head(Args a){
             f4 levels[Rows];
             #pragma unroll
             for(int r=0;r<Rows;r++){
-                #pragma unroll
-                for(int l=0;l<4;l++)levels[r][l]=(float)(signed char)(words[r][p]>>(8*l));
+                if constexpr(Batch>=6){
+                    levels[r]=__builtin_convertvector(q8_bytes(words[r][p]),f4);
+                }else{
+                    #pragma unroll
+                    for(int l=0;l<4;l++)levels[r][l]=(float)(signed char)(words[r][p]>>(8*l));
+                }
             }
             #pragma unroll
             for(int k=0;k<Batch;k++){
@@ -626,10 +644,12 @@ KERNEL WG256 void head1(Args a){head<1,1,6>(a);}
 KERNEL WG256 void head2(Args a){head<2,1,3>(a);}
 KERNEL WG256 void head3(Args a){head<3,1,3>(a);}
 KERNEL WG256 void head4(Args a){head<4,2,2>(a);}
-KERNEL WG256 void head5(Args a){head<5,2,1>(a);}
-KERNEL WG256 void head6(Args a){head<6,2,1>(a);}
-KERNEL WG256 void head7(Args a){head<7,2,2>(a);}
-KERNEL WG256 void head8(Args a){head<8,2,2>(a);}
+// Wider batches reuse each activation across four vocabulary rows.
+// Limit unrolling to keep one stripe of weights live at a time.
+KERNEL WG256 void head5(Args a){head<5,4,1>(a);}
+KERNEL WG256 void head6(Args a){head<6,4,1>(a);}
+KERNEL WG256 void head7(Args a){head<7,4,1>(a);}
+KERNEL WG256 void head8(Args a){head<8,4,1>(a);}
 
 // Fused MQA projections sharing the same 3072-wide input x:
 // q(4096) + k(256) + v(256) + idx_k(128) + optional idx_p(4).

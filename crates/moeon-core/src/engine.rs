@@ -1536,7 +1536,12 @@ impl Pass<'_> {
         ];
         self.run(
             HEADS[batch - 1],
-            vocabulary / if batch <= 3 { 8 } else { 16 },
+            vocabulary
+                / match batch {
+                    1..=3 => 8,
+                    4 => 16,
+                    _ => 32,
+                },
             n.div_ceil(batch),
             &[model.output.addr(), x, y],
             &[D, vocabulary, vocabulary, 0, n],

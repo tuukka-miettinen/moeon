@@ -78,10 +78,10 @@ fn main() -> Result<()> {
                     dev.run(
                         key,
                         [
-                            n.div_ceil(if id == 0 || rows <= 2 || (id == 2 && rows == 3) {
-                                8
-                            } else {
-                                16
+                            n.div_ceil(match (id, rows) {
+                                (0, _) | (_, 1..=2) | (2, 3) => 8,
+                                (2, 5..) => 32,
+                                _ => 16,
                             }) as u32,
                             if id == 0 {
                                 rows as u32
