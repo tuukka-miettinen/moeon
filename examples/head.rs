@@ -78,7 +78,11 @@ fn main() -> Result<()> {
                     dev.run(
                         key,
                         [
-                            n.div_ceil(if id == 0 || rows <= 2 { 8 } else { 16 }) as u32,
+                            n.div_ceil(if id == 0 || rows <= 2 || (id == 2 && rows == 3) {
+                                8
+                            } else {
+                                16
+                            }) as u32,
                             if id == 0 {
                                 rows as u32
                             } else {
