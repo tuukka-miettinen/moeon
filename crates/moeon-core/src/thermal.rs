@@ -80,7 +80,8 @@ pub struct Monitor {
     sensors: Vec<Sensor>,
     pub cpu: Option<Sensor>,
     cpu_pacing: CpuPacing,
-    deadline: Instant,
+    last_read: Instant,
+    pending_large: bool,
     pub paused: Duration,
     quiet: bool,
     junction_c: f32,
@@ -156,7 +157,8 @@ impl Monitor {
             peak_rpm: 0,
             resumed: Instant::now(),
             sensors,
-            deadline: Instant::now(),
+            last_read: Instant::now(),
+            pending_large: false,
             paused: Duration::ZERO,
         };
         monitor.read()?;
@@ -202,14 +204,7 @@ impl Monitor {
             .and_then(|s| s.trim().parse().ok())
             .unwrap_or_default();
         self.peak_rpm = self.peak_rpm.max(self.rpm);
-        self.deadline = Instant::now()
-            + Duration::from_millis(if self.rpm == 0 {
-                5
-            } else if self.quiet {
-                9
-            } else {
-                15
-            });
+        self.last_read = Instant::now();
         Ok(high)
     }
     pub fn poll(&mut self, d: &Device) -> Result<()> {
@@ -275,15 +270,32 @@ impl Monitor {
         thermal.max(fan).max(cpu)
     }
 
-    /// Long prefill dispatches can last longer than the sampling interval.
-    /// FP32 prefill uses many more vector dispatches. Wait at its stripe
-    /// boundaries so a pause never sits behind a full layer of queued work.
+    fn sample_due(&self, large: bool, now: Instant) -> bool {
+        let interval_ms = if large || self.rpm == 0 { 5 } else { 15 };
+        self.quiet
+            || now.duration_since(self.last_read) >= Duration::from_millis(interval_ms)
+            || (large && (moeon_hip::FP32 || self.should_pause(true, 0.)))
+    }
+
+    fn park_prefill(&mut self, now: Instant) -> bool {
+        let park = self.pending_large || self.rpm == 0 || self.sample_due(true, now);
+        self.pending_large = !park;
+        park
+    }
+
+    /// The host can enqueue a full layer before a sensor reading expires.
+    /// Wait at least every second large checkpoint so queued work can't
+    /// delay a cooling pause. Check the sample age again after the wait.
     pub fn pace(&mut self, d: &Device, large: bool) -> Result<()> {
-        if large && (self.quiet || moeon_hip::FP32) {
+        if large {
+            if !self.park_prefill(Instant::now()) {
+                return Ok(());
+            }
             d.stream.park()?;
         } else if self.quiet {
             d.sync()?;
-        } else if Instant::now() < self.deadline {
+        }
+        if !self.sample_due(large, Instant::now()) {
             return Ok(());
         }
         self.read()?;
@@ -363,13 +375,43 @@ mod tests {
                 sensor("edge", 49.),
             ],
             cpu: None,
-            deadline: Instant::now(),
+            last_read: Instant::now(),
+            pending_large: false,
             resumed: Instant::now(),
             fan: PathBuf::new(),
             rpm: 0,
             peak_rpm: 0,
             paused: Duration::ZERO,
         }
+    }
+
+    #[test]
+    fn prefill_bounds_the_queue_between_sensor_reads() {
+        let mut m = monitor(false, None);
+        let now = m.last_read;
+        // A stopped fan or a quiet profile always requires a stream wait.
+        assert!(m.park_prefill(now));
+        assert!(m.park_prefill(now));
+        assert!(m.sample_due(false, now + Duration::from_millis(5)));
+        m.rpm = 800;
+        if !moeon_hip::FP32 {
+            assert!(!m.park_prefill(now));
+            assert!(m.park_prefill(now));
+            assert!(!m.sample_due(true, now + Duration::from_millis(4)));
+        }
+        assert!(m.park_prefill(now + Duration::from_millis(5)));
+        assert!(m.sample_due(true, now + Duration::from_millis(5)));
+        assert!(!m.sample_due(false, now + Duration::from_millis(14)));
+        assert!(m.sample_due(false, now + Duration::from_millis(15)));
+        // A sample taken during decode can already exceed the prefill limit.
+        m.sensors[0].current_c = m.junction_c - 3.;
+        assert!(m.park_prefill(now));
+        assert!(m.sample_due(true, now));
+        assert!(!m.sample_due(false, now));
+        m = monitor(true, None);
+        m.rpm = 800;
+        assert!(m.park_prefill(m.last_read));
+        assert!(m.sample_due(false, m.last_read));
     }
 
     #[test]
