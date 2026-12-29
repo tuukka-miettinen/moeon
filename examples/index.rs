@@ -10,6 +10,7 @@ use std::time::Instant;
 fn main() -> Result<()> {
     let dev = Device::open()?;
     let mut monitor = Monitor::new(&dev.info.pci)?;
+    check_current(&dev)?;
     let mut seed = 417u32;
     let mut rng = || {
         seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -88,7 +89,7 @@ fn main() -> Result<()> {
         )?;
         let scratch = dev.allocate(4 * count * len)?;
         let packed_queries = dev.allocate(4 * count * 512)?;
-        let packed_keys = dev.allocate(moeon_hip::KV_BYTES * len * 128)?;
+        let packed_keys = dev.allocate(4 * len * 128)?;
         let dst = dev.allocate(4 * 2048 * count)?;
         let mut times = std::collections::BTreeMap::<&str, Vec<u128>>::new();
 
@@ -268,6 +269,113 @@ fn main() -> Result<()> {
             ));
         }
         println!("{count}x{len} ties={tied} match, µs {}", results.join(" "));
+    }
+    Ok(())
+}
+
+// Use a query that selects one component with unit weight. Each fresh
+// key then has a distinct FP32 score that rounds to the same FP16 value.
+// The historical positions still read the shuffled page table.
+fn check_current(dev: &Device) -> Result<()> {
+    const HISTORY: usize = 2047;
+    const ROWS: usize = 19;
+    const N: usize = HISTORY + ROWS;
+    const FIRST: usize = 3;
+    let cache = kv::upload(
+        dev,
+        &vec![half::f16::from_f32(0.5).to_bits(); 9 * 256 * 640],
+    )?;
+    let table = dev.upload(
+        &(0..9_u64)
+            .map(|i| cache.addr() + (8 - i) * 256 * 640 * moeon_hip::KV_BYTES as u64)
+            .collect::<Vec<_>>(),
+    )?;
+    let seq = dev.upload(&[
+        0_u64,
+        table.addr(),
+        ((ROWS as u64) << 32) | FIRST as u64,
+        HISTORY as u64,
+    ])?;
+    let rows = dev.upload(&(0..ROWS as u32).map(|t| [0, t]).collect::<Vec<_>>())?;
+    let mut keys = vec![0_f32; (FIRST + ROWS) * 128];
+    let mut queries = vec![0_f32; ROWS * 512];
+    for t in 0..ROWS {
+        keys[(FIRST + t) * 128] = 1. + (t + 1) as f32 / 131072.;
+        queries[t * 512] = 1.;
+    }
+    let fresh = dev.upload(&keys)?;
+    let q = dev.upload(&queries)?;
+    let gate = dev.upload(&[[1_f32, 0., 0., 0.]; ROWS])?;
+    let pq = dev.allocate(4 * ROWS * 512)?;
+    let pk = dev.allocate(4 * N * 128)?;
+    let scores = dev.allocate(4 * ROWS * N)?;
+    for kind in ["index_scores", "index_pair_keys", "index_packed"] {
+        // SAFETY: N keys and ROWS queries, each backed by the arrays
+        // above. The three leading fresh rows test the sequence offset.
+        unsafe {
+            dev.stream.zero(scores.addr(), scores.size())?;
+            if kind == "index_packed" {
+                dev.run(
+                    "index_pack",
+                    [N.div_ceil(8) as u32, 1, 1],
+                    256,
+                    Launch::args(
+                        &[seq.addr(), q.addr(), pq.addr(), pk.addr(), fresh.addr()],
+                        &[0, ROWS as u32, N as u32],
+                    ),
+                )?;
+                dev.run(
+                    kind,
+                    [N.div_ceil(48) as u32, ROWS.div_ceil(10) as u32, 1],
+                    128,
+                    Launch::args(
+                        &[pq.addr(), pk.addr(), gate.addr(), scores.addr()],
+                        &[HISTORY as u32, ROWS as u32, N as u32],
+                    ),
+                )?;
+            } else {
+                let (width, height) = if kind == "index_scores" {
+                    (8, 1)
+                } else {
+                    (16, 12)
+                };
+                let grid = N.div_ceil(width) as u32;
+                dev.run(
+                    kind,
+                    [grid, ROWS.div_ceil(height) as u32, 1],
+                    256,
+                    Launch::args(
+                        &[
+                            seq.addr(),
+                            rows.addr(),
+                            q.addr(),
+                            gate.addr(),
+                            scores.addr(),
+                            fresh.addr(),
+                        ],
+                        &[0, grid, N as u32, ROWS as u32],
+                    ),
+                )?;
+            }
+        }
+        dev.sync()?;
+        let mut got = vec![0_u32; ROWS * N];
+        scores.read(0, &mut got)?;
+        for (r, row) in got.as_chunks::<N>().0.iter().enumerate() {
+            for (i, &word) in row.iter().enumerate() {
+                let expected = if HISTORY + r < 2048 || i > HISTORY + r {
+                    0
+                } else {
+                    let score = if i < HISTORY {
+                        0.5
+                    } else {
+                        keys[(FIRST + i - HISTORY) * 128]
+                    };
+                    score.to_bits() | 0x80000000
+                };
+                ensure!(word == expected, "{kind} current key, row {r}, column {i}");
+            }
+        }
     }
     Ok(())
 }

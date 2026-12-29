@@ -57,13 +57,15 @@ KERNEL void tile_down(Args a){expert_tile<false,2>(a);}
 
 // Up writes 16 adjacent features for each token, then starts the
 // next 16-feature panel. Down can load both halves of a 32-feature
-// packet contiguously, with one binary16 conversion at the producer.
+// packet contiguously. Split panels add the residual of each activation.
 // When two token tiles share a weight packet we decode it only once.
-template<bool Up,int TM,int TN,bool Staged=false,int Waves=8>
+template<bool Up,int TM,int TN,bool Staged=false,int Waves=8,bool Split=false>
 DEVICE void expert_panel(Args a,Group group,int first=0){
     constexpr int width=Up?768:4096;
     constexpr int height=Up?4096:768;
     const int lane=tid()&31, u=lane%16;
+    static_assert(!Split||Staged);
+    constexpr int parts=Split?2:1;
     const int out=16*TN*(gx()*Waves+wave_id());
     if(out>=height)return;
     const auto tasks=a.at<Task>(0)+group.first;
@@ -76,18 +78,22 @@ DEVICE void expert_panel(Args a,Group group,int first=0){
         int src=u+16*i+first;
         src=src<group.count?src:0;
         if constexpr(Up&&!Staged)x[i]=a.at(1)+tasks[src].input*width;
-        else packed[i]=a.at<h16>(1)+base*(width/16)+src;
+        else packed[i]=a.at<h16>(1)+base*parts*(width/16)+src;
     }
-    acc8 acc[TM][TN]={};
+    acc8 acc[TM][TN]={},low[TM][TN]={};
     #pragma unroll 1
     for(int k=0;k<width;k+=32){
-        h16 v[TM][2];
+        h16 v[TM][2],tail[TM][2];
         #pragma unroll
         for(int i=0;i<TM;i++){
             #pragma unroll
             for(int side=0;side<2;side++){
                 if constexpr(Up&&!Staged)v[i][side]=afragment(x[i]+k+side*16);
-                else v[i][side]=packed[i][(k/16+side)*group.count];
+                else{
+                    auto src=packed[i]+(k/16+side)*parts*group.count;
+                    v[i][side]=src[0];
+                    if constexpr(Split)tail[i][side]=src[group.count];
+                }
             }
         }
         #pragma unroll
@@ -99,6 +105,10 @@ DEVICE void expert_panel(Args a,Group group,int first=0){
             for(int i=0;i<TM;i++){
                 acc[i][j]=product(v[i][0],lo,acc[i][j]);
                 acc[i][j]=product(v[i][1],hi,acc[i][j]);
+                if constexpr(Split){
+                    low[i][j]=product(tail[i][0],lo,low[i][j]);
+                    low[i][j]=product(tail[i][1],hi,low[i][j]);
+                }
             }
         }
     }
@@ -112,13 +122,20 @@ DEVICE void expert_panel(Args a,Group group,int first=0){
                 for(int j=0;j<TN;j++){
                     int r=out+16*j+u;
                     float y=acc[i][j][q];
+                    if constexpr(Split)y=fma(0x1p-11f,low[i][j][q],y);
                     if constexpr(Up){
-                        auto offset=base*height+((r/16)*group.count+t)*16+u;
+                        auto offset=base*parts*height+((r/16)*parts*group.count+t)*16+u;
                         // Preserve the original intermediate rounding. An empty
                         // constraint prevents a fused multiply directly to f16.
                         float z=square_relu(y);
                         asm("" : "+v"(z));
-                        a.at<f16>(2)[offset]=(f16)z;
+                        f16 high=(f16)z;
+                        a.at<f16>(2)[offset]=high;
+                        if constexpr(Split){
+                            float residual=(z-(float)high)*0x1p11f;
+                            asm("" : "+v"(residual));
+                            a.at<f16>(2)[offset+16*group.count]=(f16)residual;
+                        }
                     }else a.at(2)[tasks[t].output*height+r]=y;
                 }
             }
@@ -152,30 +169,42 @@ KERNEL void spread_down(Args a){
     else expert_panel<false,1,1>(a,g);
 }
 
-// Map the current panel's inputs to half fragments, ordered by K and
-// then token. The result requires 1536 bytes per route.
-KERNEL void pack_expert(Args a){
+// Group the 16-wide fragments by contraction index, then by token.
+// In a split panel the leading values of all tokens are followed by
+// their scaled residuals. The up projection writes the same layout.
+template<bool Split> DEVICE void pack_expert_inputs(Args a){
     auto g=a.at<Group>(3)[gy()];
     int t=8*gx()+tid()/32, pair=tid()%32;
     if(t>=g.count||pair>=24)return;
     const auto tasks=a.at<Task>(0)+g.first;
     int base=g.first-a.n[0];
     const auto input=a.at(1)+tasks[t].input*768+pair*32;
-    auto packed=a.at<h16>(2)+base*48+t+pair*2*g.count;
-    packed[0]=afragment(input);
-    packed[g.count]=afragment(input+16);
+    constexpr int parts=Split?2:1;
+    auto packed=a.at<h16>(2)+base*48*parts+t+pair*2*parts*g.count;
+    #pragma unroll
+    for(int i=0;i<2;i++){
+        vec16 x=panel_input(input+16*i);
+        h16 h=__builtin_convertvector(x,h16);
+        packed[i*parts*g.count]=h;
+        if constexpr(Split)packed[(2*i+1)*g.count]=split_tail(x,h);
+    }
 }
+KERNEL void pack_expert(Args a){pack_expert_inputs<false>(a);}
+KERNEL void pack_expert_split(Args a){pack_expert_inputs<true>(a);}
 
 // One wave covers up to 64 tokens and 32 output features.
 // Both projections reuse the same half-fragment layout.
-template<bool Up> DEVICE void staged_job(Args a){
+template<bool Up,bool Split=false> DEVICE void staged_job(Args a){
     auto g=a.at<Group>(3)[gy()];
-    if(g.count>32)expert_panel<Up,4,2,true>(a,g);
-    else if(g.count>16)expert_panel<Up,2,2,true>(a,g);
-    else expert_panel<Up,1,2,true>(a,g);
+    if(g.count>48)expert_panel<Up,4,2,true,8,Split>(a,g);
+    else if(g.count>32)expert_panel<Up,(Split ? 3 : 4),2,true,8,Split>(a,g);
+    else if(g.count>16)expert_panel<Up,2,2,true,8,Split>(a,g);
+    else expert_panel<Up,1,2,true,8,Split>(a,g);
 }
 KERNEL void staged_up(Args a){staged_job<true>(a);}
 KERNEL void staged_down(Args a){staged_job<false>(a);}
+KERNEL WG256 void staged_split_up(Args a){staged_job<true,true>(a);}
+KERNEL WG256 void staged_split_down(Args a){staged_job<false,true>(a);}
 
 // Both workgroups must pick the same pair within this stripe. On success
 // return the first group so both projections can index its 128 tasks.

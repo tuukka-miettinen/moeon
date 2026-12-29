@@ -336,7 +336,7 @@ fn check_split_panels(w: &Weights, dev: &Device, monitor: &mut Monitor) -> Resul
             }
         }
         let relative = (err / sq).sqrt();
-        ensure!(relative < 0.00008, "{name} relative L2 {relative}");
+        ensure!(relative < 0.000004, "{name} relative L2 {relative}");
         println!("{name} split panel relative L2 {relative:.7}");
     }
     Ok(())

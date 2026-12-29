@@ -1319,7 +1319,7 @@ enum ReadState {
 }
 
 struct Pass<'a> {
-    // Selects the projection kernel only where the large Q8 panels apply.
+    // Preserve Q8 panel and grouped expert residuals in early blocks.
     // Prepacking the GDP input or FFN output as one half would discard
     // the residual before the compensated projection could use it.
     compensate: bool,
@@ -1358,9 +1358,8 @@ impl Pass<'_> {
         // engine workspace. Grids use the bounded batch and sequence sizes.
         unsafe {
             let threads = match key {
-                "mqa_sum4" | "index_packed" | "filter_norm" | "column_prefill" | "staged_pairs" => {
-                    128
-                }
+                "mqa_sum4" | "index_packed" | "filter_norm" | "column_prefill" | "column_split"
+                | "staged_pairs" => 128,
                 "routes_wave" => 32,
                 k if k.starts_with("index_cached") => 1024,
                 _ => 256,
@@ -1385,6 +1384,9 @@ impl Pass<'_> {
                     | "mqa_sum4"
                     | "thin_down"
                     | "staged_down"
+                    | "staged_split_up"
+                    | "staged_split_down"
+                    | "column_split"
                     | "index_scores"
                     | "index_pair_keys"
                     | "index_packed"
@@ -2110,6 +2112,14 @@ impl Pass<'_> {
         self.keys(&layer.k, &layer.v, m)?;
         self.attend(&layer.out, m, false, write, next_read)
     }
+
+    // Both the KV writer and the attention reader must agree on which
+    // rows have residuals and where the score stripe ends.
+    fn attention_tiles(&self) -> Option<scratch::TiledMqa> {
+        (self.use_tiles && !moeon_hip::FP32 && self.count > 16 && self.time > 48)
+            .then(|| self.scratch.mqa.prefill_space(self.count))
+    }
+
     fn keys(&self, k: &Buffer, v: &Buffer, m: &Mqa) -> Result<()> {
         let x = self.scratch.x;
         let mq = &self.scratch.mqa;
@@ -2130,8 +2140,12 @@ impl Pass<'_> {
             self.mat(v, x, mq.v, D, 256)?;
             self.mat(&m.key, x, mq.idx, D, 128)?;
         }
+        let (key, residuals) = match self.attention_tiles() {
+            Some(space) => ("append_kv_split", space.residuals),
+            None => ("append_kv_norm", 0),
+        };
         self.run(
-            "append_kv_norm",
+            key,
             self.count,
             1,
             &[
@@ -2142,10 +2156,12 @@ impl Pass<'_> {
                 mq.idx,
                 m.kn.addr(),
                 m.kb.addr(),
+                residuals,
             ],
             &[m.index],
         )
     }
+
     fn attend(
         &self,
         out: &Buffer,
@@ -2157,6 +2173,7 @@ impl Pass<'_> {
         let b = self.b;
         let x = self.scratch.x;
         let mq = &self.scratch.mqa;
+        let tiles = self.attention_tiles();
         if self.time > 2048 {
             if self.use_tiles && self.count <= 4 {
                 const KEYS: [&str; 4] = [
@@ -2195,6 +2212,12 @@ impl Pass<'_> {
                     self.mat(&m.proj, x, mq.proj, D, 4)?;
                 }
             }
+            // The normalized index keys of the current rows still live
+            // immediately after the 512-wide index queries.
+            let (scores, score_words, fresh) = match tiles {
+                Some(space) => (space.scores, space.score_words, mq.idx),
+                None => (mq.scores, mq.score_words, 0),
+            };
             // x is dead after the index projections. Pack a single
             // conversation once, then reuse the keys in every stripe.
             let packed = self
@@ -2206,13 +2229,14 @@ impl Pass<'_> {
                     "index_pack",
                     self.time.div_ceil(8),
                     1,
-                    &[self.tables.seq, mq.query, x, keys],
+                    &[self.tables.seq, mq.query, x, keys, fresh],
                     &[m.index, self.count, self.time],
                 )?;
             }
             // The normalized query in y is dead. Keep only the selected
             // positions there and stripe the scores by actual history.
-            let mut stripe = mq.score_words / self.time;
+            // Tiled attention still needs the residuals of the fresh KV rows.
+            let mut stripe = score_words / self.time;
             if b.quiet_wait {
                 // Keep a single sparse-index dispatch near or below the
                 // work of 4,096 inputs over 16,384 history positions.
@@ -2228,7 +2252,7 @@ impl Pass<'_> {
                         "index_packed",
                         (history + n).div_ceil(48),
                         n.div_ceil(10),
-                        &[x + offset(512), keys, mq.proj + offset(4), mq.scores],
+                        &[x + offset(512), keys, mq.proj + offset(4), scores],
                         &[history, n, self.time],
                     )?;
                 } else {
@@ -2249,7 +2273,8 @@ impl Pass<'_> {
                             rows,
                             mq.query + offset(512),
                             mq.proj + offset(4),
-                            mq.scores,
+                            scores,
+                            fresh,
                         ],
                         &[m.index, grid, self.time, n],
                     )?;
@@ -2269,14 +2294,15 @@ impl Pass<'_> {
                     },
                     n,
                     1,
-                    &[self.tables.seq, rows, mq.scores, b.y.addr() + offset(2048)],
+                    &[self.tables.seq, rows, scores, b.y.addr() + offset(2048)],
                     &[self.time],
                 )?;
             }
         }
-        if self.use_tiles && !moeon_hip::FP32 && self.count > 16 && self.time > 48 {
-            let z = mq.scores;
-            let mut stripe = mq.score_words / (16 * 2048);
+        if let Some(space) = tiles {
+            let z = space.scores;
+            let residuals = space.residuals;
+            let mut stripe = space.score_words / (16 * 2048);
             if b.quiet_wait {
                 stripe = stripe.min(2112);
             }
@@ -2288,8 +2314,8 @@ impl Pass<'_> {
                 let top = b.y.addr() + offset(2048);
                 let dest = x + offset(4096);
                 let window = self.time.min(2048);
-                // The index has finished using x. Store the packed queries
-                // in the first half of this stripe's output until mqa_sum4.
+                // Each query and its residual temporarily occupy exactly
+                // one FP32 output row. The index has finished using x.
                 let (kernel, query, keys) = if n * window >= 32 * 1024 {
                     self.run("pack_queries", n, 1, &[q, dest], &[])?;
                     ("mqa_packed", dest, 256)
@@ -2300,7 +2326,7 @@ impl Pass<'_> {
                     kernel,
                     window.div_ceil(keys),
                     n,
-                    &[self.tables.seq, rows, query, z, top],
+                    &[self.tables.seq, rows, query, z, top, residuals],
                     &[m.index],
                 )?;
                 self.run("mqa_prob", 16, n, &[self.tables.seq, rows, z], &[])?;
@@ -2308,7 +2334,7 @@ impl Pass<'_> {
                     "mqa_sum4",
                     n,
                     1,
-                    &[self.tables.seq, rows, z, dest, top],
+                    &[self.tables.seq, rows, z, dest, top, residuals],
                     &[m.index],
                 )?;
             }
@@ -2827,27 +2853,36 @@ impl Pass<'_> {
             self.tick("vector_experts")?;
         }
         let mut first = tiles.start;
-        // Storing half fragments doubles the number of rows per stripe.
-        let panel_cap = cap * 2;
+        // Each split input and intermediate needs two FP16 fragments.
+        // Ordinary panels can hold twice as many rows in the same space.
+        let split = self.compensate;
+        let panel_cap = if split { cap } else { cap * 2 };
         for stripe in plan.groups[tiles.clone()].chunks((panel_cap / 64).max(1)) {
             let table = groups + (first * 8) as u64;
             let base = stripe[0][0] as usize;
             let last = stripe.last().unwrap();
             debug_assert!(last[0] as usize + last[1] as usize - base <= panel_cap);
             // Keep the direct gather when the pack would see little reuse.
-            let narrow = last[0] as usize + last[1] as usize - base <= 16 * stripe.len()
+            let narrow = !split
+                && last[0] as usize + last[1] as usize - base <= 16 * stripe.len()
                 && stripe.iter().all(|g| g[1] <= 32);
             let (up, grid, src) = if narrow {
                 ("thin_up", 32, b.latent.addr())
             } else {
                 self.run(
-                    "pack_expert",
+                    if split {
+                        "pack_expert_split"
+                    } else {
+                        "pack_expert"
+                    },
                     8,
                     stripe.len(),
                     &[tasks, b.latent.addr(), scratch.auxiliary, table],
                     &[base],
                 )?;
-                if b.columns {
+                if split {
+                    ("staged_split_up", 16, scratch.auxiliary)
+                } else if b.columns {
                     ("staged_pairs", 32, scratch.auxiliary)
                 } else {
                     ("staged_up", 16, scratch.auxiliary)
@@ -2860,12 +2895,12 @@ impl Pass<'_> {
                 &[tasks, src, scratch.raw, table],
                 &[base, stripe.len()],
             )?;
-            let (down, grid) = if b.columns {
-                ("column_prefill", 6)
-            } else if narrow {
-                ("thin_down", 6)
-            } else {
-                ("staged_down", 3)
+            let (down, grid) = match (b.columns, split) {
+                (true, true) => ("column_split", 6),
+                (true, false) => ("column_prefill", 6),
+                (false, true) => ("staged_split_down", 3),
+                (false, false) if narrow => ("thin_down", 6),
+                (false, false) => ("staged_down", 3),
             };
             self.run(
                 down,

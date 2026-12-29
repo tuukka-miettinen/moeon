@@ -4,6 +4,15 @@ DEVICE u32 ordered(float x){
     u32 bits=__builtin_bit_cast(u32,x==0.f?0.f:x);
     return bits ^ ((bits>>31)?0xffffffffu:0x80000000u);
 }
+
+// Use normalized keys before the cache cast whenever the row belongs
+// to the current prefill. Other rows come from the stored pages.
+DEVICE float index_key(u64 current,Sequence seq,u32 row,u32 col,const KvElement GLOBAL* cached){
+    if(current&&row>=seq.history)
+        return global_ptr<const float>(current)[128*(seq.start+row-seq.history)+col];
+    return (float)cached[col];
+}
+
 KERNEL void index_scores(Args a){
     int t=gy(), lane=tid()&31;
     Row row=a.at<Row>(1)[t];
@@ -17,7 +26,7 @@ KERNEL void index_scores(Args a){
         float d[4]={};
         #pragma unroll
         for(int i=lane;i<128;i+=32){
-            float key=(float)src[i];
+            float key=index_key(a.p[5],seq,j,i,src);
             #pragma unroll
             for(int h=0;h<4;h++)d[h]=fma(q[128*h+i],key,d[h]);
         }
@@ -322,7 +331,8 @@ template<int Rows, int Keys> DEVICE void key_block(Args a){
         #pragma unroll
         for(int p=0;p<Keys;p++){
             #pragma unroll
-            for(int k=0;k<4;k++) keys[p][k]=j+p<limit ? (float)src[p*KV+32*k+lane] : 0.f;
+            for(int k=0;k<4;k++)
+                keys[p][k]=j+p<limit?index_key(a.p[5],seq,j+p,32*k+lane,src+p*KV):0.f;
         }
         #pragma unroll
         for(int r=0;r<Rows;r++){
@@ -355,9 +365,8 @@ template<int Rows, int Keys> DEVICE void key_block(Args a){
 KERNEL void index_pair_keys(Args a){key_block<12,2>(a);}
 
 // Pack the same four components that each lane of index_scores
-// accumulates in order. Keep each key in its original cache precision.
+// accumulates in order. Fresh FP32 keys and cached keys share a layout.
 // The caller supplies one conversation and all its visible keys.
-using Kv4=KvElement __attribute__((ext_vector_type(4)));
 KERNEL void index_pack(Args a){
     const u32 c=tid()%32,t=gx()*8+tid()/32;
     if(t<a.n[1]){
@@ -371,11 +380,12 @@ KERNEL void index_pack(Args a){
         }
     }
     if(t<a.n[2]){
-        auto src=position(a.at<Sequence>(0)[0],a.n[0],t)+512;
-        Kv4 v;
+        auto seq=a.at<Sequence>(0)[0];
+        auto src=position(seq,a.n[0],t)+512;
+        f4 v;
         #pragma unroll
-        for(int i=0;i<4;i++)v[i]=src[i*32+c];
-        a.at<Kv4>(3)[t*32+c]=v;
+        for(int i=0;i<4;i++)v[i]=index_key(a.p[4],seq,t,i*32+c,src);
+        a.at<f4>(3)[t*32+c]=v;
     }
 }
 
@@ -394,8 +404,7 @@ KERNEL WG128 void index_packed(Args a){
     for(int p=0;p<Keys;p++){
         #pragma unroll
         for(int g=0;g<4;g++){
-            auto v=a.at<Kv4>(1)[(j+p<limit?j+p:j)*32+g*8+lane];
-            keys[p][g]=__builtin_convertvector(v,f4);
+            keys[p][g]=a.at<f4>(1)[(j+p<limit?j+p:j)*32+g*8+lane];
         }
     }
     #pragma unroll

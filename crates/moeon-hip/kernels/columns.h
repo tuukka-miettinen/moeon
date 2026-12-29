@@ -143,7 +143,9 @@ template<int Rows> DEVICE h16 unturn(const u32* tile,int row,f16 scale,int side)
                                         8,24,9,25,10,26,11,27,12,28,13,29,14,30,15,31);
     return __builtin_bit_cast(h16,pairs)*scale;
 }
-template<int TM> DEVICE void column_group(Args a,Group group){
+template<int TM,bool Split=false> DEVICE void column_group(Args a,Group group){
+    static_assert(!Split||TM<=4);
+    constexpr int parts=Split?2:1;
     // Paired groups split each 128-row stripe in half. Both workgroups
     // consume two separate 64-token panels and keep eight accumulators.
     constexpr int width=4096, height=768, TN=TM==8?1:2;
@@ -161,9 +163,9 @@ template<int TM> DEVICE void column_group(Args a,Group group){
     for(int i=0;i<TM;i++){
         int src=u+16*(i%4);
         if constexpr(TM!=8)src=src<group.count?src:0;
-        packed[i]=a.at<h16>(1)+(base+(i/4)*64)*(width/16)+src;
+        packed[i]=a.at<h16>(1)+(base+(i/4)*64)*parts*(width/16)+src;
     }
-    acc8 acc[TM][TN]={};
+    acc8 acc[TM][TN]={},low[TM][TN]={};
     Word4 next=load_columns<Rows>(w+first/2);
     #pragma unroll 1
     for(int block=0;block<blocks;block++){
@@ -189,12 +191,14 @@ template<int TM> DEVICE void column_group(Args a,Group group){
             }
             continue;
         }
-        h16 v[TM][2];
+        h16 v[TM][2],tail[TM][2];
         #pragma unroll
         for(int i=0;i<TM;i++){
             #pragma unroll
             for(int side=0;side<2;side++){
-                v[i][side]=packed[i][(2*block+side)*group.count];
+                auto src=packed[i]+(2*block+side)*parts*group.count;
+                v[i][side]=src[0];
+                if constexpr(Split)tail[i][side]=src[group.count];
             }
         }
         #pragma unroll
@@ -206,6 +210,10 @@ template<int TM> DEVICE void column_group(Args a,Group group){
             for(int i=0;i<TM;i++){
                 acc[i][j]=product(v[i][0],lo,acc[i][j]);
                 acc[i][j]=product(v[i][1],hi,acc[i][j]);
+                if constexpr(Split){
+                    low[i][j]=product(tail[i][0],lo,low[i][j]);
+                    low[i][j]=product(tail[i][1],hi,low[i][j]);
+                }
             }
         }
     }
@@ -219,18 +227,20 @@ template<int TM> DEVICE void column_group(Args a,Group group){
                 for(int j=0;j<TN;j++){
                     int r=out+16*j+u;
                     float y=acc[i][j][q];
+                    if constexpr(Split)y=fma(0x1p-11f,low[i][j][q],y);
                     a.at(2)[tasks[t].output*height+r]=y;
                 }
             }
         }
     }
 }
-KERNEL __attribute__((amdgpu_flat_work_group_size(128,128)))
-void column_prefill(Args a){
+template<bool Split> DEVICE void column_job(Args a){
     auto group=a.at<Group>(3)[gy()];
-    if(paired_groups<false>(a,group))column_group<8>(a,group);
-    else if(group.count>48)column_group<4>(a,group);
-    else if(group.count>32)column_group<3>(a,group);
-    else if(group.count>16)column_group<2>(a,group);
-    else column_group<1>(a,group);
+    if(!Split&&paired_groups<false>(a,group))column_group<8>(a,group);
+    else if(group.count>48)column_group<4,Split>(a,group);
+    else if(group.count>32)column_group<3,Split>(a,group);
+    else if(group.count>16)column_group<2,Split>(a,group);
+    else column_group<1,Split>(a,group);
 }
+KERNEL WG128 void column_prefill(Args a){column_job<false>(a);}
+KERNEL WG128 void column_split(Args a){column_job<true>(a);}

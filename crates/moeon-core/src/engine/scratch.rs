@@ -4,7 +4,7 @@
 //! | --- | --- | --- |
 //! | Route | x, router scores and packed router inputs | unused |
 //! | GDP | x, one stripe of raw, filtered and gate | packed input |
-//! | MQA | x, q, KV or index query, projection, score stripe | normalized query, then top positions |
+//! | MQA | x, q, KV or index query, projection, score stripe, KV residuals | normalized query, then top positions |
 //! | Shared FFN | x, packed up projection or one FP32 stripe | down projection |
 //! | Experts | all ranked outputs, up stripe, packed inputs or partials | shared result |
 //! | Expand | x (replaces ranked outputs after combine) | shared result |
@@ -72,6 +72,33 @@ pub(super) struct MqaRows {
     pub score_words: usize,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct TiledMqa {
+    pub scores: u64,
+    pub score_words: usize,
+    pub residuals: u64,
+}
+
+impl MqaRows {
+    // At the end of the score arena, allow 256 FP16 key residuals
+    // and 256 FP16 value residuals per input. Slot zero supplies zeros
+    // for older positions.
+    pub fn prefill_space(&self, n: usize) -> TiledMqa {
+        debug_assert!(n > 16);
+        let words = self.score_words - 256 * (n + 1);
+        // Both packed probabilities and KV residuals are read as 16
+        // halves at a time. An odd row count or batch limit can put
+        // either end of the arena between 32-byte fragment boundaries.
+        let scores = self.scores.next_multiple_of(32);
+        let residuals = (self.scores + (4 * words) as u64) & !31;
+        TiledMqa {
+            scores,
+            score_words: ((residuals - scores) / 4) as usize,
+            residuals,
+        }
+    }
+}
+
 pub(super) struct ExpertRows {
     pub raw: u64,
     pub capacity: usize,
@@ -89,7 +116,8 @@ impl Scratch {
         let dense = D * n + n.min(DENSE_STRIPE) * DENSE;
         let draft = n * 3 * D;
         // For column reductions each of 16 rows may need ten 8-way
-        // partials. Longer inputs use the auxiliary area for FP16 gathers.
+        // partials. Longer inputs use it for the FP16 gathers and,
+        // on the compensated path, their residuals.
         let small = n.min(16) * SELECT * (LATENT + EXPANDED + 8 * LATENT);
         let experts = n * OUTPUTS + (n * SELECT).min(8192) * (EXPANDED + LATENT);
         4 * delta.max(mqa).max(dense).max(draft).max(small).max(experts)
@@ -97,10 +125,10 @@ impl Scratch {
 
     // After normalization and projection, the space below the live
     // attention queries can hold 512 floats per index query followed
-    // by 128 cache elements per key. A long history may not fit.
+    // by 128 floats per key. A long history may not fit.
     pub fn index_keys(&self, n: usize, history: usize) -> Option<u64> {
         let keys = self.x + (4 * 512 * n) as u64;
-        (keys + (moeon_hip::KV_BYTES * 128 * history) as u64 <= self.mqa.q).then_some(keys)
+        (keys + (4 * 128 * history) as u64 <= self.mqa.q).then_some(keys)
     }
 
     pub fn new(base: u64, bytes: usize, n: usize) -> Self {
@@ -131,11 +159,12 @@ impl Scratch {
             assert!(SELECT * n * (EXPANDED + 8 * LATENT) <= available);
             SELECT * n
         } else {
-            // Each FP32 up row can hold two FP16 rows. Both need
-            // LATENT half values when gathering the inputs to a tile.
+            // An FP32 row holds either two ordinary FP16 rows or
+            // one row with a residual. Both use the same ratio of
+            // gathered inputs to expanded activations.
             (available / (EXPANDED + LATENT)).min(MAX_ACTIVATIONS)
         };
-        assert!(capacity > 0 && (n < 64 || capacity >= 32));
+        assert!(capacity > 0 && (n < 64 || capacity >= 64));
         Self {
             x: base,
             temp: at(raw),
@@ -151,7 +180,8 @@ impl Scratch {
                 k: at(k),
                 v: at(k + 256 * n),
                 idx: at(k + 512 * n),
-                // append_kv consumes all three rows before center_query.
+                // Reuse k and v only. The normalized index keys at idx
+                // still feed selection for the current batch.
                 query: at(k),
                 proj: at(proj),
                 scores: at(scores),
@@ -202,7 +232,7 @@ mod tests {
                 }
                 let m = &s.mqa;
                 assert_eq!(next(s.x, MQA_WIDTH * n), m.q);
-                let key_words = 128 * moeon_hip::KV_BYTES / 4;
+                let key_words = 128;
                 let history = (MQA_WIDTH - 512) * n / key_words;
                 let keys = s.index_keys(n, history).unwrap();
                 assert_eq!(keys, next(s.x, 512 * n));
@@ -212,11 +242,27 @@ mod tests {
                 assert_eq!(next(m.k, 256 * n), m.v);
                 assert_eq!(next(m.v, 256 * n), m.idx);
                 assert_eq!(next(m.idx, 128 * n), m.proj);
-                assert!(next(m.query, 512 * n) <= m.proj);
+                assert_eq!(next(m.query, 512 * n), m.idx);
                 assert_eq!(next(m.proj, 4 * n), m.scores);
                 assert!(m.score_words >= (n.min(8) * context).max(16 * 2048));
                 assert_eq!(next(m.scores, m.score_words), end);
+                if n > 16 {
+                    let tiles = m.prefill_space(n);
+                    // Both a full index row and a full softmax row must fit.
+                    assert!(tiles.score_words >= context.max(16 * 2048));
+                    assert!(tiles.scores >= m.scores && tiles.scores - m.scores < 32);
+                    assert!(tiles.scores.is_multiple_of(32));
+                    assert_eq!(next(tiles.scores, tiles.score_words), tiles.residuals);
+                    assert!(tiles.residuals.is_multiple_of(32));
+                    let used = next(tiles.residuals, 256 * (n + 1));
+                    assert!(used <= end && end - used < 32);
+                }
                 let e = &s.experts;
+                if n >= 64 {
+                    // A group of 64 routes always fits, even with an
+                    // FP16 residual for each input and activation.
+                    assert!(e.capacity >= 64);
+                }
                 assert_eq!(next(s.x, n * OUTPUTS), e.raw);
                 assert_eq!(next(e.raw, e.capacity * EXPANDED), e.auxiliary);
                 assert!(

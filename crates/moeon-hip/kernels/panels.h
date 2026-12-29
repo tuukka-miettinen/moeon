@@ -89,6 +89,19 @@ DEVICE vec16 panel_input(const float GLOBAL* p){
     return x;
 }
 
+// The scaled residual uses the same FP16 format as the leading part.
+DEVICE h16 split_tail(vec16 x,h16 hi){
+    vec16 low=(x-__builtin_convertvector(hi,vec16))*0x1p11f;
+    #pragma unroll
+    for(int i=0;i<16;i++){
+        // Keep the FP32 subtraction separate from the final half cast.
+        float v=low[i];
+        asm("" : "+v"(v));
+        low[i]=v;
+    }
+    return __builtin_convertvector(low,h16);
+}
+
 // Keep the rounding error of each half as a second half scaled by 2^11.
 // Within each group of 16 rows, store the high fragments of a 32-wide
 // packet together, then its low fragments in the same order.
@@ -122,16 +135,8 @@ template<bool Quantized> DEVICE void pack_split_panel(Args a){
             x=panel_input(a.at(0)+r*width+32*packet+16*side);
         }
         h16 hi=__builtin_convertvector(x,h16);
-        vec16 lo=(x-__builtin_convertvector(hi,vec16))*0x1p11f;
-        #pragma unroll
-        for(int i=0;i<16;i++){
-            // Keep the FP32 subtraction separate from the final half cast.
-            float v=lo[i];
-            asm("" : "+v"(v));
-            lo[i]=v;
-        }
         dst[16*side]=hi;
-        dst[32+16*side]=__builtin_convertvector(lo,h16);
+        dst[32+16*side]=split_tail(x,hi);
     }
 }
 KERNEL WG256 void panel_split_w(Args a){pack_split_panel<true>(a);}
@@ -148,7 +153,7 @@ KERNEL WG256 void panel_split(Args a){
     if(out>=height||tok>=rows)return;
     const auto x=a.at<h16>(1)+tok/16*width*2+u;
     const auto w=a.at<h16>(0)+out/16*width*2+u;
-    acc8 acc[4][2]={}, low[4][2]={};
+    acc8 acc[4][2]={}, low[4][2]={}, partials[4][2]={};
     for(int k=0;k<width;k+=32){
         #pragma unroll
         for(int p=0;p<2;p++){
@@ -170,6 +175,18 @@ KERNEL WG256 void panel_split(Args a){
                 }
             }
         }
+        // Limit each main WMMA sum to 256 products. Add complete blocks
+        // in FP32 before applying the first-order residual.
+        if((k+32)%256==0){
+            #pragma unroll
+            for(int i=0;i<4;i++){
+                #pragma unroll
+                for(int j=0;j<2;j++){
+                    partials[i][j]+=acc[i][j];
+                    acc[i][j]={};
+                }
+            }
+        }
     }
     #pragma unroll
     for(int i=0;i<4;i++){
@@ -178,7 +195,7 @@ KERNEL WG256 void panel_split(Args a){
             #pragma unroll
             for(int m=0;m<8;m++){
                 const int t=tok+16*i+2*m+lane/16,r=out+16*j+u;
-                float y=fma(0x1p-11f,low[i][j][m],acc[i][j][m]);
+                float y=fma(0x1p-11f,low[i][j][m],acc[i][j][m]+partials[i][j][m]);
                 if(t<rows&&r<height)a.at(2)[t*stride+r]=a.n[3]?square_relu(y):y;
             }
         }

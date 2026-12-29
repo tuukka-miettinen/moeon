@@ -8,6 +8,22 @@ use moeon_router::{EXPANDED, LATENT, PLANE, host::pack_columns};
 
 const OFFSET: usize = 7;
 
+// Independent double-precision dot on the original quantized rows.
+fn dot(w: &[u8], x: &[f64]) -> f64 {
+    let mut acc = 0.;
+    const LEVELS: [f64; 8] = [0., 0.5, 1., 1.5, 2., 3., 4., 6.];
+    for (p, g) in w.as_chunks::<17>().0.iter().zip(x.as_chunks::<32>().0) {
+        let scale = 2f64.powi(i32::from(p[0]) - 127);
+        for j in 0..32 {
+            let code = p[1 + j % 16] >> (4 * (j / 16));
+            let level = LEVELS[usize::from(code & 7)];
+            let f = level * if code & 8 == 0 { scale } else { -scale };
+            acc = f.mul_add(g[j], acc);
+        }
+    }
+    acc
+}
+
 // Follow the wave and partition reductions in the sparse GPU kernels,
 // reading the untouched GGUF rows. This catches changes in addition order
 // that a tolerance check against the dense kernel would miss.
@@ -52,6 +68,9 @@ fn main() -> Result<()> {
     let n: usize = widths.iter().sum();
     let raw = &weights.data("blk.3.ffn_down_exps.weight")?[..PLANE * 64];
     let rows = dev.upload(raw)?;
+    let up_raw = &weights.data("blk.3.ffn_up_exps.weight")?[..PLANE * 64];
+    let up = dev.upload(up_raw)?;
+    let input_id = |i: usize| (i * 11 + 23) % n;
     let mut packed = vec![0u8; raw.len()];
     for (a, b) in raw
         .as_chunks::<PLANE>()
@@ -73,9 +92,9 @@ fn main() -> Result<()> {
             for _ in 0..count {
                 // Both kernels must honor noncontiguous result ranks.
                 tasks.push([
-                    0,
+                    up.addr() + (expert_id(expert) * PLANE) as u64,
                     base + (expert_id(expert) * PLANE) as u64,
-                    ((n - 1 - i) as u64) << 32,
+                    (((n - 1 - i) as u64) << 32) | input_id(i) as u64,
                 ]);
                 i += 1;
             }
@@ -85,7 +104,7 @@ fn main() -> Result<()> {
         }
     }
     let descriptors = dev.upload(&tasks)?;
-    let groups = dev.upload(&groups)?;
+    let table = dev.upload(&groups)?;
     let mut seed = 0x5f715u32;
     let mut next = || {
         seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -206,7 +225,7 @@ fn main() -> Result<()> {
                 [grid, widths.len() as u32, 1],
                 threads,
                 Launch::args(
-                    &[base, x.addr(), dst.addr(), groups.addr()],
+                    &[base, x.addr(), dst.addr(), table.addr()],
                     &[OFFSET as u32, widths.len() as u32],
                 ),
             )?;
@@ -226,5 +245,131 @@ fn main() -> Result<()> {
         }
     }
     println!("{} panels and {n} rows matched bit for bit", widths.len());
+
+    let mut seed = 0x5f715u32;
+    let latent_input: Vec<_> = (0..n * LATENT)
+        .map(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as f32 / 8388608. - 1.
+        })
+        .collect();
+    let latent = dev.upload(&latent_input)?;
+    // Reuse scratch for the input gather and x for expanded activations.
+    // Two half fragments occupy the same space as one FP32 element.
+    let mut accurate = Vec::new();
+    let mut legacy = Vec::new();
+    for pass in 0..10 {
+        // Compare standard panels and compensated panels using
+        // identical inputs. Repeat the column layout to detect drift.
+        let old = pass == 0;
+        let col = pass != 1;
+        let base = descriptors.addr() + if col { ((n + OFFSET) * 24) as u64 } else { 0 };
+        let spec = &[OFFSET as u32, widths.len() as u32];
+        monitor.pace(&dev, true)?;
+        // SAFETY: descriptors cover n inputs and output ranks. The
+        // latent and expanded rows each fit an FP16 pair per element.
+        // The last group and the padded leading task offsets stay in bounds.
+        unsafe {
+            dev.stream.zero(dst.addr(), dst.size())?;
+            dev.run(
+                if old {
+                    "pack_expert"
+                } else {
+                    "pack_expert_split"
+                },
+                [8, widths.len() as u32, 1],
+                256,
+                Launch::args(&[base, latent.addr(), scratch.addr(), table.addr()], spec),
+            )?;
+            dev.run(
+                if old { "staged_up" } else { "staged_split_up" },
+                [16, widths.len() as u32, 1],
+                256,
+                Launch::args(&[base, scratch.addr(), x.addr(), table.addr()], spec),
+            )?;
+            dev.run(
+                if old {
+                    "column_prefill"
+                } else if col {
+                    "column_split"
+                } else {
+                    "staged_split_down"
+                },
+                [if col { 6 } else { 3 }, widths.len() as u32, 1],
+                if col { 128 } else { 256 },
+                Launch::args(&[base, x.addr(), dst.addr(), table.addr()], spec),
+            )?;
+        }
+        dev.sync()?;
+        dst.read(0, &mut out)?;
+        ensure!(
+            out.as_chunks::<LATENT>()
+                .0
+                .iter()
+                .all(|s| s.iter().all(|v| v.is_finite()) && s.iter().any(|&v| v != 0.))
+        );
+        if old {
+            legacy.clone_from(&out);
+        } else if !col {
+            accurate.clone_from(&out);
+        } else {
+            let bad = out
+                .iter()
+                .zip(&accurate)
+                .filter(|(x, y)| x.to_bits() != y.to_bits())
+                .count();
+            ensure!(bad == 0, "pass {pass} {bad} differences");
+        }
+    }
+    println!(
+        "{} panels, {n} token rows, all {} output values bit-exact across layouts and 8 repeats",
+        widths.len(),
+        accurate.len()
+    );
+    // Evaluate the last real row of every group with FP64 weights,
+    // inputs, activation and both matrix products.
+    let mut errs = [0.; 2];
+    let mut mag = 0.;
+    let mut improved = 0;
+    for (expert, &[first, count]) in groups.iter().enumerate() {
+        let i = first as usize - OFFSET + count as usize - 1;
+        let row: Vec<f64> = latent_input[input_id(i) * LATENT..][..LATENT]
+            .iter()
+            .map(|&x| x as f64)
+            .collect();
+        let start = expert_id(expert) * PLANE;
+        let u = &up_raw[start..start + PLANE];
+        let d = &raw[start..start + PLANE];
+        let expanded: Vec<f64> = u
+            .as_chunks::<{ LATENT / 32 * 17 }>()
+            .0
+            .iter()
+            .map(|r| (16. * (dot(r, &row).max(0.) / 16.).tanh()).powi(2))
+            .collect();
+        let mut totals = [0.0; 2];
+        for (j, w) in d.as_chunks::<{ EXPANDED / 32 * 17 }>().0.iter().enumerate() {
+            let v = dot(w, &expanded);
+            let off = (n - 1 - i) * LATENT + j;
+            mag += v * v;
+            for (p, buf) in [&legacy, &accurate].into_iter().enumerate() {
+                totals[p] += (buf[off] as f64 - v).powi(2);
+            }
+        }
+        improved += usize::from(totals[1] < totals[0]);
+        for k in 0..2 {
+            errs[k] += totals[k];
+        }
+    }
+    println!(
+        "direct FP64 relative L2 ordinary {:.7e}, split {:.7e}, better rows {}/{}",
+        (errs[0] / mag).sqrt(),
+        (errs[1] / mag).sqrt(),
+        improved,
+        widths.len()
+    );
+    ensure!(
+        (errs[1] / mag).sqrt() < 1e-5 && errs[1] < errs[0] * 0.1 && improved == widths.len(),
+        "inaccurate split expert output"
+    );
     Ok(())
 }

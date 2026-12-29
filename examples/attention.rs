@@ -112,6 +112,10 @@ fn main() -> Result<()> {
     let dev = Device::open()?;
     let mut monitor = Monitor::new(&dev.info.pci)?;
     check_cache_write(&dev)?;
+    if !moeon_hip::FP32 {
+        check_probabilities(&dev)?;
+        check_prefill(&dev)?;
+    }
     let mut seed = 2147u32;
     let mut rng = || {
         seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -154,6 +158,8 @@ fn main() -> Result<()> {
         )?;
         let dest = dev.allocate(4 * 4096 * count)?;
         let scratch = dev.allocate(4 * 16 * 16 * 260 * count)?;
+        // These pages were generated as FP16, so they have no residual.
+        let residuals = dev.upload(&vec![0u16; (count + 1) * 512])?;
         let mut reference = vec![0f32; count * 4096];
         let mut p = vec![];
         let mut matrix = Vec::new();
@@ -183,9 +189,19 @@ fn main() -> Result<()> {
                 if kind == "packed" {
                     // The packed queries temporarily borrow the output.
                     run("pack_queries", count, 1, &[q, d])?;
-                    run("mqa_packed", window.div_ceil(256), count, &[s, r, d, z, a])
+                    run(
+                        "mqa_packed",
+                        window.div_ceil(256),
+                        count,
+                        &[s, r, d, z, a, residuals.addr()],
+                    )
                 } else {
-                    run("mqa_logits", window.div_ceil(128), count, &[s, r, q, z, a])
+                    run(
+                        "mqa_logits",
+                        window.div_ceil(128),
+                        count,
+                        &[s, r, q, z, a, residuals.addr()],
+                    )
                 }
             };
             if matches!(kind, "matrix" | "packed") {
@@ -222,7 +238,7 @@ fn main() -> Result<()> {
                         } else {
                             "mqa_sum"
                         };
-                        run(sum, count, 1, &[s, r, z, d, a])?;
+                        run(sum, count, 1, &[s, r, z, d, a, residuals.addr()])?;
                     }
                 }
                 Ok(())
@@ -266,7 +282,7 @@ fn main() -> Result<()> {
                 }
             }
             ensure!(
-                rel < 0.003,
+                rel < 0.00009,
                 "{kind} history={history}, relative L2 {rel}, {:?} vs {:?}",
                 &observed[..3],
                 &reference[..3]
@@ -287,5 +303,232 @@ fn main() -> Result<()> {
             p.join(", ")
         );
     }
+    Ok(())
+}
+
+// Isolate the in-place softmax from both matrix products. A score of
+// -20 gives a nonzero probability that a single unscaled half would erase.
+fn check_probabilities(dev: &Device) -> Result<()> {
+    use half::f16;
+    const WINDOW: usize = 2048;
+    let lengths = [1_usize, 17, WINDOW];
+    let seq = dev.upload(&lengths.map(|n| [0_u64, 0, 1 << 32, (n - 1) as u64]))?;
+    let rows = dev.upload(&[[0_u32, 0], [1, 0], [2, 0]])?;
+    let mut scores = vec![f32::NAN; lengths.len() * 16 * WINDOW];
+    for (i, row) in scores.as_chunks_mut::<WINDOW>().0.iter_mut().enumerate() {
+        let n = lengths[i / 16];
+        row[..n].fill(-20.);
+        row[0] = 0.;
+        if n > 1 {
+            row[1] = -0.5 - (i % 16) as f32 * 0.125;
+        }
+    }
+    let work = dev.upload(&scores)?;
+    // SAFETY: Each head owns WINDOW floats. The softmax only reads
+    // sequence lengths and row offsets, with no KV page access.
+    unsafe {
+        dev.run(
+            "mqa_prob",
+            [16, lengths.len() as u32, 1],
+            256,
+            Launch::args(&[seq.addr(), rows.addr(), work.addr()], &[]),
+        )?;
+    }
+    dev.sync()?;
+    let mut halves = vec![0_u16; scores.len() * 2];
+    work.read(0, &mut halves)?;
+    let mut worst = 0_f64;
+    let mut tiny = 0;
+    for (i, row) in scores.as_chunks::<WINDOW>().0.iter().enumerate() {
+        let n = lengths[i / 16];
+        let mass: f64 = row[..n].iter().map(|&v| f64::from(v).exp()).sum();
+        let (hi, lo) = halves[i * 2 * WINDOW..].split_at(WINDOW);
+        for (j, &v) in row[..n].iter().enumerate() {
+            let p = f64::from(v).exp() / mass;
+            let actual =
+                (f16::from_bits(hi[j]).to_f64() + f16::from_bits(lo[j]).to_f64() / 2048.) / 32768.;
+            ensure!(
+                actual.is_finite() && actual > 0.,
+                "invalid probability {i}/{j}"
+            );
+            worst = worst.max((actual / p - 1.).abs());
+            tiny += usize::from(f16::from_f64(p) == f16::ZERO);
+        }
+        for j in n..n.next_multiple_of(16) {
+            ensure!(hi[j] == 0 && lo[j] == 0, "nonzero probability padding");
+        }
+    }
+    println!("Preserved {tiny} tiny probabilities, maximum relative error {worst:.3e}");
+    ensure!(tiny > 0 && worst < 5e-6, "softmax lost precision");
+    Ok(())
+}
+
+// Packed sequences with different histories. The new KV rows have extra
+// low bits, the already cached rows have only their FP16 values. Compare
+// with an independent FP64 softmax using exactly those inputs.
+fn check_prefill(dev: &Device) -> Result<()> {
+    use half::f16;
+    use moeon_core::state::PAGE_BYTES_WITH_DRAFT;
+    const LANES: [(usize, usize); 2] = [(3, 29), (7, 32)];
+    let n: usize = LANES.iter().map(|&(_, count)| count).sum();
+    let cached = f16::from_f32(0.625);
+    let words = 2 * PAGE_BYTES_WITH_DRAFT / size_of::<u16>();
+    let pages = dev.upload(&vec![cached.to_bits(); words])?;
+    let table = dev.upload(&[pages.addr(), pages.addr() + PAGE_BYTES_WITH_DRAFT as u64])?;
+    let mut seqs = Vec::new();
+    let mut positions = Vec::new();
+    for (lane, &(history, count)) in LANES.iter().enumerate() {
+        let start = positions.len() as u64;
+        seqs.push([
+            0_u64,
+            table.addr() + 8 * lane as u64,
+            start | ((count as u64) << 32),
+            history as u64,
+        ]);
+        positions.extend((0..count).map(|i| [lane as u32, i as u32]));
+    }
+    let seq = dev.upload(&seqs)?;
+    let rows = dev.upload(&positions)?;
+    let mut seed = 59679_u32;
+    let mut random = |len| {
+        (0..len)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed as i32 as f32) * 8e-10
+            })
+            .collect::<Vec<_>>()
+    };
+    let q = random(n * 4096);
+    let k = random(n * 256);
+    let v = random(n * 256);
+    let query = dev.upload(&q)?;
+    let key = dev.upload(&k)?;
+    let value = dev.upload(&v)?;
+    let index = dev.upload(&vec![0_f32; n * 128])?;
+    let scale = dev.upload(&[1_f32; 128])?;
+    let bias: [f32; 128] = std::array::from_fn(|i| 1. + (i + 1) as f32 / 524288.);
+    let offset = dev.upload(&bias)?;
+    let tails = dev.upload(&vec![0x7e00u16; (n + 1) * 512])?;
+    let scores = dev.allocate(n * 16 * 2048 * 4)?;
+    let out = dev.allocate(n * 4096 * 4)?;
+    let s = seq.addr();
+    let r = rows.addr();
+    let z = scores.addr();
+    let d = out.addr();
+    let t = tails.addr();
+    // SAFETY: Each sequence fits one page. K and V are 256-wide and
+    // have one residual pair per batch row plus a zero pair for history.
+    // No index array is read below 2048 positions.
+    unsafe {
+        dev.run(
+            "append_kv_split",
+            [n as u32, 1, 1],
+            256,
+            Launch::args(
+                &[
+                    s,
+                    r,
+                    key.addr(),
+                    value.addr(),
+                    index.addr(),
+                    scale.addr(),
+                    offset.addr(),
+                    t,
+                ],
+                &[0],
+            ),
+        )?;
+        dev.run(
+            "pack_queries",
+            [n as u32, 1, 1],
+            256,
+            Launch::args(&[query.addr(), d], &[]),
+        )?;
+        dev.run(
+            "mqa_packed",
+            [1, n as u32, 1],
+            256,
+            Launch::args(&[s, r, d, z, 0, t], &[0]),
+        )?;
+        dev.run(
+            "mqa_prob",
+            [16, n as u32, 1],
+            256,
+            Launch::args(&[s, r, z], &[]),
+        )?;
+        dev.run(
+            "mqa_sum4",
+            [n as u32, 1, 1],
+            128,
+            Launch::args(&[s, r, z, d, 0, t], &[0]),
+        )?;
+    }
+    dev.sync()?;
+    // A constant index input normalizes to zero, leaving only the bias.
+    let mut normalized = vec![0_f32; n * 128];
+    index.read(0, &mut normalized)?;
+    ensure!(
+        normalized
+            .as_chunks::<128>()
+            .0
+            .iter()
+            .all(|row| row == &bias),
+        "index key lost precision"
+    );
+    let mut low = vec![0_u16; (n + 1) * 512];
+    tails.read(0, &mut low)?;
+    ensure!(
+        low[..512].iter().all(|&x| x == 0),
+        "nonzero history residual"
+    );
+    for i in 0..n {
+        for (index, &x) in k[i * 256..][..256]
+            .iter()
+            .chain(&v[i * 256..][..256])
+            .enumerate()
+        {
+            let want = (x - f16::from_f32(x).to_f32()) * 2048.;
+            ensure!(
+                low[(i + 1) * 512 + index] == f16::from_f32(want).to_bits(),
+                "KV residual at {i}/{index}"
+            );
+        }
+    }
+    let mut actual = vec![0_f32; q.len()];
+    out.read(0, &mut actual)?;
+    let (mut sq, mut err) = (0., 0.);
+    for (row, &[lane, off]) in positions.iter().enumerate() {
+        let start = row - off as usize;
+        let history = LANES[lane as usize].0;
+        for head in 0..16 {
+            let at = (16 * row + head) * 256;
+            let x = &q[at..at + 256];
+            let old = cached.to_f64();
+            let old_mass =
+                history as f64 * (x.iter().map(|&a| f64::from(a) * old).sum::<f64>() / 16.).exp();
+            let mut sum = [old * old_mass; 256];
+            let mut mass = old_mass;
+            for i in start..=row {
+                let dot: f64 = x
+                    .iter()
+                    .zip(&k[i * 256..])
+                    .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                    .sum();
+                let weight = (dot / 16.).exp();
+                mass += weight;
+                for (y, &b) in sum.iter_mut().zip(&v[i * 256..]) {
+                    *y += weight * f64::from(b);
+                }
+            }
+            for (y, &got) in sum.into_iter().zip(&actual[at..]) {
+                let want = y / mass;
+                sq += want * want;
+                err += (want - f64::from(got)).powi(2);
+            }
+        }
+    }
+    let rel = (err / sq).sqrt();
+    println!("Packed prefill with current and cached rows, relative L2 {rel:.8}");
+    ensure!(rel < 0.00002, "prefill lost precision");
     Ok(())
 }

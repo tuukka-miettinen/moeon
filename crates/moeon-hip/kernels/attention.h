@@ -43,7 +43,7 @@ KERNEL void append_kv(Args a){
 
 // Fused center_index (128-wide LayerNorm) + append_kv. Keeps the exact
 // FP32 rounding and 256-thread sum_group order of center<128> + append_kv.
-KERNEL WG256 void append_kv_norm(Args a){
+template<bool Split> DEVICE void append_normalized(Args a){
     #pragma clang fp contract(off)
     u32 i=tid(), t=gx();
     const float GLOBAL* idx=a.at(4)+t*128;
@@ -58,12 +58,31 @@ KERNEL WG256 void append_kv_norm(Args a){
     auto dst=position(s,a.n[0],s.history+r.offset);
     dst[i]=(KvElement)a.at(2)[t*256+i];
     dst[256+i]=(KvElement)a.at(3)[t*256+i];
+    if constexpr(Split){
+        // Keep only the residuals of the current batch in scratch. The
+        // permanent pages above keep their original size and rounding.
+        auto out=a.at<f16>(7)+512*(t+1);
+        #pragma unroll
+        for(int p=0;p<2;p++){
+            float v=a.at(2+p)[t*256+i];
+            float low=(v-(float)(f16)v)*0x1p11f;
+            asm("" : "+v"(low));
+            out[256*p+i]=(f16)low;
+            if(t==0)a.at<f16>(7)[256*p+i]=0;
+        }
+    }
     if(i<128){
         float y=fma(d*inv,a.at(5)[i],a.at(6)[i]);
         asm volatile("" : "+v"(y));
         dst[512+i]=(KvElement)y;
+        if constexpr(Split)a.at(4)[t*128+i]=y;
     }
 }
+
+KERNEL WG256 void append_kv_norm(Args a){append_normalized<false>(a);}
+#ifndef MOEON_FP32
+KERNEL WG256 void append_kv_split(Args a){append_normalized<true>(a);}
+#endif
 
 DEVICE float max_wave(float x){
     x=__builtin_fmaxf(x,partner<16>(x));
