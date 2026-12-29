@@ -18,7 +18,7 @@ template<int Width> DEVICE void center(Args a){
     float sum=0;
     for(int i=tid();i<Width;i+=256)sum+=in[i];
     float mean=sum_group(sum)/Width;
-    sync();
+    sync_lds();
     float ss=0;
     for(int i=tid();i<Width;i+=256){
         float x=in[i]-mean;
@@ -49,7 +49,7 @@ template<bool Split> DEVICE void append_normalized(Args a){
     const float GLOBAL* idx=a.at(4)+t*128;
     float x=i<128?idx[i]+0.f:0.f;
     float mean=sum_group(x)*(1.f/128.f);
-    sync();
+    sync_lds();
     float d=i<128?x-mean:0.f;
     float ss=i<128?fma(d,d,0.f):0.f;
     float inv=invsqrt(fma(sum_group(ss),1.f/128.f,1e-6f));
@@ -96,7 +96,7 @@ DEVICE float max_group(float x){
     SHARED float parts[8];
     float top=max_wave(x);
     if(!(tid()&31))parts[tid()/32]=top;
-    sync();
+    sync_lds();
     return max_wave((tid()&31)<8? parts[tid()&31] : -__builtin_inff());
 }
 

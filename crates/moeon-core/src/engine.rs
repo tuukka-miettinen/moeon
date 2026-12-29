@@ -2359,18 +2359,18 @@ impl Pass<'_> {
                 let window = self.time.min(2048);
                 // Each query and its residual temporarily occupy exactly
                 // one FP32 output row. The index has finished using x.
-                let (kernel, query, keys) = if n * window >= 32 * 1024 {
+                let (kernel, query, keys, gy) = if n * window >= 32 * 1024 {
                     self.run("pack_queries", n, 1, &[q, dest], &[])?;
-                    ("mqa_packed", dest, 256)
+                    ("mqa_packed", dest, 128, n.div_ceil(8))
                 } else {
-                    ("mqa_logits", q, 128)
+                    ("mqa_logits", q, 128, n)
                 };
                 self.run(
                     kernel,
                     window.div_ceil(keys),
-                    n,
+                    gy,
                     &[self.tables.seq, rows, query, z, top, residuals],
-                    &[m.index],
+                    &[m.index, n],
                 )?;
                 self.run("mqa_prob", 16, n, &[self.tables.seq, rows, z], &[])?;
                 self.run(

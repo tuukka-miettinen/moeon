@@ -4,15 +4,37 @@ constexpr u32 WINDOW=2048;
 
 // Keep the 16 heads for each contraction step adjacent. Convert once
 // per query instead of repeating the same conversion for every key tile.
-// The two fragments occupy the same space as the original FP32 values.
-KERNEL void pack_queries(Args a){
-    u32 t=gx(), col=tid()%16, head=tid()/16;
-    vec16 q=panel_input(a.at(0)+(16*t+head)*256+16*col);
-    h16 hi=__builtin_convertvector(q,h16);
-    h16 lo=split_tail(q,hi);
-    auto packed=a.at<h16>(1)+512*t+16*col+head;
-    packed[0]=hi;
-    packed[256]=lo;
+// Each workgroup processes 4 columns (64 floats) per pass through 4 KB LDS
+// so both global reads (16 heads x 16 f4) and writes (16 heads x 32B) coalesce.
+KERNEL WG256 void pack_queries(Args a){
+    SHARED h4 s_hi[4][16][4];
+    SHARED h4 s_lo[4][16][4];
+    const u32 t=gx(), id=tid();
+    const u32 h_in=id>>4, c4_in=id&15u;
+    const u32 col_in=c4_in>>2, sub_in=c4_in&3u;
+    const u32 col_out=id>>6, h_out=(id>>2)&15u, sub_out=id&3u;
+    const float GLOBAL* src=a.at(0)+((u64)(16u*t+h_in)*256u+c4_in*4u);
+    h4 GLOBAL* dst=a.at<h4>(1)+((u64)512u*t+h_out)*4u+sub_out;
+    #pragma unroll 1
+    for(u32 grp=0;grp<4u;grp++){
+        f4 q=*reinterpret_cast<const f4 GLOBAL*>(src+grp*64u);
+        h4 hi=__builtin_convertvector(q,h4);
+        f4 low=(q-__builtin_convertvector(hi,f4))*0x1p11f;
+        #pragma unroll
+        for(int i=0;i<4;i++){
+            // Keep the FP32 subtraction separate from the final half cast.
+            float v=low[i];
+            asm("" : "+v"(v));
+            low[i]=v;
+        }
+        s_hi[col_in][h_in][sub_in]=hi;
+        s_lo[col_in][h_in][sub_in]=__builtin_convertvector(low,h4);
+        sync_lds();
+        u32 col=grp*4u+col_out;
+        dst[(u64)(16u*col)*4u]=s_hi[col_out][h_out][sub_out];
+        dst[(u64)(16u*col+256u)*4u]=s_lo[col_out][h_out][sub_out];
+        if(grp<3u)sync_lds();
+    }
 }
 
 // Slot zero contains zeros for previous inputs whose residuals are no
@@ -78,7 +100,100 @@ template<bool Packed,int Unroll> DEVICE void attention_scores(Args a){
     }
 }
 KERNEL void mqa_logits(Args a){attention_scores<false,16>(a);}
-KERNEL void mqa_packed(Args a){attention_scores<true,4>(a);}
+
+// Group eight consecutive queries per workgroup over 128-key stripes (16 keys
+// per wave). Inside the dense prefix (history <= WINDOW) all eight queries
+// share a single key and residual load. For sparse rows (> WINDOW) and tail
+// tiles, load 64-byte (32-half) chunks per step and walk the eight consecutive
+// queries on the same CU to preserve L1 locality across overlapping top-K keys.
+KERNEL WG256 void mqa_packed(Args a){
+    constexpr u32 Q=8u;
+    const u32 count=a.n[1];
+    const u32 t0=gy()*Q, lane=tid()&31u, u=lane%16u;
+    const u32 base=(8u*gx()+wave_id())*16u;
+    if(t0>=count)return;
+    Row r0=a.at<Row>(1)[t0];
+    Sequence seq0=a.at<Sequence>(0)[r0.sequence];
+    u32 hist0=seq0.history+r0.offset+1u;
+    bool shared=(t0+(Q-1u)<count)&&(hist0+(Q-1u)<=WINDOW)&&(base+16u<=hist0);
+    if(shared){
+        #pragma unroll
+        for(u32 p=1u;p<Q;p++){
+            Row rp=a.at<Row>(1)[t0+p];
+            shared=shared&&(rp.sequence==r0.sequence)&&(rp.offset==r0.offset+p);
+        }
+    }
+    if(shared){
+        u32 i=base+u;
+        const f16 GLOBAL* key=position(seq0,a.n[0],i);
+        const f16 GLOBAL* res=a.at<f16>(5)+512*kv_slot(seq0,i);
+        acc8 acc[Q]={}, lower[Q]={};
+        #pragma unroll 1
+        for(int col=0;col<256;col+=16){
+            h16 k=*reinterpret_cast<const h16 GLOBAL*>(key+col);
+            h16 lk=*reinterpret_cast<const h16 GLOBAL*>(res+col);
+            h16 q[Q], qt[Q];
+            #pragma unroll
+            for(u32 p=0;p<Q;p++){
+                auto qb=a.at<h16>(2)+512*(t0+p)+col+u;
+                q[p]=qb[0];
+                qt[p]=qb[256];
+            }
+            #pragma unroll
+            for(u32 p=0;p<Q;p++)acc[p]=product(q[p],k,acc[p]);
+            #pragma unroll
+            for(u32 p=0;p<Q;p++)lower[p]=product(qt[p],k,lower[p]);
+            #pragma unroll
+            for(u32 p=0;p<Q;p++)lower[p]=product(q[p],lk,lower[p]);
+        }
+        #pragma unroll
+        for(u32 p=0;p<Q;p++){
+            u32 t=t0+p;
+            #pragma unroll
+            for(int r=0;r<8;r++){
+                u32 h=2*r+lane/16;
+                a.at(3)[(t*16+h)*WINDOW+base+u]=fma(0x1p-11f,lower[p][r],acc[p][r])*0.0625f;
+            }
+        }
+        return;
+    }
+    for(u32 p=0;p<Q;p++){
+        u32 t=t0+p;
+        if(t>=count)break;
+        Row row=a.at<Row>(1)[t];
+        Sequence seq=a.at<Sequence>(0)[row.sequence];
+        u32 history=seq.history+row.offset+1u;
+        u32 n=history<WINDOW?history:WINDOW;
+        if(base>=n)continue;
+        u32 j=base+u;
+        u32 i=j<n?j:base;
+        if(history>WINDOW)i=a.at<u32>(4)[t*WINDOW+i];
+        const f16 GLOBAL* key=position(seq,a.n[0],i);
+        const f16 GLOBAL* res=a.at<f16>(5)+512*kv_slot(seq,i);
+        acc8 acc={}, lower={};
+        const auto qbase=a.at<h16>(2)+512*t+u;
+        #pragma unroll 2
+        for(int col=0;col<256;col+=32){
+            h16 q0=qbase[col], qt0=qbase[col+256];
+            h16 q1=qbase[col+16], qt1=qbase[col+272];
+            h16 k0=*reinterpret_cast<const h16 GLOBAL*>(key+col);
+            h16 k1=*reinterpret_cast<const h16 GLOBAL*>(key+col+16);
+            h16 lk0=*reinterpret_cast<const h16 GLOBAL*>(res+col);
+            h16 lk1=*reinterpret_cast<const h16 GLOBAL*>(res+col+16);
+            acc=product(q0,k0,acc);
+            lower=product(qt0,k0,lower);
+            acc=product(q1,k1,acc);
+            lower=product(q0,lk0,lower);
+            lower=product(qt1,k1,lower);
+            lower=product(q1,lk1,lower);
+        }
+        #pragma unroll
+        for(int r=0;r<8;r++){
+            u32 h=2*r+lane/16;
+            a.at(3)[(t*16+h)*WINDOW+base+u]=fma(0x1p-11f,lower[r],acc[r])*0.0625f;
+        }
+    }
+}
 
 KERNEL void mqa_prob(Args a){
     u32 t=gy(), h=gx();
@@ -151,7 +266,7 @@ template<int V> DEVICE void attention_values(Args a){
         values[j]=reinterpret_cast<u64>(position(seq,a.n[0],i)+256);
         residual[j]=reinterpret_cast<u64>(a.at<f16>(5)+512*kv_slot(seq,i)+256);
     }
-    sync();
+    sync_lds();
     const auto weights=reinterpret_cast<const h16 GLOBAL*>(a.at(2)+(16*t+u)*WINDOW);
     const u32 column=(wave_id()*16+u)*V;
     acc8 acc[V]={},lower[V]={};

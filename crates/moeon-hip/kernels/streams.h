@@ -25,7 +25,7 @@ DEVICE float sum_group(float x){
     SHARED float parts[8];
     float sum=reduce32(x);
     if(!(tid()&31))parts[tid()/32]=sum;
-    sync();
+    sync_lds();
     return reduce32((tid()&31)<8? parts[tid()&31] : 0.f);
 }
 
@@ -65,7 +65,7 @@ template<int Views> DEVICE void read_views(Args a){
         float sum=reduce32(sums[j]);
         if(!lane)parts[j][tid()/32]=sum;
     }
-    sync();
+    sync_lds();
     #pragma unroll
     for(int j=0;j<Views;j++){
         float total=reduce32(lane<8?parts[j][lane]:0.f);

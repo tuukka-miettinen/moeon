@@ -105,7 +105,7 @@ DEVICE u32 earlier(u32 input,u32* sums){
         if(lane>=gap)value+=prev;
     }
     if(lane==31)sums[wave]=value;
-    sync();
+    sync_lds();
     u32 out=value-input;
     #pragma unroll
     for(int i=0;i<8;i++)if(i<wave)out+=sums[i];
@@ -127,7 +127,7 @@ template<int Banks, int Depth=1> DEVICE void choose_parallel(Args a) {
     for(int shift=24;shift>=0;shift-=8){
         #pragma unroll
         for(int bank=0;bank<Banks;bank++)count[bank][tid()]=0;
-        sync();
+        sync_lds();
         u32 seek=prefix, need=remaining;
         u32 j=tid();
         for(;j+(Depth-1)*256<n;j+=Depth*256){
@@ -145,7 +145,7 @@ template<int Banks, int Depth=1> DEVICE void choose_parallel(Args a) {
             if((v&mask)==seek)
                 __atomic_fetch_add(count[(tid()/32)%Banks]+((v>>shift)&255),1u,__ATOMIC_RELAXED);
         }
-        sync();
+        sync_lds();
         u32 bin=255-tid(), total=0;
         #pragma unroll
         for(int bank=0;bank<Banks;bank++)total+=count[bank][bin];
@@ -155,7 +155,7 @@ template<int Banks, int Depth=1> DEVICE void choose_parallel(Args a) {
             remaining=need-higher;
         }
         mask|=255u<<shift;
-        sync();
+        sync_lds();
     }
     // Reproduce the reference lane order, including ties.
     u32 better=0, equal=0, threshold=prefix, j=tid();
@@ -216,14 +216,14 @@ template<int Items> DEVICE void choose_cached(Args a){
     #pragma unroll 1
     for(int shift=24;shift>=0;shift-=8){
         count[part][col]=count[part+4][col]=0;
-        sync();
+        sync_lds();
         u32 seek=prefix, need=remaining;
         #pragma unroll
         for(int i=0;i<Items;i++){
             if((v[i]&mask)==seek && first+256*i<n)
                 __atomic_fetch_add(count[(tid()/32)%8]+((v[i]>>shift)&255),1u,__ATOMIC_RELAXED);
         }
-        sync();
+        sync_lds();
         u32 bin=255-col,total=0;
         if(!part){
             #pragma unroll
@@ -235,7 +235,7 @@ template<int Items> DEVICE void choose_cached(Args a){
             remaining=need-higher;
         }
         mask|=255u<<shift;
-        sync();
+        sync_lds();
     }
     // At most 2,047 keys beat the threshold. An exclusive prefix for
     // any live key has at most 65,535 ties, even on an all-equal row.
@@ -245,7 +245,7 @@ template<int Items> DEVICE void choose_cached(Args a){
         counts+=(v[i]>threshold)+((v[i]==threshold && first+256*i<n)<<16);
     }
     count[part][col]=counts;
-    sync();
+    sync_lds();
     u32 total=0,local=0;
     #pragma unroll
     for(int i=0;i<4;i++){
@@ -255,7 +255,7 @@ template<int Items> DEVICE void choose_cached(Args a){
     }
     u32 previous=earlier(total,sums);
     if(!part)offset[col]=previous;
-    sync();
+    sync_lds();
     u32 before=offset[col]+local;
     u32 base=before&65535, tie=2048-remaining+(before>>16);
     #pragma unroll

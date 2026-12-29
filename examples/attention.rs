@@ -169,15 +169,11 @@ fn main() -> Result<()> {
                 continue;
             }
             monitor.poll(&dev)?;
-            let run = |key, x: usize, y: usize, args: &[u64]| unsafe {
+            let run_n = |key, x: usize, y: usize, args: &[u64], n: &[u32]| unsafe {
                 let threads = if key == "mqa_sum4" { 128 } else { 256 };
-                dev.run(
-                    key,
-                    [x as u32, y as u32, 1],
-                    threads,
-                    Launch::args(args, &[0]),
-                )
+                dev.run(key, [x as u32, y as u32, 1], threads, Launch::args(args, n))
             };
+            let run = |key, x: usize, y: usize, args: &[u64]| run_n(key, x, y, args, &[0]);
             let s = seq.addr();
             let r = rows.addr();
             let q = query.addr();
@@ -189,11 +185,12 @@ fn main() -> Result<()> {
                 if kind == "packed" {
                     // The packed queries temporarily borrow the output.
                     run("pack_queries", count, 1, &[q, d])?;
-                    run(
+                    run_n(
                         "mqa_packed",
-                        window.div_ceil(256),
-                        count,
+                        window.div_ceil(128),
+                        count.div_ceil(8),
                         &[s, r, d, z, a, residuals.addr()],
+                        &[0, count as u32],
                     )
                 } else {
                     run(
@@ -446,9 +443,9 @@ fn check_prefill(dev: &Device) -> Result<()> {
         )?;
         dev.run(
             "mqa_packed",
-            [1, n as u32, 1],
+            [1, n.div_ceil(8) as u32, 1],
             256,
-            Launch::args(&[s, r, d, z, 0, t], &[0]),
+            Launch::args(&[s, r, d, z, 0, t], &[0, n as u32]),
         )?;
         dev.run(
             "mqa_prob",
