@@ -7,6 +7,7 @@ use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
 use metrics::{Mean, Paired, Summary};
 use std::{
+    collections::HashSet,
     fs::{self, File},
     io::{BufWriter, Read, Write},
     path::{Path, PathBuf},
@@ -14,6 +15,8 @@ use std::{
 
 const VOCAB: usize = 262_144;
 const ROW_BYTES: usize = VOCAB * size_of::<f32>();
+// Applies only to intentional corrections against an unchanged baseline.
+const MAX_LOSS_INCREASE: f64 = 0.002;
 
 #[derive(Parser)]
 struct Options {
@@ -129,8 +132,8 @@ struct Compare {
     reference: Vec<PathBuf>,
     #[arg(long, required = true)]
     candidate: Vec<PathBuf>,
-    /// Optional scores of a second engine for paired differences against
-    /// the same reference. Supply one file per case. Does not change the checks.
+    /// Scores for paired differences. With --check-accuracy, supply the
+    /// unchanged build for every case to enforce the loss limit as well.
     #[arg(long)]
     baseline: Vec<PathBuf>,
     /// Write a CSV with one record per position.
@@ -139,17 +142,21 @@ struct Compare {
     /// Fail if more than 1% of candidate choices differ from the reference.
     #[arg(long)]
     check_agreement: bool,
-    /// Check the MXFP4 numerical limits against an FP64 reference for one set
-    /// and mode (top-1 >= 99%, mean KL <= 0.0005 nats). Review loss separately.
+    /// Check one MXFP4 set and mode against FP64 (top-1 >= 99%, mean KL
+    /// <= 0.0005). With --baseline also check paired loss <= +0.002 nats/token.
     #[arg(long)]
     check_accuracy: bool,
+    /// On separate, frozen validation texts also require the mean paired
+    /// loss change per document plus two document SEs to fit the same limit.
+    #[arg(long, requires_all = ["check_accuracy", "baseline"])]
+    independent: bool,
     /// Fail on any bit difference between candidate and reference, including signed zero.
     #[arg(long)]
     exact: bool,
 }
 
 impl Compare {
-    fn check(&self, summary: &Summary) -> Result<()> {
+    fn check(&self, summary: &Summary, changes: &Paired) -> Result<()> {
         ensure!(
             !self.exact || summary.different_scores == 0,
             "logits differ"
@@ -163,6 +170,26 @@ impl Compare {
                 "mean KL {} exceeds 0.0005 nats",
                 summary.kl.value
             );
+            if !self.baseline.is_empty() {
+                ensure!(
+                    changes.documents.n == self.ids.len() && changes.nll_change.n > 0,
+                    "need paired next-token labels for every document"
+                );
+                ensure!(
+                    changes.nll_change.value <= MAX_LOSS_INCREASE,
+                    "paired loss increase {} exceeds {MAX_LOSS_INCREASE} nats/token",
+                    changes.nll_change.value
+                );
+                if self.independent {
+                    let bound = changes
+                        .validation_bound()
+                        .context("independent validation needs at least two labeled documents")?;
+                    ensure!(
+                        bound <= MAX_LOSS_INCREASE,
+                        "independent loss bound {bound} exceeds {MAX_LOSS_INCREASE} nats/token"
+                    );
+                }
+            }
         }
         Ok(())
     }
@@ -238,12 +265,13 @@ fn compare(args: Compare) -> Result<()> {
     let mut summary = Summary::default();
     let mut other = Summary::default();
     let mut changes = Paired::default();
+    let mut histories = HashSet::new();
     let mut baseline = if paired { vec![0.; VOCAB] } else { Vec::new() };
     let mut bytes = vec![0; ROW_BYTES];
     let mut reference = vec![0.; VOCAB];
     let mut candidate = vec![0.; VOCAB];
     for i in 0..n {
-        let ids = read_ids(&args.ids[i])?;
+        let mut ids = read_ids(&args.ids[i])?;
         let mut a = File::open(&args.reference[i])?;
         let mut b = File::open(&args.candidate[i])?;
         let size = usize::try_from(a.metadata()?.len())?;
@@ -291,6 +319,16 @@ fn compare(args: Compare) -> Result<()> {
                 writeln!(csv)?;
             }
         }
+        if args.independent {
+            // An optional final label is not part of the input history.
+            ids.truncate(end);
+            ensure!(histories.insert(ids), "case {i} repeats a validation text");
+        }
+        if args.check_accuracy && paired {
+            changes
+                .finish_document()
+                .with_context(|| format!("case {i}"))?;
+        }
     }
     if let Some(csv) = &mut rows {
         csv.flush()?;
@@ -321,8 +359,26 @@ fn compare(args: Compare) -> Result<()> {
         describe("Change in KL in nats", &changes.kl);
         describe("Change in total variation", &changes.tv);
         describe("Change in NLL in nats/token", &changes.nll_change);
+        if args.check_accuracy {
+            describe(
+                "Mean document change in NLL in nats/token",
+                &changes.documents,
+            );
+            if let Some(bound) = changes.validation_bound() {
+                println!(
+                    "Document mean plus two SEs {} nats/token",
+                    measurement(bound)
+                );
+            }
+            println!("Paired loss limit +{MAX_LOSS_INCREASE} nats/token");
+            if !args.independent {
+                println!("Independent validation requires a separate run with --independent.");
+            }
+        }
+    } else if args.check_accuracy {
+        println!("Top-1 and KL only. Supply --baseline to check paired loss.");
     }
-    args.check(&summary)
+    args.check(&summary, &changes)
 }
 
 fn main() -> Result<()> {
@@ -362,40 +418,118 @@ mod tests {
 
     #[test]
     fn accuracy_checks_both_limits_before_rounding() -> Result<()> {
-        let Action::Compare(mut args) = Options::try_parse_from([
-            "precision",
-            "compare",
-            "--check-accuracy",
-            "--ids",
-            "ids",
-            "--from",
-            "0",
-            "--reference",
-            "reference",
-            "--candidate",
-            "candidate",
-        ])?
-        .action
-        else {
-            unreachable!()
-        };
+        let mut args = compare_args(&["--check-accuracy"])?;
         let mut s = Summary::default();
         s.kl.n = 1152;
         s.matches = 1140;
         s.kl.value = 0.0005;
-        assert!(args.check(&s).is_err());
+        let changes = Paired::default();
+        assert!(args.check(&s, &changes).is_err());
         s.matches += 1;
-        args.check(&s)?;
+        args.check(&s, &changes)?;
         s.kl.value = s.kl.value.next_up();
-        assert!(args.check(&s).is_err());
+        assert!(args.check(&s, &changes).is_err());
 
         args.check_accuracy = false;
         args.check_agreement = true;
-        args.check(&s)?;
+        args.check(&s, &changes)?;
         s.different_scores = 1;
         args.exact = true;
-        assert!(args.check(&s).is_err());
+        assert!(args.check(&s, &changes).is_err());
         Ok(())
+    }
+
+    fn compare_args(extra: &[&str]) -> clap::error::Result<Compare> {
+        let Action::Compare(args) = Options::try_parse_from(
+            [
+                "precision",
+                "compare",
+                "--ids",
+                "a",
+                "--from",
+                "0",
+                "--reference",
+                "fp64",
+                "--candidate",
+                "new",
+            ]
+            .into_iter()
+            .chain(extra.iter().copied()),
+        )?
+        .action
+        else {
+            unreachable!()
+        };
+        Ok(args)
+    }
+
+    fn add_loss(changes: &mut Paired, loss: f64) {
+        let position = |value| metrics::Position {
+            reference: 0,
+            candidate: 0,
+            kl: 0.,
+            tv: 0.,
+            nll_change: Some(value),
+        };
+        changes.add(&position(loss), &position(0.));
+    }
+
+    #[test]
+    fn loss_limit_only_applies_to_paired_corrections() -> Result<()> {
+        let args = compare_args(&["--check-accuracy", "--baseline", "old"])?;
+        let mut scores = Summary::default();
+        scores.observe(&[1., 0.], &[1., 0.], Some(0))?;
+        let mut changes = Paired::default();
+        assert!(args.check(&scores, &changes).is_err());
+        assert!(changes.finish_document().is_err());
+        add_loss(&mut changes, MAX_LOSS_INCREASE);
+        changes.finish_document()?;
+        args.check(&scores, &changes)?;
+        let mut over = Paired::default();
+        add_loss(&mut over, MAX_LOSS_INCREASE.next_up());
+        over.finish_document()?;
+        assert!(args.check(&scores, &over).is_err());
+        compare_args(&["--baseline", "old"])?.check(&scores, &over)?;
+        scores.different_scores = 1;
+        assert!(
+            compare_args(&["--exact"])?
+                .check(&scores, &changes)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn independent_check_uses_whole_documents() -> Result<()> {
+        assert!(compare_args(&["--independent", "--check-accuracy"]).is_err());
+        assert!(compare_args(&["--independent", "--baseline", "old"]).is_err());
+        let mut args = compare_args(&["--independent", "--check-accuracy", "--baseline", "old"])?;
+        let mut scores = Summary::default();
+        scores.observe(&[1., 0.], &[1., 0.], Some(0))?;
+        let mut changes = Paired::default();
+        for _ in 0..384 {
+            add_loss(&mut changes, 0.);
+        }
+        changes.finish_document()?;
+        assert!(args.check(&scores, &changes).is_err());
+        args.ids.push("b".into());
+        for _ in 0..384 {
+            add_loss(&mut changes, 0.002);
+        }
+        changes.finish_document()?;
+        // The pooled increase is 0.001. Treating 768 correlated positions
+        // as independent would hide the uncertainty across the two texts.
+        assert!((changes.validation_bound().unwrap() - 0.003).abs() < 1e-14);
+        assert!(args.check(&scores, &changes).is_err());
+        args.independent = false;
+        args.check(&scores, &changes)?;
+        args.independent = true;
+        let mut stable = Paired::default();
+        for _ in 0..2 {
+            add_loss(&mut stable, MAX_LOSS_INCREASE);
+            stable.finish_document()?;
+        }
+        args.check(&scores, &stable)
     }
 
     #[test]

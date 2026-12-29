@@ -153,6 +153,9 @@ pub struct Paired {
     pub kl: Mean,
     pub tv: Mean,
     pub nll_change: Mean,
+    /// One paired mean per document, independent of the number of labels.
+    pub documents: Mean,
+    document: Mean,
 }
 
 impl Paired {
@@ -171,7 +174,21 @@ impl Paired {
         self.tv.add(candidate.tv - baseline.tv);
         if let (Some(a), Some(b)) = (candidate.nll_change, baseline.nll_change) {
             self.nll_change.add(a - b);
+            self.document.add(a - b);
         }
+    }
+
+    pub fn finish_document(&mut self) -> Result<()> {
+        let loss = std::mem::take(&mut self.document);
+        ensure!(loss.n > 0, "missing paired next-token labels");
+        self.documents.add(loss.value);
+        Ok(())
+    }
+
+    /// An engineering margin for an independent set. Adjacent labels share
+    /// context, so use variation across whole documents for this check.
+    pub fn validation_bound(&self) -> Option<f64> {
+        Some(self.documents.value + 2. * self.documents.se()?)
     }
 
     pub fn disagreements(&self) -> usize {

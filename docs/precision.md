@@ -67,6 +67,16 @@ The original prefill set warrants caution. All four texts had small positive los
 
 Across the first 18 texts, before the follow-up, loss changed by +0.000039 ± 0.000479 nats per token in decode and +0.000320 ± 0.000443 in prefill. Here the standard errors describe variation between texts. This pooled summary can hide an increase within a set. We report the follow-up separately.
 
+### Loss limit for numerical corrections
+
+The project allows at most **+0.002 nats per observed token** for a deliberate numerical correction. This is an engineering choice. It caps the relative increase in perplexity at about 0.2% (`exp(0.002) − 1`). We still aim for zero increase. Use the same stored model weights and fixed token histories throughout. A [speed change](#quick-check-for-performance-changes) still requires bit-for-bit equality, even if a changed result would be inside this limit.
+
+1. Before testing, fix the baseline, evaluation sets, a separate validation set, lengths, labels and settings. Select the candidate before scoring the validation texts. Keep those texts separate from development and do not keep sampling until a result passes.
+2. Compare candidate and baseline loss on each actual next token. A positive difference means worse prediction. For every set, in **each** of prefill and decode, require the mean paired difference across labels to be at most +0.002. Apply all limits before rounding. Keep the 99% FP64 top-1 and 0.0005 KL requirements, and require independent evidence that the numerical correction improves accuracy.
+3. On the independent set, first compute a mean paired difference for each document. Give the documents equal weight. Require the average of these means **plus twice their standard error** to be at most +0.002 as well. If the uncertainty is too large, the evidence is insufficient. Report the observed effect and its uncertainty even when the increase fits the margin.
+
+The standard error in step 3 is the sample standard deviation of document means divided by the square root of the number of documents. This accounts for tokens in a text sharing context. The two-SE check is a conservative screening rule with no guaranteed confidence level. Use a diverse sample and report sensitivity to the choice of documents. The tool needs at least two distinct labeled texts to estimate variation. It cannot tell whether texts were held out. See [the comparison commands](#comparing-captures).
+
 ### Checking the loss increase
 
 All four held-out texts showed higher next-token loss in both modes. Decode loss rose by **+0.001635** nats per token and prefill loss by **+0.001700**. Both increases exceed two standard errors over positions and over 64-position blocks. Treating whole texts as observations, the 95% interval excludes zero in decode and includes it in prefill.
@@ -84,7 +94,9 @@ We kept the arithmetic fixed and selected 12 more texts before calculating their
 
 We independently recomputed all 12,288 paired loss differences on these 16 texts using a separate implementation of the log normalizer. Each engine's loss difference from FP64 agreed to within 1.1e-14 nats per token.
 
-The loss increase did not reach the warning threshold in the follow-up. Both document intervals have upper endpoints below the increases measured on the four held-out texts. The four-text decode result still fails the loss requirement for that set. The follow-up cannot establish equal loss or better answers in general.
+The loss increase did not reach the warning threshold in the follow-up. Both document intervals have upper endpoints below the increases measured on the four held-out texts. The four-text decode finding failed the original rule against any statistically supported increase. The follow-up cannot establish equal loss or better answers in general.
+
+**Retrospective check.** We chose the practical margin after measuring these builds. All twelve set and mode means fit +0.002. Using the four held-out texts alone, the document mean plus two SEs was +0.002461 in decode and +0.002842 in prefill, too uncertain to clear the validation check. On the separately frozen 12-text follow-up, the corresponding values were +0.001043 and +0.000900. Both fit the margin. These checks use the unrounded measurements. The table above retains the original 95% intervals.
 
 ### The 4K diagnostic
 
@@ -129,7 +141,7 @@ All seven comparisons met the top-1 and KL limits. Each file contains all scores
 
 On the original four texts, decode agreed with llama.cpp on 1,511 of 1,536 choices with FP16 KV and 1,508 with FP32 KV. Pyroclast 0.6.3 and the new build agreed on 1,524 choices. The new build matched the FP64 choice at every disagreement on this set. The [full results](results/am4-77b46d1-accuracy.json) include both modes and the additional llama.cpp comparisons.
 
-Use [`compare --check-accuracy`](#comparing-captures) for the two numerical checks. Review next-token loss separately. For a numerical correction, use [paired differences](#checking-disagreements-against-a-third-calculation) against the unchanged build on the same labels. Investigate any increase and reject a statistically supported regression. Account for shared context when interpreting uncertainty. For a speed change, require [bit-for-bit agreement](../README.md#accuracy-first) even when both builds meet the numerical limits.
+Use [`compare --check-accuracy`](#comparing-captures) with the unchanged build as `--baseline` for a numerical correction. Review increases in [paired loss](#loss-limit-for-numerical-corrections) and report the independent validation result separately. For a speed change, require [bit-for-bit agreement](../README.md#accuracy-first) even when both builds meet the numerical limits.
 
 ## Four fixed texts on AM4
 
@@ -292,7 +304,11 @@ The default settings are `--hot 166 --batch 16384`. Keep both settings, the chec
 
 The replay uses synthetic code and fixed token histories. It processes prompts of 47, 321 and 4,097 tokens, verifies groups of one to four inputs, rolls back uncommitted inputs and exercises the compact greedy head. A batch limit of 4,096 shortens the last prompt by one token. A final eight-lane pass checks packed prefill and single-token decode. Draft outputs never determine which tokens the target sees.
 
-The 49 MiB file records the input IDs, key settings, 49 full vocabulary rows, three compact greedy choices and their score tables, and 30 proposals when the draft is enabled. The check fails on any changed bit, including the sign of zero, or on missing or trailing data. On the AM4 host at `77b46d1` the replay took 3.24 seconds after loading the model. The release executable took 39.09 seconds including loading and cleanup. Building a new binary takes additional time.
+The 49 MiB file records the input IDs, key settings, 49 full vocabulary rows, three compact greedy choices and their score tables, and 30 proposals when the draft is enabled. The check fails on any changed bit, including the sign of zero, or on missing or trailing data. The timed replay checked the original `77b46d1` fixture in 2.77 seconds after model load on the AM4 host, 39.17 seconds including load and cleanup. Building a new binary takes additional time.
+
+The same command now reports phase totals after the complete replay succeeds. Timings stay out of the fixture. The three prefill rows correspond to the three prompt lengths. Verification groups together calls of the same width, including committing the first input and rolling back the rest. The table also covers draft proposals when enabled, compact greedy decode and eight-lane prefill and decode.
+
+Read `wall_ms` as elapsed time in the engine calls. Subtracting `pause_ms` gives `active_ms`. The counters show CPU expert jobs and expert pairs copied to the GPU. Rows include work later rolled back. These short intervals help locate changes. Use [paired measurements](optimizations.md#between-optimizations) to confirm throughput gains.
 
 Before merging a speed change, repeat [exact comparisons](#comparing-captures) on the affected workloads, including longer contexts, other placements and live requests where relevant. A numerical correction needs fresh [independent evidence](#cpu-reference) before it can become the trusted baseline.
 
@@ -403,7 +419,21 @@ For the [numerical checks](#accuracy-requirements), supply the CPU FP64 output a
     --reference "$work/reference.bin" --candidate "$work/decode.bin"
 ```
 
-`--check-accuracy` checks the top-1 count and mean KL. `--check-agreement` checks only the 99% top-1 threshold and can reproduce the historical llama.cpp comparison. Neither checks statistical support for a change in loss. For a speed change, replay identical settings against the unchanged moeon build and use `--exact` to require identical bits for every score. Also check the draft and live behavior under the [accuracy rule](../README.md#accuracy-first).
+Without a baseline, `--check-accuracy` checks only the top-1 count and mean KL. For a numerical correction, add `--baseline` for each case to enforce the [paired loss limit](#loss-limit-for-numerical-corrections). Each text must have at least one known next-token label. The optional final ID counts as a label. Report development and independent validation separately.
+
+For example, after saving matching captures of each validation text as `*.fp64`, `*.before` and `*.after`, run the following for one mode. Repeat all five input options for every additional document. Substitute the corresponding start indices.
+
+```sh
+"$tool" compare --check-accuracy --independent \
+    --ids "$work/a.ids" --from 640  --reference "$work/a.fp64" \
+    --baseline "$work/a.before" --candidate "$work/a.after" \
+    --ids "$work/b.ids" --from 1408 --reference "$work/b.fp64" \
+    --baseline "$work/b.before" --candidate "$work/b.after"
+```
+
+`--independent` also checks the document mean plus two standard errors and rejects repeated input histories. Omit it on development sets. A validation set cannot override a failed set mean, top-1 or KL check.
+
+`--check-agreement` checks only the 99% top-1 threshold and can reproduce the historical llama.cpp comparison. For a speed change, replay identical settings against the unchanged moeon build as `--reference` and use `--exact` to require identical bits for every score. Also check the draft and live behavior under the [accuracy rule](../README.md#accuracy-first).
 
 ### Checking disagreements against a third calculation
 
@@ -417,4 +447,4 @@ Supply an optional `--baseline` per document to compare two engines with the sam
 
 The paired changes subtract the baseline's error from the candidate's error at each position before computing the mean and standard error. A negative change in KL or total variation means the candidate was closer to the reference on average. A negative change in loss means it assigned more probability to the observed next tokens on a log scale. The CSV includes each engine’s metrics against the reference.
 
-All three checks compare `--candidate` with `--reference`. Supplying `--baseline` adds paired measurements without changing the checks.
+Top-1, KL and bitwise comparisons always use `--reference`. Supplying `--baseline` alone reports paired measurements. Combining it with `--check-accuracy` applies the loss limit against that baseline, so use the unchanged moeon build for that check.

@@ -5,13 +5,14 @@ use anyhow::{Context, Result, ensure};
 use clap::Args;
 use moeon_core::{
     engine::{Config, Engine, Input, Scores},
+    residency::Traffic,
     token::{BOS, END_THINK, EOS, THINK},
 };
 use std::{
     fs::File,
     io::{Read, Write},
     path::PathBuf,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 #[derive(Args)]
@@ -87,11 +88,93 @@ impl<'a> Replay<'a> {
     }
 }
 
+// Measure only the existing calls. Fixture comparisons, file I/O and model
+// loading are outside these intervals. Timings never enter the fixture.
+struct Start {
+    time: Instant,
+    paused: Duration,
+    traffic: Traffic,
+}
+
+impl Start {
+    fn new(engine: &Engine) -> Self {
+        Self {
+            time: Instant::now(),
+            paused: engine.monitor.paused,
+            traffic: engine.traffic,
+        }
+    }
+
+    fn finish(self, engine: &Engine, phase: &mut Phase, rows: usize) {
+        phase.calls += 1;
+        phase.rows += rows;
+        phase.wall += self.time.elapsed();
+        phase.paused += engine.monitor.paused - self.paused;
+        phase.jobs += engine.traffic.cpu_jobs - self.traffic.cpu_jobs;
+        phase.copies += engine.traffic.pairs_copied - self.traffic.pairs_copied;
+    }
+}
+
+#[derive(Default)]
+struct Phase {
+    calls: usize,
+    rows: usize,
+    wall: Duration,
+    paused: Duration,
+    jobs: u64,
+    copies: u64,
+}
+
+impl Phase {
+    fn show(&self, label: &str) {
+        let ms = |d: Duration| d.as_secs_f64() * 1000.;
+        println!(
+            "{label:<16} {:>5} {:>6} {:>10.3} {:>10.3} {:>10.3} {:>9} {:>8}",
+            self.calls,
+            self.rows,
+            ms(self.wall),
+            ms(self.paused),
+            ms(self.wall - self.paused),
+            self.jobs,
+            self.copies,
+        );
+    }
+}
+
 #[derive(Default)]
 struct Counts {
     rows: usize,
     greedy: usize,
     draft: usize,
+    prompts: [Phase; 3],
+    proposals: Phase,
+    verify: [Phase; 4],
+    compact: Phase,
+    packed_prefill: Phase,
+    packed_decode: Phase,
+}
+
+impl Counts {
+    fn show_timings(&self) {
+        println!(
+            "Fixed-input phase totals. Rows include all verification work, even rolled-back rows."
+        );
+        println!(
+            "phase            calls   rows    wall_ms   pause_ms  active_ms  cpu_jobs   copies"
+        );
+        for prompt in &self.prompts {
+            prompt.show("prefill");
+        }
+        if self.draft > 0 {
+            self.proposals.show("draft");
+        }
+        for (i, phase) in self.verify.iter().enumerate() {
+            phase.show(&format!("verify width {}", i + 1));
+        }
+        self.compact.show("greedy decode");
+        self.packed_prefill.show("8-lane prefill");
+        self.packed_decode.show("8-lane decode");
+    }
 }
 
 fn exercise(engine: &mut Engine, replay: &mut Replay<'_>) -> Result<Counts> {
@@ -128,13 +211,15 @@ fn exercise(engine: &mut Engine, replay: &mut Replay<'_>) -> Result<Counts> {
         .context("quick replay input too short")?;
     replay.words("input token", ids.iter().copied())?;
     let mut counts = Counts::default();
-    for n in [47, 321, wide] {
+    for (i, n) in [47, 321, wide].into_iter().enumerate() {
         let mut state = engine.state()?;
+        let start = Start::new(engine);
         let rows = engine.forward(&mut [Input {
             state: &mut state,
             ids: &ids[..n],
             predict: true,
         }])?;
+        start.finish(engine, &mut counts.prompts[i], n);
         ensure!(rows.len() == 1, "missing prefill scores");
         replay
             .logits(&rows[0])
@@ -146,6 +231,7 @@ fn exercise(engine: &mut Engine, replay: &mut Replay<'_>) -> Result<Counts> {
             let start = state.len();
             let pending = &ids[start..start + 1];
             if engine.has_draft() {
+                let clock = Start::new(engine);
                 let proposals = engine.propose(
                     &mut [Input {
                         state: &mut state,
@@ -154,6 +240,7 @@ fn exercise(engine: &mut Engine, replay: &mut Replay<'_>) -> Result<Counts> {
                     }],
                     width,
                 )?;
+                clock.finish(engine, &mut counts.proposals, width);
                 ensure!(
                     proposals.len() == 1 && proposals[0].len() == width,
                     "missing draft proposals"
@@ -163,23 +250,29 @@ fn exercise(engine: &mut Engine, replay: &mut Replay<'_>) -> Result<Counts> {
                     .with_context(|| format!("prefix {n}, depth {width}"))?;
                 counts.draft += width;
             }
-            let mut trials = engine.verify(&mut [Input {
+            let clock = Start::new(engine);
+            let trials = engine.verify(&mut [Input {
                 state: &mut state,
                 ids: &ids[start..start + width],
                 predict: true,
             }])?;
-            let trial = trials.pop().context("missing verification")?;
-            ensure!(trial.logits.len() == width, "incomplete verification");
-            for (i, scores) in trial.logits.iter().enumerate() {
+            let [mut trial] = trials
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("expected one trial"))?;
+            let logits = std::mem::take(&mut trial.logits);
+            ensure!(logits.len() == width, "incomplete verification");
+            trial.commit(&mut state, 1)?;
+            clock.finish(engine, &mut counts.verify[width - 1], width);
+            ensure!(state.len() == start + 1, "wrong committed prefix");
+            for (i, scores) in logits.iter().enumerate() {
                 replay
                     .logits(scores.all().context("missing dense scores")?)
                     .with_context(|| format!("prefix {n}, verification width {width}, row {i}"))?;
                 counts.rows += 1;
             }
-            trial.commit(&mut state, 1)?;
-            ensure!(state.len() == start + 1, "wrong committed prefix");
         }
         // Exercise the compact greedy head independently of dense output.
+        let clock = Start::new(engine);
         let mut scores = engine.forward_scores(
             &mut [Input {
                 state: &mut state,
@@ -188,6 +281,7 @@ fn exercise(engine: &mut Engine, replay: &mut Replay<'_>) -> Result<Counts> {
             }],
             true,
         )?;
+        clock.finish(engine, &mut counts.compact, 1);
         let s = scores.pop().context("missing greedy scores")?;
         let token = s.greedy(true, &[EOS, THINK, END_THINK])?;
         replay
@@ -219,7 +313,15 @@ fn exercise(engine: &mut Engine, replay: &mut Replay<'_>) -> Result<Counts> {
                 }
             })
             .collect::<Vec<_>>();
+        let n = batch.iter().map(|lane| lane.ids.len()).sum();
+        let clock = Start::new(engine);
         let rows = engine.forward(&mut batch)?;
+        let timing = if prefill {
+            &mut counts.packed_prefill
+        } else {
+            &mut counts.packed_decode
+        };
+        clock.finish(engine, timing, n);
         ensure!(rows.len() == batch.len(), "missing packed scores");
         let phase = if prefill { "prefill" } else { "decode" };
         for (i, row) in rows.iter().enumerate() {
@@ -281,6 +383,7 @@ pub(super) fn run(args: Quick) -> Result<()> {
     if counts.draft == 0 {
         println!("No draft head loaded. Draft proposals were not tested.");
     }
+    counts.show_timings();
     println!(
         "Replay {:.2}s, total {:.2}s including model load and cleanup",
         replay_time.as_secs_f64(),

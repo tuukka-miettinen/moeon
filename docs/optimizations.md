@@ -26,7 +26,9 @@ cargo run --locked --release --example precision -- quick --check results/quick.
 
 Expect 12,845,056 bit-identical FP32 logits, three greedy choices and 30 draft proposals with MTP. **Stop on the first mismatch.** Check the inputs, settings and starting placement, then isolate the change. Never regenerate the baseline to clear a failure.
 
-The bitwise replay took about 39 seconds including model load on the [AM4 test host](performance.md#accuracy-and-speed-on-am4). Reuse the saved comparison file for speed work. The replay samples a few shapes, so add a check that exercises the actual change. Use the longer [FP64 study](precision.md#accuracy-requirements) for deliberate numerical corrections.
+The [timed replay](precision.md#quick-check-for-performance-changes) takes about 39 seconds including model load on the AM4 test host. The original fixture still works. After a match, compare the relevant phase with the trusted run. Check `wall_ms`, `pause_ms` and `active_ms` together. Compare CPU jobs and expert copies to catch shifts between GPU and host work. Verification includes rows that get rolled back, so use the phase times for diagnosis and a fixed continuation for generation throughput.
+
+The fixture samples a few shapes. Add a check that exercises the actual change. When every logit is identical, the corresponding next-token losses are identical too. Repeating the FP64 evaluation between speed experiments is unnecessary.
 
 | What changed | Check before timing | Measure |
 | --- | --- | --- |
@@ -37,7 +39,7 @@ The bitwise replay took about 39 seconds including model load on the [AM4 test h
 
 For a promising result, alternate the trusted and candidate binaries on the same host. Use at least three rounds of identical work. Record every run, compare medians and ranges, and repeat if the apparent gain is within normal variation. Report wall time including cooling alongside any active-only rates. A thermal stop or incomplete request invalidates the run.
 
-Before merging, [compare full captures](precision.md#comparing-captures) using `--exact`, check all affected draft and greedy decisions, and [compare live replies](performance.md#repeatable-http-measurements). Repeat the relevant tool, rewrite and concurrency tests. Keep the change only if accuracy is unchanged and the benefit survives end to end. A deliberate numerical correction requires a separate [FP64 evaluation](precision.md#accuracy-requirements) and review of paired next-token loss before adopting a new baseline.
+Before merging, [compare full captures](precision.md#comparing-captures) using `--exact`, check all affected draft and greedy decisions, and [compare live replies](performance.md#repeatable-http-measurements). Repeat the relevant tool, rewrite and concurrency tests. Keep the change only if accuracy is unchanged and the benefit survives end to end. A deliberate numerical correction requires a separate [FP64 evaluation](precision.md#accuracy-requirements) and [independent loss check](precision.md#loss-limit-for-numerical-corrections) before adopting a new baseline. The loss tolerance never applies to speed changes.
 
 ### Host and transfers
 
