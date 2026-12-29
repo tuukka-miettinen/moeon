@@ -35,6 +35,31 @@ fn best(logits: &[f32]) -> u32 {
         .unwrap()
         .0 as u32
 }
+fn identical(a: &[f32], b: &[f32]) -> bool {
+    !a.is_empty()
+        && a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(x, y)| x.is_finite() && x.to_bits() == y.to_bits())
+}
+fn check_batch(name: &str, target: &[f32], other: &[f32]) -> Result<()> {
+    ensure!(
+        !target.is_empty()
+            && target.len() == other.len()
+            && target.iter().chain(other).all(|x| x.is_finite())
+    );
+    let max = other
+        .iter()
+        .zip(target)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0., f32::max);
+    eprintln!("single vs {name} max logit difference = {max:.8}");
+    ensure!(
+        best(other) == best(target) && max < 0.005,
+        "{name} sequence drift"
+    );
+    Ok(())
+}
 fn answer(e: &mut Engine, s: &mut State, mut logits: Vec<f32>) -> Result<String> {
     let mut buf = vec![];
     for _ in 0..32 {
@@ -70,16 +95,7 @@ fn main() -> Result<()> {
         },
     ])?;
     let logits = batch.pop().unwrap();
-    let max = logits
-        .iter()
-        .zip(&target)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0., f32::max);
-    eprintln!("single vs packed max logit difference = {max:.8}");
-    ensure!(
-        best(&logits) == best(&target) && max < 0.005,
-        "packed sequence drift"
-    );
+    check_batch("packed", &target, &logits)?;
     ensure!(
         answer(&mut e, &mut branch, logits)?.trim() == "Helsinki",
         "failed capital"
@@ -89,7 +105,32 @@ fn main() -> Result<()> {
         "failed arithmetic"
     );
     let restored = evaluate(&mut e, &mut base, &ids[5..])?;
-    ensure!(restored == target, "checkpoint corruption");
+    // Keep the chunk boundaries identical to isolate the snapshot.
+    let mut fresh = e.state()?;
+    evaluate(&mut e, &mut fresh, &ids[..5])?;
+    let split = evaluate(&mut e, &mut fresh, &ids[5..])?;
+    ensure!(identical(&restored, &split), "checkpoint corruption");
+    check_batch("split", &target, &split)?;
+    // The sparse down projection sums eight partials for up to 16 rows.
+    // Only the unsplit 17-token prompt crosses into the other sum order.
+    let columns = std::env::var("MOEON_SPARSE_EXPERTS").as_deref() == Ok("1")
+        && std::env::var_os("MOEON_REFERENCE").is_none();
+    if !columns {
+        ensure!(identical(&restored, &target), "single-pass drift");
+    }
+    // Keep placement fixed across cuts. Overwrite the parent's next token
+    // to check that the snapshot owns its continuation.
+    if !e.has_cpu_workers() {
+        for cut in 1..ids.len() {
+            let mut parent = e.state()?;
+            evaluate(&mut e, &mut parent, &ids[..cut])?;
+            let mut snapshot = e.snapshot(&parent)?;
+            evaluate(&mut e, &mut parent, &math[..3])?;
+            let result = evaluate(&mut e, &mut snapshot, &ids[cut..])?;
+            ensure!(identical(&result, &split), "snapshot drift at cut {cut}");
+        }
+        eprintln!("all {} split positions matched bit for bit", ids.len() - 1);
+    }
     eprintln!("arithmetic, geography, packed and forked states passed");
     if std::env::args().any(|a| a == "--long") {
         let mut s = String::new();
