@@ -1,26 +1,130 @@
 //! Cross-check the long-context attention paths on the same artificial
 //! KV pages, including partial tiles and a non-contiguous set of positions.
+mod kv;
+
 use anyhow::{Result, ensure};
 use moeon_core::thermal::Monitor;
 use moeon_hip::{Device, Launch};
 use std::time::Instant;
 
+// Append across a page boundary in the ninth (draft) layer. Use inputs
+// between adjacent FP16 values so an unintended cast is visible in FP32.
+fn check_cache_write(dev: &Device) -> Result<()> {
+    use moeon_core::state::{PAGE, PAGE_BYTES_WITH_DRAFT};
+
+    let page = PAGE_BYTES_WITH_DRAFT;
+    let mut expected = vec![0x5a_u8; 2 * page];
+    let cache = dev.upload(&expected)?;
+    let table = dev.upload(&[cache.addr() + page as u64, cache.addr()])?;
+    let seq = dev.upload(&[0_u64, table.addr(), 2 << 32, (PAGE - 1) as u64])?;
+    let rows = dev.upload(&[[0_u32, 0], [0, 1]])?;
+    let input: Vec<_> = (0..1280).map(|i| 1.0 + i as f32 / 131072.).collect();
+    let data = dev.upload(&input)?;
+    let k = data.addr();
+    let args = [seq.addr(), rows.addr(), k, k + 512 * 4, k + 1024 * 4];
+    // SAFETY: two rows, each with a 256-wide key and value and a
+    // 128-wide index key. Both pages have space for all nine layers.
+    unsafe {
+        dev.run("append_kv", [2, 1, 1], 256, Launch::args(&args, &[8]))?;
+    }
+    dev.sync()?;
+    for (t, pos) in [2 * page - 640 * moeon_hip::KV_BYTES, page * 8 / 9]
+        .into_iter()
+        .enumerate()
+    {
+        let values = input[t * 256..][..256]
+            .iter()
+            .chain(&input[512 + t * 256..][..256])
+            .chain(&input[1024 + t * 128..][..128]);
+        let dst = &mut expected[pos..pos + 640 * moeon_hip::KV_BYTES];
+        let (elements, _) = dst.as_chunks_mut::<{ moeon_hip::KV_BYTES }>();
+        for (out, &x) in elements.iter_mut().zip(values) {
+            if moeon_hip::FP32 {
+                out.copy_from_slice(&x.to_ne_bytes());
+            } else {
+                out.copy_from_slice(&half::f16::from_f32(x).to_bits().to_ne_bytes());
+            }
+        }
+    }
+    let mut actual = vec![0_u8; expected.len()];
+    cache.read(0, &mut actual)?;
+    ensure!(
+        actual == expected,
+        "KV write changed a value or its neighbors"
+    );
+
+    // The fused decode path should store the same keys and values.
+    // With a constant index input the centered value is exactly zero,
+    // so the stored index key must equal the supplied bias.
+    let constant = dev.upload(&[1_f32; 256])?;
+    let bias = k + 1024 * 4;
+    let fused = [
+        seq.addr(),
+        rows.addr(),
+        k,
+        k + 512 * 4,
+        constant.addr(),
+        constant.addr(),
+        bias,
+    ];
+    actual.fill(0x5a);
+    cache.write(0, &actual)?;
+    // SAFETY: the two rows share 128-wide scale and bias vectors.
+    // Input, output and page table layouts are the same as above.
+    unsafe {
+        dev.run("append_kv_norm", [2, 1, 1], 256, Launch::args(&fused, &[8]))?;
+    }
+    dev.sync()?;
+    let index = 128 * moeon_hip::KV_BYTES;
+    let end = page * 8 / 9 + 640 * moeon_hip::KV_BYTES;
+    expected.copy_within(2 * page - index.., end - index);
+    cache.read(0, &mut actual)?;
+    ensure!(actual == expected, "fused KV write changed the cache");
+
+    // Read the second write back as a one-token history. Its sole
+    // attention probability is one, even with an all-zero query.
+    let history = dev.upload(&[0_u64, table.addr() + 8, 1 << 32, 0])?;
+    let query = dev.upload(&[0_f32; 4096])?;
+    let out = dev.allocate(4096 * 4)?;
+    let read = [history.addr(), rows.addr(), query.addr(), out.addr(), 0];
+    // SAFETY: all 16 heads use the first position of the second page.
+    // No selected-index buffer is read for a one-token history.
+    unsafe {
+        dev.run("attend", [16, 1, 1], 256, Launch::args(&read, &[8]))?;
+    }
+    dev.sync()?;
+    let mut got = [0_f32; 4096];
+    out.read(0, &mut got)?;
+    for head in got.as_chunks::<256>().0 {
+        for (&value, &x) in head.iter().zip(&input[768..1024]) {
+            let want = if moeon_hip::FP32 {
+                x
+            } else {
+                half::f16::from_f32(x).to_f32()
+            };
+            ensure!(value.to_bits() == want.to_bits(), "KV read lost precision");
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let dev = Device::open()?;
     let mut monitor = Monitor::new(&dev.info.pci)?;
+    check_cache_write(&dev)?;
     let mut seed = 2147u32;
     let mut rng = || {
         seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
         seed
     };
-    let page_bytes = 256 * 640 * 2;
+    let page_bytes = 256 * 640 * moeon_hip::KV_BYTES as u64;
     let raw = (0..128 * 256 * 640)
         .map(|_| {
             let x = rng();
             ((x >> 16) as u16 & 0x8000) | (0x2a00 + (x % 5120) as u16)
         })
         .collect::<Vec<_>>();
-    let pages = dev.upload(&raw)?;
+    let pages = kv::upload(&dev, &raw)?;
     let table = dev.upload(
         &(0..128)
             .map(|i| pages.addr() + i * page_bytes)
@@ -55,6 +159,9 @@ fn main() -> Result<()> {
         let mut matrix = Vec::new();
         let mut scores = Vec::new();
         for kind in ["direct", "split", "matrix", "packed"] {
+            if moeon_hip::FP32 && matches!(kind, "matrix" | "packed") {
+                continue;
+            }
             monitor.poll(&dev)?;
             let run = |key, x: usize, y: usize, args: &[u64]| unsafe {
                 let threads = if key == "mqa_sum4" { 128 } else { 256 };

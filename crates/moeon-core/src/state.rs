@@ -41,15 +41,17 @@ impl Page {
     }
 }
 
-// hipMalloc rounds a 2.5 or 2.8125 MiB page up to 4 MiB on the XTX.
-// Four base pages occupy 10 MiB. Seven pages with a ninth draft layer
-// occupy 19.6875 MiB (20 MiB rounded). Group only this append, with no
-// spare pages. A checkpoint that ends inside a group keeps it alive.
+// In the default build hipMalloc rounds a 2.5 or 2.8125 MiB page up
+// to 4 MiB on the XTX. With FP32 the payloads are twice as large.
+// The same groups pack well for both layouts. Four base pages
+// need 10 or 20 MiB, seven draft-enabled pages round to 20 or 40 MiB.
+// Group only this append. A checkpoint inside a group keeps it alive.
 fn group_size(bytes: usize) -> usize {
     if bytes == PAGE_BYTES { 4 } else { 7 }
 }
 pub const PAGE: usize = 256;
-pub const PAGE_BYTES: usize = PAGE * 640 * 2 * 8;
+pub const PAGE_BYTES: usize = PAGE * 640 * moeon_hip::KV_BYTES * 8;
+pub const PAGE_BYTES_WITH_DRAFT: usize = PAGE_BYTES + PAGE_BYTES / 8;
 // The last row holds the final hidden vector for a future draft step.
 pub const STATE_BYTES: usize = (32 * (1536 * 128 + 3 * 16896) + 3072) * 4;
 pub const MAX_CONTEXT: usize = 1 << 20;
@@ -76,7 +78,11 @@ impl State {
             memory,
             identity: Rc::new(()),
             pages: vec![],
-            page_bytes: PAGE_BYTES + (draft as usize) * (PAGE_BYTES / 8),
+            page_bytes: if draft {
+                PAGE_BYTES_WITH_DRAFT
+            } else {
+                PAGE_BYTES
+            },
             seen: 0,
         })
     }

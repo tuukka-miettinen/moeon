@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+[features]
+fp32 = []
+
 [dependencies]
 anyhow.workspace = true
 libloading.workspace = true

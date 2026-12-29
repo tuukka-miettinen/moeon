@@ -1,5 +1,7 @@
 //! Check every partial score and value sum, then measure split attention
 //! and the final reduction together. The last case packs eight histories.
+mod kv;
+
 use anyhow::{Result, ensure};
 use moeon_core::thermal::Monitor;
 use moeon_hip::{Device, Launch};
@@ -13,14 +15,14 @@ fn main() -> Result<()> {
         seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
         seed
     };
-    let page_bytes = 256 * 640 * 2;
+    let page_bytes = 256 * 640 * moeon_hip::KV_BYTES as u64;
     let raw = (0..128 * 256 * 640)
         .map(|_| {
             let x = rng();
             ((x >> 16) as u16 & 0x8000) | (0x2a00 + (x % 5120) as u16)
         })
         .collect::<Vec<_>>();
-    let pages = dev.upload(&raw)?;
+    let pages = kv::upload(&dev, &raw)?;
     let table = dev.upload(
         &(0..128)
             .map(|i| pages.addr() + i * page_bytes)

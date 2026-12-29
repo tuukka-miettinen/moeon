@@ -276,14 +276,13 @@ impl Monitor {
     }
 
     /// Long prefill dispatches can last longer than the sampling interval.
-    /// Poll periodically in normal mode and only drain when pacing triggers.
+    /// FP32 prefill uses many more vector dispatches. Wait at its stripe
+    /// boundaries so a pause never sits behind a full layer of queued work.
     pub fn pace(&mut self, d: &Device, large: bool) -> Result<()> {
-        if self.quiet {
-            if large {
-                d.stream.park()?;
-            } else {
-                d.sync()?;
-            }
+        if large && (self.quiet || moeon_hip::FP32) {
+            d.stream.park()?;
+        } else if self.quiet {
+            d.sync()?;
         } else if Instant::now() < self.deadline {
             return Ok(());
         }

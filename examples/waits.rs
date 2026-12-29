@@ -1,5 +1,7 @@
 //! Measure CPU cost of waiting for a real prefill kernel, including ROCm
 //! helper threads. No model is required. Run with MOEON_QUIET=1.
+mod kv;
+
 use anyhow::{Context, Result};
 use moeon_core::thermal::Monitor;
 use moeon_hip::{Device, Launch};
@@ -21,10 +23,12 @@ fn main() -> Result<()> {
     const N: usize = 256;
     const HISTORY: usize = 65536;
     const REPS: usize = 128;
-    let pages = dev.upload(&vec![0x3000u16; HISTORY * 640])?;
+    let pages = kv::upload(&dev, &vec![0x3000u16; HISTORY * 640])?;
     let table = dev.upload(
         &(0..HISTORY / 256)
-            .map(|p| pages.addr() + ((13 * p) % (HISTORY / 256) * 256 * 640 * 2) as u64)
+            .map(|p| {
+                pages.addr() + ((13 * p) % (HISTORY / 256) * 256 * 640 * moeon_hip::KV_BYTES) as u64
+            })
             .collect::<Vec<_>>(),
     )?;
     let data = dev.upload(&vec![0.4f32; N * 512])?;

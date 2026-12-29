@@ -16,6 +16,8 @@ Before merging, replay identical token IDs on the same hardware with the same ch
 
 We also [check agreement with llama.cpp](docs/performance.md#precision-checks-on-am4). We aim for at least 99% of greedy choices to agree on identical histories with each of its FP16 and FP32 KV cache settings. Investigate disagreements with a higher-precision calculation before changing the math. The bit-for-bit rule still applies to every speed optimization.
 
+The [optional FP32 build](docs/precision.md#using-the-fp32-profile) keeps activations and attention history in FP32 while using the original quantized weights. It tracks the independent FP64 calculation more closely on our test inputs. It also doubles KV storage, slows prompt processing and can change generated text. The standard build remains the default.
+
 ## Why AM4
 
 The model has 44.62 GiB of expert weights and the GPU has 24 GiB of VRAM. On our [Ryzen 7 5700X](https://www.amd.com/en/support/downloads/drivers.html/processors/ryzen/ryzen-5000-series/amd-ryzen-7-5700x.html) system, DDR4 supplies both CPU workers and PCIe transfers to the GPU. The engine keeps frequent experts in VRAM, runs some misses on AVX2 workers and transfers others while the GPU computes. For a CPU miss, skipping inactive columns saves reads from system memory.

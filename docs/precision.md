@@ -61,6 +61,32 @@ On `docs/agents.md`, we repeated both moeon runs and also captured both modes wi
 
 We also repeated the [FP64 reference](#cpu-reference) with a different rule for ties in the attention index. Only block 22 had ties at the cutoff. It tied on 637 of 1,024 eligible queries in the Rust input and 324 of 2,048 in the JSON input. Changing the tie rule left every FP64 first choice unchanged. The mean KL against FP64 for standard moeon moved from 0.000375138 to 0.000375258 in decode and from 0.000428183 to 0.000428041 in prefill.
 
+## Using the FP32 profile
+
+Both builds read the same quantized weights. The default uses a 16-bit KV cache and FP16 inputs for large matrix tiles. The optional `fp32` build keeps attention keys, values and sparse index keys in FP32. It uses FP32 vector operations in place of FP16 matrix tiles for prefill. Two changes to the GPU activation functions reduce rounding error in the soft clamp near zero and preserve small positive outputs of the recurrent softplus for negative inputs.
+
+Use this build when comparing the deployed model with a higher-precision calculation. It can change scores and generated text. Processing a long prompt takes considerably longer. KV storage doubles from 10 to 20 KiB per token for the target, or from 11.25 to 22.5 KiB with the draft. The FP32 build also omits temporary storage for FP16 panels. These changes can affect placement even with the same `--hot` setting.
+
+Build into a separate directory so you can switch between both binaries. Set the [model paths](../README.md#getting-started-for-ai-agents) first.
+
+```sh
+cargo build --locked --release --features fp32 --target-dir target/fp32 \
+    --bin moeon --example precision
+MOEON_BIN=target/fp32/release/moeon MOEON_HOT=166 MOEON_JUNCTION_C=72 \
+    sh examples/am4-xtx.sh
+```
+
+Check `precision_profile` in `/health`, `/stats` or the model benchmark JSON. The values are `standard` and `fp32`. The example above uses a conservative GPU temperature target for the longer work intervals. The engine splits long FP32 projections and attention into groups of up to 512 rows and checks temperature between groups. For long batches it processes up to 1,024 expert jobs at a time.
+
+To [replay a text](#replaying-a-text), use `tool=target/fp32/release/examples/precision` for the FP32 captures. Use separate files for each build. Compare both sets of scores against a single [CPU FP64 reference](#cpu-reference) with [`--baseline`](#checking-disagreements-against-a-third-calculation). For future speed changes, require bitwise agreement within the same profile.
+
+The [activation check](../examples/activations.rs) compares GPU results with CPU FP64 on 524,327 inputs. The [attention check](../examples/attention.rs) tests cache writes across two noncontiguous pages in the ninth layer. It checks both the fused and separate writes and reads back values that fall between adjacent FP16 numbers. Both checks run without a checkpoint.
+
+```sh
+cargo run --locked --release --features fp32 --target-dir target/fp32 --example activations
+cargo run --locked --release --features fp32 --target-dir target/fp32 --example attention
+```
+
 ## What to compare
 
 Give each engine the same sequence of token IDs, including the same special tokens. After a prediction, feed the next ID from the sequence even if the engine predicted something else. This keeps later inputs identical. Turn off sampling and speculative proposals. Compare these paths separately.

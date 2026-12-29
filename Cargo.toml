@@ -41,6 +41,10 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "syn
 tokio-stream = "0.1"
 clap = { version = "4.5", features = ["derive"] }
 
+[features]
+# Keep the original GGUF weights, with FP32 activations and attention cache.
+fp32 = ["moeon-hip/fp32"]
+
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true

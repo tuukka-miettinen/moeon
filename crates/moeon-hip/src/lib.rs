@@ -12,6 +12,11 @@ use std::{
     rc::Rc,
 };
 
+/// Keep intermediate activations and attention history in FP32 on the GPU.
+/// This is a property of the compiled kernels, including their page layout.
+pub const FP32: bool = cfg!(feature = "fp32");
+pub const KV_BYTES: usize = if FP32 { 4 } else { 2 };
+
 type Handle = *mut c_void;
 type Code = c_int;
 type Addr = u64;

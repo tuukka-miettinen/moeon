@@ -1,8 +1,14 @@
+#ifdef MOEON_FP32
+using KvElement=float;
+#else
+using KvElement=f16;
+#endif
+
 // Eight MQA layers share a page table per conversation. Pages contain
 // 256 positions per layer, each with a key, a value and an index key.
-DEVICE f16 GLOBAL* position(Sequence s,int layer,u32 time){
+DEVICE KvElement GLOBAL* position(Sequence s,int layer,u32 time){
     auto pages=global_ptr<const u64>(s.pages);
-    auto base=global_ptr<f16>(pages[time/PAGE]);
+    auto base=global_ptr<KvElement>(pages[time/PAGE]);
     return base+KV*(layer*PAGE+time%PAGE);
 }
 
@@ -30,9 +36,9 @@ KERNEL void append_kv(Args a){
     Row r=a.at<Row>(1)[t];
     Sequence s=a.at<Sequence>(0)[r.sequence];
     auto dst=position(s,a.n[0],s.history+r.offset);
-    dst[i]=(f16)a.at(2)[t*256+i];
-    dst[256+i]=(f16)a.at(3)[t*256+i];
-    if(i<128)dst[512+i]=(f16)a.at(4)[t*128+i];
+    dst[i]=(KvElement)a.at(2)[t*256+i];
+    dst[256+i]=(KvElement)a.at(3)[t*256+i];
+    if(i<128)dst[512+i]=(KvElement)a.at(4)[t*128+i];
 }
 
 // Fused center_index (128-wide LayerNorm) + append_kv. Keeps the exact
@@ -50,12 +56,12 @@ KERNEL WG256 void append_kv_norm(Args a){
     Row r=a.at<Row>(1)[t];
     Sequence s=a.at<Sequence>(0)[r.sequence];
     auto dst=position(s,a.n[0],s.history+r.offset);
-    dst[i]=(f16)a.at(2)[t*256+i];
-    dst[256+i]=(f16)a.at(3)[t*256+i];
+    dst[i]=(KvElement)a.at(2)[t*256+i];
+    dst[256+i]=(KvElement)a.at(3)[t*256+i];
     if(i<128){
         float y=fma(d*inv,a.at(5)[i],a.at(6)[i]);
         asm volatile("" : "+v"(y));
-        dst[512+i]=(f16)y;
+        dst[512+i]=(KvElement)y;
     }
 }
 

@@ -208,7 +208,10 @@ impl Work {
         let mut work = Self {
             draft_vocab,
             undo: None,
-            panels: if c.batch >= 320 && std::env::var_os("MOEON_DIRECT_TILES").is_none() {
+            panels: if !moeon_hip::FP32
+                && c.batch >= 320
+                && std::env::var_os("MOEON_DIRECT_TILES").is_none()
+            {
                 let cap = c.batch.min(2048).next_multiple_of(96);
                 Some(d.allocate(2 * 12288 * (D + cap))?)
             } else {
@@ -377,6 +380,10 @@ impl Work {
 }
 
 impl Engine {
+    /// Arithmetic and KV storage selected at build time. The weight
+    /// formats always come from the checkpoint.
+    pub const PRECISION_PROFILE: &'static str = if moeon_hip::FP32 { "fp32" } else { "standard" };
+
     pub fn open(dir: &Path, config: Config) -> Result<Self> {
         config.check()?;
         let mut w = Weights::open(dir)?;
@@ -397,6 +404,9 @@ impl Engine {
         dev.check()?;
         let monitor = crate::thermal::Monitor::new(&dev.info.pci)?;
         let buf = Work::new(&dev, &config)?;
+        if moeon_hip::FP32 {
+            eprintln!("FP32 activations and KV cache, original GGUF weight formats");
+        }
         let profile_hist = if let Some(path) = std::env::var_os("MOEON_EXPERT_PROFILE") {
             Some(crate::residency::profile(Path::new(&path)).context("loading expert profile")?)
         } else {
@@ -1230,6 +1240,28 @@ impl Engine {
 // produces the up input, and the up pass produces the down input.
 const FFN_TILE_ROWS: usize = 48;
 
+// FP32 prefill reuses the vector kernels from decode. Limit the work
+// queued between temperature checks, keeping whole eight-row groups
+// and the same projection kernel even on the final partial stripe.
+const FP32_STRIPE: usize = 512;
+
+fn vector_stripes(n: usize, mut run: impl FnMut(usize, usize) -> Result<()>) -> Result<()> {
+    if !moeon_hip::FP32 || n <= FP32_STRIPE {
+        return run(0, n);
+    }
+    for start in (0..n).step_by(FP32_STRIPE) {
+        run(start, (n - start).min(FP32_STRIPE))?;
+    }
+    Ok(())
+}
+
+// Each pair owns two adjacent jobs at the start of the dispatch.
+// The final stripe can also include unpaired jobs.
+fn pairs_in_stripe(pairs: usize, offset: usize, count: usize) -> usize {
+    debug_assert!(offset.is_multiple_of(2));
+    pairs.saturating_sub(offset / 2).min(count / 2)
+}
+
 #[derive(Clone, Copy)]
 enum PanelOp {
     Projection { activate: bool },
@@ -1316,7 +1348,7 @@ impl Pass<'_> {
         self.mark(key, before)?;
         // Large prompts spend tens of milliseconds inside a layer. Bound
         // outstanding work and sample again after the heaviest dispatches.
-        if self.count > 2048
+        if (self.count > 2048 || (moeon_hip::FP32 && self.count >= FP32_STRIPE))
             && (matches!(
                 key,
                 "delta_state"
@@ -1329,9 +1361,20 @@ impl Pass<'_> {
                     | "index_scores"
                     | "index_pair_keys"
                     | "index_packed"
-            ) || ((key.starts_with("tile") || key.starts_with("panel"))
-                && n.len() == 5
-                && n[0] * n[1] * n[4] >= 48_000_000_000))
+            ) || (moeon_hip::FP32
+                && matches!(
+                    key,
+                    "attend"
+                        | "duo8"
+                        | "pack8"
+                        | "column_down"
+                        | "fast_down"
+                        | "paired_down"
+                        | "mx_down"
+                ))
+                || ((key.starts_with("tile") || key.starts_with("panel"))
+                    && n.len() == 5
+                    && n[0] * n[1] * n[4] >= 48_000_000_000))
         {
             // Charge the kernel to compute time before waiting for a
             // thermal reading. This only records an event in trace mode.
@@ -1459,7 +1502,9 @@ impl Pass<'_> {
         {
             return self.panels(w, x, y, shape, PanelOp::Projection { activate: act }, n);
         }
-        if self.use_tiles && n >= 96 && height >= 512 {
+        // The large tiles use FP16 operands. In an FP32 build the
+        // eight-row vector kernels below keep both operands in FP32.
+        if self.use_tiles && !moeon_hip::FP32 && n >= 96 && height >= 512 {
             let (key, cols, rows) = if n < 160 || (height < 2048 && n < 512) {
                 ("tile12", 128, 32)
             } else if n >= 512 && (2048..=4096).contains(&height) {
@@ -1512,6 +1557,21 @@ impl Pass<'_> {
         }
         // Two output rows share each activation read. Four packets in
         // flight help small batches. Larger batches use two to save VGPRs.
+        let project = |key, grid, tile| {
+            vector_stripes(n, |start, rows| {
+                self.run(
+                    key,
+                    grid,
+                    rows.div_ceil(tile),
+                    &[
+                        w.addr(),
+                        x + (4 * start * width) as u64,
+                        y + (4 * start * stride) as u64,
+                    ],
+                    &[width, height, stride, act as usize, rows],
+                )
+            })
+        };
         if self.use_tiles
             && width.is_multiple_of(256)
             && height.is_multiple_of(16)
@@ -1524,13 +1584,7 @@ impl Pass<'_> {
             const KEYS: [&str; 8] = [
                 "duo1", "duo2", "duo3", "duo4", "duo5", "duo6", "duo7", "duo8",
             ];
-            return self.run(
-                KEYS[n.min(8) - 1],
-                height / 16,
-                n.div_ceil(8),
-                &[w.addr(), x, y],
-                &[width, height, stride, act as usize, n],
-            );
+            return project(KEYS[n.min(8) - 1], height / 16, 8);
         }
         let (key, tile) = match n {
             1 if self.use_tiles => ("pack1", 1),
@@ -1543,13 +1597,7 @@ impl Pass<'_> {
             _ => ("pack8", 8),
         };
         debug_assert!(w.size() >= width * height / 32 * 34);
-        self.run(
-            key,
-            height.div_ceil(8),
-            n.div_ceil(tile),
-            &[w.addr(), x, y],
-            &[width, height, stride, act as usize, n],
-        )
+        project(key, height.div_ceil(8), tile)
     }
     fn read(&self, r: &Read) -> Result<()> {
         self.run(
@@ -2144,7 +2192,7 @@ impl Pass<'_> {
                 )?;
             }
         }
-        if self.use_tiles && self.count > 16 && self.time > 48 {
+        if self.use_tiles && !moeon_hip::FP32 && self.count > 16 && self.time > 48 {
             let z = mq.scores;
             let mut stripe = mq.score_words / (16 * 2048);
             if b.quiet_wait {
@@ -2261,19 +2309,25 @@ impl Pass<'_> {
                 )?;
             }
         } else {
-            self.run(
-                "attend",
-                16,
-                self.count,
-                &[
-                    self.tables.seq,
-                    self.tables.rows,
-                    mq.q,
-                    self.scratch.x,
-                    b.y.addr(),
-                ],
-                &[m.index],
-            )?;
+            // Direct attention also serves long prompts in FP32 builds.
+            // Limit each launch so the thermal monitor can poll between
+            // stripes. Row offsets still refer to the full conversation.
+            vector_stripes(self.count, |start, n| {
+                let offset = |width: usize| (4 * start * width) as u64;
+                self.run(
+                    "attend",
+                    16,
+                    n,
+                    &[
+                        self.tables.seq,
+                        self.tables.rows + offset(2),
+                        mq.q + offset(4096),
+                        self.scratch.x + offset(4096),
+                        b.y.addr() + offset(2048),
+                    ],
+                    &[m.index],
+                )
+            })?;
         }
         if let Some(write) = write {
             self.mat_write(out, self.scratch.x, 4096, write, 0, next_read)
@@ -2339,7 +2393,7 @@ impl Pass<'_> {
             picks,
             &b.cold,
             traffic,
-            self.use_tiles && self.count >= 64,
+            self.use_tiles && !moeon_hip::FP32 && self.count >= 64,
             crate::residency::HostBudget {
                 share: self.host_share(),
                 decode_share: self.decode_share(),
@@ -2599,12 +2653,20 @@ impl Pass<'_> {
         // Keep only one activation stripe. Task.output preserves the
         // original routing order regardless of grouping or stripe cuts.
         let scratch = &self.scratch.experts;
-        let cap = scratch.capacity;
+        // The paired jobs occupy the prefix of this range. Cut only
+        // between pairs, and keep the original decision to use them.
+        let cap = if moeon_hip::FP32 && self.count >= FP32_STRIPE {
+            scratch.capacity.min(2 * FP32_STRIPE)
+        } else {
+            scratch.capacity
+        };
         for start in singles.clone().step_by(cap) {
             let count = cap.min(singles.end - start);
             let records = tasks + (start * 24) as u64;
             let pairs = if self.use_tiles && count == singles.len() {
                 wave_pairs
+            } else if moeon_hip::FP32 && self.use_tiles && singles.len() <= scratch.capacity {
+                pairs_in_stripe(wave_pairs, start - singles.start, count)
             } else {
                 0
             };
@@ -3171,6 +3233,44 @@ fn index_selector(queries: usize, visible: usize) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vector_stripes_cover_each_row_once() -> Result<()> {
+        for n in [1, 7, 8, 511, 512, 513, 1025, 4095, 8192, 16383, 16384] {
+            let mut next = 0;
+            vector_stripes(n, |start, rows| {
+                assert_eq!(next, start);
+                assert!(start.is_multiple_of(8) && rows > 0);
+                if moeon_hip::FP32 {
+                    assert!(rows <= FP32_STRIPE);
+                } else {
+                    assert_eq!(rows, n);
+                }
+                next += rows;
+                Ok(())
+            })?;
+            assert_eq!(next, n);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn expert_stripes_keep_pairs_together() {
+        let limit = 2 * FP32_STRIPE;
+        for n in [limit, limit + 1, limit + 3, 5 * limit - 1] {
+            for pairs in 0..=n / 2 {
+                let mut seen = 0;
+                for start in (0..n).step_by(limit) {
+                    let rows = limit.min(n - start);
+                    let local = pairs_in_stripe(pairs, start, rows);
+                    assert!(2 * local <= rows);
+                    assert_eq!(seen, pairs.min(start / 2));
+                    seen += local;
+                }
+                assert_eq!(seen, pairs);
+            }
+        }
+    }
 
     #[test]
     fn cached_index_covers_the_last_visible_key() {

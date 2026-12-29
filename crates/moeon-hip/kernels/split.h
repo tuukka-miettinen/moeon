@@ -33,7 +33,7 @@ KERNEL void attend_part(Args a){
     }
     float mass=sum_group(v);
     float y=0;
-    for(u32 i=0;i<n;i++)y=fma(scores[i],(float)global_ptr<f16>(values[i])[tid()],y);
+    for(u32 i=0;i<n;i++)y=fma(scores[i],(float)global_ptr<KvElement>(values[i])[tid()],y);
     float* dest=a.at(3)+((t*16+h)*16+part)*REDUCTION;
     dest[tid()]=y;
     if(!tid()){dest[256]=high;dest[257]=mass;}
@@ -87,7 +87,7 @@ template<int Heads,int Step,bool FuseReduce=false> DEVICE void joint_heads(Args 
     for(int u=0;u<Heads;++u)largest[u]=-__builtin_inff();
     for(u32 j=wave_id();j<n;j+=8){
         auto src=position(s,a.n[0],top?top[j]:j+begin);
-        f16 ks[8];
+        KvElement ks[8];
         #pragma unroll
         for(int k=0;k<8;k++)ks[k]=src[k*32+lane];
         float dot[Heads]={};
@@ -133,9 +133,9 @@ template<int Heads,int Step,bool FuseReduce=false> DEVICE void joint_heads(Args 
     // Group independent value loads before the dependent FP32 sums.
     u32 pos=0;
     for(;pos+Step<=n;pos+=Step){
-        f16 v[Step];
+        KvElement v[Step];
         #pragma unroll
-        for(int j=0;j<Step;j++)v[j]=global_ptr<f16>(values[pos+j])[tid()];
+        for(int j=0;j<Step;j++)v[j]=global_ptr<KvElement>(values[pos+j])[tid()];
         #pragma unroll
         for(int j=0;j<Step;j++){
             float fv=(float)v[j];
@@ -144,7 +144,7 @@ template<int Heads,int Step,bool FuseReduce=false> DEVICE void joint_heads(Args 
         }
     }
     for(;pos<n;pos++){
-        float v=(float)global_ptr<f16>(values[pos])[tid()];
+        float v=(float)global_ptr<KvElement>(values[pos])[tid()];
         #pragma unroll
         for(int u=0;u<Heads;u++)y[u]=fma(scores[u][pos],v,y[u]);
     }

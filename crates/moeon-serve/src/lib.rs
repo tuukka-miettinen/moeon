@@ -122,6 +122,7 @@ async fn health(State(a): State<Shared>) -> Response {
         .as_u64()
         .unwrap_or((a.hot * 28) as u64);
     Json(json!({"status":"ok","engine":"moeon","version":VERSION,
+        "precision_profile":Engine::PRECISION_PROFILE,
         "model":"nemochonk","max_ctx":a.context,"slots":a.slots,
         "vram_experts":capacity,"configured_experts":a.hot*28,"total_experts":512*28}))
     .into_response()

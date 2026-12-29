@@ -225,6 +225,7 @@ pub fn bench(dir: &Path, c: Config, prefill: usize, steps: usize, clients: &[usi
     let (workers, bulk) = e.cpu_workers();
     let (rows, long_rows) = e.cpu_prefill_limits();
     let report = json!({"version":env!("CARGO_PKG_VERSION"),"model":"nemochonk","quant":"MXFP4_MOE",
+        "precision_profile":Engine::PRECISION_PROFILE,
         "scope":"model only, synchronized logits and CPU argmax, forced continuation, warm expert cache shared across client counts",
         "gpu":e.device_info().name,"load_s":load,"batch":c.batch,"resident_experts_per_layer":c.hot,"context":c.context,
         "cpu_workers": workers,"bulk_cpu_workers":bulk,"cpu_sensor":e.monitor.cpu,
@@ -243,8 +244,6 @@ mod tests {
 
     #[test]
     fn private_pages_include_the_first_partial_page() {
-        let page = 4 << 20;
-        let payload = PAGE * 640 * 2 * 9;
         for (prefix, steps, pages) in [
             (4096, 1, 1),
             (4096, PAGE, 1),
@@ -253,10 +252,13 @@ mod tests {
             (4095, 2, 2),
             (16360, 64, 2),
         ] {
-            assert_eq!(
-                snapshot_budget(prefix, steps, 8, payload),
-                8 * (STATE_ALLOCATION + pages * page)
-            );
+            for (bytes, page) in [(2, 4 << 20), (4, 6 << 20)] {
+                let payload = PAGE * 640 * bytes * 9;
+                assert_eq!(
+                    snapshot_budget(prefix, steps, 8, payload),
+                    8 * (STATE_ALLOCATION + pages * page)
+                );
+            }
         }
     }
 

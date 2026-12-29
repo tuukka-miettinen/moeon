@@ -16,3 +16,13 @@ KERNEL void wave_test(Args a){
     a.at(1)[n+i]=max_wave(x);
     a.at(1)[2*n+i]=winner({x,(float)(tid()%32)}).id;
 }
+
+// Exercise the exact helpers used by the projection and recurrence
+// kernels, including inputs where rounding can erase a positive term.
+KERNEL void activation_test(Args a){
+    u32 i=gx()*256+tid();
+    if(i>=a.n[0])return;
+    float x=a.at(0)[i];
+    a.at(1)[2*i]=square_relu(x);
+    a.at(1)[2*i+1]=delta_softplus(x);
+}

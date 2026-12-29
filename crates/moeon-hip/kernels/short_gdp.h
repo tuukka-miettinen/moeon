@@ -44,7 +44,7 @@ KERNEL WG256 void advance_filter(Args a){
         for(u32 t=s.start;t<s.start+s.count;t++){
             if(i<24){
                 float x=a.at(4)[24*t+i]+a.at(6)[i];
-                float softplus=x>16.f?x:0.69314718056f*__builtin_log2f(1.f+fast_exp(x));
+                float softplus=delta_softplus(x);
                 a.at(4)[24*t+i]=fast_exp(a.at(7)[i]*softplus);
             }
             if(i<72)a.at(5)[72*t+i]=sigmoid(a.at(5)[72*t+i]);

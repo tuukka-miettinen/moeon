@@ -9,7 +9,7 @@ use moeon_cache::{Boundary, Lookup, ToolCache, boundaries};
 use moeon_core::{
     engine::Scores,
     engine::{BetweenLayers, Engine, Input, MAX_PROPOSALS},
-    state::{PAGE, STATE_BYTES, State},
+    state::{PAGE, PAGE_BYTES_WITH_DRAFT, STATE_BYTES, State},
     token::CALL,
     token::{END_RESULT, END_TOOLS, INST, Tokenizer},
 };
@@ -30,12 +30,12 @@ pub enum Packet {
 }
 
 // Each conversation can require a private copy of its last partial
-// page and a new partial page. A 3 MiB allowance covers all nine KV
-// layers including the optional draft. Only decode can add proposals.
+// page and a new partial page. Round up the payload with all nine KV
+// layers to 3 MiB for FP16 or 6 MiB for FP32. Only decode adds proposals.
 fn page_growth(batch: usize, pending: usize, lanes: usize, decode: bool) -> usize {
     let extra = if decode { MAX_PROPOSALS } else { 0 };
     let rows = batch.min(pending + extra);
-    (rows.div_ceil(PAGE) + 2 * lanes) * (3 << 20)
+    (rows.div_ceil(PAGE) + 2 * lanes) * PAGE_BYTES_WITH_DRAFT.next_multiple_of(1 << 20)
 }
 
 // The original 384 MiB reserve included one 242 MiB verification bank.
@@ -352,6 +352,7 @@ impl Queue {
         let (small, bulk) = model.cpu_workers();
         let (rows, long_rows) = model.cpu_prefill_limits();
         let s = json!({"active":n,"queued":self.pending.len(),"running":n,
+            "precision_profile":Engine::PRECISION_PROFILE,
             "cpu_workers":small,"bulk_cpu_workers":bulk,
             "cpu_pacing":model.monitor.cpu_pacing(),
             "prefill_cpu_rows":rows,"long_prefill_cpu_rows":long_rows,
@@ -974,7 +975,11 @@ mod tests {
     use super::*;
     #[test]
     fn memory_budget_tracks_pending_rows_and_possible_proposals() {
-        let page = 3 << 20;
+        let page = match PAGE_BYTES_WITH_DRAFT / (PAGE * 640 * 9) {
+            2 => 3 << 20,
+            4 => 6 << 20,
+            _ => panic!("unexpected KV element width"),
+        };
         assert_eq!(page_growth(16384, 16360, 1, false), 66 * page);
         assert_eq!(page_growth(4096, 16360, 1, false), 18 * page);
         assert_eq!(page_growth(16384, 1, 1, true), 3 * page);

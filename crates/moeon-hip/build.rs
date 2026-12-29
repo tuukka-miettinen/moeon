@@ -64,6 +64,9 @@ fn main() {
         .arg(Path::new("kernels/moeon.hip"))
         .arg("-o")
         .arg(&obj);
+    if cfg!(feature = "fp32") {
+        compile.arg("-DMOEON_FP32");
+    }
     run(&mut compile);
     run(Command::new(ld)
         .args([

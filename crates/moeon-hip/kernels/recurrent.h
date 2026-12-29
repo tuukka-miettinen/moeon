@@ -112,7 +112,7 @@ KERNEL void delta_params(Args a){
     int i=tid(), t=gx();
     if(i<24){
         float x=a.at(0)[24*t+i]+a.at(2)[i];
-        float softplus=x>16.f?x:0.69314718056f*__builtin_log2f(1.f+fast_exp(x));
+        float softplus=delta_softplus(x);
         a.at(0)[24*t+i]=fast_exp(a.at(3)[i]*softplus);
     }
     if(i<72)a.at(1)[72*t+i]=sigmoid(a.at(1)[72*t+i]);
@@ -356,7 +356,7 @@ KERNEL WG256 void delta_filter_norm(Args a){
                 }else if(w==7){
                     if(l==0){
                         float x=a.at(3)[24*t+h]+dt_h;
-                        float sp=x>16.f?x:0.69314718056f*__builtin_log2f(1.f+fast_exp(x));
+                        float sp=delta_softplus(x);
                         s_decay[p]=fast_exp(ga_h*sp);
                     }
                     if(l<3){

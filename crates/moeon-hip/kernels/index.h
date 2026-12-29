@@ -355,9 +355,9 @@ template<int Rows, int Keys> DEVICE void key_block(Args a){
 KERNEL void index_pair_keys(Args a){key_block<12,2>(a);}
 
 // Pack the same four components that each lane of index_scores
-// accumulates in order. Queries remain FP32 and keys remain FP16.
+// accumulates in order. Keep each key in its original cache precision.
 // The caller supplies one conversation and all its visible keys.
-using h4=f16 __attribute__((ext_vector_type(4)));
+using Kv4=KvElement __attribute__((ext_vector_type(4)));
 KERNEL void index_pack(Args a){
     const u32 c=tid()%32,t=gx()*8+tid()/32;
     if(t<a.n[1]){
@@ -372,10 +372,10 @@ KERNEL void index_pack(Args a){
     }
     if(t<a.n[2]){
         auto src=position(a.at<Sequence>(0)[0],a.n[0],t)+512;
-        h4 v;
+        Kv4 v;
         #pragma unroll
         for(int i=0;i<4;i++)v[i]=src[i*32+c];
-        a.at<h4>(3)[t*32+c]=v;
+        a.at<Kv4>(3)[t*32+c]=v;
     }
 }
 
@@ -394,7 +394,7 @@ KERNEL WG128 void index_packed(Args a){
     for(int p=0;p<Keys;p++){
         #pragma unroll
         for(int g=0;g<4;g++){
-            auto v=a.at<h4>(1)[(j+p<limit?j+p:j)*32+g*8+lane];
+            auto v=a.at<Kv4>(1)[(j+p<limit?j+p:j)*32+g*8+lane];
             keys[p][g]=__builtin_convertvector(v,f4);
         }
     }

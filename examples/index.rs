@@ -1,5 +1,7 @@
 //! Exact sparse index comparison on artificial pages. The new selector
 //! must reproduce both membership and ordering, including all-tie rows.
+mod kv;
+
 use anyhow::{Result, ensure};
 use moeon_core::thermal::Monitor;
 use moeon_hip::{Device, Launch};
@@ -14,7 +16,8 @@ fn main() -> Result<()> {
         seed
     };
     const LEN: usize = 131072;
-    let pages = dev.upload(
+    let pages = kv::upload(
+        &dev,
         &(0..LEN * 640)
             .map(|_| {
                 let r = rng();
@@ -24,7 +27,7 @@ fn main() -> Result<()> {
     )?;
     let table = dev.upload(
         &(0..LEN as u64 / 256)
-            .map(|i| pages.addr() + ((i * 13) % 512) * 256 * 640 * 2)
+            .map(|i| pages.addr() + ((i * 13) % 512) * 256 * 640 * moeon_hip::KV_BYTES as u64)
             .collect::<Vec<_>>(),
     )?;
     let data = dev.upload(
@@ -85,7 +88,7 @@ fn main() -> Result<()> {
         )?;
         let scratch = dev.allocate(4 * count * len)?;
         let packed_queries = dev.allocate(4 * count * 512)?;
-        let packed_keys = dev.allocate(2 * len * 128)?;
+        let packed_keys = dev.allocate(moeon_hip::KV_BYTES * len * 128)?;
         let dst = dev.allocate(4 * 2048 * count)?;
         let mut times = std::collections::BTreeMap::<&str, Vec<u128>>::new();
 
