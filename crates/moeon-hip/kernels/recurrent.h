@@ -277,6 +277,168 @@ template<int Parts,int Window,bool FuseNorm=false> DEVICE void recurrence_rows(A
 KERNEL WG256 void delta_pair(Args a){recurrence_rows<1,2>(a);}
 KERNEL WG256 void delta_short(Args a){recurrence_rows<2,2>(a);}
 KERNEL WG256 void delta_short_norm(Args a){recurrence_rows<2,2,true>(a);}
+
+// Fused advance_filter + delta_short + norm_values for short batches.
+// Eliminates advance_filter launches and scratch.filtered global traffic.
+// All 4 WGs per head read prev[q,k] read-only; each WG updates its own
+// disjoint 16 rows of prev[v], and the 4th WG (after the existing atomic
+// barrier) writes updated prev[q,k] and runs norm_values.
+KERNEL WG256 void delta_filter_norm(Args a){
+    constexpr int Parts=2, Lanes=16, Window=2, stride=CHANNELS/4;
+    const Sequence seq=a.at<Sequence>(0)[gy()];
+    const GdpSpan span{seq.start,seq.count,0};
+    if(!span.count)return;
+    const u32 h=gx()>>2, sub=gx()&3, w=wave_id(), l=tid()&31;
+    const u32 i=gx()*16+(tid()>>4), lane=tid()&15, local_row=tid()>>4;
+    auto prev_base=reinterpret_cast<f4 GLOBAL*>(gdp_memory(seq,a.n[0])+STATE);
+    auto coeff_base=a.at<f4>(2);
+    auto raw_base=a.at<f4>(1);
+
+    // Waves 0..3 own q, k0, k1, k2 for head h (128 floats = 32 f4s each).
+    const u32 qk_col=(w*24u+h)*32u+l;
+    f4 qk_a0={}, qk_a1={}, qk_a2={}, qk_c[4]={};
+    if(w<4){
+        qk_a0=prev_base[qk_col];
+        qk_a1=prev_base[stride+qk_col];
+        qk_a2=prev_base[2*stride+qk_col];
+        #pragma unroll
+        for(int c=0;c<4;c++)qk_c[c]=coeff_base[qk_col*4u+c];
+    }
+    // Waves 4..6 (lanes 0..3) own this WG's disjoint 16 rows of v0, v1, v2.
+    const u32 vj=w>=4?w-4u:0u;
+    const u32 v_col=12288u/4u+(vj*24u+h)*16u+sub*4u+(l&3u);
+    f4 v_a0={}, v_a1={}, v_a2={}, v_c[4]={};
+    const bool is_v=(w>=4 && w<7 && l<4);
+    if(is_v){
+        v_a0=prev_base[v_col];
+        v_a1=prev_base[stride+v_col];
+        v_a2=prev_base[2*stride+v_col];
+        #pragma unroll
+        for(int c=0;c<4;c++)v_c[c]=coeff_base[v_col*4u+c];
+    }
+    const float dt_h=a.at(5)[h], ga_h=a.at(6)[h];
+
+    auto memory=reinterpret_cast<f4 GLOBAL*>(gdp_memory(seq,a.n[0]))+i*32+lane;
+    f4 state[Parts];
+    #pragma unroll
+    for(int z=0;z<Parts;z++)state[z]=memory[z*Lanes];
+
+    SHARED f4 s_qk[Window][4][32];
+    SHARED float s_val[Window][3][16];
+    SHARED float s_decay[Window];
+    SHARED float s_beta[Window][3];
+
+    #pragma unroll 1
+    for(u32 at=0;at<span.count;at+=Window){
+        #pragma unroll
+        for(int p=0;p<Window;p++){
+            if(at+p<span.count){
+                const u32 t=span.start+at+p;
+                const int slot=record_at(seq,at+p);
+                if(w<4){
+                    f4 a3=raw_base[t*stride+qk_col];
+                    s_qk[p][w][l]=filter_channels(qk_c,qk_a0,qk_a1,qk_a2,a3,(int)qk_col);
+                    qk_a0=qk_a1; qk_a1=qk_a2; qk_a2=a3;
+                    if(slot>=0 && sub==0){
+                        auto cp=reinterpret_cast<f4 GLOBAL*>(a.at(9)+slot*RECORD+a.n[0]*MEMORY+STATE)+qk_col;
+                        cp[0]=qk_a0; cp[stride]=qk_a1; cp[2*stride]=qk_a2;
+                    }
+                }else if(is_v){
+                    f4 a3=raw_base[t*stride+v_col];
+                    f4 fv=filter_channels(v_c,v_a0,v_a1,v_a2,a3,(int)v_col);
+                    #pragma unroll
+                    for(int c=0;c<4;c++)s_val[p][vj][l*4u+c]=fv[c];
+                    v_a0=v_a1; v_a1=v_a2; v_a2=a3;
+                    if(slot>=0){
+                        auto cp=reinterpret_cast<f4 GLOBAL*>(a.at(9)+slot*RECORD+a.n[0]*MEMORY+STATE)+v_col;
+                        cp[0]=v_a0; cp[stride]=v_a1; cp[2*stride]=v_a2;
+                    }
+                }else if(w==7){
+                    if(l==0){
+                        float x=a.at(3)[24*t+h]+dt_h;
+                        float sp=x>16.f?x:0.69314718056f*__builtin_log2f(1.f+fast_exp(x));
+                        s_decay[p]=fast_exp(ga_h*sp);
+                    }
+                    if(l<3){
+                        s_beta[p][l]=sigmoid(a.at(4)[72*t+24*l+h]);
+                    }
+                }
+            }
+        }
+        sync();
+        float gate[Window];
+        #pragma unroll
+        for(int p=0;p<Window;p++){
+            u32 t=span.start+(at+p<span.count?at+p:at);
+            gate[p]=a.at(7)[VALUES*t+i];
+        }
+        #pragma unroll
+        for(int p=0;p<Window;p++){
+            if(at+p<span.count){
+                const float dec=s_decay[p];
+                #pragma unroll
+                for(int z=0;z<Parts;z++)state[z]*=dec;
+                #pragma unroll
+                for(int j=0;j<3;j++){
+                    f4 key[Parts];
+                    #pragma unroll
+                    for(int z=0;z<Parts;z++)key[z]=s_qk[p][j+1][lane+z*Lanes];
+                    float adjust=s_beta[p][j]*(s_val[p][j][local_row]-dot_lanes<Parts>(state,key));
+                    #pragma unroll
+                    for(int z=0;z<Parts;z++)state[z]+=key[z]*adjust;
+                }
+                int slot=record_at(seq,at+p);
+                if(slot>=0){
+                    auto checkpoint=reinterpret_cast<f4 GLOBAL*>(a.at(9)+slot*RECORD+a.n[0]*MEMORY)+i*32+lane;
+                    #pragma unroll
+                    for(int z=0;z<Parts;z++)checkpoint[z*Lanes]=state[z];
+                }
+                f4 qv[Parts];
+                #pragma unroll
+                for(int z=0;z<Parts;z++)qv[z]=s_qk[p][0][lane+z*Lanes];
+                float y=dot_lanes<Parts>(state,qv)*0.08838834765f;
+                if(!lane){
+                    float g=gate[p];
+                    a.at(8)[VALUES*(span.start+at+p)+i]=y*g*sigmoid(g);
+                }
+            }
+        }
+        if(at+Window<span.count)sync();
+    }
+    #pragma unroll
+    for(int z=0;z<Parts;z++)memory[z*Lanes]=state[z];
+    if(is_v){
+        prev_base[v_col]=v_a0;
+        prev_base[stride+v_col]=v_a1;
+        prev_base[2*stride+v_col]=v_a2;
+    }
+    const u32 slot=gy()*24u+h;
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE,"agent");
+    sync();
+    SHARED u32 is_last;
+    if(tid()==0){
+        u32 old=__scoped_atomic_fetch_add(a.at<u32>(11)+slot,1u,__ATOMIC_ACQ_REL,__MEMORY_SCOPE_DEVICE);
+        is_last=(old+1u==4u)?1u:0u;
+    }
+    sync();
+    if(!is_last)return;
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE,"agent");
+    if(tid()==0)__scoped_atomic_store_n(a.at<u32>(11)+slot,0u,__ATOMIC_RELEASE,__MEMORY_SCOPE_DEVICE);
+    if(w<4){
+        prev_base[qk_col]=qk_a0;
+        prev_base[stride+qk_col]=qk_a1;
+        prev_base[2*stride+qk_col]=qk_a2;
+    }
+    const u32 ni=h*64u+l;
+    const float w0=a.at(10)[ni], w1=a.at(10)[ni+32];
+    for(u32 k=w;k<span.count;k+=8){
+        float GLOBAL* p=a.at(8)+(span.start+k)*VALUES+ni;
+        float u=p[0], v=p[32];
+        float inv=invsqrt(reduce32(fma(u,u,v*v))*(1.f/64.f)+1e-5f);
+        p[0]=u*inv*w0;
+        p[32]=v*inv*w1;
+    }
+}
 // A three-step window holds 192 projection floats per lane. Limit
 // the workgroup to its actual launch size to avoid register spills.
 KERNEL __attribute__((amdgpu_flat_work_group_size(256,256)))

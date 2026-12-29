@@ -60,17 +60,18 @@ KERNEL void attend_reduce(Args a){
 // Adjacent query heads share each index lookup and each K/V read.
 // All reductions keep the lane and key order of attend_part, including
 // the fallback to chronological order before sparse selection begins.
-template<int Heads,int Step> DEVICE void joint_heads(Args a){
+template<int Heads,int Step,bool FuseReduce=false> DEVICE void joint_heads(Args a){
     SHARED float scores[Heads][PART];
     SHARED u64 values[PART];
-    u32 t=gy(),h=gx()%(16/Heads)*Heads,part=gx()/(16/Heads),lane=tid()&31;
+    constexpr u32 groups=16/Heads;
+    u32 t=gy(),hp=gx()%groups,h=hp*Heads,part=gx()/groups,lane=tid()&31;
     Row row=a.at<Row>(1)[t];
     Sequence s=a.at<Sequence>(0)[row.sequence];
     u32 history=s.history+row.offset+1;
-    u32 n=history<2048?history:2048;
+    u32 n_total=history<2048?history:2048;
     u32 begin=part*PART;
-    if(begin>=n)return;
-    n=n-begin<PART?n-begin:PART;
+    if(begin>=n_total)return;
+    u32 n=n_total-begin<PART?n_total-begin:PART;
     auto top=history>2048?a.at<u32>(4)+t*2048+begin:nullptr;
     auto q=a.at(2)+(16*t+h)*256;
     float qv[Heads<=2?Heads:1][8];
@@ -153,7 +154,37 @@ template<int Heads,int Step> DEVICE void joint_heads(Args a){
         dest[tid()]=y[u];
         if(!tid()){dest[256]=high[u];dest[257]=mass[u];}
     }
+    if constexpr(FuseReduce){
+        const u32 seq_parts=(n_total+PART-1u)/PART;
+        const u32 slot=t*groups+hp;
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE,"agent");
+        sync();
+        SHARED u32 is_last;
+        if(!tid()){
+            u32 old=__scoped_atomic_fetch_add(a.at<u32>(6)+slot,1u,__ATOMIC_ACQ_REL,__MEMORY_SCOPE_DEVICE);
+            is_last=(old+1u==seq_parts)?1u:0u;
+        }
+        sync();
+        if(!is_last)return;
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE,"agent");
+        if(!tid())__scoped_atomic_store_n(a.at<u32>(6)+slot,0u,__ATOMIC_RELEASE,__MEMORY_SCOPE_DEVICE);
+        #pragma unroll
+        for(int u=0;u<Heads;u++){
+            float GLOBAL* parts=a.at(3)+(16u*t+h+u)*16u*REDUCTION;
+            float hi=-__builtin_inff(), m=0.f, acc=0.f;
+            for(u32 i=0;i<seq_parts;i++)hi=__builtin_fmaxf(hi,parts[i*REDUCTION+256]);
+            for(u32 i=0;i<seq_parts;i++){
+                float f=fast_exp(parts[i*REDUCTION+256]-hi);
+                m=fma(f,parts[i*REDUCTION+257],m);
+                acc=fma(f,parts[i*REDUCTION+tid()],acc);
+            }
+            a.at(5)[(16u*t+h+u)*256u+tid()]=acc/m;
+        }
+    }
 }
 KERNEL WG256 void attend_one(Args a){joint_heads<1,16>(a);}
 KERNEL WG256 void attend_two(Args a){joint_heads<2,16>(a);}
 KERNEL WG256 void attend_four(Args a){joint_heads<4,8>(a);}
+KERNEL WG256 void attend_one_reduce(Args a){joint_heads<1,16,true>(a);}
+KERNEL WG256 void attend_two_reduce(Args a){joint_heads<2,16,true>(a);}
+KERNEL WG256 void attend_four_reduce(Args a){joint_heads<4,8,true>(a);}

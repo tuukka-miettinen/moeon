@@ -299,6 +299,156 @@ KERNEL WG256 void duo_dnorm_add2(Args a){paired_q8<2,false,false,2>(a);}
 KERNEL WG256 void duo_dnorm_add3(Args a){paired_q8<3,false,false,2>(a);}
 KERNEL WG256 void duo_dnorm_add4(Args a){paired_q8<4,false,false,2>(a);}
 
+// Fused combine_mapped + duo_wr(expand) for routed FFN decode (eliminates
+// 28 serial combine_mapped launches right before short_route / b.routed).
+// Each WG computes the 768-float combined latent per token into LDS from L2-hot
+// expert outputs, then runs the exact Q8 expand + write_streams + last-WG read.
+template<int Batch,bool Mapped=true,bool ReadNext=true>
+DEVICE void combine_expand_impl(Args a){
+    constexpr u32 width=LATENT, blocks=width/32;
+    SHARED float latent[Batch][LATENT];
+    const u32 t0=tid(), lane=t0&31, w=wave_id();
+    const auto r_norm=a.at(10);
+    // Compute exact combine_ranks into LDS for each token.
+    #pragma unroll
+    for(u32 tok=0;tok<Batch;tok++){
+        float v[3], sum=0.f;
+        #pragma unroll
+        for(int k=0;k<3;k++){
+            u32 i=t0+256u*k;
+            float y=0.f;
+            #pragma unroll
+            for(int p=0;p<10;p++){
+                u32 rank=tok*10u+p;
+                const float GLOBAL* row;
+                if constexpr(Mapped)row=global_ptr<const float>(a.at<u64>(1)[rank]);
+                else row=a.at(1)+rank*LATENT;
+                y=fma(row[i],a.at(11)[rank],y);
+            }
+            sum=fma(y,y,sum); v[k]=y;
+        }
+        float inv=invsqrt(sum_group(sum)/LATENT+1e-5f);
+        #pragma unroll
+        for(int k=0;k<3;k++){
+            u32 i=t0+256u*k;
+            latent[tok][i]=v[k]*inv*r_norm[i];
+        }
+        if(tok+1<Batch)sync();
+    }
+    sync();
+    // Exact q8_rows<Batch, 2, 2, 8> reading from LDS latent instead of VRAM.
+    const u32 row=gx()*16u+w, q=(lane&7u)*4u;
+    float acc[2][Batch]={};
+    for(u32 base=lane>>3;base<blocks;base+=8){
+        #pragma unroll
+        for(int p=0;p<2;p++){
+            const u32 b=base+4u*p;
+            f4 levels[2]; float scales[2];
+            #pragma unroll
+            for(int r=0;r<2;r++){
+                u32 i=row+8u*r;
+                const auto block=a.at<u8>(0)+(i*blocks+b)*34;
+                const u32 code=load4(block+2+q);
+                scales[r]=(float)*reinterpret_cast<const f16 GLOBAL*>(block);
+                #pragma unroll
+                for(int l=0;l<4;l++)levels[r][l]=(float)(signed char)(code>>(8*l));
+            }
+            #pragma unroll
+            for(int k=0;k<Batch;k++){
+                f4 x=*reinterpret_cast<const f4*>(&latent[k][b*32u+q]);
+                #pragma unroll
+                for(int r=0;r<2;r++){
+                    float v=0;
+                    #pragma unroll
+                    for(int l=0;l<4;l++)v=fma(levels[r][l],x[l],v);
+                    acc[r][k]=fma(v,scales[r],acc[r][k]);
+                }
+            }
+        }
+    }
+    float ys[2][Batch];
+    #pragma unroll
+    for(int r=0;r<2;r++){
+        #pragma unroll
+        for(int k=0;k<Batch;k++)ys[r][k]=reduce32(acc[r][k]);
+    }
+    if(lane<2*Batch){
+        const u32 my_r=lane&1u, my_k=lane>>1;
+        float y=0;
+        #pragma unroll
+        for(int r=0;r<2;r++){
+            #pragma unroll
+            for(int k=0;k<Batch;k++){
+                if(my_r==(u32)r && my_k==(u32)k)y=ys[r][k];
+            }
+        }
+        const auto mix=a.at<f16>(3);
+        const auto coeff=a.at(4);
+        const float GLOBAL* add=a.at(5);
+        const u32 col=row+8u*my_r;
+        float update=add[my_k*HIDDEN+col]+y;
+        float GLOBAL* s=a.at(2)+3*HIDDEN*my_k+col;
+        float p=s[0], qv=s[HIDDEN], rv=s[HIDDEN*2];
+        #pragma unroll
+        for(int j=0;j<3;j++){
+            const auto m=mix+j*3;
+            float prev=fma(p,(float)m[0],fma(qv,(float)m[1],rv*(float)m[2]));
+            s[j*HIDDEN]=fma(coeff[j],update,prev);
+        }
+    }
+    if constexpr(ReadNext){
+        constexpr u32 total_wgs=HIDDEN/16;
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE,"agent");
+        sync();
+        SHARED u32 is_last;
+        if(tid()==0){
+            u32 old=__scoped_atomic_fetch_add(a.at<u32>(9),1u,__ATOMIC_ACQ_REL,__MEMORY_SCOPE_DEVICE);
+            is_last=(old+1u==total_wgs)?1u:0u;
+        }
+        sync();
+        if(!is_last)return;
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE,"agent");
+        if(tid()==0)__scoped_atomic_store_n(a.at<u32>(9),0u,__ATOMIC_RELEASE,__MEMORY_SCOPE_DEVICE);
+        const auto rw=a.at(6), rn=a.at(7);
+        const float w0=rw[0], w1=rw[1], w2=rw[2];
+        SHARED float parts[Batch][8];
+        float rnv[12];
+        #pragma unroll
+        for(int k=0;k<12;k++)rnv[k]=rn[k*256+t0];
+        float v[Batch][12];
+        float sums[Batch]={};
+        #pragma unroll
+        for(u32 tok=0;tok<Batch;tok++){
+            const auto sx=a.at(2)+3*HIDDEN*tok;
+            #pragma unroll
+            for(int k=0;k<12;k++){
+                u32 idx=k*256+t0;
+                float h=fma(sx[2*HIDDEN+idx],w2,fma(sx[HIDDEN+idx],w1,sx[idx]*w0));
+                v[tok][k]=h;
+                sums[tok]=fma(h,h,sums[tok]);
+            }
+        }
+        #pragma unroll
+        for(u32 tok=0;tok<Batch;tok++){
+            float psum=reduce32(sums[tok]);
+            if(!lane)parts[tok][w]=psum;
+        }
+        sync();
+        #pragma unroll
+        for(u32 tok=0;tok<Batch;tok++){
+            float total=reduce32(lane<8?parts[tok][lane]:0.f);
+            float inv=invsqrt(total/HIDDEN+1e-5f);
+            auto dst=a.at(8)+tok*HIDDEN;
+            #pragma unroll
+            for(int k=0;k<12;k++)dst[k*256+t0]=v[tok][k]*inv*rnv[k];
+        }
+    }
+}
+KERNEL WG256 void combine_expand_direct1(Args a){combine_expand_impl<1,false,true>(a);}
+KERNEL WG256 void combine_expand_direct2(Args a){combine_expand_impl<2,false,true>(a);}
+KERNEL WG256 void combine_expand_direct3(Args a){combine_expand_impl<3,false,true>(a);}
+KERNEL WG256 void combine_expand_direct4(Args a){combine_expand_impl<4,false,true>(a);}
+
 // Single-row-per-wave Q8 decode for tall matrices (height >= 4096, width % 1024 == 0 or % 768 == 0).
 KERNEL WG256 void q8_r1_1(Args a){q8_rows<1,8,1,1>(a,gx()*8+wave_id());}
 KERNEL WG256 void q8_r1_2(Args a){q8_rows<2,4,1,1>(a,gx()*8+wave_id());}

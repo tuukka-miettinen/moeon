@@ -1622,24 +1622,50 @@ impl Pass<'_> {
                 ],
                 &[0, 0, 0, 0, self.count],
             )?;
-            self.run(
-                "advance_filter",
-                17,
-                self.seq,
-                &[
-                    self.tables.seq,
-                    scratch.raw,
-                    g.conv.addr(),
-                    scratch.filtered,
-                    b.alpha.addr(),
-                    b.beta.addr(),
-                    g.dt.addr(),
-                    g.rate.addr(),
-                    b.undo.as_ref().map_or(0, Buffer::addr),
-                ],
-                &[g.index],
-            )?;
-            normed = self.advance_delta(g, 0, self.count, true)?;
+            if self.count < 512 * self.seq && self.seq <= 42 {
+                self.tick("gdp_prepare")?;
+                self.run(
+                    "delta_filter_norm",
+                    96,
+                    self.seq,
+                    &[
+                        self.tables.seq,
+                        scratch.raw,
+                        g.conv.addr(),
+                        b.alpha.addr(),
+                        b.beta.addr(),
+                        g.dt.addr(),
+                        g.rate.addr(),
+                        scratch.gate,
+                        self.scratch.x,
+                        b.undo.as_ref().map_or(0, Buffer::addr),
+                        g.norm.addr(),
+                        b.route_flag.addr(),
+                    ],
+                    &[g.index],
+                )?;
+                self.tick("gdp_state")?;
+                normed = true;
+            } else {
+                self.run(
+                    "advance_filter",
+                    17,
+                    self.seq,
+                    &[
+                        self.tables.seq,
+                        scratch.raw,
+                        g.conv.addr(),
+                        scratch.filtered,
+                        b.alpha.addr(),
+                        b.beta.addr(),
+                        g.dt.addr(),
+                        g.rate.addr(),
+                        b.undo.as_ref().map_or(0, Buffer::addr),
+                    ],
+                    &[g.index],
+                )?;
+                normed = self.advance_delta(g, 0, self.count, true)?;
+            }
         } else {
             // These two small projections need the original x. Each
             // stripe then replaces D input channels with 1,536 results.
@@ -2087,40 +2113,80 @@ impl Pass<'_> {
             // A longer context or more queries supplies enough parallelism
             // to reuse each cache read over several adjacent heads.
             let parts = self.time.min(2048).div_ceil(128);
+            let fuse_reduce = self.use_tiles && self.count >= 2;
             let (key, groups) = if !self.use_tiles {
                 ("attend_part", 16)
             } else if parts * self.count <= 3 {
-                ("attend_one", 16)
+                (
+                    if fuse_reduce {
+                        "attend_one_reduce"
+                    } else {
+                        "attend_one"
+                    },
+                    16,
+                )
             } else if parts * self.count <= 48 {
-                ("attend_two", 8)
+                (
+                    if fuse_reduce {
+                        "attend_two_reduce"
+                    } else {
+                        "attend_two"
+                    },
+                    8,
+                )
             } else {
-                ("attend_four", 4)
+                (
+                    if fuse_reduce {
+                        "attend_four_reduce"
+                    } else {
+                        "attend_four"
+                    },
+                    4,
+                )
             };
-            self.run(
-                key,
-                groups * parts,
-                self.count,
-                &[
-                    self.tables.seq,
-                    self.tables.rows,
-                    mq.q,
-                    b.partials.addr(),
-                    b.y.addr(),
-                ],
-                &[m.index],
-            )?;
-            self.run(
-                "attend_reduce",
-                16,
-                self.count,
-                &[
-                    self.tables.seq,
-                    self.tables.rows,
-                    b.partials.addr(),
-                    self.scratch.x,
-                ],
-                &[],
-            )?;
+            if fuse_reduce {
+                self.run(
+                    key,
+                    groups * parts,
+                    self.count,
+                    &[
+                        self.tables.seq,
+                        self.tables.rows,
+                        mq.q,
+                        b.partials.addr(),
+                        b.y.addr(),
+                        self.scratch.x,
+                        b.route_flag.addr(),
+                    ],
+                    &[m.index],
+                )?;
+            } else {
+                self.run(
+                    key,
+                    groups * parts,
+                    self.count,
+                    &[
+                        self.tables.seq,
+                        self.tables.rows,
+                        mq.q,
+                        b.partials.addr(),
+                        b.y.addr(),
+                    ],
+                    &[m.index],
+                )?;
+                self.run(
+                    "attend_reduce",
+                    16,
+                    self.count,
+                    &[
+                        self.tables.seq,
+                        self.tables.rows,
+                        b.partials.addr(),
+                        self.scratch.x,
+                    ],
+                    &[],
+                )?;
+            }
         } else {
             self.run(
                 "attend",
@@ -2390,13 +2456,49 @@ impl Pass<'_> {
         // CPU jobs have finished. The next routing fence protects the
         // mapping until combine has read it. Ten f32 weights per input
         // keep the address table that follows them aligned to eight bytes.
-        let (key, src) = if self.direct_results(&plan.host) {
-            ("combine_mapped", weights + (4 * plan.weights.len()) as u64)
+        let mapped = self.direct_results(&plan.host);
+        let src = if mapped {
+            weights + (4 * plan.weights.len()) as u64
         } else {
-            ("combine", self.scratch.x)
+            self.scratch.x
         };
+        // Only fuse combine into expand when all 10 ranks live in L2-cached VRAM;
+        // mapped host results are MTYPE_UC over PCIe, so 192 WGs would amplify PCIe reads.
+        if !mapped
+            && self.use_tiles
+            && self.count <= 4
+            && let Some(NextRead::Single(nr)) = next_read
+        {
+            const DIRECT_KEYS: [&str; 4] = [
+                "combine_expand_direct1",
+                "combine_expand_direct2",
+                "combine_expand_direct3",
+                "combine_expand_direct4",
+            ];
+            self.run(
+                DIRECT_KEYS[self.count - 1],
+                D / 16,
+                1,
+                &[
+                    r.expand.addr(),
+                    src,
+                    b.streams.addr(),
+                    write.mix.addr(),
+                    write.coeff.addr(),
+                    b.y.addr(),
+                    nr.coeff,
+                    nr.norm,
+                    self.scratch.x,
+                    b.route_flag.addr(),
+                    r.norm.addr(),
+                    weights,
+                ],
+                &[768, D, D, 0, self.count],
+            )?;
+            return Ok(ReadState::Single);
+        }
         self.run(
-            key,
+            if mapped { "combine_mapped" } else { "combine" },
             self.count,
             1,
             &[src, weights, r.norm.addr(), b.latent.addr()],
@@ -2434,7 +2536,7 @@ impl Pass<'_> {
                 0
             };
             let (up, down, grid, used) = match (self.use_tiles, pairs) {
-                (true, 2..) => ("paired_up", "paired_down", 128, pairs),
+                (true, 1..) => ("paired_up", "paired_down", 128, pairs),
                 (true, _) if count >= 4 => ("single_up4", "fast_down", 128, 0),
                 (true, _) => ("single_up", "fast_down", 256, 0),
                 (false, _) => ("mx_up", "mx_down", 512, 0),
