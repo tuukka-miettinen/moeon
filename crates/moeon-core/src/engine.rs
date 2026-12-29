@@ -3292,17 +3292,23 @@ impl Pass<'_> {
                 self.tick("routing")?;
             } else {
                 let gate = [r.gate.addr(), shortcut, self.scratch.temp];
-                if self.count >= 256 && self.use_tiles {
+                if self.count >= 256 && self.use_tiles && r.gate.bf16 {
+                    // This path stages the original activations and lossless
+                    // BF16 weights in LDS. No global transpose is needed.
+                    self.run(
+                        "gate_bf16_lds",
+                        16,
+                        self.count.div_ceil(32),
+                        &gate,
+                        &[self.count],
+                    )?;
+                } else if self.count >= 256 && self.use_tiles {
                     // Store the transposed weights and inputs just after
                     // the logits. The shrink projection still needs x.
                     let weights = self.scratch.temp + (4 * 512 * self.count) as u64;
                     let x = weights + (4 * 512 * D) as u64;
                     self.run(
-                        if r.gate.bf16 {
-                            "pack_gate_bf16"
-                        } else {
-                            "pack_gate"
-                        },
+                        "pack_gate",
                         D / 256,
                         128 + self.count.div_ceil(4),
                         &[gate[0], gate[1], weights, x],

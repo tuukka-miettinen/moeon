@@ -11,10 +11,23 @@ fn main() -> Result<()> {
     let mut mon = Monitor::new(&d.info.pci)?;
     let (a, b) = (d.timestamp()?, d.timestamp()?);
     let mut seed = 1234567u32;
-    let weight = d.upload(w.checked("blk.3.ffn_gate_inp.weight", Kind::F32, &[3072, 512])?)?;
+    let bytes = w.checked("blk.3.ffn_gate_inp.weight", Kind::F32, &[3072, 512])?;
+    let weight = d.upload(bytes)?;
+    let halves: Vec<_> = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| u16::from_le_bytes([b[2], b[3]]))
+        .collect();
+    let bf16 = d.upload(&halves)?;
+    let lossless = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .all(|b| b[0] == 0 && b[1] == 0);
     for m in [
         1usize, 2, 3, 4, 8, 11, 12, 13, 16, 17, 64, 128, 255, 256, 257, 263, 264, 265, 271, 1058,
-        2048, 4096, 16360,
+        2048, 4095, 4096, 4097, 16360,
     ] {
         let x = (0..m * 3072)
             .map(|_| {
@@ -33,7 +46,11 @@ fn main() -> Result<()> {
             ("gate8", 1, 8),
             ("gate4x4", 4, 4),
             ("gate8x12", 8, 12),
+            ("gate_bf16_lds", 4, 32),
         ] {
+            if name == "gate_bf16_lds" && !lossless {
+                continue;
+            }
             let dims = if name == "mat32" {
                 [3072, 512, 512, 0]
             } else {
@@ -53,6 +70,8 @@ fn main() -> Result<()> {
                         Launch::args(&[weight.addr(), input.addr(), w, x], &[m as u32]),
                     )?;
                     (w, x)
+                } else if name == "gate_bf16_lds" {
+                    (bf16.addr(), input.addr())
                 } else {
                     (weight.addr(), input.addr())
                 };

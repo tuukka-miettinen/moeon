@@ -113,7 +113,7 @@ KERNEL WG256 void gate4x4_bf16(Args a){gate_block<4,4,true>(a);}
 // Pack the same hidden column from four different rows. Consecutive
 // columns stay in consecutive lanes, preserving the FP32 dot products.
 // The first 128 groups pack all 512 experts, then come the token rows.
-template<bool Bf16> DEVICE void pack_gate_impl(Args a){
+KERNEL WG256 void pack_gate(Args a){
     const u32 g=gy(), col=gx()*256+tid();
     const bool weight=g<128;
     const u32 group=weight?g:g-128;
@@ -123,15 +123,88 @@ template<bool Bf16> DEVICE void pack_gate_impl(Args a){
     for(u32 j=0;j<4;j++){
         const u32 row=4*group+j;
         if(weight){
-            v[j]=Bf16?bf16_to_f32(a.at<u16>(0)[(u64)row*HIDDEN+col]):a.at(0)[(u64)row*HIDDEN+col];
+            v[j]=a.at(0)[(u64)row*HIDDEN+col];
         }else{
             v[j]=row<a.n[0]?a.at(1)[(u64)row*HIDDEN+col]:0.f;
         }
     }
     dst[(u64)group*HIDDEN+col]=v;
 }
-KERNEL WG256 void pack_gate(Args a){pack_gate_impl<false>(a);}
-KERNEL WG256 void pack_gate_bf16(Args a){pack_gate_impl<true>(a);}
+
+// Each workgroup scores 32 experts for 32 tokens. Visit the experts in
+// two 256-row strips. Each lane still sums k = lane + 32*m in FP32.
+KERNEL WG256 void gate_bf16_lds(Args a){
+    constexpr int R=8,T=16;
+    const u32 n=a.n[0];
+    const u32 groups=(n+31)/32, strip=gy()*2+gx()/8;
+    const u32 w0=(gx()%8)*32+(strip>=groups?256:0);
+    const u32 t0=(strip>=groups?strip-groups:strip)*32;
+    const u32 id=tid(), w=wave_id(), lane=id&31u;
+    const u32 wr=w%4, wt=w/4;
+
+    // Pad the transposed tiles to put consecutive lanes in different
+    // banks. Alternate buffers so the waves need one barrier per step.
+    SHARED float s_w[2][32][33];
+    SHARED float s_x[2][32][33];
+
+    float sum[R][T]={};
+    const u16 GLOBAL* wbase=a.at<u16>(0)+(u64)w0*HIDDEN;
+    const float GLOBAL* xbase=a.at(1);
+    const u32 c4=id&7u, row_step=id>>3;
+
+    u64 w_tmp;
+    f4 x_tmp;
+    auto issue_loads=[&](u32 k0){
+        w_tmp=*reinterpret_cast<const u64 GLOBAL*>(wbase+(u64)row_step*HIDDEN+k0+c4*4u);
+        const u32 tok=t0+row_step<n?t0+row_step:t0;
+        x_tmp=*reinterpret_cast<const f4 GLOBAL*>(xbase+(u64)tok*HIDDEN+k0+c4*4u);
+    };
+    auto commit_lds=[&](int buf){
+        #pragma unroll
+        for(int j=0;j<4;j++){
+            s_w[buf][c4*4u+j][row_step]=bf16_to_f32((u16)(w_tmp>>(16*j)));
+            s_x[buf][c4*4u+j][row_step]=x_tmp[j];
+        }
+    };
+
+    issue_loads(0u);
+    commit_lds(0);
+    sync_lds();
+    int cur=0;
+    #pragma unroll 1
+    for(u32 k0=0;k0<HIDDEN;k0+=32){
+        if(k0+32<HIDDEN)issue_loads(k0+32);
+        float wv[R], xv[T];
+        #pragma unroll
+        for(int r=0;r<R;r++)wv[r]=s_w[cur][lane][wr*R+r];
+        #pragma unroll
+        for(int t=0;t<T;t++)xv[t]=s_x[cur][lane][wt*T+t];
+        #pragma unroll
+        for(int t=0;t<T;t+=2){
+            #pragma unroll
+            for(int r=0;r<R;r+=2){
+                sum[r][t]=fma(wv[r],xv[t],sum[r][t]);
+                sum[r+1][t+1]=fma(wv[r+1],xv[t+1],sum[r+1][t+1]);
+                sum[r+1][t]=fma(wv[r+1],xv[t],sum[r+1][t]);
+                sum[r][t+1]=fma(wv[r],xv[t+1],sum[r][t+1]);
+            }
+        }
+        if(k0+32<HIDDEN){
+            cur^=1;
+            commit_lds(cur);
+            sync_lds();
+        }
+    }
+    #pragma unroll
+    for(int t=0;t<T;t++){
+        const u32 tok=t0+wt*T+t;
+        #pragma unroll
+        for(int r=0;r<R;r++){
+            float v=reduce32(sum[r][t]);
+            if(!lane&&tok<n)a.at(2)[(u64)tok*512u+w0+wr*R+r]=v;
+        }
+    }
+}
 
 // Each wave consumes two groups of four experts and three groups of
 // four tokens. Keep the same per-lane accumulation and XOR reduction.
