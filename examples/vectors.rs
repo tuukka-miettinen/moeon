@@ -50,7 +50,7 @@ fn main() -> Result<()> {
                     keys[i],
                     [
                         match keys[i] {
-                            "single_up" => 256,
+                            "single_up" => 64,
                             "single_up4" => 128,
                             _ => (dim / 8) as u32,
                         },

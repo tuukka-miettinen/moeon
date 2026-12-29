@@ -125,13 +125,29 @@ DEVICE void expert_rows(Args a,u32 pos,u32 stripe){
             }
         }
     }
-    #pragma unroll
-    for(int t=0;t<Tokens;t++){
-        const u64 offset=(u64)(Up?pos+t:jobs[t].output)*height+first;
+    if constexpr(Up && Rows==8){
+        // The XOR reduction broadcasts each result to the wave. Assign
+        // one lane per output so the nonlinearities run in parallel.
+        static_assert(Rows*Tokens<=32);
+        float y=0;
         #pragma unroll
-        for(int r=0;r<Rows;r++){
-            float v=reduce32(total[r][t]);
-            if(!lane)a.at(2)[offset+r]=Up?square_relu(v):v;
+        for(int t=0;t<Tokens;t++){
+            #pragma unroll
+            for(int r=0;r<Rows;r++){
+                float v=reduce32(total[r][t]);
+                if(lane==t*Rows+r)y=v;
+            }
+        }
+        if(lane<Rows*Tokens)a.at(2)[(pos+lane/Rows)*height+first+lane%Rows]=square_relu(y);
+    }else{
+        #pragma unroll
+        for(int t=0;t<Tokens;t++){
+            const u64 offset=(u64)(Up?pos+t:jobs[t].output)*height+first;
+            #pragma unroll
+            for(int r=0;r<Rows;r++){
+                float v=reduce32(total[r][t]);
+                if(!lane)a.at(2)[offset+r]=Up?square_relu(v):v;
+            }
         }
     }
     if constexpr(FuseCombine){
@@ -168,9 +184,9 @@ DEVICE void expert_rows(Args a,u32 pos,u32 stripe){
         }
     }
 }
-// Two outputs per wave keep small cold dispatches balanced across CUs;
-// four outputs per wave amortize input loads for larger expert batches.
-KERNEL WG256 void single_up(Args a){expert_rows<true,2,3,1>(a,gy(),gx());}
+// Target passes share the inputs across eight rows. The draft's
+// ten-expert projection retains four outputs and full unrolling.
+KERNEL WG256 void single_up(Args a){expert_rows<true,8,1,1>(a,gy(),gx());}
 KERNEL WG256 void single_up4(Args a){expert_rows<true,4,3,1>(a,gy(),gx());}
 // Fused draft down projection + last-WG rank-ordered combine.
 KERNEL WG256 void fast_down4_combine(Args a){expert_rows<false,4,4,1,true>(a,gy(),gx());}
@@ -179,8 +195,8 @@ KERNEL WG256 void fast_down4_combine(Args a){expert_rows<false,4,4,1,true>(a,gy(
 // group reads a single record after those pairs.
 KERNEL WG256 void paired_up(Args a){
     const u32 pairs=a.n[0];
-    if(gy()<pairs)expert_rows<true,4,3,2>(a,gy()*2,gx());
-    else expert_rows<true,4,3,1>(a,gy()+pairs,gx());
+    if(gy()<pairs)expert_rows<true,8,1,2>(a,gy()*2,gx());
+    else expert_rows<true,8,1,1>(a,gy()+pairs,gx());
 }
 // Each pair takes 48 blocks, each single takes 96. Skip the unused
 // half row of blocks for an odd number of pairs.

@@ -55,17 +55,17 @@ fn main() -> Result<()> {
                 .collect::<Vec<_>>(),
         )?;
         for (keys, dim, input, output) in [
-            (&["single_up", "paired_up"][..], 4096, &x, &tmp),
+            (&["single_up4", "paired_up"][..], 4096, &x, &tmp),
             (&["fast_down", "paired_down"][..], 768, &tmp, &y),
         ] {
             let call = |i: usize| unsafe {
                 dev.run(
                     keys[i],
                     [
-                        // Eight waves per group, two or four outputs per wave.
+                        // Eight waves per group, four or eight outputs per wave.
                         match keys[i] {
-                            "single_up" => 256,
-                            "paired_up" => 128,
+                            "single_up4" => 128,
+                            "paired_up" => 64,
                             _ => 96,
                         },
                         (if dim == 4096 {
