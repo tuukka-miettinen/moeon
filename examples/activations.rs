@@ -41,19 +41,10 @@ fn main() -> Result<()> {
         let ulp = value.to_bits().abs_diff((expected as f32).to_bits());
         let error = (f64::from(decay) - softplus).abs();
         ensure!(value.is_finite() && value >= 0. && decay.is_finite() && decay >= 0.);
+        ensure!(ulp <= 6, "activation at {x} differs by {ulp} ULP");
+        // A very negative input still has a positive softplus.
         ensure!(
-            ulp <= if moeon_hip::FP32 { 6 } else { 512 },
-            "activation at {x} differs by {ulp} ULP"
-        );
-        // The standard softplus can round 1 + exp(x) to 1. Test its
-        // absolute error there. FP32 must preserve the small positive tail.
-        let scale = if moeon_hip::FP32 {
-            softplus
-        } else {
-            softplus.max(1.)
-        };
-        ensure!(
-            error <= 4e-6 * scale,
+            error <= 4e-6 * softplus,
             "softplus at {x} gave {decay}, expected {softplus}"
         );
         max_ulp = max_ulp.max(ulp);

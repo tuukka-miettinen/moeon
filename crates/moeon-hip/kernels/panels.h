@@ -76,3 +76,109 @@ KERNEL WG256 void panel33(Args a){product_panels<3,3>(a);}
 // 64 weight rows and write disjoint 48 by 64 output tiles.
 KERNEL WG256 void panel34(Args a){product_panels<3,4,1>(a);}
 KERNEL WG256 void panel_up34(Args a){product_panels<3,4,1,true>(a);}
+
+using codes16=signed char __attribute__((ext_vector_type(16)));
+DEVICE codes16 panel_codes(const u8 GLOBAL* p){
+    codes16 q;
+    __builtin_memcpy(&q,p,16);
+    return q;
+}
+DEVICE vec16 panel_input(const float GLOBAL* p){
+    vec16 x;
+    __builtin_memcpy(&x,p,64);
+    return x;
+}
+
+// Keep the rounding error of each half as a second half scaled by 2^11.
+// Within each group of 16 rows, store the high fragments of a 32-wide
+// packet together, then its low fragments in the same order.
+// The Q8_0 scale times a signed byte is exactly representable in FP32.
+template<bool Quantized> DEVICE void pack_split_panel(Args a){
+    const int width=a.n[0], rows=a.n[1];
+    const int packet=32*gx()+tid()%32, r=8*gy()+tid()/32;
+    if(packet>=width/32)return;
+    const auto dst=a.at<h16>(1)+(r/16)*width*2+64*packet+r%16;
+    if(r>=rows){
+        dst[0]={};dst[16]={};dst[32]={};dst[48]={};
+        return;
+    }
+    #pragma unroll
+    for(int side=0;side<2;side++){
+        vec16 x;
+        if constexpr(Quantized){
+            const auto src=a.at<u8>(0)+34*(r*(width/32)+packet);
+            codes16 q=panel_codes(src+2+16*side);
+            float scale=(float)*reinterpret_cast<const f16 GLOBAL*>(src);
+            x=__builtin_convertvector(q,vec16)*scale;
+            // Both fragments must start from the same FP32 product,
+            // including the sign of a zero code times a negative scale.
+            #pragma unroll
+            for(int i=0;i<16;i++){
+                float v=x[i];
+                asm("" : "+v"(v));
+                x[i]=v;
+            }
+        }else{
+            x=panel_input(a.at(0)+r*width+32*packet+16*side);
+        }
+        h16 hi=__builtin_convertvector(x,h16);
+        vec16 lo=(x-__builtin_convertvector(hi,vec16))*0x1p11f;
+        #pragma unroll
+        for(int i=0;i<16;i++){
+            // Keep the FP32 subtraction separate from the final half cast.
+            float v=lo[i];
+            asm("" : "+v"(v));
+            lo[i]=v;
+        }
+        dst[16*side]=hi;
+        dst[32+16*side]=__builtin_convertvector(lo,h16);
+    }
+}
+KERNEL WG256 void panel_split_w(Args a){pack_split_panel<true>(a);}
+KERNEL WG256 void panel_split_x(Args a){pack_split_panel<false>(a);}
+
+// Accumulate the two first-order corrections separately from the main
+// product. The omitted product of both residuals is second order.
+KERNEL WG256 void panel_split(Args a){
+    const int lane=tid()&31, u=lane%16, wave=wave_id();
+    const int out=32*(gx()*4+wave%4), tok=32*(gy()*2+wave/4);
+    int width=a.n[0],height=a.n[1],stride=a.n[2],rows=a.n[4];
+    if(out>=height||tok>=rows)return;
+    const auto x=a.at<h16>(1)+tok/16*width*2+u;
+    const auto w=a.at<h16>(0)+out/16*width*2+u;
+    acc8 acc[2][2]={}, low[2][2]={};
+    for(int k=0;k<width;k+=32){
+        #pragma unroll
+        for(int p=0;p<2;p++){
+            h16 b[2],d[2];
+            #pragma unroll
+            for(int j=0;j<2;j++){
+                b[j]=w[j*2*width+k*2+p*16];
+                d[j]=w[j*2*width+k*2+p*16+32];
+            }
+            #pragma unroll
+            for(int i=0;i<2;i++){
+                h16 v=x[i*2*width+k*2+p*16];
+                h16 dx=x[i*2*width+k*2+p*16+32];
+                #pragma unroll
+                for(int j=0;j<2;j++){
+                    acc[i][j]=product(v,b[j],acc[i][j]);
+                    low[i][j]=product(v,d[j],low[i][j]);
+                    low[i][j]=product(dx,b[j],low[i][j]);
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for(int i=0;i<2;i++){
+        #pragma unroll
+        for(int j=0;j<2;j++){
+            #pragma unroll
+            for(int m=0;m<8;m++){
+                const int t=tok+16*i+2*m+lane/16,r=out+16*j+u;
+                float y=fma(0x1p-11f,low[i][j][m],acc[i][j][m]);
+                if(t<rows&&r<height)a.at(2)[t*stride+r]=a.n[3]?square_relu(y):y;
+            }
+        }
+    }
+}

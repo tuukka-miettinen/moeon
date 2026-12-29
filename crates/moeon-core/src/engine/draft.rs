@@ -153,6 +153,7 @@ impl Engine {
         for step in 0..depth {
             self.monitor.poll(d)?;
             let pass = Pass {
+                compensate: false,
                 tables,
                 d,
                 b,

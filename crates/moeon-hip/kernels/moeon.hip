@@ -34,7 +34,6 @@ DEVICE float invsqrt(float x){return __builtin_amdgcn_rsqf(x);}
 DEVICE float fast_exp(float x){return __builtin_exp2f(x*1.4426950408889634f);}
 DEVICE float sigmoid(float x){return 1.f/(1.f+fast_exp(-x));}
 DEVICE float delta_softplus(float x){
-#ifdef MOEON_FP32
     // Compensate for rounding in 1+z. For very negative x, adding z
     // to 1 can discard the entire positive decay term.
     float z=fast_exp(-__builtin_fabsf(x));
@@ -42,14 +41,10 @@ DEVICE float delta_softplus(float x){
     asm("" : "+v"(sum)); // Keep the rounded sum for the correction.
     float tail=sum==1.f?z:0.69314718056f*__builtin_log2f(sum)*(z/(sum-1.f));
     return __builtin_fmaxf(x,0.f)+tail;
-#else
-    return x>16.f?x:0.69314718056f*__builtin_log2f(1.f+fast_exp(x));
-#endif
 }
 DEVICE float square_relu(float x){
     // Soft clamp at 16 before squaring. Avoid cancellation near zero.
     x=__builtin_fmaxf(x,0.f);
-#ifdef MOEON_FP32
     // Interpolate (tanh(sqrt(z))/sqrt(z)-1)/z at five Chebyshev
     // nodes on [0, (9/16)^2]. Form x + x*z*p(z) without subtracting
     // nearly equal numbers near zero.
@@ -63,9 +58,6 @@ DEVICE float square_relu(float x){
         return t*t;
     }
     float t=16.f-32.f/(1.f+fast_exp(0.125f*x));
-#else
-    float t=x<0.125f ? fma(-x*x,1.f/768.f,1.f)*x : 16.f-32.f/(1.f+fast_exp(0.125f*x));
-#endif
     return t*t;
 }
 // Butterfly exchange for the 32-lane reductions used throughout the

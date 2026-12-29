@@ -11,6 +11,7 @@ fn main() -> Result<()> {
     let w = Weights::open(std::env::var("MOEON_MODEL")?.as_ref())?;
     let d = Device::open()?;
     let mut monitor = Monitor::new(&d.info.pci)?;
+    check_split_panels(&w, &d, &mut monitor)?;
     let mut seed = 1234567u32;
     for (name, k, n) in [
         ("blk.0.ssm_alpha.weight", 3072, 24),
@@ -198,6 +199,145 @@ fn main() -> Result<()> {
                 now.elapsed().as_secs_f64() * 1e6 / 6.
             );
         }
+    }
+    Ok(())
+}
+
+// Exercise partial input and output tiles, the GDP stride and the
+// longest dense contraction. Compare the packed product with the bytes
+// of the checkpoint expanded independently in double precision.
+fn check_split_panels(w: &Weights, dev: &Device, monitor: &mut Monitor) -> Result<()> {
+    const ROWS: usize = 67;
+    const COLS: usize = 96;
+    let mut seed = 193305u32;
+    for (name, width, height, stride, activate) in [
+        ("blk.0.attn_q.weight", 3072_usize, 3072, 16896_usize, false),
+        ("blk.0.ffn_up.weight", 3072, 12288, 12288, true),
+        ("blk.0.ffn_down.weight", 12288, 3072, COLS, false),
+    ] {
+        monitor.poll(dev)?;
+        let bytes = width / 32 * 34;
+        let src = &w.checked(name, Kind::Q8, &[width, height])?[..COLS * bytes];
+        let weights = dev.upload(src)?;
+        let input: Vec<f32> = (0..ROWS * width)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed as i32 as f32) * 5e-10
+            })
+            .collect();
+        let x = dev.upload(&input)?;
+        let wp = dev.allocate(4 * COLS * width)?;
+        let xp = dev.allocate(4 * ROWS.next_multiple_of(32) * width)?;
+        let empty = vec![0x7fc0_0000u32; (ROWS + 1) * stride];
+        let dest = dev.upload(&empty)?;
+        let run = || -> Result<Vec<u32>> {
+            // SAFETY: Panels hold two halves per element. Input packing
+            // pads the final tile. Only COLS of each stride are writable.
+            unsafe {
+                for (key, from, to, n, padded) in [
+                    ("panel_split_w", weights.addr(), wp.addr(), COLS, COLS),
+                    (
+                        "panel_split_x",
+                        x.addr(),
+                        xp.addr(),
+                        ROWS,
+                        ROWS.next_multiple_of(32),
+                    ),
+                ] {
+                    dev.run(
+                        key,
+                        [width.div_ceil(1024) as u32, padded as u32 / 8, 1],
+                        256,
+                        Launch::args(&[from, to], &[width as u32, n as u32]),
+                    )?;
+                }
+                dev.run(
+                    "panel_split",
+                    [COLS.div_ceil(128) as u32, ROWS.div_ceil(64) as u32, 1],
+                    256,
+                    Launch::args(
+                        &[wp.addr(), xp.addr(), dest.addr()],
+                        &[
+                            width as u32,
+                            COLS as u32,
+                            stride as u32,
+                            u32::from(activate),
+                            ROWS as u32,
+                        ],
+                    ),
+                )?;
+            }
+            dev.sync()?;
+            let mut observed = vec![0u32; empty.len()];
+            dest.read(0, &mut observed)?;
+            Ok(observed)
+        };
+        let observed = run()?;
+        for _ in 1..8 {
+            ensure!(observed == run()?, "split projection changed between runs");
+        }
+        for (i, row) in observed.chunks_exact(stride).enumerate() {
+            let start = if i < ROWS { COLS } else { 0 };
+            ensure!(row[start..].iter().all(|&x| x == empty[0]), "stray store");
+        }
+        // Check the rounded operands independently of the matrix
+        // product, including all padding visible to a final wave.
+        let check = |packed: &[u16], row: usize, col: usize, v: f32| -> Result<()> {
+            let at = (row / 16 * width * 2 + col / 32 * 64 + col % 32 / 16 * 16 + row % 16) * 16
+                + col % 16;
+            let hi = half::f16::from_f32(v);
+            let lo = half::f16::from_f32((v - hi.to_f32()) * 2048.);
+            ensure!(
+                hi.to_bits() == packed[at] && lo.to_bits() == packed[at + 32 * 16],
+                "{name} packed element {row},{col} for {v:e}, got {:04x} {:04x}, expected {:04x} {:04x}",
+                packed[at],
+                packed[at + 32 * 16],
+                hi.to_bits(),
+                lo.to_bits()
+            );
+            Ok(())
+        };
+        let mut packed = vec![0u16; xp.size() / 2];
+        xp.read(0, &mut packed)?;
+        for i in 0..ROWS.next_multiple_of(32) * width {
+            check(
+                &packed,
+                i / width,
+                i % width,
+                input.get(i).copied().unwrap_or(0.),
+            )?;
+        }
+        packed.resize(wp.size() / 2, 0);
+        wp.read(0, &mut packed)?;
+        let (mut sq, mut err) = (0., 0.);
+        for (j, row) in src.chunks_exact(bytes).enumerate() {
+            let mut expanded = Vec::with_capacity(width);
+            for packet in row.as_chunks::<34>().0 {
+                let scale = half::f16::from_le_bytes([packet[0], packet[1]]).to_f64();
+                expanded.extend(packet[2..].iter().map(|&q| f64::from(q as i8) * scale));
+            }
+            for (i, &v) in expanded.iter().enumerate() {
+                check(&packed, j, i, v as f32)?;
+            }
+            for (i, x) in input.chunks_exact(width).enumerate() {
+                let dot: f64 = x
+                    .iter()
+                    .zip(&expanded)
+                    .map(|(&v, w)| f64::from(v) * w)
+                    .sum();
+                let dot = if activate {
+                    (16. * (dot.max(0.) / 16.).tanh()).powi(2)
+                } else {
+                    dot
+                };
+                let result = f64::from(f32::from_bits(observed[i * stride + j]));
+                sq += dot * dot;
+                err += (result - dot).powi(2);
+            }
+        }
+        let relative = (err / sq).sqrt();
+        ensure!(relative < 0.00008, "{name} relative L2 {relative}");
+        println!("{name} split panel relative L2 {relative:.7}");
     }
     Ok(())
 }

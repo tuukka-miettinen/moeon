@@ -1024,7 +1024,8 @@ impl Engine {
                 d.stream
                     .copy(b.tables.addr(), b.tables_host.addr(), data.len())?;
             }
-            let pass = Pass {
+            let mut pass = Pass {
+                compensate: false,
                 tables,
                 d,
                 b,
@@ -1056,6 +1057,10 @@ impl Engine {
             let mut read_done = ReadState::None;
             let start = next;
             for i in start..last_layer {
+                // Early projection errors enter the recurrent state and can
+                // change expert selection throughout the remaining blocks.
+                // Keep both halves of each operand in the initial blocks.
+                pass.compensate = i < last_layer / 2;
                 pass.pace(count >= 512)?;
                 pass.tick("pace")?;
                 let next_read = if can_fuse_next {
@@ -1255,6 +1260,24 @@ fn vector_stripes(n: usize, mut run: impl FnMut(usize, usize) -> Result<()>) -> 
     Ok(())
 }
 
+// The two half fragments occupy four bytes per entry. Use whole
+// 32-row groups so the last matrix tile can read padded input rows.
+fn split_stripes(bytes: usize, width: usize, height: usize, tokens: usize) -> (usize, usize) {
+    let capacity = bytes / (4 * width) / 32 * 32;
+    assert!(capacity >= 64 && width.is_multiple_of(32) && height.is_multiple_of(32));
+    let need = tokens.next_multiple_of(32);
+    // Fit the whole matrix or batch when possible. Otherwise split
+    // the available space roughly in half between inputs and weights.
+    let cols = if height + need <= capacity || height <= capacity / 2 {
+        height
+    } else if need < capacity / 2 {
+        capacity - need
+    } else {
+        capacity / 64 * 32
+    };
+    (cols, capacity - cols)
+}
+
 // Each pair owns two adjacent jobs at the start of the dispatch.
 // The final stripe can also include unpaired jobs.
 fn pairs_in_stripe(pairs: usize, offset: usize, count: usize) -> usize {
@@ -1296,6 +1319,10 @@ enum ReadState {
 }
 
 struct Pass<'a> {
+    // Selects the projection kernel only where the large Q8 panels apply.
+    // Prepacking the GDP input or FFN output as one half would discard
+    // the residual before the compensated projection could use it.
+    compensate: bool,
     tables: Tables,
     d: &'a Device,
     b: &'a Work,
@@ -1372,9 +1399,11 @@ impl Pass<'_> {
                         | "paired_down"
                         | "mx_down"
                 ))
-                || ((key.starts_with("tile") || key.starts_with("panel"))
-                    && n.len() == 5
-                    && n[0] * n[1] * n[4] >= 48_000_000_000))
+                || ((key.starts_with("tile") || key.starts_with("panel")) && n.len() == 5 && {
+                    // Compensated panels issue three matrix products per tile.
+                    let products = if key == "panel_split" { 3 } else { 1 };
+                    products * n[0] * n[1] * n[4] >= 48_000_000_000
+                }))
         {
             // Charge the kernel to compute time before waiting for a
             // thermal reading. This only records an event in trace mode.
@@ -1490,6 +1519,55 @@ impl Pass<'_> {
     fn proj(&self, w: &Buffer, x: u64, y: u64, shape: [usize; 3], act: bool) -> Result<()> {
         self.q8(w, x, y, shape, act, self.count)
     }
+    // Each entry is an FP16 pair. Keep packed weights across input
+    // stripes when all output channels fit in the regular workspace.
+    fn split_panels(
+        &self,
+        w: &Buffer,
+        x: u64,
+        y: u64,
+        [width, height, stride]: [usize; 3],
+        activate: bool,
+        n: usize,
+    ) -> Result<()> {
+        let temp = self.b.panels.as_ref().unwrap();
+        assert!(stride >= height);
+        let (cols, tokens) = split_stripes(temp.size(), width, height, n);
+        let weights = temp.addr();
+        let inputs = weights + (4 * width * cols) as u64;
+        let grid = width.div_ceil(1024);
+        for first in (0..n).step_by(tokens) {
+            let count = tokens.min(n - first);
+            self.run(
+                "panel_split_x",
+                grid,
+                count.next_multiple_of(32) / 8,
+                &[x + (4 * first * width) as u64, inputs],
+                &[width, count],
+            )?;
+            for base in (0..height).step_by(cols) {
+                let rows = cols.min(height - base);
+                if first == 0 || cols != height {
+                    self.run(
+                        "panel_split_w",
+                        grid,
+                        rows / 8,
+                        &[w.addr() + (34 * (width / 32) * base) as u64, weights],
+                        &[width, rows],
+                    )?;
+                }
+                self.run(
+                    "panel_split",
+                    rows.div_ceil(128),
+                    count.div_ceil(64),
+                    &[weights, inputs, y + (4 * (first * stride + base)) as u64],
+                    &[width, rows, stride, activate as usize, count],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     fn q8(&self, w: &Buffer, x: u64, y: u64, shape: [usize; 3], act: bool, n: usize) -> Result<()> {
         let [width, height, stride] = shape;
         if self.use_tiles
@@ -1500,6 +1578,9 @@ impl Pass<'_> {
             && width <= 12288
             && width * height <= 12288 * D
         {
+            if self.compensate {
+                return self.split_panels(w, x, y, shape, act, n);
+            }
             return self.panels(w, x, y, shape, PanelOp::Projection { activate: act }, n);
         }
         // The large tiles use FP16 operands. In an FP32 build the
@@ -1783,7 +1864,8 @@ impl Pass<'_> {
                 &[b.alpha.addr(), b.beta.addr(), g.dt.addr(), g.rate.addr()],
                 &[],
             )?;
-            let packed = self.use_tiles && self.count >= 320 && b.panels.is_some();
+            let packed =
+                self.use_tiles && self.count >= 320 && b.panels.is_some() && !self.compensate;
             if packed {
                 let padded = self.count.next_multiple_of(96);
                 assert!(2 * padded * D <= 4 * self.count * D);
@@ -2891,7 +2973,7 @@ impl Pass<'_> {
         }
     }
     fn ffn_panels(&self) -> bool {
-        self.use_tiles && self.count >= 2048 && self.b.panels.is_some()
+        self.use_tiles && self.count >= 2048 && self.b.panels.is_some() && !self.compensate
     }
 
     fn attention_and_shared(
@@ -3233,6 +3315,37 @@ fn index_selector(queries: usize, visible: usize) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_panel_stripes_fit_the_shared_workspace() {
+        for batch in [320_usize, 512, 2047, 2048, 4096, 16384] {
+            let bytes = 2 * 12288 * (D + batch.min(2048).next_multiple_of(96));
+            for (width, height) in [
+                (D, 3072),
+                (D, 9216),
+                (D, 4608),
+                (D, 1536),
+                (1536, D),
+                (D, 12288),
+                (12288, D),
+                (D, 4096),
+                (4096, D),
+                (D, 768),
+                (768, D),
+            ] {
+                for n in [1, 319, 320, batch - 1, batch] {
+                    let (columns, rows) = split_stripes(bytes, width, height, n);
+                    assert!(columns > 0 && columns <= height && rows > 0);
+                    assert!(columns.is_multiple_of(32) && rows.is_multiple_of(32));
+                    assert!(4 * width * (columns + rows) <= bytes);
+                    if 4 * width * (height + n.next_multiple_of(32)) <= bytes {
+                        assert_eq!(columns, height);
+                        assert!(rows >= n);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn vector_stripes_cover_each_row_once() -> Result<()> {
