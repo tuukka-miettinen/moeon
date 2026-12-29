@@ -204,11 +204,30 @@ impl Launch {
 }
 const _: () = assert!(size_of::<Launch>() == 144);
 
+#[derive(Clone, Copy, Default)]
+struct KernelSlot {
+    name: &'static str,
+    handle: Handle,
+}
+
+impl KernelSlot {
+    #[inline]
+    fn lookup(self, name: &str) -> Handle {
+        // A prefix like "mqa_sum" can start at the same address as
+        // "mqa_sum4". Compare the slice length as well as the address.
+        if ptr::eq(self.name, name) {
+            self.handle
+        } else {
+            ptr::null_mut()
+        }
+    }
+}
+
 pub struct Device {
     rt: Rc<Runtime>,
     module: Handle,
     kernels: RefCell<HashMap<&'static str, Handle>>,
-    fast_kernels: RefCell<[(usize, Handle); 256]>,
+    fast_kernels: RefCell<[KernelSlot; 256]>,
     pub info: Info,
     pub stream: Stream,
 }
@@ -289,7 +308,7 @@ impl Device {
             rt,
             module,
             kernels: Default::default(),
-            fast_kernels: RefCell::new([(0, ptr::null_mut()); 256]),
+            fast_kernels: RefCell::new([KernelSlot::default(); 256]),
             stream,
             info,
         })
@@ -361,15 +380,7 @@ impl Device {
     ) -> Result<()> {
         let ptr_key = key.as_ptr() as usize;
         let slot = (ptr_key >> 2).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56;
-        let cached = {
-            let cache = self.fast_kernels.borrow();
-            let entry = cache[slot];
-            if entry.0 == ptr_key {
-                entry.1
-            } else {
-                ptr::null_mut()
-            }
-        };
+        let cached = self.fast_kernels.borrow()[slot].lookup(key);
         let k = if !cached.is_null() {
             cached
         } else {
@@ -389,7 +400,10 @@ impl Device {
                     f
                 }
             };
-            self.fast_kernels.borrow_mut()[slot] = (ptr_key, f);
+            self.fast_kernels.borrow_mut()[slot] = KernelSlot {
+                name: key,
+                handle: f,
+            };
             f
         };
         let mut args = [(&mut a as *mut Launch).cast()];
@@ -626,5 +640,24 @@ impl Drop for Fence {
         unsafe {
             (self.rt.hipEventDestroy)(self.handle);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kernel_name_cannot_hit_a_cached_prefix() {
+        let name = "mqa_sum4";
+        let prefix = &name[..name.len() - 1];
+        assert_eq!(name.as_ptr(), prefix.as_ptr());
+        let slot = KernelSlot {
+            name: prefix,
+            handle: ptr::dangling_mut(),
+        };
+        assert_eq!(slot.lookup(prefix), slot.handle);
+        assert!(slot.lookup(name).is_null());
+        assert!(KernelSlot { name, ..slot }.lookup(prefix).is_null());
     }
 }
