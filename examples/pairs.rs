@@ -62,7 +62,12 @@ fn main() -> Result<()> {
                 dev.run(
                     keys[i],
                     [
-                        if dim == 4096 { 256 } else { 96 },
+                        // Eight waves per group, two or four outputs per wave.
+                        match keys[i] {
+                            "single_up" => 256,
+                            "paired_up" => 128,
+                            _ => 96,
+                        },
                         (if dim == 4096 {
                             [n, n - pairs][i]
                         } else {
