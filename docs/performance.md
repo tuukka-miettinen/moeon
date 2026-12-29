@@ -1287,6 +1287,18 @@ python3 tools/replay.py --cases short code clients --clients 2 --tokens 32 --run
 python3 tools/replay.py --rounds 3 --run 60614814 --tokens 128 --require-cold > replay.json
 ```
 
+For a speed change, collect two reports with the same client and options. Restart the server with the other binary and identical settings between the two replay commands. Keep the same run ID so the prompts match.
+
+```sh
+mkdir -p results
+python3 tools/replay.py --require-cold --rounds 3 --run 70639210 --pause 4 > results/before.json
+# Restart the server with the candidate build here.
+python3 tools/replay.py --require-cold --rounds 3 --run 70639210 --pause 4 > results/after.json
+python3 tools/compare_replays.py results/before.json results/after.json
+```
+
+The [comparison](../tools/compare_replays.py) checks the initial model, precision profile, context and slot counts. It pairs each round by case and client. It rejects missing requests, cache hits, different token counts or finish reasons, and changes to any of three digests covering the request body, combined output and visible answer. A mismatch in concurrent runs can come from different scheduling. Investigate it with a fixed replay. Matching streamed text still leaves the [bitwise score and draft checks](optimizations.md#between-optimizations) to run.
+
 To measure ten minutes of continuous demand, run the following command on a fresh server. Each burst starts eight requests together and waits for every stream to finish. The next burst starts without a deliberate pause.
 
 ```sh

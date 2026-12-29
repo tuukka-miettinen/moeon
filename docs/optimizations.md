@@ -6,6 +6,39 @@ The primary platform is AMD Socket AM4 with DDR4 and a single Radeon RX 7900 XTX
 
 Follow the [accuracy rule](../README.md#accuracy-first) for every optimization. Passing the [FP64 accuracy checks](precision.md#accuracy-requirements) never excuses a changed logit, greedy choice or draft proposal in a speed optimization. Use the [quick replay](precision.md#quick-check-for-performance-changes) on each iteration. Before merging, use `compare --exact` against the unchanged build for affected workloads, then check proposals and live replies. Reject [optional speed modes that change the reply](performance.md#rejected-am4-experiments).
 
+### Between optimizations
+
+Start from the reviewed build with an idle GPU. Fix the model, draft head, expert profile, worker settings, batch size and cooling targets. Record the revision and save [one local fixture](precision.md#quick-check-for-performance-changes) before editing. The commands below assume `MOEON_MODEL` and `MOEON_MTP` are set. Use the same environment for both runs.
+
+```sh
+mkdir -p results
+git rev-parse HEAD
+cargo run --locked --release --example precision -- quick --save results/quick.bin
+```
+
+Change one thing at a time. Test the comparison code without loading weights, then run the bitwise replay after every change with the server stopped.
+
+```sh
+cargo test --locked --example precision
+python3 -m unittest discover -s tools
+cargo run --locked --release --example precision -- quick --check results/quick.bin
+```
+
+Expect 12,845,056 bit-identical FP32 logits, three greedy choices and 30 draft proposals with MTP. **Stop on the first mismatch.** Check the inputs, settings and starting placement, then isolate the change. Never regenerate the baseline to clear a failure. The quick replay samples a few shapes. Add a check that exercises the actual change.
+
+| What changed | Check before timing | Measure |
+| --- | --- | --- |
+| Projections or attention | Run `cargo run --locked --release --example tiles` or `cargo run --locked --release --example attention`. Include odd sizes and both sides of any dispatch boundary. | Fresh 4K and 16K prefill, time to first token and cooling |
+| Grouped experts | Run `cargo run --locked --release -p moeon-core --example columns`. Check both sparse and dense inputs. | Time in the up and down projections and total prompt latency |
+| Decode, speculative verification or cache | Run `cargo run --locked --release --example verify` and `cargo run --locked --release --example checkpoints`. Replay the same continuations. | Target and draft time per step, accepted tokens, single-client generation |
+| Placement, transfers or scheduling | Run `MOEON_BATCH=4096 cargo run --locked --release --example workspace` and repeat with `MOEON_BATCH=16384`. Compare mixed CPU/GPU and GPU-only runs separately. | Expert copies, CPU jobs, waiting time, individual and eight-client rates |
+
+For a promising result, alternate the trusted and candidate binaries on the same host. Use at least three rounds of identical work. Record every run, compare medians and ranges, and repeat if the apparent gain is within normal variation. Report wall time including cooling alongside any active-only rates. A thermal stop or incomplete request invalidates the run.
+
+Before merging, [compare full captures](precision.md#comparing-captures) using `--exact`, check all affected draft and greedy decisions, and [compare live replies](performance.md#repeatable-http-measurements). Repeat the relevant tool, rewrite and concurrency tests. Keep the change only if accuracy is unchanged and the benefit survives end to end. A deliberate numerical correction requires a separate [FP64 evaluation](precision.md#accuracy-requirements) and review of paired next-token loss before adopting a new baseline.
+
+### Host and transfers
+
 The CPU workers and GPU transfers both read experts from system memory. A staged expert costs 3.1875 MiB over PCIe. A CPU expert reads the up projection and only the active columns of the down projection. Reusing an expert in VRAM avoids both reads. Keep track of these costs separately.
 
 1. **Measure the host.** Record physical cores available to the process, worker count, memory configuration and GPU link width and speed under load. [AM4 boards](https://www.amd.com/en/products/processors/chipsets/am4.html) span several PCIe generations. The 5700X measurements use PCIe 4.0 ×16. Treat slower links and smaller CPUs as separate benchmarks.

@@ -84,6 +84,9 @@ def measure(args, case, run, index, gate):
         args.base.rstrip("/") + "/v1/chat/completions",
         json.dumps(body).encode(), {"Content-Type": "application/json"})
     digest = hashlib.sha256()
+    # Keep the original combined digest for old reports. Moving text into
+    # reasoning can leave that digest unchanged but alter the visible reply.
+    answer = hashlib.sha256()
     visible = first = finish = timing = None
     done = False
     gate.wait(timeout=20)
@@ -110,6 +113,7 @@ def measure(args, case, run, index, gate):
                         first = first or now
                         digest.update(text.encode("utf-8"))
                         if field == "content":
+                            answer.update(text.encode("utf-8"))
                             visible = visible or now
     end = time.monotonic()
     if not (done and finish and timing):
@@ -128,6 +132,7 @@ def measure(args, case, run, index, gate):
         prefill_tps=per_second(fresh, timing["prompt_ms"]),
         decode_tps=per_second(count-1, timing["predicted_ms"]),
         queue_ms=timing.get("queue_ms"), sha256=digest.hexdigest(),
+        request_sha256=hashlib.sha256(req.data).hexdigest(), answer_sha256=answer.hexdigest(),
     )
 
 

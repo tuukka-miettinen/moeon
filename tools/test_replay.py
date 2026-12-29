@@ -1,9 +1,32 @@
 """Accounting at HTTP request boundaries."""
+import hashlib
+import io
+import json
+import threading
 import unittest
 from argparse import Namespace
 from unittest.mock import patch
 
-from replay import run_series, summarize, sustained, usage
+from replay import measure, run_series, summarize, sustained, usage
+
+
+class DigestTest(unittest.TestCase):
+    @patch("replay.urllib.request.urlopen")
+    def test_hashes_actual_body_and_visible_answer_across_chunks(self, urlopen):
+        args = Namespace(base="http://example.invalid", tokens=3, mtp_depth=None, no_lookup=False)
+        events = [
+            {"choices": [{"delta": {"reasoning_content": "plan"}}]},
+            {"choices": [{"delta": {"content": "an"}}]},
+            {"choices": [{"delta": {"content": "swer"}, "finish_reason": "stop"}],
+             "timings": dict(prompt_n=44, cache_n=0, predicted_n=3, prompt_ms=20, predicted_ms=15)},
+        ]
+        lines = [b"data: " + json.dumps(event).encode() for event in events]
+        urlopen.return_value = io.BytesIO(b"\n".join(lines + [b"data: [DONE]"]))
+        row = measure(args, "short", 7, 0, threading.Barrier(1))
+        body = urlopen.call_args.args[0].data
+        self.assertEqual(row["request_sha256"], hashlib.sha256(body).hexdigest())
+        self.assertEqual(row["sha256"], hashlib.sha256(b"plananswer").hexdigest())
+        self.assertEqual(row["answer_sha256"], hashlib.sha256(b"answer").hexdigest())
 
 
 class SeriesTest(unittest.TestCase):
