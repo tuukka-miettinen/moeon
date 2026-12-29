@@ -1971,14 +1971,30 @@ impl Pass<'_> {
         let x = self.scratch.x;
         let mq = &self.scratch.mqa;
         if self.time > 2048 {
-            self.run(
-                "center_query",
-                self.count,
-                1,
-                &[x, m.qn.addr(), m.qb.addr(), b.y.addr()],
-                &[],
-            )?;
-            self.mat(&m.query, b.y.addr(), mq.query, D, 512)?;
+            if self.use_tiles && self.count <= 4 {
+                const KEYS: [&str; 4] = [
+                    "center_mquery1",
+                    "center_mquery2",
+                    "center_mquery3",
+                    "center_mquery4",
+                ];
+                self.run(
+                    KEYS[self.count - 1],
+                    64,
+                    1,
+                    &[m.query.addr(), x, mq.query, m.qn.addr(), m.qb.addr()],
+                    &[],
+                )?;
+            } else {
+                self.run(
+                    "center_query",
+                    self.count,
+                    1,
+                    &[x, m.qn.addr(), m.qb.addr(), b.y.addr()],
+                    &[],
+                )?;
+                self.mat(&m.query, b.y.addr(), mq.query, D, 512)?;
+            }
             if !proj_done {
                 if m.proj.size() == D * 4 * 4 {
                     self.run(

@@ -382,8 +382,8 @@ template<int Waves> DEVICE void elect_token(
 
 // Parallel per-token fused twin BF16 + exact route selection (+ optional host_latent copy).
 // Each token's gate WGs arrive independently on flag[t] so all Batch tokens elect routes
-// concurrently on separate CUs, overlapped with shrink WGs; shrink WGs arrive on flag[Batch]
-// to copy latent -> host_latent when a.p[7] != 0.
+// concurrently on separate CUs, overlapped with pure-u32 q8_rows shrink WGs; shrink WGs
+// arrive on flag[Batch] to copy latent -> host_latent when a.p[7] != 0.
 template<int Batch,int Waves=8,int ElectWaves=4,int ShrinkSteps=6>
 DEVICE void twin_par_route_impl(Args a){
     const u32 wave=gx()*Waves+wave_id(), lane=tid()&31;
@@ -395,7 +395,7 @@ DEVICE void twin_par_route_impl(Args a){
         Args sa=a;
         sa.p[0]=a.p[3];sa.p[2]=a.p[4];
         sa.n[0]=3072;sa.n[1]=768;sa.n[2]=768;sa.n[3]=0;sa.n[4]=Batch;
-        packed_row<Batch,ShrinkSteps>(sa,wave-gates);
+        q8_rows<Batch,ShrinkSteps,1,1>(sa,wave-gates);
         if(!a.p[7])return;
         __builtin_amdgcn_fence(__ATOMIC_RELEASE,"agent");
         sync();
@@ -439,10 +439,10 @@ DEVICE void twin_par_route_impl(Args a){
     if(tid()==0)__scoped_atomic_store_n(a.at<u32>(8)+tok,0u,__ATOMIC_RELEASE,__MEMORY_SCOPE_DEVICE);
     elect_token<ElectWaves>(a.at(2)+512*tok, a.at(5), a.at<Selected>(6)+10*tok);
 }
-KERNEL WG256 void twin_bf16_route_1(Args a){twin_par_route_impl<1,8,4,6>(a);}
+KERNEL WG256 void twin_bf16_route_1(Args a){twin_par_route_impl<1,8,8,8>(a);}
 KERNEL WG256 void twin_bf16_route_2(Args a){twin_par_route_impl<2,8,4,6>(a);}
-KERNEL WG256 void twin_bf16_route_3(Args a){twin_par_route_impl<3,8,4,6>(a);}
-KERNEL WG256 void twin_bf16_route_4(Args a){twin_par_route_impl<4,8,4,6>(a);}
+KERNEL WG256 void twin_bf16_route_3(Args a){twin_par_route_impl<3,8,4,4>(a);}
+KERNEL WG256 void twin_bf16_route_4(Args a){twin_par_route_impl<4,8,4,4>(a);}
 
 KERNEL WG32 void routes_wave(Args a){wave_routes(a);}
 KERNEL WG256 void route_input_wave(Args a){

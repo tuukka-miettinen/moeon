@@ -449,6 +449,75 @@ KERNEL WG256 void combine_expand_direct2(Args a){combine_expand_impl<2,false,tru
 KERNEL WG256 void combine_expand_direct3(Args a){combine_expand_impl<3,false,true>(a);}
 KERNEL WG256 void combine_expand_direct4(Args a){combine_expand_impl<4,false,true>(a);}
 
+// Fused center_query (3072-wide LayerNorm) + Q8 indexer query projection (3072 -> 512).
+// Launches 64 WGs (1 row/wave, 8 rows/WG); each WG computes exact center<3072> into LDS
+// from L2-hot x and projects 8 rows of m.query, eliminating 10.5 center_query launches/step.
+template<int Batch> DEVICE void center_mquery_impl(Args a){
+    constexpr u32 blocks=HIDDEN/32;
+    SHARED float qin[Batch][HIDDEN];
+    const u32 t0=tid(), lane=t0&31;
+    const auto qn=a.at(3), qb=a.at(4);
+    #pragma unroll 1
+    for(u32 tok=0;tok<Batch;tok++){
+        const auto in=a.at(1)+tok*HIDDEN;
+        float vals[12], sum=0.f;
+        #pragma unroll
+        for(int k=0;k<12;k++){
+            float v=in[k*256+t0];
+            vals[k]=v;
+            sum+=v;
+        }
+        float mean=sum_group(sum)/HIDDEN;
+        sync();
+        float ss=0.f;
+        #pragma unroll
+        for(int k=0;k<12;k++){
+            float d=vals[k]-mean;
+            ss=fma(d,d,ss);
+        }
+        float inv=invsqrt(sum_group(ss)/HIDDEN+1e-6f);
+        #pragma unroll
+        for(int k=0;k<12;k++){
+            u32 i=k*256+t0;
+            qin[tok][i]=fma((vals[k]-mean)*inv,qn[i],qb[i]);
+        }
+        if(tok+1<Batch)sync();
+    }
+    sync();
+    const u32 row=gx()*8u+wave_id(), q=(lane&7u)*4u;
+    float acc[Batch]={};
+    constexpr int Steps=Batch<=2?6:4;
+    for(u32 base=lane>>3;base<blocks;base+=4*Steps){
+        #pragma unroll
+        for(int p=0;p<Steps;p++){
+            const u32 b=base+4u*p;
+            const auto block=a.at<u8>(0)+(row*blocks+b)*34;
+            const u32 code=load4(block+2+q);
+            float scale=(float)*reinterpret_cast<const f16 GLOBAL*>(block);
+            f4 levels;
+            #pragma unroll
+            for(int l=0;l<4;l++)levels[l]=(float)(signed char)(code>>(8*l));
+            #pragma unroll
+            for(int k=0;k<Batch;k++){
+                f4 x=*reinterpret_cast<const f4*>(&qin[k][b*32u+q]);
+                float v=0;
+                #pragma unroll
+                for(int l=0;l<4;l++)v=fma(levels[l],x[l],v);
+                acc[k]=fma(v,scale,acc[k]);
+            }
+        }
+    }
+    #pragma unroll
+    for(int k=0;k<Batch;k++){
+        float y=reduce32(acc[k]);
+        if(!lane)a.at(2)[(u64)k*512+row]=y;
+    }
+}
+KERNEL WG256 void center_mquery1(Args a){center_mquery_impl<1>(a);}
+KERNEL WG256 void center_mquery2(Args a){center_mquery_impl<2>(a);}
+KERNEL WG256 void center_mquery3(Args a){center_mquery_impl<3>(a);}
+KERNEL WG256 void center_mquery4(Args a){center_mquery_impl<4>(a);}
+
 // Single-row-per-wave Q8 decode for tall matrices (height >= 4096, width % 1024 == 0 or % 768 == 0).
 KERNEL WG256 void q8_r1_1(Args a){q8_rows<1,8,1,1>(a,gx()*8+wave_id());}
 KERNEL WG256 void q8_r1_2(Args a){q8_rows<2,4,1,1>(a,gx()*8+wave_id());}
