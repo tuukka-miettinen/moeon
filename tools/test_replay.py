@@ -95,12 +95,22 @@ class UsageTest(unittest.TestCase):
         self.assertIs(phase["busy_cache"], True)
 
     def test_missing_and_reset_counters_do_not_look_like_savings(self):
-        new = dict(process_cpu_s=0, expert_bytes=0)
-        old = dict(process_cpu_s=5, expert_bytes=900)
+        new = dict(process_cpu_s=0, expert_bytes=0, kv_spill_written_bytes=0, kv_staged_bytes=0)
+        old = dict(process_cpu_s=5, expert_bytes=900, kv_spill_written_bytes=30, kv_staged_bytes=60)
         for before in ({}, old):
             for key in new:
                 self.assertIsNone(usage(before, new)[key])
                 self.assertEqual(usage(new, new)[key], 0)
+
+    def test_kv_traffic_remains_visible_after_the_session_is_released(self):
+        before = dict(kv_spill_written_bytes=30, kv_staged_bytes=60)
+        after = dict(kv_spill_written_bytes=230, kv_staged_bytes=660,
+                     kv_spill_gib=8, kv_window=32, kv_spill_bytes=0, kv_index_bytes=0)
+        sample = usage(before, after)
+        self.assertEqual(sample["kv_spill_written_bytes"], 200)
+        self.assertEqual(sample["kv_staged_bytes"], 600)
+        for key in ("kv_spill_gib", "kv_window", "kv_spill_bytes", "kv_index_bytes"):
+            self.assertEqual(sample[key], after[key])
 
     def test_summary_requires_all_samples_for_each_usage_median(self):
         def row(i):

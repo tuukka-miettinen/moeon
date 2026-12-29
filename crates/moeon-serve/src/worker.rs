@@ -387,6 +387,7 @@ impl Queue {
         s["kv_window"] = model.config().kv_window.into();
         s["kv_spill_bytes"] = pinned.into();
         s["kv_spill_written_bytes"] = written.into();
+        s["kv_index_bytes"] = model.kv_index_bytes().into();
         s["kv_staged_bytes"] = model.kv_staged_bytes().into();
         *self.status.lock().unwrap() = s;
     }

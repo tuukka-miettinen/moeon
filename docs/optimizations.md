@@ -112,7 +112,7 @@ For layout changes, compare complete GPU-only logits, draft IDs and resumed chec
 | Repeated source code | [Included in lookup](../crates/moeon-cache/src/lookup.rs). The engine can use decoded contents and [JSON-escaped file text](performance.md#rewriting-a-file-through-a-tool) when proposing a continuation. A match cannot cross a source boundary. |
 | Prefix reuse | [Active](performance.md#checkpoints-inside-prefill). The cache matches exact token prefixes and checkpoints both recurrent state and attention pages. |
 | KV cache quantization | Active attention pages store [FP16 keys and values](../crates/moeon-hip/kernels/attention.h). During [tiled prefill](../crates/moeon-hip/kernels/mqa_tiles.h), only the fresh rows retain temporary key and value residuals. The sparse index can still use the normalized FP32 keys for these rows. There is no integer KV quantization. |
-| KV offload to host RAM | [Optional checkpoint storage](performance.md#switching-between-conversations). `MOEON_HOST_CACHE_MIB` stores evicted conversation prefixes for restoration. Active attention reads VRAM. |
+| KV offload to host RAM | [Live KV streaming](setup.md#keeping-older-live-kv-pages-in-ram) uses `--kv-spill` for older blocks in active conversations. `MOEON_HOST_CACHE_MIB` separately enables [storage of inactive checkpoints](performance.md#switching-between-conversations). |
 | Concurrent requests | [Up to eight live sessions](agents.md#protocol) can share a pass. The scheduler can suspend long prompt processing between layers to advance another conversation. |
 
 ## Verify on your workload

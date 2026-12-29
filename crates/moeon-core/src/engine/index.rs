@@ -13,12 +13,59 @@ struct Packed {
 const PART: usize = 32 * 256;
 const LONG: usize = 128 * 1024;
 const MAX_SPLIT: usize = 24;
+pub(super) const GATHER_WORDS: usize = 2048 * 512 * moeon_hip::KV_BYTES / 4;
 
 fn part_words(time: usize) -> usize {
     2 + time.div_ceil(PART) * 256
 }
 
 impl Pass<'_> {
+    /// Gather the chosen key/value pairs once before the heads reuse
+    /// them. A short query from a different lane may still be dense.
+    pub(super) fn gather_spilled(&self, m: &Mqa) -> Result<()> {
+        let mq = &self.scratch.mqa;
+        let stripe = mq.score_words / GATHER_WORDS;
+        let (key, groups) = if self.count <= 3 {
+            ("attend_two_gathered", 8)
+        } else {
+            ("attend_four_gathered", 4)
+        };
+        debug_assert_eq!(mq.scores % 16, 0);
+        for start in (0..self.count).step_by(stripe) {
+            let n = stripe.min(self.count - start);
+            let offset = |width: usize| (4 * start * width) as u64;
+            let rows = self.tables.rows + offset(2);
+            self.run(
+                "attend_gather",
+                2048 / 8,
+                n,
+                &[
+                    self.tables.seq,
+                    rows,
+                    self.b.y.addr() + offset(2048),
+                    mq.scores,
+                ],
+                &[m.index],
+            )?;
+            self.run(
+                key,
+                groups * 16,
+                n,
+                &[
+                    self.tables.seq,
+                    rows,
+                    mq.q + offset(4096),
+                    self.b.partials.addr(),
+                    mq.scores,
+                    self.scratch.x + offset(4096),
+                    self.b.route_flag.addr(),
+                ],
+                &[m.index],
+            )?;
+        }
+        Ok(())
+    }
+
     fn packed_index(&self) -> Option<Packed> {
         if !self.use_tiles || self.seq != 1 || self.count < 256 {
             return None;
@@ -123,10 +170,11 @@ impl Pass<'_> {
                     self.use_tiles && self.seq == 1 && (n >= 4 || (n >= 2 && visible >= LONG));
                 let grid = self.time.div_ceil(if many { 16 } else { 8 }).min(1024);
                 self.run(
-                    if many {
-                        "index_pair_keys"
-                    } else {
-                        "index_scores"
+                    match (many, self.tables.index_offset != 0) {
+                        (true, false) => "index_pair_keys",
+                        (false, false) => "index_scores",
+                        (true, true) => "index_pair_live",
+                        (false, true) => "index_scores_live",
                     },
                     grid,
                     if many { n.div_ceil(12) } else { n },
@@ -137,6 +185,7 @@ impl Pass<'_> {
                         mq.proj + offset(4),
                         scores,
                         fresh,
+                        self.tables.index_offset,
                     ],
                     &[m.index, grid, self.time, n],
                 )?;

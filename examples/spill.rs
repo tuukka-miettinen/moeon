@@ -45,6 +45,7 @@ fn replay(e: &mut Engine, spill: bool) -> Result<(Vec<u32>, Vec<u32>)> {
         0
     };
     ensure!(active == expected && moved == expected);
+    ensure!(e.kv_index_bytes() == expected / 5);
     ensure!(
         e.kv_staged_bytes()
             == if spill {
@@ -55,6 +56,16 @@ fn replay(e: &mut Engine, spill: bool) -> Result<(Vec<u32>, Vec<u32>)> {
     );
     let snapshot = e.snapshot(&s)?;
     let archived = e.archive(&s)?;
+    // A dense short lane and a sparse spilled lane must use their
+    // own tables in both the selector and the gathered reduction.
+    let mut branch = e.snapshot(&s)?;
+    for row in e.forward(&mut [
+        input(&mut other, &ids[128..129]),
+        input(&mut branch, &ids[end..end + 2]),
+    ])? {
+        add(&row)?;
+    }
+    drop(branch);
     let mut proposals = Vec::new();
     if e.has_draft() {
         proposals = e
@@ -91,6 +102,7 @@ fn replay(e: &mut Engine, spill: bool) -> Result<(Vec<u32>, Vec<u32>)> {
     add(&direct)?;
     drop(restored);
     ensure!(e.kv_spill_bytes() == (0, expected));
+    ensure!(e.kv_index_bytes() == 0);
     Ok((bits, proposals))
 }
 

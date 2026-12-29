@@ -91,14 +91,16 @@ The preprocessing and model layout follow the [MIT-licensed Pyroclast reference]
 For long conversations on a machine with spare system RAM, try
 
 ```sh
-sh examples/am4-xtx.sh --context 1048576 --kv-spill 12 --kv-window 8
+sh examples/am4-xtx.sh --context 1048576 --kv-spill 8 --kv-window 32
 ```
 
 `--kv-spill` sets a shared budget in GiB of **page-locked host RAM**. The default is zero. `--kv-window` counts blocks of 4,096 tokens per live conversation. The default keeps at least eight recent blocks on the GPU. At the start of each pass the engine can move complete older blocks into the remaining budget. If the budget fills, later blocks stay in VRAM. Reserve space for the model, the operating system, your other applications and any inactive prefix cache before choosing this budget.
 
-The engine copies KV bytes without converting them. A wide prefill can stage one attention layer at a time into two temporary GPU buffers. While one is in use, the next one loads. Small batches read the mapped pages over PCIe directly. This trades PCIe traffic for more room in VRAM. It can slow generation, particularly when the conversation is long. `MOEON_HOST_CACHE_MIB` separately controls storage of inactive prefixes.
+The example keeps at least 131,072 recent positions in VRAM and allows up to 8 GiB in host RAM. The engine copies KV bytes without converting them. When space permits, the GPU keeps a copy of the index keys for each transferred block. Those keys occupy one fifth of the block, so 8 GiB of live host pages can save about 6.4 GiB of GPU payload before temporary buffers and allocation overhead.
 
-`/stats` reports the current shared allocation in `kv_spill_bytes`, cumulative writes to RAM in `kv_spill_written_bytes` and cumulative layer copies back to VRAM in `kv_staged_bytes`. Snapshots can retain blocks after a request ends. Direct mapped reads are excluded from the staging counter.
+A wide prefill can stage one attention layer at a time into two temporary GPU buffers. While one is in use, the next one loads. During generation the GPU can search its local index and gather the selected keys and values once per query across heads. It falls back to direct reads from mapped RAM when space is tight. PCIe traffic can slow generation. `MOEON_HOST_CACHE_MIB` separately controls storage of inactive prefixes.
+
+`/stats` reports the current shared allocation in `kv_spill_bytes`, the device index for those pages in `kv_index_bytes`, cumulative writes to RAM in `kv_spill_written_bytes` and cumulative layer copies back to VRAM in `kv_staged_bytes`. Snapshots can retain blocks after a request ends. Direct mapped reads, including selected rows gathered during generation, are excluded from the staging counter.
 
 To exercise the full window on a local server with the settings above, run `python3 tools/replay.py --cases 1m --require-cold --tokens 128 --rounds 1`. This opt-in case reserves the final 128 positions for the reply. It can take much longer than a 16K prompt.
 

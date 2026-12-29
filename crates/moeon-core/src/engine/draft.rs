@@ -119,6 +119,7 @@ impl Engine {
         let b = &self.buf;
         let mut seq = vec![];
         let mut pages = vec![];
+        let mut index_pages = vec![];
         let mut ids = vec![];
         let mut rows = vec![];
         let mut time = 0;
@@ -136,11 +137,22 @@ impl Engine {
                 (1 << 32) | i as u64,
                 s.seen as u64,
             ]);
+            if self.spill.is_some() {
+                index_pages.extend(s.index_pages());
+            }
             pages.extend(s.page_ids());
             rows.push([i as u32, 0u32]);
             ids.push(lane.ids[0]);
         }
-        let (tables, data) = Tables::pack(b.tables.addr(), &pages, &seq, &rows, &ids, &[]);
+        let (tables, data) = Tables::pack(
+            b.tables.addr(),
+            &pages,
+            &index_pages,
+            &seq,
+            &rows,
+            &ids,
+            &[],
+        );
         // SAFETY: previous target or draft pass synced d.stream before
         // reusing tables_host, and data.len() <= Tables::capacity(c).
         unsafe {

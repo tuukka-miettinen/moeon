@@ -57,10 +57,27 @@ KERNEL void attend_reduce(Args a){
 }
 
 
+// When pages live in RAM, read each selected key and value over PCIe
+// once. Reuse the index score arena while all head groups consume it.
+KERNEL WG256 void attend_gather(Args a){
+    using Block=u32 __attribute__((ext_vector_type(4)));
+    constexpr u32 blocks=512*sizeof(KvElement)/sizeof(Block);
+    const u32 t=gy(), j=gx()*8+wave_id();
+    const Row r=a.at<Row>(1)[t];
+    const auto seq=a.at<Sequence>(0)[r.sequence];
+    const u32 n=seq.history+r.offset+1;
+    if(j>=n)return;
+    const u32 at=n>2048?a.at<u32>(2)[t*2048+j]:j;
+    auto src=reinterpret_cast<const Block GLOBAL*>(position(seq,a.n[0],at));
+    auto dst=a.at<Block>(3)+(t*2048+j)*blocks;
+    #pragma unroll
+    for(u32 i=tid()%32;i<blocks;i+=32)dst[i]=src[i];
+}
+
 // Adjacent query heads share each index lookup and each K/V read.
 // All reductions keep the lane and key order of attend_part, including
 // the fallback to chronological order before sparse selection begins.
-template<int Heads,int Step,bool FuseReduce=false> DEVICE void joint_heads(Args a){
+template<int Heads,int Step,bool FuseReduce=false,bool Gathered=false> DEVICE void joint_heads(Args a){
     SHARED float scores[Heads][PART];
     SHARED u64 values[PART];
     constexpr u32 groups=16/Heads;
@@ -72,7 +89,7 @@ template<int Heads,int Step,bool FuseReduce=false> DEVICE void joint_heads(Args 
     u32 begin=part*PART;
     if(begin>=n_total)return;
     u32 n=n_total-begin<PART?n_total-begin:PART;
-    auto top=history>2048?a.at<u32>(4)+t*2048+begin:nullptr;
+    auto top=!Gathered&&history>2048?a.at<u32>(4)+t*2048+begin:nullptr;
     auto q=a.at(2)+(16*t+h)*256;
     float qv[Heads<=2?Heads:1][8];
     if constexpr(Heads<=2){
@@ -86,7 +103,8 @@ template<int Heads,int Step,bool FuseReduce=false> DEVICE void joint_heads(Args 
     #pragma unroll
     for(int u=0;u<Heads;++u)largest[u]=-__builtin_inff();
     for(u32 j=wave_id();j<n;j+=8){
-        auto src=position(s,a.n[0],top?top[j]:j+begin);
+        auto src=Gathered?a.at<KvElement>(4)+(t*2048+begin+j)*512
+                         :position(s,a.n[0],top?top[j]:j+begin);
         KvElement ks[8];
         #pragma unroll
         for(int k=0;k<8;k++)ks[k]=src[k*32+lane];
@@ -188,3 +206,5 @@ KERNEL WG256 void attend_four(Args a){joint_heads<4,8>(a);}
 KERNEL WG256 void attend_one_reduce(Args a){joint_heads<1,16,true>(a);}
 KERNEL WG256 void attend_two_reduce(Args a){joint_heads<2,16,true>(a);}
 KERNEL WG256 void attend_four_reduce(Args a){joint_heads<4,8,true>(a);}
+KERNEL WG256 void attend_two_gathered(Args a){joint_heads<2,16,true,true>(a);}
+KERNEL WG256 void attend_four_gathered(Args a){joint_heads<4,8,true,true>(a);}

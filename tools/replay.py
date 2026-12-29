@@ -143,11 +143,12 @@ def measure(args, case, run, index, gate):
 def usage(before, after):
     """Report one idle-to-idle interval. Older servers lack some counters."""
     result = {}
-    for key in ("process_cpu_s", "expert_bytes"):
+    for key in ("process_cpu_s", "expert_bytes", "kv_spill_written_bytes", "kv_staged_bytes"):
         a, b = before.get(key), after.get(key)
         result[key] = b - a if a is not None and b is not None and b >= a else None
     for key in ("cpu_workers", "bulk_cpu_workers", "prefill_cpu_rows", "long_prefill_cpu_rows",
-                "busy_cache", "vram_experts", "workspace_experts", "cpu_pacing"):
+                "busy_cache", "vram_experts", "workspace_experts", "cpu_pacing",
+                "kv_spill_gib", "kv_window", "kv_spill_bytes", "kv_index_bytes"):
         result[key] = after.get(key)
     return result
 
@@ -283,6 +284,8 @@ def main():
         parser.error("expected a moeon endpoint")
     if "1m" in args.cases and health.get("max_ctx", 0) < 1048576:
         parser.error("1m needs a server started with --context 1048576")
+    if "1m" in args.cases and EXPECTED["1m"] + args.tokens > health["max_ctx"]:
+        parser.error("the 1m prompt leaves space for at most 128 output tokens")
     opts = vars(args).copy()
     opts.pop("base")
     with concurrent.futures.ThreadPoolExecutor(args.clients) as pool:

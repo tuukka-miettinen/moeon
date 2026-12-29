@@ -28,11 +28,28 @@ fn main() -> Result<()> {
     )?;
     // Repeat the shuffled pages at long lengths. This also creates
     // exact ties between distant positions for nonzero gate weights.
-    let table = dev.upload(
-        &(0..4096_u64)
-            .map(|i| pages.addr() + ((i * 13) % 512) * 256 * 640 * moeon_hip::KV_BYTES as u64)
-            .collect::<Vec<_>>(),
-    )?;
+    let compact = dev.allocate(LEN * 128 * moeon_hip::KV_BYTES)?;
+    // SAFETY: both buffers hold LEN rows of the indicated width. The
+    // second half of the table alternates compact and ordinary pages.
+    unsafe {
+        dev.run(
+            "index_copy",
+            [LEN as u32, 1, 1],
+            128,
+            Launch::args(&[pages.addr(), compact.addr()], &[]),
+        )?;
+    }
+    let offset = |i: u64| ((i * 13) % 512) * 256 * moeon_hip::KV_BYTES as u64;
+    let mut list: Vec<_> = (0..4096).map(|i| pages.addr() + offset(i) * 640).collect();
+    let index_offset = size_of_val(list.as_slice()) as u64;
+    list.extend((0..4096).map(|i| {
+        if i % 2 == 0 {
+            compact.addr() + offset(i) * 128
+        } else {
+            0
+        }
+    }));
+    let table = dev.upload(&list)?;
     let data = dev.upload(
         &(0..512 * 512)
             .map(|_| (rng() as i32 as f32) * 8e-10)
@@ -104,12 +121,17 @@ fn main() -> Result<()> {
 
         let mut reference = vec![];
         let mut chosen = vec![];
-        let iterations = if count <= 16 { 5 } else { 1 };
+        // A single row can now span a million keys. Bound each burst
+        // between thermal checks by its work, not only its row count.
+        let large = count * len >= 1 << 20;
+        let iterations = if count <= 16 && !large { 5 } else { 1 };
         let mut variants = vec![
             ("index_scores", 1, 1),
+            ("index_scores_live", 1, 1),
             ("index_two", 2, 1),
             ("index_four", 4, 1),
             ("index_pair_keys", 12, 2),
+            ("index_pair_live", 12, 2),
             ("index_packed", 10, 6),
             ("index_packed_compact", 10, 6),
             ("index_choose", 0, 1),
@@ -141,7 +163,7 @@ fn main() -> Result<()> {
                 if round > 0 && matches!(key, "index_choose" | "index_scan" | "index_two") {
                     continue;
                 }
-                monitor.poll(&dev)?;
+                monitor.pace(&dev, large)?;
                 let grid = len.div_ceil(8 * cols);
                 let launch = || unsafe {
                     if key == "index_long" {
@@ -224,6 +246,8 @@ fn main() -> Result<()> {
                                     data.addr(),
                                     gate.addr(),
                                     scratch.addr(),
+                                    0,
+                                    index_offset,
                                 ],
                                 &[0, grid as u32, len as u32, count as u32],
                             ),

@@ -663,6 +663,10 @@ impl Engine {
             .as_ref()
             .map_or((0, 0), |pool| (pool.used(), pool.written))
     }
+    /// VRAM held by compact index keys for live pages in host RAM.
+    pub fn kv_index_bytes(&self) -> usize {
+        self.spill.as_ref().map_or(0, Spill::index_bytes)
+    }
     /// Bytes of old KV staged into VRAM for wide batches. Direct reads
     /// on the GPU do not require a separate transfer into scratch.
     pub fn kv_staged_bytes(&self) -> usize {
@@ -1093,6 +1097,7 @@ impl Engine {
         let mut inputs = vec![];
         let mut seq = vec![];
         let mut pages = vec![];
+        let mut index_pages = vec![];
         let mut pinned = vec![];
         let mut rows = vec![];
         let mut last = vec![];
@@ -1111,6 +1116,7 @@ impl Engine {
             let table = b.tables.addr() + (pages.len() * 8) as u64;
             if self.spill.is_some() {
                 pinned.extend(s.pinned_pages().map(|j| pages.len() + j));
+                index_pages.extend(s.index_pages());
             }
             pages.extend(s.page_ids());
             seq.push([
@@ -1158,7 +1164,15 @@ impl Engine {
         let needs_head = !last.is_empty()
             || self.model.draft.is_some()
             || matches!(output, Output::Prompt { .. });
-        let (tables, data) = Tables::pack(b.tables.addr(), &pages, &seq, &rows, &inputs, &last);
+        let (tables, data) = Tables::pack(
+            b.tables.addr(),
+            &pages,
+            &index_pages,
+            &seq,
+            &rows,
+            &inputs,
+            &last,
+        );
         if hook.is_some() && !self.can_interleave()? {
             hook = None;
         }
@@ -1630,6 +1644,8 @@ impl Pass<'_> {
                     | "column_split"
                     | "index_scores"
                     | "index_pair_keys"
+                    | "index_scores_live"
+                    | "index_pair_live"
                     | "index_packed"
                     | "index_packed_compact"
             ) || (moeon_hip::FP32
@@ -2645,6 +2661,12 @@ impl Pass<'_> {
                     &[m.index],
                 )?;
             }
+        } else if self.tables.index_offset != 0
+            && self.use_tiles
+            && self.count <= 16
+            && mq.score_words >= index::GATHER_WORDS
+        {
+            self.gather_spilled(m)?;
         } else if self.count <= 16 && self.time > 128 {
             // A longer context or more queries supplies enough parallelism
             // to reuse each cache read over several adjacent heads.

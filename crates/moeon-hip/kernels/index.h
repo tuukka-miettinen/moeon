@@ -13,7 +13,26 @@ DEVICE float index_key(u64 current,Sequence seq,u32 row,u32 col,const KvElement 
     return (float)cached[col];
 }
 
-KERNEL void index_scores(Args a){
+// When spilling sealed pages, retain only the 128 index columns on
+// device. Preserve the bit pattern and layer/position order verbatim.
+KERNEL WG128 void index_copy(Args a){
+    a.at<KvElement>(1)[gx()*128+tid()]=a.at<KvElement>(0)[gx()*KV+512+tid()];
+}
+
+struct IndexSource {
+    const KvElement GLOBAL* key;
+    u32 stride;
+};
+
+template<bool Indexed> DEVICE IndexSource index_source(Sequence seq,u32 layer,u32 j,u64 offset){
+    if constexpr(Indexed){
+        const auto page=global_ptr<const u64>(seq.pages+offset)[j/PAGE];
+        if(page)return {global_ptr<const KvElement>(page)+128*(layer*PAGE+j%PAGE),128};
+    }
+    return {position(seq,layer,j)+512,KV};
+}
+
+template<bool Indexed> DEVICE void score_keys(Args a){
     int t=gy(), lane=tid()&31;
     Row row=a.at<Row>(1)[t];
     Sequence seq=a.at<Sequence>(0)[row.sequence];
@@ -22,7 +41,7 @@ KERNEL void index_scores(Args a){
     const float* q=a.at(2)+t*512;
     const float* gate=a.at(3)+t*4;
     for(u32 j=gx()*8+tid()/32;j<n;j+=a.n[1]*8){
-        auto src=position(seq,a.n[0],j)+512;
+        auto src=index_source<Indexed>(seq,a.n[0],j,a.p[6]).key;
         float d[4]={};
         #pragma unroll
         for(int i=lane;i<128;i+=32){
@@ -36,6 +55,8 @@ KERNEL void index_scores(Args a){
         if(!lane)a.at<u32>(4)[t*a.n[2]+j]=ordered(value);
     }
 }
+KERNEL void index_scores(Args a){score_keys<false>(a);}
+KERNEL void index_scores_live(Args a){score_keys<true>(a);}
 
 // One workgroup per query. Narrow the threshold one byte at a time.
 // The final pass emits all scores above it, then fills remaining slots
@@ -412,7 +433,7 @@ KERNEL void index_four(Args a){many_scores<4>(a);}
 // Reuse each FP32 query across consecutive history keys. The wave
 // still owns the same four components of each lane-local dot product.
 // Only the final group of keys can cross a per-row causal boundary.
-template<int Rows, int Keys> DEVICE void key_block(Args a){
+template<int Rows, int Keys, bool Indexed=false> DEVICE void key_block(Args a){
     static_assert(PAGE % Keys == 0, "a key group must stay on the same page");
     u32 first=gy()*Rows, lane=tid()%32;
     auto row=a.at<Row>(1)[first];
@@ -423,12 +444,12 @@ template<int Rows, int Keys> DEVICE void key_block(Args a){
     if(limit<=2048)return;
     for(u32 j=(gx()*8+tid()/32)*Keys;j<limit;j+=a.n[1]*(Keys*8)){
         float keys[Keys][4];
-        auto src=position(seq,a.n[0],j)+512;
+        auto src=index_source<Indexed>(seq,a.n[0],j,a.p[6]);
         #pragma unroll
         for(int p=0;p<Keys;p++){
             #pragma unroll
             for(int k=0;k<4;k++)
-                keys[p][k]=j+p<limit?index_key(a.p[5],seq,j+p,32*k+lane,src+p*KV):0.f;
+                keys[p][k]=j+p<limit?index_key(a.p[5],seq,j+p,32*k+lane,src.key+p*src.stride):0.f;
         }
         #pragma unroll
         for(int r=0;r<Rows;r++){
@@ -459,6 +480,7 @@ template<int Rows, int Keys> DEVICE void key_block(Args a){
     }
 }
 KERNEL void index_pair_keys(Args a){key_block<12,2>(a);}
+KERNEL void index_pair_live(Args a){key_block<12,2,true>(a);}
 
 // Pack the same four components that each lane of index_scores
 // accumulates in order. Fresh FP32 keys and cached keys share a layout.

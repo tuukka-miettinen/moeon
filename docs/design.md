@@ -44,6 +44,10 @@ Two settings address different types of reuse. `--cache-mib` sets the device bud
 
 For active conversations, [KV streaming](setup.md#keeping-older-live-kv-pages-in-ram) moves sealed blocks into registered host memory. The newest pages remain writable in VRAM. A prefill can reuse two temporary GPU allocations across all eight attention layers. The scheduler restores the original page pointers before running the draft or interrupting the pass. Run `cargo run --locked --release --example spill` with `MOEON_MODEL` and `MOEON_MTP` to compare scores, proposals, rollback and restores with the resident path.
 
+The target and draft search the same page layout. An optional parallel page table points to the GPU copies of the 128 index columns. Zero entries use the original 640-column rows. During decode, the model can reuse the score buffer to gather up to 2,048 selected key/value pairs per query and share them across its 16 heads. Each query keeps its own causal limit.
+
+Long prompts pack previously stored index keys at the cache precision and preserve the current keys at FP32. For small groups of long queries, the GPU computes score histograms in parallel over groups of 8,192 positions. It resolves the threshold one byte at a time and emits positions in the original lane order, including ties. The `index` and `split_attention` examples compare the results with the reference kernels.
+
 ## How to verify a change
 
 - Run `cargo test --workspace --locked` for the CPU tests. Test changed kernels on the GPU against their reference implementations with uneven shapes and partial groups.

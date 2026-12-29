@@ -75,14 +75,48 @@ fn main() -> Result<()> {
         let top = dev.upload(&selected)?;
         let dest = dev.allocate(4 * 4096 * count)?;
         let scratch = dev.allocate(4 * 16 * 16 * 260 * count)?;
+        let packed = dev.allocate(moeon_hip::KV_BYTES * 512 * 2048 * count)?;
+        let counters = dev.upload(&[0_u32; 16 * 16])?;
         let mut reference = vec![0f32; count * 4096];
-        let names = ["attend_part", "attend_one", "attend_two", "attend_four"];
-        let div = [16, 16, 8, 4];
+        let names = [
+            "attend_part",
+            "attend_one",
+            "attend_two",
+            "attend_four",
+            "attend_two_gathered",
+            "attend_four_gathered",
+        ];
+        let div = [16, 16, 8, 4, 8, 4];
         let mut timings = vec![vec![]; names.len()];
         let launch = |i: usize| -> Result<()> {
             // SAFETY: layer zero has a complete page table, every
             // selected index is causal, and scratch holds all parts.
             unsafe {
+                if names[i].ends_with("_gathered") {
+                    dev.run(
+                        "attend_gather",
+                        [256, count as u32, 1],
+                        256,
+                        Launch::args(&[seq.addr(), rows.addr(), top.addr(), packed.addr()], &[0]),
+                    )?;
+                    return dev.run(
+                        names[i],
+                        [(div[i] * 16) as u32, count as u32, 1],
+                        256,
+                        Launch::args(
+                            &[
+                                seq.addr(),
+                                rows.addr(),
+                                query.addr(),
+                                scratch.addr(),
+                                packed.addr(),
+                                dest.addr(),
+                                counters.addr(),
+                            ],
+                            &[0],
+                        ),
+                    );
+                }
                 dev.run(
                     names[i],
                     [
@@ -154,7 +188,7 @@ fn main() -> Result<()> {
         // Rotate launch order and report the median of 19 timings.
         for r in 0..19 {
             for j in 0..names.len() {
-                let i = (r * 3 + j) % names.len();
+                let i = (r * 5 + j) % names.len();
                 monitor.pace(&dev, true)?;
                 let begin = Instant::now();
                 for _ in 0..15 {
