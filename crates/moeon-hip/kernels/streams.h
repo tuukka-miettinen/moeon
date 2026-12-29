@@ -43,23 +43,28 @@ KERNEL void embed(Args a){
 // batches, the shortcut. Each view has its own coefficients and RMS
 // weights. The two reductions share a barrier but use separate slots.
 template<int Views> DEVICE void read_views(Args a){
-    int t=gx();
-    auto x=a.at(0)+3*HIDDEN*t;
+    const int t=gx();
+    const float GLOBAL* __restrict__ x=a.at(0)+3*HIDDEN*t;
+    float rw[Views][3];
+    #pragma unroll
+    for(int j=0;j<Views;j++){
+        auto w=a.at(1+3*j);
+        rw[j][0]=w[0]; rw[j][1]=w[1]; rw[j][2]=w[2];
+    }
     float v[Views][12], sums[Views]={};
     #pragma unroll
     for(int k=0;k<12;k++){
-        int i=k*256+tid();
+        const int i=k*256+tid();
         float p=x[i],q=x[HIDDEN+i],r=x[2*HIDDEN+i];
         #pragma unroll
         for(int j=0;j<Views;j++){
-            auto w=a.at(1+3*j);
-            float h=fma(r,w[2],fma(q,w[1],p*w[0]));
+            float h=fma(r,rw[j][2],fma(q,rw[j][1],p*rw[j][0]));
             v[j][k]=h;
             sums[j]=fma(h,h,sums[j]);
         }
     }
     SHARED float parts[Views][8];
-    int lane=tid()&31;
+    const int lane=tid()&31;
     #pragma unroll
     for(int j=0;j<Views;j++){
         float sum=reduce32(sums[j]);
@@ -70,10 +75,12 @@ template<int Views> DEVICE void read_views(Args a){
     for(int j=0;j<Views;j++){
         float total=reduce32(lane<8?parts[j][lane]:0.f);
         float inv=invsqrt(total/HIDDEN+1e-5f);
+        const float GLOBAL* __restrict__ norm=a.at(2+3*j);
+        float GLOBAL* __restrict__ dst=a.at(3+3*j)+t*HIDDEN;
         #pragma unroll
         for(int k=0;k<12;k++){
-            int i=k*256+tid();
-            a.at(3+3*j)[t*HIDDEN+i]=v[j][k]*inv*a.at(2+3*j)[i];
+            const int i=k*256+tid();
+            dst[i]=v[j][k]*inv*norm[i];
         }
     }
 }
@@ -98,39 +105,119 @@ KERNEL void write_streams(Args a){
     for(int j=0;j<3;j++)x[j*HIDDEN]=mix_stream(a,j,p,q,r,update);
 }
 
+// Commit an FP32 update into the residual streams and immediately normalize
+// one or two views for the following sublayer or layer. Each workgroup owns
+// one token t and reads all 12 chunks of update/extra before sync_lds(),
+// allowing destinations to safely alias update or extra (e.g. b.y/scratch.x).
+template<int Views> DEVICE void write_read_views(Args a){
+    const int t=gx();
+    float GLOBAL* __restrict__ x=a.at(0)+3*HIDDEN*t;
+    const auto upd=a.at(3)+t*HIDDEN;
+    const float GLOBAL* extra=a.p[4]?a.at(4)+t*HIDDEN:nullptr;
+    float m[3][3], wc[3], rw[Views][3];
+    #pragma unroll
+    for(int j=0;j<3;j++){
+        auto mp=a.at<f16>(1)+j*3;
+        m[j][0]=(float)mp[0]; m[j][1]=(float)mp[1]; m[j][2]=(float)mp[2];
+        wc[j]=a.at(2)[j];
+    }
+    #pragma unroll
+    for(int j=0;j<Views;j++){
+        auto wp=a.at(5+3*j);
+        rw[j][0]=wp[0]; rw[j][1]=wp[1]; rw[j][2]=wp[2];
+    }
+    float v[Views][12], sums[Views]={};
+    #pragma unroll
+    for(int k=0;k<12;k++){
+        const int i=k*256+tid();
+        float update=upd[i];
+        if(extra)update+=extra[i];
+        float p=x[i], q=x[HIDDEN+i], r=x[2*HIDDEN+i];
+        float out[3];
+        #pragma unroll
+        for(int j=0;j<3;j++){
+            float previous=fma(p,m[j][0],fma(q,m[j][1],r*m[j][2]));
+            out[j]=fma(wc[j],update,previous);
+            x[j*HIDDEN+i]=out[j];
+        }
+        #pragma unroll
+        for(int j=0;j<Views;j++){
+            float h=fma(out[2],rw[j][2],fma(out[1],rw[j][1],out[0]*rw[j][0]));
+            v[j][k]=h;
+            sums[j]=fma(h,h,sums[j]);
+        }
+    }
+    SHARED float parts[Views][8];
+    const int lane=tid()&31;
+    #pragma unroll
+    for(int j=0;j<Views;j++){
+        float sum=reduce32(sums[j]);
+        if(!lane)parts[j][tid()/32]=sum;
+    }
+    sync_lds();
+    #pragma unroll
+    for(int j=0;j<Views;j++){
+        float total=reduce32(lane<8?parts[j][lane]:0.f);
+        float inv=invsqrt(total/HIDDEN+1e-5f);
+        const float GLOBAL* __restrict__ norm=a.at(6+3*j);
+        auto dst=a.at(7+3*j)+t*HIDDEN;
+        float nw[12];
+        #pragma unroll
+        for(int k=0;k<12;k++)nw[k]=norm[k*256+tid()];
+        #pragma unroll
+        for(int k=0;k<12;k++){
+            const int i=k*256+tid();
+            dst[i]=v[j][k]*inv*nw[k];
+        }
+    }
+}
+KERNEL WG256 void write_read(Args a){write_read_views<1>(a);}
+KERNEL WG256 void write_read_pair(Args a){write_read_views<2>(a);}
+
 // Commit the attention update in FP32, then normalize the updated
 // values directly into the 16x16 half fragments consumed by panel_up34.
 // One workgroup handles one token, including any final padding rows.
 KERNEL __attribute__((amdgpu_flat_work_group_size(256,256)))
 void write_ffn_panel(Args a){
-    int t=gx();
-    auto panel=a.at<f16>(6)+(t/16)*HIDDEN*16+(t%16)*16;
+    const int t=gx();
+    f16 GLOBAL* __restrict__ panel=a.at<f16>(6)+(t/16)*HIDDEN*16+(t%16)*16;
     float v[12],sum=0;
-    bool valid=t<a.n[0];
+    const bool valid=t<a.n[0];
     if(valid){
-        auto x=a.at(0)+3*HIDDEN*t;
+        float GLOBAL* __restrict__ x=a.at(0)+3*HIDDEN*t;
+        const float GLOBAL* __restrict__ upd=a.at(3)+t*HIDDEN;
+        float m[3][3], wc[3], rw[3];
+        #pragma unroll
+        for(int j=0;j<3;j++){
+            auto mp=a.at<f16>(1)+j*3;
+            m[j][0]=(float)mp[0]; m[j][1]=(float)mp[1]; m[j][2]=(float)mp[2];
+            wc[j]=a.at(2)[j];
+        }
         auto w=a.at(4);
+        rw[0]=w[0]; rw[1]=w[1]; rw[2]=w[2];
         #pragma unroll
         for(int k=0;k<12;k++){
-            int i=k*256+tid();
-            float update=a.at(3)[t*HIDDEN+i];
+            const int i=k*256+tid();
+            float update=upd[i];
             float p=x[i],q=x[HIDDEN+i],r=x[2*HIDDEN+i];
             float out[3];
             #pragma unroll
             for(int j=0;j<3;j++){
-                out[j]=mix_stream(a,j,p,q,r,update);
+                float previous=fma(p,m[j][0],fma(q,m[j][1],r*m[j][2]));
+                out[j]=fma(wc[j],update,previous);
                 x[j*HIDDEN+i]=out[j];
             }
-            float h=fma(out[2],w[2],fma(out[1],w[1],out[0]*w[0]));
+            float h=fma(out[2],rw[2],fma(out[1],rw[1],out[0]*rw[0]));
             v[k]=h;
             sum=fma(h,h,sum);
         }
     }
     float inv=invsqrt(sum_group(sum)/HIDDEN+1e-5f);
+    const float GLOBAL* __restrict__ norm=a.at(5);
     #pragma unroll
     for(int k=0;k<12;k++){
-        int i=k*256+tid();
-        float y=valid?v[k]*inv*a.at(5)[i]:0.f;
+        const int i=k*256+tid();
+        float y=valid?v[k]*inv*norm[i]:0.f;
         asm("" : "+v"(y)); // Preserve FP32 rounding before the half cast.
         panel[256*(i/16)+i%16]=(f16)y;
     }

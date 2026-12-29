@@ -133,7 +133,91 @@ fn main() -> Result<()> {
         d.sync()?;
         compare("residuals", &x, &y)?;
         compare("FFN input", &expected, &actual)?;
-        println!("{rows} rows, both reads, residuals and {padded} packed rows match bit for bit");
+        // Verify write_read and write_read_pair (including in-place aliasing of
+        // update/extra with dst0/dst1) against separate write_streams + read_streams.
+        let extra = d.upload(&(0..rows * D).map(|_| value()).collect::<Vec<_>>())?;
+        let x2 = d.upload(&data)?;
+        let y2 = d.upload(&data)?;
+        let u_copy = d.upload(&(0..rows * D).map(|_| 0f32).collect::<Vec<_>>())?;
+        let e_copy = d.upload(&(0..rows * D).map(|_| 0f32).collect::<Vec<_>>())?;
+        unsafe {
+            d.stream.copy(u_copy.addr(), update.addr(), update.size())?;
+            d.stream.copy(e_copy.addr(), extra.addr(), extra.size())?;
+        }
+        run(
+            "write_streams",
+            12,
+            rows,
+            &[
+                x2.addr(),
+                mix.addr(),
+                write.addr(),
+                update.addr(),
+                extra.addr(),
+            ],
+            &[],
+        )?;
+        run(
+            "read_streams",
+            rows,
+            1,
+            &[x2.addr(), rc.addr(), rn.addr(), route.addr()],
+            &[],
+        )?;
+        run(
+            "read_streams",
+            rows,
+            1,
+            &[x2.addr(), ac.addr(), an.addr(), attention.addr()],
+            &[],
+        )?;
+        run(
+            "write_read_pair",
+            rows,
+            1,
+            &[
+                y2.addr(),
+                mix.addr(),
+                write.addr(),
+                u_copy.addr(),
+                e_copy.addr(),
+                rc.addr(),
+                rn.addr(),
+                u_copy.addr(),
+                ac.addr(),
+                an.addr(),
+                e_copy.addr(),
+            ],
+            &[],
+        )?;
+        d.sync()?;
+        compare("write_read_pair residuals", &x2, &y2)?;
+        compare("write_read_pair view0 (aliased)", &route, &u_copy)?;
+        compare("write_read_pair view1 (aliased)", &attention, &e_copy)?;
+
+        let y3 = d.upload(&data)?;
+        run(
+            "write_read",
+            rows,
+            1,
+            &[
+                y3.addr(),
+                mix.addr(),
+                write.addr(),
+                update.addr(),
+                extra.addr(),
+                ac.addr(),
+                an.addr(),
+                reference.addr(),
+            ],
+            &[],
+        )?;
+        d.sync()?;
+        compare("write_read residuals", &x2, &y3)?;
+        compare("write_read view0", &attention, &reference)?;
+        println!(
+            "{rows} rows, all reads, fused write_read/pair, residuals and {padded} packed rows match bit for bit"
+        );
     }
     Ok(())
 }

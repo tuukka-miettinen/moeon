@@ -1062,7 +1062,10 @@ impl Engine {
                 pass.tick("embed")?;
             }
             let last_layer = self.model.blocks.len();
-            let can_fuse_next = hook.is_none() && self.use_tiles && count <= 4;
+            let can_fuse_decode = hook.is_none() && self.use_tiles && count <= 4;
+            let can_fuse_prefill =
+                hook.is_none() && self.use_tiles && count >= 320 && count <= b.safe_y_rows();
+            let can_fuse_next = can_fuse_decode || can_fuse_prefill;
             let mut read_done = ReadState::None;
             let start = next;
             for i in start..last_layer {
@@ -1075,12 +1078,21 @@ impl Engine {
                 let next_read = if can_fuse_next {
                     if i + 1 < last_layer {
                         let nb = &self.model.blocks[i + 1];
-                        let r = nb
-                            .ffn
-                            .as_ref()
-                            .and_then(|f| f.routed.as_ref())
-                            .map_or(&nb.read, |routed| &routed.read);
-                        Some(NextRead::Single(ReadAddrs::of(r)))
+                        if can_fuse_prefill
+                            && let Some(routed) = nb.ffn.as_ref().and_then(|f| f.routed.as_ref())
+                        {
+                            Some(NextRead::Pair(
+                                ReadAddrs::of(&routed.read),
+                                ReadAddrs::of(&nb.read),
+                            ))
+                        } else {
+                            let r = nb
+                                .ffn
+                                .as_ref()
+                                .and_then(|f| f.routed.as_ref())
+                                .map_or(&nb.read, |routed| &routed.read);
+                            Some(NextRead::Single(ReadAddrs::of(r)))
+                        }
                     } else {
                         needs_head.then(|| NextRead::Single(ReadAddrs::of(&self.model.head)))
                     }
@@ -1318,6 +1330,7 @@ impl ReadAddrs {
 #[derive(Clone, Copy)]
 enum NextRead {
     Single(ReadAddrs),
+    Pair(ReadAddrs, ReadAddrs),
     DraftNorm(u64),
 }
 
@@ -1325,6 +1338,7 @@ enum NextRead {
 enum ReadState {
     None,
     Single,
+    Pair,
 }
 
 struct Pass<'a> {
@@ -1715,6 +1729,56 @@ impl Pass<'_> {
             &[],
         )
     }
+    fn write_next(&self, w: &Write, extra: u64, next_read: Option<NextRead>) -> Result<ReadState> {
+        if self.use_tiles && self.count >= 320 {
+            match next_read {
+                Some(NextRead::Single(nr)) => {
+                    self.run(
+                        "write_read",
+                        self.count,
+                        1,
+                        &[
+                            self.b.streams.addr(),
+                            w.mix.addr(),
+                            w.coeff.addr(),
+                            self.b.y.addr(),
+                            extra,
+                            nr.coeff,
+                            nr.norm,
+                            self.scratch.x,
+                        ],
+                        &[],
+                    )?;
+                    return Ok(ReadState::Single);
+                }
+                Some(NextRead::Pair(r0, r1)) if self.count <= self.b.safe_y_rows() => {
+                    self.run(
+                        "write_read_pair",
+                        self.count,
+                        1,
+                        &[
+                            self.b.streams.addr(),
+                            w.mix.addr(),
+                            w.coeff.addr(),
+                            self.b.y.addr(),
+                            extra,
+                            r0.coeff,
+                            r0.norm,
+                            self.b.y.addr(),
+                            r1.coeff,
+                            r1.norm,
+                            self.scratch.x,
+                        ],
+                        &[],
+                    )?;
+                    return Ok(ReadState::Pair);
+                }
+                _ => {}
+            }
+        }
+        self.write(w, extra)?;
+        Ok(ReadState::None)
+    }
     fn mat_write(
         &self,
         w: &Buffer,
@@ -1770,8 +1834,7 @@ impl Pass<'_> {
             self.b.y.addr()
         };
         self.mat(w, x, dest, width, D)?;
-        self.write(write, if add != 0 { dest } else { 0 })?;
-        Ok(ReadState::None)
+        self.write_next(write, if add != 0 { dest } else { 0 }, next_read)
     }
     fn delta(
         &self,
@@ -3189,7 +3252,10 @@ impl Pass<'_> {
         if let Some(r) = layer.ffn.as_mut().and_then(|f| f.routed.as_mut()) {
             // Both inputs use the pre-attention residuals. The shortcut
             // can borrow y until the shrink projection consumes it.
-            let shortcut = if self.ffn_panels() {
+            let shortcut = if read_done == ReadState::Pair {
+                input_ready = true;
+                b.y.addr()
+            } else if self.use_tiles && self.count >= 320 && self.count <= b.safe_y_rows() {
                 self.run(
                     "read_pair",
                     self.count,
@@ -3348,7 +3414,7 @@ impl Pass<'_> {
                 self.tick("routed_ffn")?;
             } else {
                 if !(self.use_tiles && self.count <= 4 && !self.ffn_panels()) {
-                    self.write(&ffn.write, 0)?;
+                    next_ready = self.write_next(&ffn.write, 0, next_read)?;
                 }
                 self.tick("dense")?;
             }
