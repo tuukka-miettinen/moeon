@@ -45,6 +45,7 @@ struct Shared {
     text: Arc<Mutex<ToolCache>>,
     status: Status,
     probe: Arc<Monitor>,
+    precision_profile: &'static str,
     context: usize,
     slots: usize,
     hot: usize,
@@ -122,7 +123,7 @@ async fn health(State(a): State<Shared>) -> Response {
         .as_u64()
         .unwrap_or((a.hot * 28) as u64);
     Json(json!({"status":"ok","engine":"moeon","version":VERSION,
-        "precision_profile":Engine::PRECISION_PROFILE,
+        "precision_profile":a.precision_profile,
         "model":"nemochonk","max_ctx":a.context,"slots":a.slots,
         "vram_experts":capacity,"configured_experts":a.hot*28,"total_experts":512*28}))
     .into_response()
@@ -287,13 +288,17 @@ pub async fn serve(
                         return Ok(());
                     }
                 };
-                let _ = ready.send(Ok((engine.tokenizer.clone(), engine.monitor.clone())));
+                let _ = ready.send(Ok((
+                    engine.tokenizer.clone(),
+                    engine.monitor.clone(),
+                    engine.precision_profile(),
+                )));
                 let result = Worker::new(engine, slots, cache_mib << 20, host_mib << 20, shared)
                     .run(rx, profile_out.as_deref());
                 let _ = end.send(());
                 result
             })?;
-    let (tok, probe) = loaded
+    let (tok, probe, precision_profile) = loaded
         .await
         .context("GPU worker stopped during startup")??;
     let serial = SystemTime::now()
@@ -304,6 +309,7 @@ pub async fn serve(
         queue,
         status,
         probe: Arc::new(probe),
+        precision_profile,
         tok,
         text: Arc::new(Mutex::new(ToolCache::new(16 << 20))),
         context,
@@ -320,7 +326,9 @@ pub async fn serve(
         .route("/v1/chat/completions", post(chat))
         .layer(DefaultBodyLimit::max(16 << 20))
         .with_state(state);
-    eprintln!("moeon {VERSION} · nemochonk · {slots} slots · http://{addr}/v1");
+    eprintln!(
+        "moeon {VERSION} · nemochonk · {precision_profile} · {slots} slots · http://{addr}/v1"
+    );
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             tokio::select! { _=tokio::signal::ctrl_c()=>(), _=ended=>() }

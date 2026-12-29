@@ -17,11 +17,58 @@ use scratch::Scratch;
 use std::{path::Path, sync::Arc};
 use tables::Tables;
 
+/// Prompt arithmetic stays fixed for the lifetime of an engine and its caches.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Prefill {
+    /// Use the ordinary packed projections and grouped experts throughout.
+    #[default]
+    Fast,
+    /// Preserve the additional FP16 residuals in the first half of the model.
+    Accurate,
+}
+
+impl std::str::FromStr for Prefill {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        match value {
+            "fast" => Ok(Self::Fast),
+            "accurate" => Ok(Self::Accurate),
+            _ => anyhow::bail!("expected fast or accurate"),
+        }
+    }
+}
+
+impl Prefill {
+    fn resolve(explicit: Option<Self>, env: Option<std::ffi::OsString>) -> Result<Self> {
+        if let Some(mode) = explicit {
+            return Ok(mode);
+        }
+        let Some(value) = env else {
+            return Ok(Self::default());
+        };
+        value
+            .to_str()
+            .context("MOEON_PREFILL must be UTF-8")?
+            .parse()
+            .context("invalid MOEON_PREFILL")
+    }
+
+    fn compensated_layers(self, layers: usize) -> usize {
+        match self {
+            Self::Fast => 0,
+            Self::Accurate => layers / 2,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub batch: usize,
     pub context: usize,
     pub hot: usize,
+    /// If omitted, read MOEON_PREFILL at startup, defaulting to fast.
+    pub prefill: Option<Prefill>,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -29,10 +76,23 @@ impl Default for Config {
             batch: 2048,
             context: 65536,
             hot: 144,
+            prefill: None,
         }
     }
 }
 impl Config {
+    fn resolve_prefill(&mut self, env: Option<std::ffi::OsString>) -> Result<()> {
+        if moeon_hip::FP32 {
+            ensure!(
+                self.prefill.is_none() && env.is_none(),
+                "the fp32 verification build has fixed arithmetic, omit --prefill and unset MOEON_PREFILL"
+            );
+        } else {
+            self.prefill = Some(Prefill::resolve(self.prefill, env)?);
+        }
+        Ok(())
+    }
+
     fn check(&self) -> Result<()> {
         ensure!((1..=16384).contains(&self.batch), "batch must be 1..16384");
         ensure!(
@@ -389,12 +449,18 @@ impl Work {
 }
 
 impl Engine {
-    /// Arithmetic and KV storage selected at build time. The weight
-    /// formats always come from the checkpoint.
-    pub const PRECISION_PROFILE: &'static str = if moeon_hip::FP32 { "fp32" } else { "standard" };
+    /// Report the arithmetic used for this engine's prompt state.
+    pub fn precision_profile(&self) -> &'static str {
+        match self.config.prefill {
+            Some(Prefill::Fast) => "fast",
+            Some(Prefill::Accurate) => "accurate",
+            None => "fp32",
+        }
+    }
 
-    pub fn open(dir: &Path, config: Config) -> Result<Self> {
+    pub fn open(dir: &Path, mut config: Config) -> Result<Self> {
         config.check()?;
+        config.resolve_prefill(std::env::var_os("MOEON_PREFILL"))?;
         let mut w = Weights::open(dir)?;
         let tokenizer = Arc::new(Tokenizer::from_gguf(&w.meta.tokens)?);
         if let Ok(info) = std::fs::read_to_string("/proc/meminfo")
@@ -949,6 +1015,11 @@ impl Engine {
         let d = &self.dev;
         let b = &self.buf;
         let c = &self.config;
+        // The verification build has no FP16 tiles. Keep its original dispatch.
+        let compensated = c
+            .prefill
+            .unwrap_or(Prefill::Accurate)
+            .compensated_layers(self.model.blocks.len());
         if b.host.is_some() && batch.iter().all(|i| i.state.seen == 0) {
             for bank in self.model.banks_mut() {
                 bank.begin_session();
@@ -1070,10 +1141,7 @@ impl Engine {
             let mut read_done = ReadState::None;
             let start = next;
             for i in start..last_layer {
-                // Early projection errors enter the recurrent state and can
-                // change expert selection throughout the remaining blocks.
-                // Keep both halves of each operand in the initial blocks.
-                pass.compensate = i < last_layer / 2;
+                pass.compensate = i < compensated;
                 pass.pace(count >= 512)?;
                 pass.tick("pace")?;
                 let next_read = if can_fuse_next {
@@ -3542,6 +3610,42 @@ fn index_selector(queries: usize, visible: usize) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefill_defaults_to_fast_and_explicit_choice_takes_precedence() -> Result<()> {
+        use Prefill::*;
+        assert_eq!(Prefill::resolve(None, None)?, Fast);
+        assert_eq!(Prefill::resolve(None, Some("accurate".into()))?, Accurate);
+        assert_eq!(
+            Prefill::resolve(Some(Accurate), Some("fast".into()))?,
+            Accurate
+        );
+        assert_eq!(Prefill::resolve(Some(Fast), Some("invalid".into()))?, Fast);
+        for value in ["", "auto", "fp32", "accurte"] {
+            assert!(Prefill::resolve(None, Some(value.into())).is_err());
+        }
+        assert_eq!(Fast.compensated_layers(40), 0);
+        assert_eq!(Accurate.compensated_layers(40), 20);
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_production_build_selects_prompt_arithmetic() -> Result<()> {
+        let mut config = Config::default();
+        config.resolve_prefill(None)?;
+        assert_eq!(config.prefill, (!moeon_hip::FP32).then_some(Prefill::Fast));
+        let mut config = Config::default();
+        let result = config.resolve_prefill(Some("accurate".into()));
+        if moeon_hip::FP32 {
+            assert!(result.is_err());
+            config.prefill = Some(Prefill::Fast);
+            assert!(config.resolve_prefill(None).is_err());
+        } else {
+            result?;
+            assert_eq!(config.prefill, Some(Prefill::Accurate));
+        }
+        Ok(())
+    }
 
     #[test]
     fn split_panel_stripes_fit_the_shared_workspace() {

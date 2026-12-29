@@ -48,7 +48,21 @@ curl -fsS http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model":"nemochonk","messages":[{"role":"user","content":"What is 2+2?"}]}'
 ```
 
-Use `http://127.0.0.1:8080/v1` with model `nemochonk`. The default context limit is 65,536 tokens per session. See [Pi and Hermes](agents.md) for client configuration and tool checks.
+Use `http://127.0.0.1:8080/v1` with model `nemochonk`. See [Pi and Hermes](agents.md) for client configuration and tool checks.
+
+The default context limit is **65,536 tokens per conversation**, including the formatted prompt and reply. Set `--context` up to 1,048,576 to change it. The AM4 launcher's 16,384-token batch is the largest chunk processed at once. Longer prompts use several chunks. At a million tokens (1,048,576), the KV cache alone needs 10 GiB or 11.25 GiB with the draft head. Pages grow on demand and share VRAM with other conversations and experts. As the cache grows the server can release GPU expert slots, which can slow generation.
+
+### Choosing a prefill profile
+
+The server starts in `fast` mode by default. Choose `accurate` to keep the previous prompt arithmetic and reduce rounding error on long inputs.
+
+```sh
+sh examples/am4-xtx.sh --prefill accurate
+```
+
+`serve` and `bench` accept `--prefill fast` and `--prefill accurate`. The flag overrides `MOEON_PREFILL`. For example, `MOEON_PREFILL=accurate sh examples/am4-xtx.sh bench --prompt 4096` measures the accurate path. Check `precision_profile` in `/health`, `/stats` or the benchmark report. Restart the server to change profiles. Cached prompts stay within one engine.
+
+Both use the same quantized model, 16-bit KV cache and single-token decode kernels. They can choose different tokens after processing a prompt. See the [accuracy checks](precision.md#accuracy-requirements) for how we measure this. The separate `fp32` verification build has fixed arithmetic. Omit the flag and unset `MOEON_PREFILL` when using it.
 
 ## Troubleshooting
 

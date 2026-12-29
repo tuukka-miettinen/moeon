@@ -1,6 +1,9 @@
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
-use moeon_core::gguf::{Kind, Weights};
+use moeon_core::{
+    engine::Prefill,
+    gguf::{Kind, Weights},
+};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -34,6 +37,9 @@ enum Cmd {
         context: usize,
         #[arg(long, default_value_t = 144)]
         hot: usize,
+        /// Prompt arithmetic. Overrides MOEON_PREFILL (default fast).
+        #[arg(long, value_name = "fast|accurate")]
+        prefill: Option<Prefill>,
     },
     /// Replay fixed model inputs or verify an isolated layer with --layer.
     Bench {
@@ -54,6 +60,9 @@ enum Cmd {
         context: usize,
         #[arg(long, default_value_t = 144)]
         hot: usize,
+        /// Prompt arithmetic. Overrides MOEON_PREFILL (default fast).
+        #[arg(long, value_name = "fast|accurate", conflicts_with = "layer")]
+        prefill: Option<Prefill>,
         #[arg(long, default_value_t = 20)]
         iterations: u32,
     },
@@ -91,6 +100,7 @@ fn main() -> Result<()> {
             batch,
             context,
             hot,
+            prefill,
             cache_mib,
             profile_out,
         } => {
@@ -104,6 +114,7 @@ fn main() -> Result<()> {
                         batch,
                         context,
                         hot,
+                        prefill,
                     },
                     host,
                     port,
@@ -120,6 +131,7 @@ fn main() -> Result<()> {
             batch,
             context,
             hot,
+            prefill,
             prompt,
             steps,
             clients,
@@ -134,6 +146,7 @@ fn main() -> Result<()> {
                         batch,
                         context,
                         hot,
+                        prefill,
                     },
                     prompt,
                     steps,
@@ -197,9 +210,51 @@ fn main() -> Result<()> {
                 drop(w);
                 let e = moeon_core::engine::Engine::open(&dir, Default::default())?;
                 let state = e.state()?;
-                println!("ready, empty state {} bytes", state.bytes());
+                println!(
+                    "ready, {} profile, empty state {} bytes",
+                    e.precision_profile(),
+                    state.bytes()
+                );
             }
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompt_arithmetic_only_applies_to_whole_model_runs() {
+        let parse =
+            |command, mode| Cli::try_parse_from(["moeon", command, "nemochonk", "--prefill", mode]);
+        assert!(matches!(
+            parse("serve", "accurate").unwrap().cmd,
+            Cmd::Serve {
+                prefill: Some(Prefill::Accurate),
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse("bench", "fast").unwrap().cmd,
+            Cmd::Bench {
+                prefill: Some(Prefill::Fast),
+                ..
+            }
+        ));
+        assert!(parse("serve", "fp32").is_err());
+        assert!(
+            Cli::try_parse_from([
+                "moeon",
+                "bench",
+                "nemochonk",
+                "--layer",
+                "0",
+                "--prefill",
+                "fast",
+            ])
+            .is_err()
+        );
+    }
 }

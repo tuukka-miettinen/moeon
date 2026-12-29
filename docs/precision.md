@@ -6,7 +6,7 @@ The [AM4 results](performance.md#precision-checks-on-am4) use the same two NemoC
 
 ## Accuracy requirements
 
-The [accuracy rule](../README.md#accuracy-first) applies to one production inference path. Reserve higher-precision builds for verification. Compare the same quantized weights, token histories and scored positions. Apply the NemoChonk MXFP4 limits before rounding, separately for decode and prefill on each fixed set. Validate other models and quantizations independently.
+The [accuracy rule](../README.md#accuracy-first) applies independently to the [fast and accurate profiles](setup.md#choosing-a-prefill-profile). The separate FP32 build is for verification. Compare the same quantized weights, token histories and scored positions. Apply the NemoChonk MXFP4 limits before rounding, separately for decode and prefill on each fixed set. Validate other models and quantizations independently.
 
 | Metric | Required | Goal |
 | --- | ---: | ---: |
@@ -15,13 +15,15 @@ The [accuracy rule](../README.md#accuracy-first) applies to one production infer
 | [Paired loss change](#loss-limit-for-numerical-corrections) for a numerical correction | ≤ +0.002 nats/token | ≤ 0 |
 | Changed logit bits, greedy choices or proposals from an optimization | 0 | 0 |
 
-For speed changes, including optional settings, [replay both builds](optimizations.md#between-optimizations) on the same hardware with identical inputs, settings, expert placement and starting state. Repeat affected end-to-end checks. Reject any optimization that changes the output.
+For speed changes, [replay both builds](optimizations.md#between-optimizations) on the same hardware with identical profiles, inputs, settings, expert placement and starting state. Repeat affected end-to-end checks. Reject any optimization that changes the output within a profile.
 
 For numerical corrections, require independent evidence of better accuracy. Measure the cost across context lengths and batch sizes. Never tune for specific prompts, tokens or expected answers. Publish the quantization, settings, sample sizes, uncertainty, regressions and missed thresholds alongside reproducible results.
 
 ### Results on 30 texts
 
-The standard build at [`77b46d1`](results/am4-77b46d1-accuracy.json) met the top-1 and KL limits in both modes on all six sets. A [loss increase on four held-out texts](#checking-the-loss-increase) prompted a separate 12-text follow-up. The previous build (`aa3a5ea`) missed the [additional decode](#additional-inputs-and-checks) limit by one choice. The [speed measurements](performance.md#accuracy-and-speed-on-am4) show the cost of the new arithmetic.
+The initial fast profile uses one FP16 fragment per activation in the large panels and expert tiles. On the 30-text AM4 replay it agreed with FP64 at 11,451 of 11,520 prefill positions and 11,453 of 11,520 decode positions. Mean KL was 0.000356 and 0.000339 respectively. **It missed the decode KL limit on the four-text cross-check** at 0.000508. The aggregate means hide this miss. Use `--prefill accurate` when you need the validated arithmetic below.
+
+The standard build at [`77b46d1`](results/am4-77b46d1-accuracy.json), now available as `--prefill accurate`, met the top-1 and KL limits in both modes on all six sets. A [loss increase on four held-out texts](#checking-the-loss-increase) prompted a separate 12-text follow-up. The previous build (`aa3a5ea`) missed the [additional decode](#additional-inputs-and-checks) limit by one choice. The [speed measurements](performance.md#accuracy-and-speed-on-am4) show the cost of the new arithmetic.
 
 | Texts and mode | Earlier matches | New matches | Top-1 | Earlier KL | New KL ± SE | Loss change ± SE |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -300,17 +302,19 @@ Use the [quick replay](../examples/precision/quick.rs) to catch changes to infer
 
 Set `MOEON_MODEL` and the same worker, cache and expert profile settings you use for the optimization. Set `MOEON_MTP` to the matching draft head to include proposal checks. A run without the head explicitly reports that it skipped proposals. Stop any other inference workload before loading the model.
 
-On the trusted revision, create a local reference once. The command refuses to overwrite an existing file.
+On the trusted revision, create a local reference once per profile. New fixtures record the active profile. The command refuses to overwrite an existing file.
 
 ```sh
 mkdir -p results
-cargo run --locked --release --example precision -- quick --save results/quick.bin
+cargo run --locked --release --example precision -- quick --prefill fast --save results/quick-fast.bin
+cargo run --locked --release --example precision -- quick --prefill accurate --save results/quick-accurate.bin
 ```
 
-After each performance change, rebuild and compare in one command.
+After each performance change, rebuild and compare. For a production fixture saved before profiles were introduced, use `--prefill accurate` with its original path.
 
 ```sh
-cargo run --locked --release --example precision -- quick --check results/quick.bin
+cargo run --locked --release --example precision -- quick --prefill fast --check results/quick-fast.bin
+cargo run --locked --release --example precision -- quick --prefill accurate --check results/quick-accurate.bin
 ```
 
 The default settings are `--hot 166 --batch 16384`. Keep both settings, the checkpoint, draft head, GPU and starting placement fixed. To test a different configuration, create a separate baseline with the trusted revision. If a comparison fails, investigate the first reported difference before measuring speed. Keep the original file.

@@ -4,16 +4,19 @@ The primary platform is AMD Socket AM4 with DDR4 and a single Radeon RX 7900 XTX
 
 ## Performance plan for AM4
 
-Follow the [accuracy rule](../README.md#accuracy-first) for every optimization. Passing the [FP64 accuracy checks](precision.md#accuracy-requirements) never excuses a changed logit, greedy choice or draft proposal in a speed optimization. Use the [quick replay](precision.md#quick-check-for-performance-changes) on each iteration. Before merging, use `compare --exact` against the unchanged build for affected workloads, then check proposals and live replies. Reject [optional speed modes that change the reply](performance.md#rejected-am4-experiments).
+Follow the [accuracy rule](../README.md#accuracy-first) for every optimization. Keep separate baselines for [fast and accurate prefill](setup.md#choosing-a-prefill-profile). Within each profile, passing the [FP64 accuracy checks](precision.md#accuracy-requirements) never excuses a changed logit, greedy choice or draft proposal in a speed optimization. Use the [quick replay](precision.md#quick-check-for-performance-changes) on each iteration. Before merging, use `compare --exact` against the unchanged build for affected workloads, then check proposals and live replies.
 
 ### Between optimizations
 
-Start from the reviewed build with an idle GPU. Fix the model, draft head, expert profile, worker settings, batch size and cooling targets. Record the revision and save [one local fixture](precision.md#quick-check-for-performance-changes) before editing. The commands below assume `MOEON_MODEL` and `MOEON_MTP` are set. Use the same environment for both runs.
+Start from the reviewed build with an idle GPU. Fix the model, draft head, expert profile, worker settings, batch size and cooling targets. Record the revision and save [one local fixture per profile](precision.md#quick-check-for-performance-changes) before editing. The commands below assume `MOEON_MODEL` and `MOEON_MTP` are set. Use the same environment for both runs.
 
 ```sh
 mkdir -p results
 git rev-parse HEAD
-cargo run --locked --release --example precision -- quick --save results/quick.bin
+for profile in fast accurate
+do
+    cargo run --locked --release --example precision -- quick --prefill "$profile" --save "results/quick-$profile.bin"
+done
 ```
 
 Change one thing at a time. Test the comparison code without loading weights, then run the bitwise replay after every change with the server stopped.
@@ -21,7 +24,10 @@ Change one thing at a time. Test the comparison code without loading weights, th
 ```sh
 cargo test --locked --example precision
 python3 -m unittest discover -s tools
-cargo run --locked --release --example precision -- quick --check results/quick.bin
+for profile in fast accurate
+do
+    cargo run --locked --release --example precision -- quick --prefill "$profile" --check "results/quick-$profile.bin"
+done
 ```
 
 Expect 12,845,056 bit-identical FP32 logits, three greedy choices and 30 draft proposals with MTP. **Stop on the first mismatch.** Check the inputs, settings and starting placement, then isolate the change. Never regenerate the baseline to clear a failure.
@@ -85,8 +91,8 @@ For layout changes, compare complete GPU-only logits, draft IDs and resumed chec
 | --- | --- |
 | RDNA 3 kernels | [Native HIP kernels](../crates/moeon-hip/kernels) target gfx1100 with wave32 for the RX 7900 XTX. |
 | GPU matrix instructions | [WMMA](../crates/moeon-hip/kernels/tiles.h) accelerates larger groups. Small batches use wave-level vector kernels. |
-| Large Q8 projections | The [early blocks](precision.md#what-changed-in-the-standard-build) keep two FP16 fragments per operand for large Q8_0 panels. The GPU computes the main product and two residual products with FP32 accumulators. Later blocks use one fragment per operand. |
-| Grouped experts | In the same early blocks, [grouped up and down projections](../crates/moeon-hip/kernels/expert_tiles.h) preserve the rounding residuals of the latent inputs and activations. Two FP16 fragments fit in the original FP32 workspace. SIMD and small-batch expert paths keep their existing reduction order. |
+| Large Q8 projections | Accurate prefill keeps two FP16 fragments per operand in [blocks 0 to 19](precision.md#what-changed-in-the-standard-build) for large Q8_0 panels. The GPU computes the main product and two residual products with FP32 accumulators. Later blocks use one fragment per operand. |
+| Grouped experts | Fast prefill uses one FP16 fragment per activation. In the first 20 blocks, accurate prefill preserves the rounding residuals in [grouped up and down projections](../crates/moeon-hip/kernels/expert_tiles.h). Two FP16 fragments fit in the original FP32 workspace. SIMD and small-batch expert paths keep their existing reduction order. |
 | Narrow Q8 projections | At 1,024 prompt rows and above, [GDP and MQA projections](performance.md#narrow-q8-projections-during-prefill) reuse a weight packet across 12 tokens and each activation across three or four outputs. |
 | Expert routing | For at least 256 prompt rows the [FP32 router](performance.md#scoring-eight-experts-per-wave) scores eight experts for twelve tokens per wave. It preserves the accumulation order and the ten selected routes. |
 | Register pressure | Kernel tuning includes inspection of register allocation and scratch memory in the compiled device code. Resource use depends on the shape and compiler. |

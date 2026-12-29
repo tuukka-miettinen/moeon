@@ -7,7 +7,7 @@ from compare_replays import check
 def fixture():
     options = dict(require_cold=True, repeat_input=False, duration_s=None, cases=["clients"],
                    rounds=1, clients=2, run=5)
-    engine = dict(engine="moeon", model="nemochonk", precision_profile="standard", slots=8,
+    engine = dict(engine="moeon", model="nemochonk", precision_profile="fast", slots=8,
                   max_ctx=65536, configured_experts=4600, vram_experts=4600)
     rows = [dict(client=i, fresh=23, cached=0, finish="length", generated=12,
                  request_sha256=str(i) * 64, sha256=str(i + 2) * 64,
@@ -51,10 +51,11 @@ class CompareReplaysTest(unittest.TestCase):
         candidate["options"]["run"] += 1
         with self.assertRaisesRegex(ValueError, "options"):
             check(fixture(), candidate)
-        candidate = fixture()
-        candidate["engine"]["precision_profile"] = "fp32"
-        with self.assertRaisesRegex(ValueError, "precision_profile"):
-            check(fixture(), candidate)
+        for profile in ("accurate", "fp32", "standard"):
+            candidate = fixture()
+            candidate["engine"]["precision_profile"] = profile
+            with self.assertRaisesRegex(ValueError, "precision_profile"):
+                check(fixture(), candidate)
 
 
 if __name__ == "__main__":

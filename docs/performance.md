@@ -20,6 +20,8 @@ The AM4 launcher also enables [faster cache adaptation for six to eight clients]
 
 ### AM4 prefill and generation
 
+The timings below for `4da23cd` use the arithmetic now selected by `--prefill accurate`. The current default is [fast prefill](setup.md#choosing-a-prefill-profile).
+
 We measured [`4da23cd`](results/am4-4da23cd-prefill.json) on the Ryzen 7 5700X and 283 W RX 7900 XTX using the AM4 profile above. A single client sent uncached prompts to a fresh local server over three rounds. The table shows medians including cooling. Generation starts after the first token. All 14 response digests, including warm-ups, matched the archived `531b1fb` run.
 
 | Prompt tokens | Prefill, tok/s | First token, ms | Generation, tok/s |
@@ -33,7 +35,7 @@ The 1,058-token code prompt requested a single output token. The GPU junction pa
 
 #### How much do the rounding corrections cost?
 
-A separate fixed-input test varied which [FP16 rounding residuals](precision.md#what-changed-in-the-standard-build) contributed to the large Q8_0 projections in the first 20 blocks. The three tests that dropped one or both corrections kept the same packing and FP32 partial sums. The last used the ordinary later-block kernels for both large projections and grouped MXFP4 experts, which also changes accumulation order. All variants kept the attention corrections. Only the standard path ships.
+A separate fixed-input test varied which [FP16 rounding residuals](precision.md#what-changed-in-the-standard-build) contributed to the large Q8_0 projections in the first 20 blocks. The three tests that dropped one or both corrections kept the same packing and FP32 partial sums. The last used the ordinary later-block kernels for both large projections and grouped MXFP4 experts, which also changes accumulation order. All variants kept the attention corrections. Only the standard path shipped in that revision.
 
 | Prefill calculation | Active 4K, tok/s | With cooling, tok/s | FP64 top-1 matches / 11,520 | Top choices changed vs standard | Mean KL, nats |
 | --- | ---: | ---: | ---: | ---: | ---: |

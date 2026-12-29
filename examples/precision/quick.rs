@@ -17,6 +17,9 @@ use std::{
 
 #[derive(Args)]
 pub(super) struct Quick {
+    /// Prompt arithmetic for this replay. Overrides MOEON_PREFILL.
+    #[arg(long, value_name = "fast|accurate")]
+    prefill: Option<moeon_core::engine::Prefill>,
     /// Create a new local baseline with the trusted build.
     #[arg(long, required_unless_present = "check", conflicts_with = "check")]
     save: Option<PathBuf>,
@@ -30,7 +33,8 @@ pub(super) struct Quick {
 }
 
 // Bump the version if the order or meaning of any field changes.
-const MAGIC: &[u8] = b"moeon-quick-v1\n";
+const MAGIC: &[u8] = b"moeon-quick-v2\n";
+const LEGACY: &[u8] = b"moeon-quick-v1\n";
 
 enum Replay<'a> {
     Save(Vec<u8>),
@@ -38,12 +42,32 @@ enum Replay<'a> {
 }
 
 impl<'a> Replay<'a> {
-    fn check(bytes: &'a [u8]) -> Result<Self> {
-        Ok(Self::Check(
-            bytes
-                .strip_prefix(MAGIC)
-                .context("invalid quick replay header")?,
-        ))
+    fn save(profile: &str) -> Self {
+        Self::Save([MAGIC, profile.as_bytes(), b"\n"].concat())
+    }
+
+    fn check(bytes: &'a [u8], profile: &str) -> Result<Self> {
+        if let Some(data) = bytes.strip_prefix(LEGACY) {
+            // Version 1 predates fast prefill. The old production and FP32
+            // fixtures are untagged and still require an exact comparison.
+            ensure!(
+                profile != "fast",
+                "legacy replay, use --prefill accurate for the previous production baseline"
+            );
+            return Ok(Self::Check(data));
+        }
+        let data = bytes
+            .strip_prefix(MAGIC)
+            .context("invalid quick replay header")?;
+        let end = data
+            .iter()
+            .position(|&b| b == b'\n')
+            .context("missing replay profile")?;
+        ensure!(
+            data[..end] == *profile.as_bytes(),
+            "quick replay profile differs from {profile}"
+        );
+        Ok(Self::Check(&data[end + 1..]))
     }
 
     fn words(&mut self, what: &str, values: impl ExactSizeIterator<Item = u32>) -> Result<()> {
@@ -341,27 +365,32 @@ pub(super) fn run(args: Quick) -> Result<()> {
     );
     let start = Instant::now();
     let mut baseline = Vec::new();
-    let mut replay = if let Some(path) = &args.check {
+    if let Some(path) = &args.check {
         let file = File::open(path).context("cannot open quick baseline")?;
         const LIMIT: u64 = 64 << 20;
         file.take(LIMIT + 1).read_to_end(&mut baseline)?;
         ensure!(baseline.len() as u64 <= LIMIT, "oversized quick baseline");
-        Replay::check(&baseline)?
     } else {
         let path = args.save.as_ref().context("missing --save or --check")?;
         ensure!(
             !path.try_exists()?,
             "refusing to overwrite an existing baseline"
         );
-        Replay::Save(MAGIC.to_vec())
-    };
+    }
     let config = Config {
         batch: args.batch,
         hot: args.hot,
+        prefill: args.prefill,
         ..Config::default()
     };
     let model = std::env::var("MOEON_MODEL")?;
     let mut engine = Engine::open(model.as_ref(), config)?;
+    eprintln!("Precision profile: {}", engine.precision_profile());
+    let mut replay = if args.check.is_some() {
+        Replay::check(&baseline, engine.precision_profile())?
+    } else {
+        Replay::save(engine.precision_profile())
+    };
     ensure!(engine.reserve(512 << 20)?, "insufficient replay workspace");
     let loaded = Instant::now();
     let counts = exercise(&mut engine, &mut replay)?;
@@ -420,14 +449,27 @@ mod tests {
     }
 
     #[test]
+    fn keeps_replay_baselines_separate() -> Result<()> {
+        let Replay::Save(bytes) = Replay::save("fast") else {
+            unreachable!()
+        };
+        Replay::check(&bytes, "fast")?.finish()?;
+        assert!(Replay::check(&bytes, "accurate").is_err());
+        assert!(Replay::check(&bytes, "fp32").is_err());
+        assert!(Replay::check(LEGACY, "fast").is_err());
+        Replay::check(LEGACY, "accurate")?.finish()?;
+        Replay::check(LEGACY, "fp32")?.finish()
+    }
+
+    #[test]
     fn detects_one_bit_choices_proposals_and_truncated_files() -> Result<()> {
-        let mut replay = Replay::Save(MAGIC.to_vec());
+        let mut replay = Replay::save("accurate");
         sample(&mut replay, 0., 2, &[1, 2])?;
         let Replay::Save(mut bytes) = replay else {
             unreachable!()
         };
         let check = |data: &[u8], x, greedy, draft: &[u32]| {
-            sample(&mut Replay::check(data)?, x, greedy, draft)
+            sample(&mut Replay::check(data, "accurate")?, x, greedy, draft)
         };
         check(&bytes, 0., 2, &[1, 2])?;
         assert!(check(&bytes, -0., 2, &[1, 2]).is_err());
@@ -441,7 +483,7 @@ mod tests {
         bytes.push(0);
         assert!(check(&bytes, 0., 2, &[1, 2]).is_err());
         bytes[0] ^= 1;
-        assert!(Replay::check(&bytes).is_err());
+        assert!(Replay::check(&bytes, "accurate").is_err());
         Ok(())
     }
 

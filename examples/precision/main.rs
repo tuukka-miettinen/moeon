@@ -46,6 +46,9 @@ enum Mode {
 
 #[derive(Args)]
 struct Capture {
+    /// Prompt arithmetic for the input or decode prefix. Overrides MOEON_PREFILL.
+    #[arg(long, value_name = "fast|accurate")]
+    prefill: Option<moeon_core::engine::Prefill>,
     #[arg(long)]
     ids: PathBuf,
     /// Skip these positions. The first score row follows input IDs[from].
@@ -89,9 +92,11 @@ fn capture(args: Capture) -> Result<()> {
     let config = Config {
         batch: args.batch,
         hot: args.hot,
+        prefill: args.prefill,
         ..Config::default()
     };
     let mut e = Engine::open(model.as_ref(), config)?;
+    eprintln!("Precision profile: {}", e.precision_profile());
     match args.mode {
         Mode::Prefill => e.score_prompt(ids, args.from, emit)?,
         Mode::Decode => {

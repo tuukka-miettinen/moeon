@@ -28,7 +28,9 @@ Connect to `http://127.0.0.1:8080/v1` with model `nemochonk`. Keep the API on lo
 
 ## Accuracy first
 
-**Never trade precision or correctness for speed.** At fixed inputs, settings and expert placement, every FP32 logit must stay bit-identical. Every greedy choice and draft proposal must match. Run the [quick replay](docs/optimizations.md#between-optimizations) after each optimization.
+**Fast prefill is the default.** To use the previous, higher-precision prompt calculation, run `sh examples/am4-xtx.sh --prefill accurate`. Both settings use the same checkpoint and KV cache format. A different prompt state can change the reply. See [choosing a prefill profile](docs/setup.md#choosing-a-prefill-profile).
+
+Keep performance changes bit-exact **within each profile**. At fixed inputs, settings and expert placement, every FP32 logit, greedy choice and draft proposal must match the corresponding baseline. Run the [quick replay](docs/optimizations.md#between-optimizations) after each optimization.
 
 Numerical corrections require at least **99% top-1 agreement** with FP64, mean KL at most **0.0005 nats** and a [paired loss check](docs/precision.md#loss-limit-for-numerical-corrections) for both prefill and decode. [See the results on 30 texts](docs/precision.md#results-on-30-texts).
 
