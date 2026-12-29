@@ -59,6 +59,8 @@ We used one Ryzen 7 5700X, 96 GiB DDR4-3200 and an RX 7900 XTX. We disabled spec
 
 On `docs/agents.md`, we repeated both moeon runs and also captured both modes with the public example, which omits the warmup. Each capture reproduced all 100,663,296 FP32 scores of its original mode bit for bit. Reducing the llama.cpp FP16 decode microbatch from 512 to 256 on this text also left every saved score unchanged.
 
+We also repeated the [FP64 reference](#cpu-reference) with a different rule for ties in the attention index. Only block 22 had ties at the cutoff. It tied on 637 of 1,024 eligible queries in the Rust input and 324 of 2,048 in the JSON input. Changing the tie rule left every FP64 first choice unchanged. The mean KL against FP64 for standard moeon moved from 0.000375138 to 0.000375258 in decode and from 0.000428183 to 0.000428041 in prefill.
+
 ## What to compare
 
 Give each engine the same sequence of token IDs, including the same special tokens. After a prediction, feed the next ID from the sequence even if the engine predicted something else. This keeps later inputs identical. Turn off sampling and speculative proposals. Compare these paths separately.
@@ -103,6 +105,8 @@ The SHA-256 digest should match the `rust` entry in the [input manifest](results
 ### CPU reference
 
 The `reference` command implements a separate forward pass for the 40-block NemoChonk MXFP4 checkpoint. It shares the GGUF reader and the input IDs with the engine. It decodes the weight blocks directly to FP64, keeps the full history in FP64 and evaluates every selected expert in FP64. For an exact tie at the sparse attention cutoff, the lower position wins. The final vocabulary scores are rounded to FP32 for the file.
+
+After 2,048 inputs, the attention index chooses 2,048 positions for each query. Several keys can score exactly zero when all four rectified dot products vanish. If that tie spans the cutoff, more than one selection satisfies the ranking. The reference reports how often this happens in each layer. To isolate the effect of this choice, repeat the reference run with `--index-ties lane` and a different output file. This breaks ties in the GPU selector's order, first by the zero-based position modulo 256 and then by position. All calculations stay in FP64. The main tables use the default `--index-ties position`.
 
 We checked this command against the standalone FP64 evaluator used for the tables above. On the Python and Rust texts they agreed on all 768 first choices. Across 201,326,592 saved FP32 scores, 73 differed, by at most 4.77 × 10⁻⁷. The longer text exercises sparse attention beyond 2,048 tokens.
 

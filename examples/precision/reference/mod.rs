@@ -19,6 +19,14 @@ use std::path::PathBuf;
 const D: usize = 3072;
 type Rows = Vec<Vec<f64>>;
 
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+enum IndexTies {
+    /// Prefer the earlier position in the sequence.
+    Position,
+    /// Prefer the lower GPU lane (position modulo 256), then the earlier position.
+    Lane,
+}
+
 #[derive(clap::Args)]
 pub(super) struct Reference {
     #[arg(long)]
@@ -29,6 +37,9 @@ pub(super) struct Reference {
     /// Number of inputs to consume, excluding any extra next-token label.
     #[arg(long)]
     end: Option<usize>,
+    /// How to break exact ties at the sparse attention cutoff.
+    #[arg(long, value_enum, default_value = "position")]
+    index_ties: IndexTies,
     #[arg(long)]
     out: PathBuf,
 }
@@ -49,6 +60,7 @@ pub(super) fn evaluate(args: Reference) -> Result<()> {
             weights: &weights,
             blas: &blas,
             prefix: String::new(),
+            index_ties: args.index_ties,
         };
         let mut streams = root.embed(&ids[..end])?;
         for i in 0..40 {
@@ -119,6 +131,7 @@ struct Layer<'a> {
     weights: &'a Weights,
     blas: &'a Blas,
     prefix: String,
+    index_ties: IndexTies,
 }
 
 impl Layer<'_> {

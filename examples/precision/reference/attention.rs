@@ -1,6 +1,6 @@
 //! Causal attention over past and current keys. The indexer selects a
 //! subset shared by all 16 heads once a history exceeds 2,048 positions.
-use super::{D, Layer, Rows};
+use super::{D, IndexTies, Layer, Rows};
 use anyhow::Result;
 use rayon::prelude::*;
 
@@ -17,11 +17,22 @@ fn normalize(x: &mut [f64], weight: &[f64], bias: &[f64]) {
     }
 }
 
-fn top_keys(mut scores: Vec<(f64, usize)>) -> Vec<usize> {
-    scores.select_nth_unstable_by(WINDOW, |a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-    let mut keys = scores[..WINDOW].iter().map(|v| v.1).collect::<Vec<_>>();
+fn top_keys(mut scores: Vec<(f64, usize)>, ties: IndexTies) -> (Vec<usize>, bool) {
+    let (kept, first_out, _) = scores.select_nth_unstable_by(WINDOW, |a, b| {
+        // All four rectified dot products can be zero. Treat both signs
+        // of zero as equal, regardless of the signs of the gate weights.
+        if a.0 != b.0 {
+            return b.0.total_cmp(&a.0);
+        }
+        match ties {
+            IndexTies::Position => a.1.cmp(&b.1),
+            IndexTies::Lane => (a.1 % 256, a.1).cmp(&(b.1 % 256, b.1)),
+        }
+    });
+    let tied = kept.iter().any(|entry| entry.0 == first_out.0);
+    let mut keys = kept.iter().map(|v| v.1).collect::<Vec<_>>();
     keys.sort_unstable();
-    keys
+    (keys, tied)
 }
 
 fn softmax(x: &mut [f64]) {
@@ -58,10 +69,11 @@ impl Layer<'_> {
         }
         let keys = keys.concat();
         let gates = self.q8("indexer.proj", x, 4)?;
-        selected[WINDOW..]
+        let ties = selected[WINDOW..]
             .par_chunks_mut(64)
             .enumerate()
-            .for_each(|(i, group)| {
+            .map(|(i, group)| {
+                let mut ties = 0;
                 let lo = WINDOW + 64 * i;
                 let hi = lo + group.len();
                 let mut s = vec![0.; group.len() * 4 * hi];
@@ -77,9 +89,19 @@ impl Layer<'_> {
                             (z, pos)
                         })
                         .collect();
-                    *dst = top_keys(scores);
+                    let (keys, tied) = top_keys(scores, self.index_ties);
+                    *dst = keys;
+                    ties += usize::from(tied);
                 }
-            });
+                ties
+            })
+            .sum::<usize>();
+        eprintln!(
+            "{}index cutoff tied on {ties}/{} queries ({:?})",
+            self.prefix,
+            n - WINDOW,
+            self.index_ties
+        );
         Ok(selected)
     }
     pub(super) fn attention(&self, x: &[Vec<f64>]) -> Result<Rows> {
@@ -139,9 +161,29 @@ mod tests {
     fn index_prefers_lower_positions_at_ties() {
         let mut equal = (0..WINDOW + 2).rev().map(|i| (0., i)).collect::<Vec<_>>();
         equal[0].0 = 1.;
-        let top = top_keys(equal);
+        let (top, tied) = top_keys(equal, IndexTies::Position);
+        assert!(tied);
         assert!(top[..WINDOW - 1].iter().copied().eq(0..WINDOW - 1));
         assert_eq!(top[WINDOW - 1], WINDOW + 1);
+    }
+    #[test]
+    fn index_tie_policy_only_changes_keys_at_the_cutoff() {
+        let mut scores = (0..=WINDOW).map(|i| (1., i)).collect::<Vec<_>>();
+        scores[WINDOW - 1].0 = -0.;
+        scores[WINDOW].0 = 0.;
+        let (early, tied) = top_keys(scores.clone(), IndexTies::Position);
+        let (lane, lane_tied) = top_keys(scores.clone(), IndexTies::Lane);
+        assert!(tied && lane_tied);
+        assert_eq!(&early[..WINDOW - 1], &lane[..WINDOW - 1]);
+        assert_eq!(early[WINDOW - 1], WINDOW - 1);
+        assert_eq!(lane[WINDOW - 1], WINDOW);
+
+        scores[WINDOW - 1].0 = f64::EPSILON;
+        for policy in [IndexTies::Position, IndexTies::Lane] {
+            let (keys, tied) = top_keys(scores.clone(), policy);
+            assert!(!tied);
+            assert_eq!(keys, early);
+        }
     }
     #[test]
     fn mask_is_exact_and_stable() {
