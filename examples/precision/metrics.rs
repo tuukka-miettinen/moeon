@@ -121,6 +121,43 @@ impl Summary {
     }
 }
 
+/// Compare two engines on the same input positions against one reference.
+/// For a token where their choices differ, either one or neither can agree
+/// with the reference. These counts distinguish a correction from a change.
+#[derive(Default)]
+pub struct Paired {
+    pub candidate_only: usize,
+    pub baseline_only: usize,
+    pub neither: usize,
+    pub kl: Mean,
+    pub tv: Mean,
+    pub nll_change: Mean,
+}
+
+impl Paired {
+    pub fn add(&mut self, candidate: &Position, baseline: &Position) {
+        debug_assert_eq!(candidate.reference, baseline.reference);
+        if candidate.candidate != baseline.candidate {
+            if candidate.candidate == candidate.reference {
+                self.candidate_only += 1;
+            } else if baseline.candidate == baseline.reference {
+                self.baseline_only += 1;
+            } else {
+                self.neither += 1;
+            }
+        }
+        self.kl.add(candidate.kl - baseline.kl);
+        self.tv.add(candidate.tv - baseline.tv);
+        if let (Some(a), Some(b)) = (candidate.nll_change, baseline.nll_change) {
+            self.nll_change.add(a - b);
+        }
+    }
+
+    pub fn disagreements(&self) -> usize {
+        self.candidate_only + self.baseline_only + self.neither
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -179,6 +216,51 @@ mod tests {
         assert!(s.within_one_percent());
         s.matches -= 1;
         assert!(!s.within_one_percent());
+        Ok(())
+    }
+
+    #[test]
+    fn paired_differences_use_the_same_positions() -> Result<()> {
+        let r = [1., 0., 0.];
+        let a = [0., 1., 0.];
+        let b = [0., 0., 1.];
+        let mut candidate = Summary::default();
+        let mut baseline = Summary::default();
+        let mut changes = Paired::default();
+        for (c, d, next) in [
+            (r, a, Some(0)),
+            (a, r, Some(0)),
+            (a, b, Some(2)),
+            (a, a, None),
+        ] {
+            let first = candidate.observe(&r, &c, next)?;
+            let second = baseline.observe(&r, &d, next)?;
+            changes.add(&first, &second);
+        }
+        assert_eq!(changes.disagreements(), 3);
+        assert_eq!(changes.candidate_only, 1);
+        assert_eq!(changes.baseline_only, 1);
+        assert_eq!(changes.neither, 1);
+        assert_eq!(changes.kl.n, 4);
+        assert!(changes.kl.value.abs() < 1e-14);
+        assert!(changes.tv.value.abs() < 1e-14);
+        assert_eq!(changes.nll_change.n, 3);
+        assert!((changes.nll_change.value - 1. / 3.).abs() < 1e-14);
+        assert!((changes.nll_change.se().unwrap() - 2. / 3.).abs() < 1e-14);
+        Ok(())
+    }
+
+    #[test]
+    fn paired_gain_has_negative_sign() -> Result<()> {
+        let r = [1., 0.];
+        let mut s = Summary::default();
+        let perfect = s.observe(&r, &r, Some(0))?;
+        let worse = s.observe(&r, &[0., 1.], Some(0))?;
+        let mut changes = Paired::default();
+        changes.add(&perfect, &worse);
+        assert!(changes.kl.value < 0.);
+        assert!(changes.tv.value < 0.);
+        assert!((changes.nll_change.value + 1.).abs() < 1e-14);
         Ok(())
     }
 }

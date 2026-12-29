@@ -154,3 +154,17 @@ For an external reference, save the same positions in the same vocabulary order 
 ```
 
 Repeat the four input options together for each extra document. Use `--check-agreement` separately against each llama.cpp capture to require at least 99% top-1 agreement. For a speed change, replay identical settings against the unchanged moeon build and use `--exact` to require identical bits for every score. Also check the draft and live behavior under the [precision rule](../README.md#precision-rule).
+
+### Checking disagreements against a third calculation
+
+Supply an optional `--baseline` per document to compare two engines with the same reference. For example, after the CPU runs above, this measures the distance of each engine from FP64 and shows which token FP64 picked where the engines disagreed.
+
+```sh
+"$tool" compare --ids "$work/test.ids" --from 2688 \
+    --reference "$work/reference.bin" --candidate "$work/decode.bin" \
+    --baseline "$work/llama-decode-f32.bin" --rows "$work/paired.csv"
+```
+
+The paired changes subtract the baseline's error from the candidate's error at each position before computing the mean and standard error. A negative change in KL or total variation means the candidate was closer to the reference on average. A negative change in loss means it assigned more probability to the observed next tokens on a log scale. The CSV includes each engine’s metrics against the reference.
+
+`--check-agreement` and `--exact` always compare the candidate with the reference. To apply the 99% compatibility check to llama.cpp, put its scores in `--reference`.

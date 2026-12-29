@@ -4,7 +4,7 @@ mod reference;
 
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
-use metrics::{Mean, Summary};
+use metrics::{Mean, Paired, Summary};
 use std::{
     fs::{self, File},
     io::{BufWriter, Read, Write},
@@ -116,7 +116,7 @@ fn capture(args: Capture) -> Result<()> {
 #[derive(Args)]
 struct Compare {
     /// Token history, optionally including one extra token as the last label.
-    /// Repeat all four input options in the same order to pool several texts.
+    /// Repeat each input option in the same order to pool several texts.
     #[arg(long, required = true)]
     ids: Vec<PathBuf>,
     /// Number of initial input tokens that produced no saved scores.
@@ -126,13 +126,17 @@ struct Compare {
     reference: Vec<PathBuf>,
     #[arg(long, required = true)]
     candidate: Vec<PathBuf>,
+    /// Optional scores of a second engine for paired differences against
+    /// the same reference. Supply one file per case. Does not change the checks.
+    #[arg(long)]
+    baseline: Vec<PathBuf>,
     /// Write a CSV with one record per position.
     #[arg(long)]
     rows: Option<PathBuf>,
-    /// Fail if more than 1% of all first choices differ.
+    /// Fail if more than 1% of candidate choices differ from the reference.
     #[arg(long)]
     check_agreement: bool,
-    /// Fail on any bit difference, including signed zero.
+    /// Fail on any bit difference between candidate and reference, including signed zero.
     #[arg(long)]
     exact: bool,
 }
@@ -175,15 +179,31 @@ fn compare(args: Compare) -> Result<()> {
         n > 0 && args.from.len() == n && args.reference.len() == n && args.candidate.len() == n,
         "supply --ids, --from, --reference and --candidate once per case"
     );
+    let paired = !args.baseline.is_empty();
+    ensure!(
+        !paired || args.baseline.len() == n,
+        "supply --baseline for every case or none"
+    );
     let mut rows = args
         .rows
         .map(File::create_new)
         .transpose()?
         .map(BufWriter::new);
     if let Some(csv) = &mut rows {
-        writeln!(csv, "case,context,reference,candidate,kl,tv,nll_change")?;
+        let optional = if paired {
+            ",baseline,baseline_kl,baseline_tv,baseline_nll_change"
+        } else {
+            ""
+        };
+        writeln!(
+            csv,
+            "case,context,reference,candidate,kl,tv,nll_change{optional}"
+        )?;
     }
     let mut summary = Summary::default();
+    let mut other = Summary::default();
+    let mut changes = Paired::default();
+    let mut baseline = if paired { vec![0.; VOCAB] } else { Vec::new() };
     let mut bytes = vec![0; ROW_BYTES];
     let mut reference = vec![0.; VOCAB];
     let mut candidate = vec![0.; VOCAB];
@@ -198,6 +218,13 @@ fn compare(args: Compare) -> Result<()> {
             count > 0 && size.is_multiple_of(ROW_BYTES) && size as u64 == b.metadata()?.len(),
             "case {i} requires two complete score files of equal size"
         );
+        let mut comparison = args.baseline.get(i).map(File::open).transpose()?;
+        if let Some(file) = &comparison {
+            ensure!(
+                file.metadata()?.len() == size as u64,
+                "case {i} baseline length mismatch"
+            );
+        }
         let end = start.checked_add(count).context("invalid start")?;
         ensure!(
             matches!(ids.len().checked_sub(end), Some(0 | 1)),
@@ -206,16 +233,27 @@ fn compare(args: Compare) -> Result<()> {
         for context in start + 1..=end {
             read_row(&mut a, &mut bytes, &mut reference)?;
             read_row(&mut b, &mut bytes, &mut candidate)?;
+            let next = ids.get(context).copied();
             let p = summary
-                .observe(&reference, &candidate, ids.get(context).copied())
+                .observe(&reference, &candidate, next)
                 .with_context(|| format!("case {i}, context {context}"))?;
+            let q = if let Some(file) = &mut comparison {
+                read_row(file, &mut bytes, &mut baseline)?;
+                let q = other
+                    .observe(&reference, &baseline, next)
+                    .with_context(|| format!("case {i}, context {context}, baseline"))?;
+                changes.add(&p, &q);
+                Some(q)
+            } else {
+                None
+            };
             if let Some(csv) = &mut rows {
-                let loss = p.nll_change.map(|v| v.to_string()).unwrap_or_default();
-                writeln!(
-                    csv,
-                    "{i},{context},{},{},{},{},{loss}",
-                    p.reference, p.candidate, p.kl, p.tv
-                )?;
+                write!(csv, "{i},{context},{}", p.reference)?;
+                for row in std::iter::once(p).chain(q) {
+                    let loss = row.nll_change.map(|v| v.to_string()).unwrap_or_default();
+                    write!(csv, ",{},{},{},{loss}", row.candidate, row.kl, row.tv)?;
+                }
+                writeln!(csv)?;
             }
         }
     }
@@ -235,6 +273,20 @@ fn compare(args: Compare) -> Result<()> {
         &summary.nll_change,
     );
     println!("Logits with different bits {}", summary.different_scores);
+    if paired {
+        let count = changes.kl.n;
+        let different = changes.disagreements();
+        println!("Baseline vs reference top-1 {}/{count}", other.matches);
+        println!("Candidate vs baseline top-1 {}/{count}", count - different);
+        println!(
+            "Of {different} disagreements, candidate matched the reference {}, baseline {}, neither {}",
+            changes.candidate_only, changes.baseline_only, changes.neither
+        );
+        println!("Paired differences (candidate minus baseline)");
+        describe("Change in KL in nats", &changes.kl);
+        describe("Change in total variation", &changes.tv);
+        describe("Change in NLL in nats/token", &changes.nll_change);
+    }
     ensure!(
         !args.exact || summary.different_scores == 0,
         "logits differ"
