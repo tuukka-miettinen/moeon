@@ -4,6 +4,59 @@ We measure two different things. **Numerical accuracy** asks how closely the eng
 
 The [AM4 results](performance.md#precision-checks-on-am4) use the same two NemoChonk MXFP4_MOE GGUF shards for every engine. The independent CPU calculation expands the stored weights to FP64 in blocks and keeps the recurrent state, attention and expert routing in FP64. Increasing arithmetic precision cannot recover information lost when the checkpoint was quantized. For compatibility, the two llama.cpp runs use FP16 or FP32 for the key and value cache. Those settings describe the cache alone.
 
+## Four fixed texts on AM4
+
+We recorded 384 predictions per document, each with a known next token. Every engine received exactly the same history at each position. The [per-document results](results/am4-precision.json) include the token sequence digests, test settings, and counts for each comparison. The earlier [404-position decode replay](performance.md#precision-checks-on-am4) is a separate test.
+
+### Compatibility with llama.cpp
+
+The [99% goal](../README.md#precision-rule) allows up to **15 differences per column** on 1,536 positions. Each cell below counts matching first choices. We apply the threshold to the counts before rounding.
+
+| Output | FP16 KV, decode | FP32 KV, decode | FP16 KV, prefill | FP32 KV, prefill |
+| --- | ---: | ---: | ---: | ---: |
+| moeon | 1,515 (98.63%) | 1,512 (98.44%) | 1,521 (99.02%) | 1,520 (98.96%) |
+| Pyroclast | 1,517 (98.76%) | 1,515 (98.63%) | 1,524 (99.22%) | 1,525 (99.28%) |
+| Independent FP64 | 1,511 (98.37%) | 1,508 (98.18%) | 1,519 (98.89%) | 1,518 (98.83%) |
+
+moeon passed the FP16 prefill check. The FP32 prefill check missed by one choice. The two decode checks missed by six and nine choices. The two llama.cpp runs agreed with each other at 1,530 positions in each mode.
+
+For **16 of 21** decode differences with the FP16 cache and **19 of 24** with the FP32 cache, FP64 chose moeon's token. In each comparison FP64 chose llama.cpp's token four times and a third token once. Even fixing every disagreement where moeon missed the FP64 winner would leave too many differences to pass. In prefill, FP64 chose moeon's token on 12 of 15 and 13 of 16 disagreements respectively.
+
+### Closeness to the FP64 calculation
+
+| Engine and mode | Same top choice | Mean KL in nats | Mean total variation | Change in loss, nats/token |
+| --- | ---: | ---: | ---: | ---: |
+| moeon decode | 1,523 | 0.000375 ± 0.000035 | 0.487% | −0.00008 ± 0.00088 |
+| Pyroclast decode | 1,524 | 0.000448 ± 0.000055 | 0.510% | −0.00017 ± 0.00095 |
+| llama.cpp FP16 KV decode | 1,511 | 0.001249 ± 0.000090 | 0.958% | +0.00120 ± 0.00154 |
+| llama.cpp FP32 KV decode | 1,508 | 0.001292 ± 0.000099 | 0.966% | +0.00123 ± 0.00155 |
+| moeon prefill | 1,528 | 0.000428 ± 0.000046 | 0.523% | −0.00137 ± 0.00103 |
+| Pyroclast prefill | 1,527 | 0.000524 ± 0.000119 | 0.515% | −0.00067 ± 0.00103 |
+| llama.cpp FP16 KV prefill | 1,519 | 0.001249 ± 0.000083 | 0.977% | −0.00086 ± 0.00178 |
+| llama.cpp FP32 KV prefill | 1,518 | 0.001513 ± 0.000198 | 1.025% | −0.00077 ± 0.00189 |
+
+moeon had the lowest mean KL in each mode on this sample. Its paired difference from Pyroclast was −0.000073 ± 0.000051 nats in decode and −0.000095 ± 0.000109 in prefill. The ranking varied by document. One first choice separates the two engines in each mode, in opposite directions. The loss estimates give little evidence that one engine predicts the observed text better. The ± values are descriptive standard errors over positions.
+
+### Inputs and execution
+
+Use the beginning of each file at commit `6909c4a` with a single BOS token. Both tokenizers agreed on every text token in the files. Each row of the table starts a new conversation. The final ID supplies a label only.
+
+| Source | Unscored inputs | Inputs consumed | IDs including final label |
+| --- | ---: | ---: | ---: |
+| `tools/workflow.py` | 640 | 1,024 | 1,025 |
+| `docs/agents.md` | 1,408 | 1,792 | 1,793 |
+| `crates/moeon-core/src/gguf.rs` | 2,688 | 3,072 | 3,073 |
+| `docs/results/am4-pyroclast-063.json` | 3,712 | 4,096 | 4,097 |
+
+We used one Ryzen 7 5700X, 96 GiB DDR4-3200 and an RX 7900 XTX. We disabled speculation for all score comparisons.
+
+- **moeon** used the code in `aec25bf` with a fan warmup, AM4 CPU workers, 4,648 permanent expert slots (`--hot 166`), a 16,384-token batch limit and a local expert profile. The [HTTP throughput run](performance.md#live-output-comparison) used `--hot 174` and speculative generation.
+- **Pyroclast 0.6.3** used its `logits` command with eight slots, eight threads, 4,891 permanent experts, a 65,536-token context, a 16,384-token chunk and ordinary host pages. It issued a SharedSignalPool warning during shutdown. All eight captures had the expected length and finite scores.
+- **llama.cpp b13762** ran on the Haswell CPU backend with eight threads, Flash Attention, weight repacking disabled, context 8,192, batch 4,096 and microbatch 512. The logs confirmed the requested cache types. Prefill used a single submission, split internally into microbatches.
+- **FP64** used a separate GGUF reader and double-precision CPU math, with one OpenBLAS thread per worker. Only the saved vocabulary scores were rounded to FP32.
+
+On `docs/agents.md`, we repeated both moeon runs and also captured both modes with the public example, which omits the warmup. Each capture reproduced all 100,663,296 FP32 scores of its original mode bit for bit. Reducing the llama.cpp FP16 decode microbatch from 512 to 256 on this text also left every saved score unchanged.
+
 ## What to compare
 
 Give each engine the same sequence of token IDs, including the same special tokens. After a prediction, feed the next ID from the sequence even if the engine predicted something else. This keeps later inputs identical. Turn off sampling and speculative proposals. Compare these paths separately.
@@ -32,7 +85,8 @@ tool=target/release/examples/precision
 work=$(mktemp -d)
 git show 6909c4a:crates/moeon-core/src/gguf.rs > "$work/text"
 "$tool" tokenize "$work/text" > "$work/all.ids"
-head -n 3073 "$work/all.ids" > "$work/test.ids"
+head -n 3073 "$work/all.ids" | paste -sd ' ' > "$work/test.ids"
+sha256sum "$work/test.ids"
 for mode in prefill decode
 do
     "$tool" capture --ids "$work/test.ids" --mode "$mode" \
@@ -40,7 +94,24 @@ do
 done
 ```
 
-This saves 384 rows. The first is the prediction after consuming 2,689 tokens. The last predicts ID 3,073 using the preceding 3,072 tokens. Positions here are one-based. The extra ID supplies the final label and never enters the engine. Without that ID the comparator omits only the last loss term.
+The SHA-256 digest should match the `rust` entry in the [input manifest](results/am4-precision.json). The capture saves 384 rows. The first is the prediction after consuming 2,689 tokens. The last predicts the token in position 3,073 using the preceding 3,072 tokens. Positions here are one-based. The extra ID supplies the final label and never enters the engine. Without that ID the comparator omits only the last loss term.
+
+### CPU reference
+
+The `reference` command implements a separate forward pass for the 40-block NemoChonk MXFP4 checkpoint. It shares the GGUF reader and the input IDs with the engine. It decodes the weight blocks directly to FP64, keeps the full history in FP64 and evaluates every selected expert in FP64. For an exact tie at the sparse attention cutoff, the lower position wins. The final vocabulary scores are rounded to FP32 for the file.
+
+We checked this command against the standalone FP64 evaluator used for the tables above. On the Python and Rust texts they agreed on all 768 first choices. Across 201,326,592 saved FP32 scores, 73 differed, by at most 4.77 × 10⁻⁷. The longer text exercises sparse attention beyond 2,048 tokens.
+
+On Linux this command needs the LP64 version of OpenBLAS (`libopenblas.so.0`). It uses eight Rust workers and one BLAS thread per worker. The server and other precision commands do not load OpenBLAS. For a CPU-only build, set `MOEON_CPU_ONLY=1` when building the example and skip the GPU capture step. Use an idle machine with enough memory for the model and intermediate rows. Monitor CPU temperature and available memory. A long reference run can take several minutes.
+
+```sh
+OPENBLAS_NUM_THREADS=1 "$tool" reference --ids "$work/test.ids" \
+    --from 2688 --end 3072 --out "$work/reference.bin"
+"$tool" compare --ids "$work/test.ids" --from 2688 \
+    --reference "$work/reference.bin" --candidate "$work/decode.bin"
+```
+
+### Comparing captures
 
 For an external reference, save the same positions in the same vocabulary order as little-endian FP32 scores before applying softmax. The binary format has no header. Confirm the model, token sequence, start position and row count independently. The following example measures the effect of batching with the two files just generated.
 

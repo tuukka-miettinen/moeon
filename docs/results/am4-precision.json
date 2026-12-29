@@ -1,0 +1,749 @@
+{
+  "model": "NemoChonk Nano 95B A7B Preview Uncensored MXFP4_MOE",
+  "host": "Ryzen 7 5700X, 96 GiB DDR4-3200, Radeon RX 7900 XTX",
+  "protocol": {
+    "source_revision": "6909c4a",
+    "bos_id": 1,
+    "id_format": "Decimal IDs separated by single spaces with one trailing LF, including BOS and one extra next-token label.",
+    "vocabulary": 262144,
+    "scored_per_text": 384,
+    "teacher_forced": true,
+    "speculation": false,
+    "top1_goal": 0.99,
+    "maximum_mismatches_per_mode_per_cache": 15,
+    "kl": "KL(reference || candidate) in nats",
+    "tv": "Total variation distance between the next-token distributions",
+    "delta_nll": "Candidate minus reference negative log-likelihood in nats per observed next token",
+    "se": "Sample standard deviation divided by sqrt(n) across positions. Contexts overlap."
+  },
+  "engines": {
+    "fp64": "Independent CPU evaluator with FP64 intermediates and KV, FP32 output files, ascending position for exact index ties",
+    "moeon": "aec25bf with a fan warmup before scoring, AM4 CPU workers, 4648 resident experts, batch 16384, Q8_0 MTP loaded but unused",
+    "pyroclast": "0.6.3, 8 slots, 4891 resident experts, 65536 context, chunk 16384, ordinary host pages",
+    "llama": "b13762, 8 CPU threads, no weight repacking, Flash Attention, 8192 context, 4096 batch, 512 microbatch",
+    "llama16": "llama.cpp with FP16 K and V",
+    "llama32": "llama.cpp with FP32 K and V"
+  },
+  "inputs": {
+    "py": {
+      "path": "tools/workflow.py",
+      "inputs": 1024,
+      "skip": 640,
+      "id_sha256": "1fe8685e6f95b513ce721d842e4a63c5b79350ade47ff249262021b9da0bee31"
+    },
+    "guide": {
+      "path": "docs/agents.md",
+      "inputs": 1792,
+      "skip": 1408,
+      "id_sha256": "1ee4c75d40c270bac81df8e5033be44f9ca51d362ea496a3023d003e75058b6a"
+    },
+    "rust": {
+      "path": "crates/moeon-core/src/gguf.rs",
+      "inputs": 3072,
+      "skip": 2688,
+      "id_sha256": "18b45bf77c2b0ef1d0b272291871f1ce58529b381769a29f83b9d4cdba9a0b8f"
+    },
+    "json": {
+      "path": "docs/results/am4-pyroclast-063.json",
+      "inputs": 4096,
+      "skip": 3712,
+      "id_sha256": "79adcfef1246232790315deb8f5f3527c46e55b0fed7a474a623da2749294cc0"
+    }
+  },
+  "decode": {
+    "against_fp64": {
+      "moeon": {
+        "overall": {
+          "n": 1536,
+          "same_top1": 1523,
+          "kl": 0.0003751381,
+          "kl_se": 3.46551e-05,
+          "tv": 0.0048690944,
+          "tv_se": 0.0002296573,
+          "delta_nll": -8.49699e-05,
+          "delta_nll_se": 0.0008817987
+        },
+        "py": {
+          "n": 384,
+          "same_top1": 381,
+          "kl": 0.0004608903,
+          "kl_se": 5.24496e-05,
+          "tv": 0.0058066117,
+          "tv_se": 0.0004752567,
+          "delta_nll": -0.0007102554,
+          "delta_nll_se": 0.0018726846
+        },
+        "guide": {
+          "n": 384,
+          "same_top1": 380,
+          "kl": 0.0006109816,
+          "kl_se": 5.96872e-05,
+          "tv": 0.0088683684,
+          "tv_se": 0.0004836998,
+          "delta_nll": -0.0008332238,
+          "delta_nll_se": 0.0026506335
+        },
+        "rust": {
+          "n": 384,
+          "same_top1": 381,
+          "kl": 0.0002825905,
+          "kl_se": 6.15162e-05,
+          "tv": 0.003446437,
+          "tv_se": 0.0004291872,
+          "delta_nll": 0.0013452172,
+          "delta_nll_se": 0.0012492463
+        },
+        "json": {
+          "n": 384,
+          "same_top1": 381,
+          "kl": 0.0001460901,
+          "kl_se": 9.39775e-05,
+          "tv": 0.0013549607,
+          "tv_se": 0.0003462847,
+          "delta_nll": -0.0001416176,
+          "delta_nll_se": 0.0006034995
+        }
+      },
+      "pyroclast": {
+        "overall": {
+          "n": 1536,
+          "same_top1": 1524,
+          "kl": 0.0004481964,
+          "kl_se": 5.53943e-05,
+          "tv": 0.0051012057,
+          "tv_se": 0.0002630891,
+          "delta_nll": -0.0001678338,
+          "delta_nll_se": 0.0009523772
+        },
+        "py": {
+          "n": 384,
+          "same_top1": 382,
+          "kl": 0.0003499659,
+          "kl_se": 5.54533e-05,
+          "tv": 0.0047735947,
+          "tv_se": 0.0004556383,
+          "delta_nll": 0.0005368557,
+          "delta_nll_se": 0.0013648316
+        },
+        "guide": {
+          "n": 384,
+          "same_top1": 380,
+          "kl": 0.0006836987,
+          "kl_se": 7.17069e-05,
+          "tv": 0.0092831162,
+          "tv_se": 0.000517928,
+          "delta_nll": -0.0009293347,
+          "delta_nll_se": 0.0026176951
+        },
+        "rust": {
+          "n": 384,
+          "same_top1": 380,
+          "kl": 0.0005073108,
+          "kl_se": 0.0001168647,
+          "tv": 0.0047047841,
+          "tv_se": 0.0005826675,
+          "delta_nll": 0.001776379,
+          "delta_nll_se": 0.0018892675
+        },
+        "json": {
+          "n": 384,
+          "same_top1": 382,
+          "kl": 0.0002518102,
+          "kl_se": 0.0001644338,
+          "tv": 0.0016433279,
+          "tv_se": 0.0004655046,
+          "delta_nll": -0.0020552353,
+          "delta_nll_se": 0.0014947813
+        }
+      },
+      "llama16": {
+        "overall": {
+          "n": 1536,
+          "same_top1": 1511,
+          "kl": 0.0012492165,
+          "kl_se": 9.02342e-05,
+          "tv": 0.0095789523,
+          "tv_se": 0.0004175408,
+          "delta_nll": 0.0011950807,
+          "delta_nll_se": 0.0015362262
+        },
+        "py": {
+          "n": 384,
+          "same_top1": 373,
+          "kl": 0.0012910741,
+          "kl_se": 0.0001823239,
+          "tv": 0.0098484508,
+          "tv_se": 0.0008315241,
+          "delta_nll": 0.0041572686,
+          "delta_nll_se": 0.0034620941
+        },
+        "guide": {
+          "n": 384,
+          "same_top1": 379,
+          "kl": 0.001922905,
+          "kl_se": 0.0001428112,
+          "tv": 0.0173284602,
+          "tv_se": 0.0007756184,
+          "delta_nll": 0.000319879,
+          "delta_nll_se": 0.0038151458
+        },
+        "rust": {
+          "n": 384,
+          "same_top1": 378,
+          "kl": 0.0013408419,
+          "kl_se": 0.0002266942,
+          "tv": 0.0082566233,
+          "tv_se": 0.0009352521,
+          "delta_nll": 0.0009138655,
+          "delta_nll_se": 0.0027624989
+        },
+        "json": {
+          "n": 384,
+          "same_top1": 381,
+          "kl": 0.0004420451,
+          "kl_se": 0.0001503016,
+          "tv": 0.0028822748,
+          "tv_se": 0.0005903796,
+          "delta_nll": -0.0006106903,
+          "delta_nll_se": 0.0019045563
+        }
+      },
+      "llama32": {
+        "overall": {
+          "n": 1536,
+          "same_top1": 1508,
+          "kl": 0.0012924105,
+          "kl_se": 9.87482e-05,
+          "tv": 0.009656774,
+          "tv_se": 0.0004195637,
+          "delta_nll": 0.0012330147,
+          "delta_nll_se": 0.0015450411
+        },
+        "py": {
+          "n": 384,
+          "same_top1": 373,
+          "kl": 0.0012910741,
+          "kl_se": 0.0001823239,
+          "tv": 0.0098484508,
+          "tv_se": 0.0008315241,
+          "delta_nll": 0.0041572686,
+          "delta_nll_se": 0.0034620941
+        },
+        "guide": {
+          "n": 384,
+          "same_top1": 379,
+          "kl": 0.001922905,
+          "kl_se": 0.0001428112,
+          "tv": 0.0173284602,
+          "tv_se": 0.0007756184,
+          "delta_nll": 0.000319879,
+          "delta_nll_se": 0.0038151458
+        },
+        "rust": {
+          "n": 384,
+          "same_top1": 378,
+          "kl": 0.0013243393,
+          "kl_se": 0.0002346719,
+          "tv": 0.0081651658,
+          "tv_se": 0.0008847409,
+          "delta_nll": -0.0014310768,
+          "delta_nll_se": 0.0027508246
+        },
+        "json": {
+          "n": 384,
+          "same_top1": 378,
+          "kl": 0.0006313234,
+          "kl_se": 0.0002131555,
+          "tv": 0.0032850191,
+          "tv_se": 0.0006933227,
+          "delta_nll": 0.001885988,
+          "delta_nll_se": 0.0020289421
+        }
+      }
+    },
+    "against_llama": {
+      "llama16": {
+        "moeon": {
+          "same_top1": 1515,
+          "out_of": 1536,
+          "by_text": {
+            "py": 376,
+            "guide": 377,
+            "rust": 381,
+            "json": 381
+          },
+          "tv": 0.0098244755,
+          "tv_se": 0.0004280007,
+          "disagreement_with_llama": {
+            "fp64_chose_candidate": 16,
+            "fp64_chose_llama": 4,
+            "fp64_chose_neither": 1
+          }
+        },
+        "pyroclast": {
+          "same_top1": 1517,
+          "out_of": 1536,
+          "by_text": {
+            "py": 375,
+            "guide": 379,
+            "rust": 382,
+            "json": 381
+          },
+          "disagreement_with_llama": {
+            "fp64_chose_candidate": 16,
+            "fp64_chose_llama": 3,
+            "fp64_chose_neither": 0
+          }
+        },
+        "fp64": {
+          "same_top1": 1511,
+          "out_of": 1536,
+          "by_text": {
+            "py": 373,
+            "guide": 379,
+            "rust": 378,
+            "json": 381
+          }
+        }
+      },
+      "llama32": {
+        "moeon": {
+          "same_top1": 1512,
+          "out_of": 1536,
+          "by_text": {
+            "py": 376,
+            "guide": 377,
+            "rust": 381,
+            "json": 378
+          },
+          "tv": 0.0099830279,
+          "tv_se": 0.0004382399,
+          "disagreement_with_llama": {
+            "fp64_chose_candidate": 19,
+            "fp64_chose_llama": 4,
+            "fp64_chose_neither": 1
+          }
+        },
+        "pyroclast": {
+          "same_top1": 1515,
+          "out_of": 1536,
+          "by_text": {
+            "py": 375,
+            "guide": 379,
+            "rust": 382,
+            "json": 379
+          },
+          "disagreement_with_llama": {
+            "fp64_chose_candidate": 18,
+            "fp64_chose_llama": 2,
+            "fp64_chose_neither": 1
+          }
+        },
+        "fp64": {
+          "same_top1": 1508,
+          "out_of": 1536,
+          "by_text": {
+            "py": 373,
+            "guide": 379,
+            "rust": 378,
+            "json": 378
+          }
+        },
+        "llama16": {
+          "same_top1": 1530,
+          "out_of": 1536,
+          "by_text": {
+            "py": 384,
+            "guide": 384,
+            "rust": 382,
+            "json": 380
+          },
+          "disagreement_with_llama": {
+            "fp64_chose_candidate": 4,
+            "fp64_chose_llama": 1,
+            "fp64_chose_neither": 1
+          }
+        }
+      }
+    }
+  },
+  "prefill": {
+    "against_fp64": {
+      "moeon": {
+        "overall": {
+          "n": 1536,
+          "same_top1": 1528,
+          "kl": 0.0004281828,
+          "kl_se": 4.55189e-05,
+          "tv": 0.0052287904,
+          "tv_se": 0.0002461578,
+          "delta_nll": -0.0013687834,
+          "delta_nll_se": 0.0010262776
+        },
+        "py": {
+          "n": 384,
+          "same_top1": 383,
+          "kl": 0.0004444383,
+          "kl_se": 4.86548e-05,
+          "tv": 0.0057778608,
+          "tv_se": 0.0004810316,
+          "delta_nll": -0.0034010067,
+          "delta_nll_se": 0.0022200391
+        },
+        "guide": {
+          "n": 384,
+          "same_top1": 383,
+          "kl": 0.0007215698,
+          "kl_se": 7.27695e-05,
+          "tv": 0.0098128627,
+          "tv_se": 0.0005041346,
+          "delta_nll": -0.0010692047,
+          "delta_nll_se": 0.002523046
+        },
+        "rust": {
+          "n": 384,
+          "same_top1": 380,
+          "kl": 0.0003446777,
+          "kl_se": 8.07227e-05,
+          "tv": 0.0038468865,
+          "tv_se": 0.0004560287,
+          "delta_nll": 0.0001602537,
+          "delta_nll_se": 0.0019194296
+        },
+        "json": {
+          "n": 384,
+          "same_top1": 382,
+          "kl": 0.0002020454,
+          "kl_se": 0.0001366031,
+          "tv": 0.0014775517,
+          "tv_se": 0.0004248664,
+          "delta_nll": -0.0011651759,
+          "delta_nll_se": 0.0013744655
+        }
+      },
+      "pyroclast": {
+        "overall": {
+          "n": 1536,
+          "same_top1": 1527,
+          "kl": 0.000523625,
+          "kl_se": 0.0001194142,
+          "tv": 0.0051468235,
+          "tv_se": 0.00029186,
+          "delta_nll": -0.0006662925,
+          "delta_nll_se": 0.0010264565
+        },
+        "py": {
+          "n": 384,
+          "same_top1": 382,
+          "kl": 0.0003601998,
+          "kl_se": 4.22932e-05,
+          "tv": 0.0050283555,
+          "tv_se": 0.0004239224,
+          "delta_nll": -0.0006391872,
+          "delta_nll_se": 0.0017796588
+        },
+        "guide": {
+          "n": 384,
+          "same_top1": 382,
+          "kl": 0.0006085666,
+          "kl_se": 5.96736e-05,
+          "tv": 0.0088854827,
+          "tv_se": 0.0004872217,
+          "delta_nll": 0.0002235741,
+          "delta_nll_se": 0.0026158478
+        },
+        "rust": {
+          "n": 384,
+          "same_top1": 381,
+          "kl": 0.0004258816,
+          "kl_se": 8.61092e-05,
+          "tv": 0.0043536138,
+          "tv_se": 0.0005229161,
+          "delta_nll": 0.000655403,
+          "delta_nll_se": 0.0015517951
+        },
+        "json": {
+          "n": 384,
+          "same_top1": 382,
+          "kl": 0.0006998519,
+          "kl_se": 0.0004643747,
+          "tv": 0.0023198419,
+          "tv_se": 0.0007848615,
+          "delta_nll": -0.0029049598,
+          "delta_nll_se": 0.0021102579
+        }
+      },
+      "llama16": {
+        "overall": {
+          "n": 1536,
+          "same_top1": 1519,
+          "kl": 0.0012494429,
+          "kl_se": 8.26879e-05,
+          "tv": 0.0097716846,
+          "tv_se": 0.0004169218,
+          "delta_nll": -0.0008642589,
+          "delta_nll_se": 0.0017796008
+        },
+        "py": {
+          "n": 384,
+          "same_top1": 377,
+          "kl": 0.0013265321,
+          "kl_se": 0.0001868472,
+          "tv": 0.0102046769,
+          "tv_se": 0.0008612169,
+          "delta_nll": -1.2394e-05,
+          "delta_nll_se": 0.0036231301
+        },
+        "guide": {
+          "n": 384,
+          "same_top1": 381,
+          "kl": 0.0022149482,
+          "kl_se": 0.000170271,
+          "tv": 0.0183964979,
+          "tv_se": 0.0008801941,
+          "delta_nll": -0.0040316123,
+          "delta_nll_se": 0.0054111536
+        },
+        "rust": {
+          "n": 384,
+          "same_top1": 381,
+          "kl": 0.0010980088,
+          "kl_se": 0.0001745789,
+          "tv": 0.0077058301,
+          "tv_se": 0.000828431,
+          "delta_nll": 0.0013591698,
+          "delta_nll_se": 0.0022739592
+        },
+        "json": {
+          "n": 384,
+          "same_top1": 380,
+          "kl": 0.0003582826,
+          "kl_se": 0.0001031796,
+          "tv": 0.0027797337,
+          "tv_se": 0.0005003938,
+          "delta_nll": -0.000772199,
+          "delta_nll_se": 0.0017751977
+        }
+      },
+      "llama32": {
+        "overall": {
+          "n": 1536,
+          "same_top1": 1518,
+          "kl": 0.0015128337,
+          "kl_se": 0.0001982616,
+          "tv": 0.0102454451,
+          "tv_se": 0.0004757413,
+          "delta_nll": -0.0007651932,
+          "delta_nll_se": 0.0018929522
+        },
+        "py": {
+          "n": 384,
+          "same_top1": 377,
+          "kl": 0.0013265321,
+          "kl_se": 0.0001868472,
+          "tv": 0.0102046769,
+          "tv_se": 0.0008612169,
+          "delta_nll": -1.2394e-05,
+          "delta_nll_se": 0.0036231301
+        },
+        "guide": {
+          "n": 384,
+          "same_top1": 381,
+          "kl": 0.0022149482,
+          "kl_se": 0.000170271,
+          "tv": 0.0183964979,
+          "tv_se": 0.0008801941,
+          "delta_nll": -0.0040316123,
+          "delta_nll_se": 0.0054111536
+        },
+        "rust": {
+          "n": 384,
+          "same_top1": 380,
+          "kl": 0.0012561028,
+          "kl_se": 0.0001947329,
+          "tv": 0.0082257077,
+          "tv_se": 0.0008873281,
+          "delta_nll": 0.0011036575,
+          "delta_nll_se": 0.002619887
+        },
+        "json": {
+          "n": 384,
+          "same_top1": 380,
+          "kl": 0.0012537518,
+          "kl_se": 0.000725675,
+          "tv": 0.004154898,
+          "tv_se": 0.0010215677,
+          "delta_nll": -0.0001204241,
+          "delta_nll_se": 0.0028519382
+        }
+      }
+    },
+    "against_llama": {
+      "llama16": {
+        "moeon": {
+          "same_top1": 1521,
+          "out_of": 1536,
+          "by_text": {
+            "py": 378,
+            "guide": 380,
+            "rust": 383,
+            "json": 380
+          },
+          "tv": 0.0097941643,
+          "tv_se": 0.000414169,
+          "disagreement_with_llama": {
+            "fp64_chose_candidate": 12,
+            "fp64_chose_llama": 3,
+            "fp64_chose_neither": 0
+          }
+        },
+        "pyroclast": {
+          "same_top1": 1524,
+          "out_of": 1536,
+          "by_text": {
+            "py": 379,
+            "guide": 383,
+            "rust": 380,
+            "json": 382
+          },
+          "disagreement_with_llama": {
+            "fp64_chose_candidate": 10,
+            "fp64_chose_llama": 2,
+            "fp64_chose_neither": 0
+          }
+        },
+        "fp64": {
+          "same_top1": 1519,
+          "out_of": 1536,
+          "by_text": {
+            "py": 377,
+            "guide": 381,
+            "rust": 381,
+            "json": 380
+          }
+        }
+      },
+      "llama32": {
+        "moeon": {
+          "same_top1": 1520,
+          "out_of": 1536,
+          "by_text": {
+            "py": 378,
+            "guide": 380,
+            "rust": 382,
+            "json": 380
+          },
+          "tv": 0.0102999632,
+          "tv_se": 0.0004699597,
+          "disagreement_with_llama": {
+            "fp64_chose_candidate": 13,
+            "fp64_chose_llama": 3,
+            "fp64_chose_neither": 0
+          }
+        },
+        "pyroclast": {
+          "same_top1": 1525,
+          "out_of": 1536,
+          "by_text": {
+            "py": 379,
+            "guide": 383,
+            "rust": 381,
+            "json": 382
+          },
+          "disagreement_with_llama": {
+            "fp64_chose_candidate": 10,
+            "fp64_chose_llama": 1,
+            "fp64_chose_neither": 0
+          }
+        },
+        "fp64": {
+          "same_top1": 1518,
+          "out_of": 1536,
+          "by_text": {
+            "py": 377,
+            "guide": 381,
+            "rust": 380,
+            "json": 380
+          }
+        },
+        "llama16": {
+          "same_top1": 1530,
+          "out_of": 1536,
+          "by_text": {
+            "py": 384,
+            "guide": 384,
+            "rust": 381,
+            "json": 381
+          },
+          "disagreement_with_llama": {
+            "fp64_chose_candidate": 3,
+            "fp64_chose_llama": 2,
+            "fp64_chose_neither": 1
+          }
+        }
+      }
+    }
+  },
+  "sensitivity": {
+    "llama16_microbatch_256": {
+      "input": "guide",
+      "identical_bits": true,
+      "n": 384,
+      "same_top1": 384,
+      "kl": 0.0,
+      "kl_se": 0.0,
+      "tv": 0.0,
+      "tv_se": 0.0,
+      "delta_nll": 0.0,
+      "delta_nll_se": 0.0
+    },
+    "moeon_decode_repeat": {
+      "input": "guide",
+      "identical_bits": true,
+      "n": 384,
+      "same_top1": 384,
+      "kl": 0.0,
+      "kl_se": 0.0,
+      "tv": 0.0,
+      "tv_se": 0.0,
+      "delta_nll": 0.0,
+      "delta_nll_se": 0.0
+    },
+    "moeon_prefill_repeat": {
+      "input": "guide",
+      "identical_bits": true,
+      "n": 384,
+      "same_top1": 384,
+      "kl": 0.0,
+      "kl_se": 0.0,
+      "tv": 0.0,
+      "tv_se": 0.0,
+      "delta_nll": 0.0,
+      "delta_nll_se": 0.0
+    },
+    "moeon_decode_public_cli": {
+      "input": "guide",
+      "identical_bits": true,
+      "n": 384,
+      "same_top1": 384,
+      "kl": 0.0,
+      "kl_se": 0.0,
+      "tv": 0.0,
+      "tv_se": 0.0,
+      "delta_nll": 0.0,
+      "delta_nll_se": 0.0
+    },
+    "moeon_prefill_public_cli": {
+      "input": "guide",
+      "identical_bits": true,
+      "n": 384,
+      "same_top1": 384,
+      "kl": 0.0,
+      "kl_se": 0.0,
+      "tv": 0.0,
+      "tv_se": 0.0,
+      "delta_nll": 0.0,
+      "delta_nll_se": 0.0
+    }
+  }
+}

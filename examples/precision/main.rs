@@ -1,5 +1,6 @@
 //! Compare teacher-forced scores using the same token history in every engine.
 mod metrics;
+mod reference;
 
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
@@ -25,6 +26,8 @@ enum Action {
     Capture(Capture),
     /// Compare little-endian FP32 logits, one full vocabulary per position.
     Compare(Compare),
+    /// Evaluate the stored checkpoint with CPU FP64 arithmetic and OpenBLAS.
+    Reference(reference::Reference),
     /// Print BOS and the token IDs of a UTF-8 document, without chat formatting.
     Tokenize { text: PathBuf },
 }
@@ -246,6 +249,7 @@ fn compare(args: Compare) -> Result<()> {
 fn main() -> Result<()> {
     match Options::parse().action {
         Action::Capture(args) => capture(args),
+        Action::Reference(args) => reference::evaluate(args),
         Action::Compare(args) => compare(args),
         Action::Tokenize { text } => {
             use moeon_core::{

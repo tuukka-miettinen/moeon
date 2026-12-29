@@ -44,7 +44,7 @@ Across all nine individual replies, moeon generated 138.9 tok/s after the first 
 
 ### Precision checks on AM4
 
-The [accuracy testing guide](precision.md) explains how to record logits, compare runs and interpret the metrics.
+The [four-text comparison](precision.md#four-fixed-texts-on-am4) covers 1,536 positions in each of prefill and decode. Against an independent FP64 calculation, moeon matched 1,528 first choices in prefill and 1,523 in decode. Against llama.cpp it met the 99% goal in one of four comparisons. The [accuracy testing guide](precision.md#replaying-a-text) explains how to record and compare the scores.
 
 To check agreement with the upstream build above, we fed both engines the same 4,499 token IDs from a record summary and a recorded continuation. Each engine processed 4,095 tokens together and then one token at a time. We saved all 262,144 scores after each step, starting at a context length of 4,096. We bypassed chat formatting, sampling and speculation. Forcing the same history prevents one disagreement from changing the inputs at later positions.
 

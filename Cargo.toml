@@ -50,6 +50,11 @@ moeon-serve.workspace = true
 moeon-bench.workspace = true
 tokio.workspace = true
 
+[dev-dependencies]
+half.workspace = true
+libloading.workspace = true
+rayon.workspace = true
+
 [profile.release]
 opt-level = 3
 debug = false

@@ -462,10 +462,13 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "clap",
+ "half",
+ "libloading",
  "moeon-bench",
  "moeon-core",
  "moeon-hip",
  "moeon-serve",
+ "rayon",
  "tokio",
 ]
 
