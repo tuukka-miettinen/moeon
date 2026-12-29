@@ -1,0 +1,289 @@
+//! Compare teacher-forced scores using the same token history in every engine.
+mod metrics;
+
+use anyhow::{Context, Result, ensure};
+use clap::{Args, Parser, Subcommand};
+use metrics::{Mean, Summary};
+use std::{
+    fs::{self, File},
+    io::{BufWriter, Read, Write},
+    path::{Path, PathBuf},
+};
+
+const VOCAB: usize = 262_144;
+const ROW_BYTES: usize = VOCAB * size_of::<f32>();
+
+#[derive(Parser)]
+struct Options {
+    #[command(subcommand)]
+    action: Action,
+}
+
+#[derive(Subcommand)]
+enum Action {
+    /// Save a fixed sequence of next-token scores without sampling or speculation.
+    Capture(Capture),
+    /// Compare little-endian FP32 logits, one full vocabulary per position.
+    Compare(Compare),
+    /// Print BOS and the token IDs of a UTF-8 document, without chat formatting.
+    Tokenize { text: PathBuf },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum Mode {
+    Prefill,
+    Decode,
+}
+
+#[derive(Args)]
+struct Capture {
+    #[arg(long)]
+    ids: PathBuf,
+    /// Skip these positions. The first score row follows input IDs[from].
+    #[arg(long)]
+    from: usize,
+    /// Number of inputs to process. Leave one extra ID for the last loss term.
+    #[arg(long)]
+    end: Option<usize>,
+    #[arg(long)]
+    mode: Mode,
+    #[arg(long, default_value_t = 16384)]
+    batch: usize,
+    #[arg(long, default_value_t = 166)]
+    hot: usize,
+    #[arg(long)]
+    out: PathBuf,
+}
+
+fn capture(args: Capture) -> Result<()> {
+    use moeon_core::engine::{Config, Engine, Input};
+    let tokens = read_ids(&args.ids)?;
+    let end = args.end.unwrap_or(tokens.len());
+    ensure!(
+        args.from < end
+            && end <= args.batch
+            && matches!(tokens.len().checked_sub(end), Some(0 | 1)),
+        "expected 0 <= from < end <= batch and zero or one extra label"
+    );
+    let ids = &tokens[..end];
+    let model = std::env::var("MOEON_MODEL")?;
+    let mut dst = BufWriter::new(File::create_new(args.out)?);
+    let mut bytes = vec![0; ROW_BYTES];
+    let mut emit = |row: &[f32]| -> Result<()> {
+        ensure!(row.len() == VOCAB, "unexpected vocabulary");
+        for (src, buf) in row.iter().zip(bytes.as_chunks_mut::<4>().0) {
+            buf.copy_from_slice(&src.to_le_bytes());
+        }
+        dst.write_all(&bytes)?;
+        Ok(())
+    };
+    let config = Config {
+        batch: args.batch,
+        hot: args.hot,
+        ..Config::default()
+    };
+    let mut e = Engine::open(model.as_ref(), config)?;
+    match args.mode {
+        Mode::Prefill => e.score_prompt(ids, args.from, emit)?,
+        Mode::Decode => {
+            let mut state = e.state()?;
+            if args.from > 0 {
+                e.forward(&mut [Input {
+                    state: &mut state,
+                    ids: &ids[..args.from],
+                    predict: false,
+                }])?;
+            }
+            for id in &ids[args.from..] {
+                let result = e.forward(&mut [Input {
+                    state: &mut state,
+                    ids: std::slice::from_ref(id),
+                    predict: true,
+                }])?;
+                ensure!(result.len() == 1, "expected a single score row");
+                emit(&result[0])?;
+            }
+        }
+    }
+    dst.flush()?;
+    println!("Saved {} rows of {} FP32 logits", end - args.from, VOCAB);
+    Ok(())
+}
+
+#[derive(Args)]
+struct Compare {
+    /// Token history, optionally including one extra token as the last label.
+    /// Repeat all four input options in the same order to pool several texts.
+    #[arg(long, required = true)]
+    ids: Vec<PathBuf>,
+    /// Number of initial input tokens that produced no saved scores.
+    #[arg(long, required = true)]
+    from: Vec<usize>,
+    #[arg(long, required = true)]
+    reference: Vec<PathBuf>,
+    #[arg(long, required = true)]
+    candidate: Vec<PathBuf>,
+    /// Write a CSV with one record per position.
+    #[arg(long)]
+    rows: Option<PathBuf>,
+    /// Fail if more than 1% of all first choices differ.
+    #[arg(long)]
+    check_agreement: bool,
+    /// Fail on any bit difference, including signed zero.
+    #[arg(long)]
+    exact: bool,
+}
+
+fn read_ids(path: &Path) -> Result<Vec<u32>> {
+    let ids = fs::read_to_string(path)?
+        .split_whitespace()
+        .map(str::parse)
+        .collect::<Result<Vec<u32>, _>>()?;
+    ensure!(
+        !ids.is_empty() && ids.iter().all(|&id| (id as usize) < VOCAB),
+        "invalid token IDs"
+    );
+    Ok(ids)
+}
+
+fn read_row(file: &mut impl Read, bytes: &mut [u8], row: &mut [f32]) -> Result<()> {
+    ensure!(bytes.len() == size_of_val(row), "wrong row size");
+    file.read_exact(bytes)?;
+    for (x, &b) in row.iter_mut().zip(bytes.as_chunks::<4>().0) {
+        *x = f32::from_le_bytes(b);
+    }
+    Ok(())
+}
+
+fn describe(label: &str, m: &Mean) {
+    let se = m
+        .se()
+        .map_or_else(|| "n/a".to_string(), |v| format!("{v:.9}"));
+    if m.n == 0 {
+        println!("{label} unavailable");
+    } else {
+        println!("{label} {:.9} (SE {se}, n={})", m.value, m.n);
+    }
+}
+
+fn compare(args: Compare) -> Result<()> {
+    let n = args.ids.len();
+    ensure!(
+        n > 0 && args.from.len() == n && args.reference.len() == n && args.candidate.len() == n,
+        "supply --ids, --from, --reference and --candidate once per case"
+    );
+    let mut rows = args
+        .rows
+        .map(File::create_new)
+        .transpose()?
+        .map(BufWriter::new);
+    if let Some(csv) = &mut rows {
+        writeln!(csv, "case,context,reference,candidate,kl,tv,nll_change")?;
+    }
+    let mut summary = Summary::default();
+    let mut bytes = vec![0; ROW_BYTES];
+    let mut reference = vec![0.; VOCAB];
+    let mut candidate = vec![0.; VOCAB];
+    for i in 0..n {
+        let ids = read_ids(&args.ids[i])?;
+        let mut a = File::open(&args.reference[i])?;
+        let mut b = File::open(&args.candidate[i])?;
+        let size = usize::try_from(a.metadata()?.len())?;
+        let count = size / ROW_BYTES;
+        let start = args.from[i];
+        ensure!(
+            count > 0 && size.is_multiple_of(ROW_BYTES) && size as u64 == b.metadata()?.len(),
+            "case {i} requires two complete score files of equal size"
+        );
+        let end = start.checked_add(count).context("invalid start")?;
+        ensure!(
+            matches!(ids.len().checked_sub(end), Some(0 | 1)),
+            "case {i} expected {end} input tokens and at most one extra label"
+        );
+        for context in start + 1..=end {
+            read_row(&mut a, &mut bytes, &mut reference)?;
+            read_row(&mut b, &mut bytes, &mut candidate)?;
+            let p = summary
+                .observe(&reference, &candidate, ids.get(context).copied())
+                .with_context(|| format!("case {i}, context {context}"))?;
+            if let Some(csv) = &mut rows {
+                let loss = p.nll_change.map(|v| v.to_string()).unwrap_or_default();
+                writeln!(
+                    csv,
+                    "{i},{context},{},{},{},{},{loss}",
+                    p.reference, p.candidate, p.kl, p.tv
+                )?;
+            }
+        }
+    }
+    if let Some(csv) = &mut rows {
+        csv.flush()?;
+    }
+    println!(
+        "Top-1 agreement {}/{} ({:.4}%)",
+        summary.matches,
+        summary.kl.n,
+        100. * summary.matches as f64 / summary.kl.n as f64
+    );
+    describe("KL(reference || candidate) in nats", &summary.kl);
+    describe("Total variation", &summary.tv);
+    describe(
+        "Candidate minus reference NLL in nats/token",
+        &summary.nll_change,
+    );
+    println!("Logits with different bits {}", summary.different_scores);
+    ensure!(
+        !args.exact || summary.different_scores == 0,
+        "logits differ"
+    );
+    ensure!(
+        !args.check_agreement || summary.within_one_percent(),
+        "agreement below 99%"
+    );
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    match Options::parse().action {
+        Action::Capture(args) => capture(args),
+        Action::Compare(args) => compare(args),
+        Action::Tokenize { text } => {
+            use moeon_core::{
+                gguf::Weights,
+                token::{BOS, Tokenizer},
+            };
+            let w = Weights::open(std::env::var("MOEON_MODEL")?.as_ref())?;
+            let tok = Tokenizer::from_gguf(&w.meta.tokens)?;
+            let mut ids = vec![BOS];
+            tok.append(&fs::read_to_string(text)?, &mut ids);
+            let mut out = BufWriter::new(std::io::stdout().lock());
+            for id in ids {
+                writeln!(out, "{id}")?;
+            }
+            out.flush()?;
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn command_line_is_consistent() {
+        Options::command().debug_assert();
+    }
+
+    #[test]
+    fn score_rows_are_little_endian_and_complete() -> Result<()> {
+        let mut input = [0, 0, 128, 63, 0, 0, 0, 128, 1].as_slice();
+        let mut row = [0.; 2];
+        read_row(&mut input, &mut [0; 8], &mut row)?;
+        assert_eq!(row[0], 1.);
+        assert_eq!(row[1].to_bits(), (-0.0f32).to_bits());
+        assert!(read_row(&mut input, &mut [0; 8], &mut row).is_err());
+        Ok(())
+    }
+}

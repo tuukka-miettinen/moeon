@@ -1,6 +1,6 @@
 //! Real-weight verification. Force a correction after each possible prefix,
 //! including a page crossing and the 2048-position sparse attention switch.
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use moeon_core::{
     engine::{Engine, Input, MAX_PROPOSALS, Scores},
     state::{MAX_SEQUENCES, State},
@@ -27,6 +27,38 @@ fn compare(a: &[f32], b: &[f32], step: usize) -> Result<()> {
         max == 0. && a.len() == b.len(),
         "logit error {max} at row {step}"
     );
+    Ok(())
+}
+
+// Offset the output window to put the same hidden rows on different
+// sides of a 16-row projection boundary. Keep the expert backend fixed.
+fn prompt_rows(engine: &mut Engine, ids: &[u32]) -> Result<()> {
+    let mut state = engine.state()?;
+    let last = run(engine, &mut state, ids)?;
+    let mut rows = vec![];
+    engine.score_prompt(ids, ids.len() - 22, |row| {
+        rows.push(row.to_vec());
+        Ok(())
+    })?;
+    ensure!(rows.len() == 22);
+    ensure!(
+        rows[21]
+            .iter()
+            .map(|x| x.to_bits())
+            .eq(last.iter().map(|x| x.to_bits()))
+    );
+    let mut expected = rows[3..].iter();
+    engine.score_prompt(ids, ids.len() - 19, |row| {
+        let target = expected.next().context("unexpected prefill score row")?;
+        ensure!(
+            row.iter()
+                .map(|x| x.to_bits())
+                .eq(target.iter().map(|x| x.to_bits()))
+        );
+        Ok(())
+    })?;
+    ensure!(expected.next().is_none());
+    ensure!(engine.score_prompt(ids, ids.len(), |_| Ok(())).is_err());
     Ok(())
 }
 
@@ -236,6 +268,9 @@ fn main() -> Result<()> {
         trial.commit(&mut right, 1).is_err(),
         "accepted foreign checkpoint"
     );
-    println!("all logits matched direct execution including corrected continuations");
+    engine.with_gpu_experts(|e| prompt_rows(e, &ids[..254]))?;
+    println!(
+        "all logits matched direct execution including corrected continuations and prefill windows"
+    );
     Ok(())
 }

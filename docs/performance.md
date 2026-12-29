@@ -44,11 +44,36 @@ Across all nine individual replies, moeon generated 138.9 tok/s after the first 
 
 ### Precision checks on AM4
 
+The [accuracy testing guide](precision.md) explains how to record logits, compare runs and interpret the metrics.
+
 To check agreement with the upstream build above, we fed both engines the same 4,499 token IDs from a record summary and a recorded continuation. Each engine processed 4,095 tokens together and then one token at a time. We saved all 262,144 scores after each step, starting at a context length of 4,096. We bypassed chat formatting, sampling and speculation. Forcing the same history prevents one disagreement from changing the inputs at later positions.
 
 The highest-scoring tokens agreed at 400 of 404 positions (99.0%). At all four disagreements the same two tokens traded first and second place. This measures agreement on one sequence. To decide which scores are closer to the model computation, compare both with an independent implementation using the same decoded weights and higher-precision arithmetic. For a performance change within moeon, the [precision rule](../README.md#precision-rule) requires an exact match against the unchanged build.
 
-An independent pure-FP64 GGUF evaluator checked the model computation directly and agreed with `moeon` on 16 of 16 checked positions, confirming that observed top-1 differences against Pyroclast sit at tight router boundaries where `moeon` tracks the higher-precision reference more closely.
+For a second comparison we replayed the same IDs in llama.cpp `b13762` on the eight-core AVX2 CPU backend with Flash Attention enabled and weight repacking disabled. We changed only the requested key and value cache types. Both runs used the same quantized GGUF weights. The mixed CPU/GPU moeon replay used 4,648 resident slots (`--hot 166`). The saved scores from `6909c4a` match the earlier moeon replay bit for bit.
+
+| Replay | Same choice as llama.cpp, FP16 cache | Same choice as llama.cpp, FP32 cache | Mean probability distance, FP16 / FP32 |
+| --- | ---: | ---: | ---: |
+| moeon | 401/404 (99.26%) | 399/404 (98.76%) | 1.284% / 1.428% |
+| Pyroclast 0.6.3, original capture | 401/404 (99.26%) | 400/404 (99.01%) | 1.501% / 1.550% |
+
+The [99% agreement goal](../README.md#precision-rule) allows up to four different choices per column on this replay. The two llama.cpp runs differed on six positions. Pyroclast picked a different token at one position when we repeated the same launch settings. Probability distance is the mean total variation distance between next-token distributions, calculated over the entire vocabulary at each position. It measures how much probability mass moved, even when the winner stayed the same.
+
+A separate CPU evaluator decoded the GGUF weights and computed the first 16 predictions in FP64. Both moeon and Pyroclast agreed with all 16 winners. These short histories precede the 404 positions above and cannot settle their disagreements.
+
+We then ran the **entire 4,499-token history** through the FP64 evaluator. It computed the projections, recurrent state, attention, expert selection and KV cache in double precision. It retained the quantization in the supplied weights and converted the final scores to FP32 for storage. On 191 queries in block 22, more than one key tied at the sparse attention cutoff. Resolving those ties by position or by GPU lane order gave the same 404 winners.
+
+| Output compared with FP64 | Same first choice | Mean KL in nats | Change in next-token loss, nats/token |
+| --- | ---: | ---: | ---: |
+| moeon, AM4 | 401/404 | 0.000825 ± 0.000097 | +0.000143 ± 0.001155 |
+| Pyroclast 0.6.3, original capture | 401/404 | 0.001473 ± 0.000223 | −0.002282 ± 0.001560 |
+| Pyroclast, same settings repeated | 402/404 | 0.001820 ± 0.000227 | −0.000126 ± 0.001627 |
+| llama.cpp, FP16 cache | 400/404 | 0.002720 ± 0.000282 | −0.001540 ± 0.001992 |
+| llama.cpp, FP32 cache | 399/404 | 0.002666 ± 0.000310 | −0.002053 ± 0.002021 |
+
+Of the four positions where moeon and the original Pyroclast capture differed, FP64 chose Pyroclast's token at positions 61 and 133 and moeon's at 195 and 274. Both missed position 24. Across the full vocabulary, moeon had the smallest mean KL divergence from FP64 on this sequence.
+
+KL uses the FP64 distribution as the reference. The loss column subtracts the reference negative log-likelihood from each engine's loss on the recorded next token. A positive change means the engine assigned less probability to the continuation on average. Only 403 positions had a following token. The ± values give standard errors over positions, which share context. This recorded continuation alone cannot establish differences in answer quality.
 
 ### Single-stream decode kernel optimizations on AM4
 

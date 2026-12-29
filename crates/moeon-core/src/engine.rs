@@ -687,11 +687,21 @@ pub struct Input<'a> {
     pub ids: &'a [u32],
     pub predict: bool,
 }
+
+enum Output<'a> {
+    Last,
+    Verify,
+    Prompt {
+        from: usize,
+        emit: &'a mut dyn FnMut(&[f32]) -> Result<()>,
+    },
+}
+
 impl Engine {
     /// Run one packed forward pass. Returns logits only for the inputs
     /// requesting a prediction, in the same order as the batch.
     pub fn forward(&mut self, batch: &mut [Input<'_>]) -> Result<Vec<Vec<f32>>> {
-        self.execute(batch, false, false, &[], None)?
+        self.execute(batch, Output::Last, false, &[], None)?
             .into_iter()
             .map(|row| match row {
                 Scores::All(v) => Ok(v),
@@ -700,7 +710,31 @@ impl Engine {
             .collect()
     }
     pub fn forward_scores(&mut self, batch: &mut [Input<'_>], greedy: bool) -> Result<Vec<Scores>> {
-        self.execute(batch, false, greedy, &[], None)
+        self.execute(batch, Output::Last, greedy, &[], None)
+    }
+
+    /// Evaluate a single prompt with the usual prefill kernels. For each
+    /// position i in from..ids.len(), emit the full next-token scores after
+    /// consuming ids[..=i]. The input must fit in a single batch.
+    pub fn score_prompt(
+        &mut self,
+        ids: &[u32],
+        from: usize,
+        mut emit: impl FnMut(&[f32]) -> Result<()>,
+    ) -> Result<()> {
+        ensure!(from < ids.len(), "empty scoring range");
+        let mut state = self.state()?;
+        let input = Input {
+            state: &mut state,
+            ids,
+            predict: false,
+        };
+        let output = Output::Prompt {
+            from,
+            emit: &mut emit,
+        };
+        self.execute(&mut [input], output, false, &[], None)?;
+        Ok(())
     }
 
     /// Keep a prefix snapshot inside each prefill without a second
@@ -736,7 +770,7 @@ impl Engine {
         if save {
             self.ensure_undo()?;
         }
-        let output = self.execute(batch, false, false, cuts, hook)?;
+        let output = self.execute(batch, Output::Last, false, cuts, hook)?;
         let mut saved = Vec::with_capacity(batch.len());
         for (i, (input, &cut)) in batch.iter().zip(cuts).enumerate() {
             let snapshot = if cut == 0 {
@@ -858,7 +892,9 @@ impl Engine {
         }
         ensure!(extra <= MAX_PROPOSALS, "too many verification rows");
         self.ensure_undo()?;
-        let mut logits = self.execute(batch, true, greedy, &[], None)?.into_iter();
+        let mut logits = self
+            .execute(batch, Output::Verify, greedy, &[], None)?
+            .into_iter();
         let mut start = 0;
         let mut trials = Vec::with_capacity(batch.len());
         for item in batch {
@@ -881,11 +917,12 @@ impl Engine {
     fn execute(
         &mut self,
         batch: &mut [Input<'_>],
-        verify: bool,
+        mut output: Output<'_>,
         greedy: bool,
         cuts: &[usize],
         mut hook: Option<&mut dyn BetweenLayers>,
     ) -> Result<Vec<Scores>> {
+        let verify = matches!(output, Output::Verify);
         ensure!(
             !batch.is_empty() && batch.len() <= MAX_SEQUENCES,
             "invalid number of sequences"
@@ -944,6 +981,9 @@ impl Engine {
             }
         }
         let count = inputs.len();
+        let needs_head = !last.is_empty()
+            || self.model.draft.is_some()
+            || matches!(output, Output::Prompt { .. });
         let (tables, data) = Tables::pack(b.tables.addr(), &pages, &seq, &rows, &inputs, &last);
         if hook.is_some() && !self.can_interleave()? {
             hook = None;
@@ -1018,8 +1058,7 @@ impl Engine {
                             .map_or(&nb.read, |routed| &routed.read);
                         Some(NextRead::Single(ReadAddrs::of(r)))
                     } else {
-                        (!last.is_empty() || self.model.draft.is_some())
-                            .then(|| NextRead::Single(ReadAddrs::of(&self.model.head)))
+                        needs_head.then(|| NextRead::Single(ReadAddrs::of(&self.model.head)))
                     }
                 } else {
                     None
@@ -1044,10 +1083,28 @@ impl Engine {
                 }
                 continue;
             }
-            if (!last.is_empty() || self.model.draft.is_some()) && read_done == ReadState::None {
+            if needs_head && read_done == ReadState::None {
                 pass.read(&self.model.head)?;
             }
-            if !last.is_empty() {
+            if let Output::Prompt { from, emit } = &mut output {
+                // Only the vocabulary projection is split. Each hidden row
+                // comes from the same prefill pass. Reuse the normal output
+                // buffer even for prompts with thousands of scored tokens.
+                const ROWS: usize = MAX_SEQUENCES + MAX_PROPOSALS;
+                let mut row = vec![0f32; VOCAB];
+                for start in (*from..count).step_by(ROWS) {
+                    pass.pace(true)?;
+                    let n = (count - start).min(ROWS);
+                    let x = pass.scratch.x + (4 * D * start) as u64;
+                    pass.project_head(&self.model, x, n, VOCAB)?;
+                    d.sync()?;
+                    for i in 0..n {
+                        b.logits.read(4 * VOCAB * i, &mut row)?;
+                        ensure!(all_finite(&row), "non-finite output logits");
+                        emit(&row)?;
+                    }
+                }
+            } else if !last.is_empty() {
                 let contiguous = last.windows(2).all(|w| w[1] == w[0] + 1);
                 let head_x = if contiguous {
                     pass.scratch.x + (4 * D * last[0] as usize) as u64

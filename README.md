@@ -1,5 +1,7 @@
 ![moeon · Ten traces fan out to the selected experts.](docs/figures/moeon-angular.svg)
 
+**Our goal is the highest possible mathematical accuracy at maximum speed.**
+
 [Getting started](#getting-started-for-ai-agents) · [Pi and Hermes](docs/agents.md) · [How it works](docs/design.md) · [Optimizations](docs/optimizations.md) · [Benchmarks](docs/performance.md) · [MIT](LICENSE)
 
 A Rust inference engine for coding agents, tuned for **AMD Socket AM4, DDR4 and one Radeon RX 7900 XTX**. The first model is [NemoChonk Nano 95B A7B](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview). The goal is to keep Pi and Hermes responsive when one agent is reading a long file and another is waiting for a tool.
@@ -11,6 +13,8 @@ A Rust inference engine for coding agents, tuned for **AMD Socket AM4, DDR4 and 
 **Never trade precision or correctness for speed.** Every performance change, including an opt-in setting, must preserve the model’s output. If a faster path changes a score or a greedy token, reject it and look for a speedup elsewhere.
 
 Before merging, replay identical token IDs on the same hardware with the same checkpoint, settings and starting state. Compare the full next-token scores (logits) bit for bit against the unchanged moeon build through prefill and decode. Require zero greedy token differences and repeat the end-to-end checks for the affected paths. A correct answer on a few prompts alone cannot establish numerical equivalence.
+
+We also [check agreement with llama.cpp](docs/performance.md#precision-checks-on-am4). We aim for at least 99% of greedy choices to agree on identical histories with each of its FP16 and FP32 KV cache settings. Investigate disagreements with a higher-precision calculation before changing the math. The bit-for-bit rule still applies to every speed optimization.
 
 ## Why AM4
 
