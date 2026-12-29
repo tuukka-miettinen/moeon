@@ -358,6 +358,20 @@ fn check_split_panels(w: &Weights, dev: &Device, monitor: &mut Monitor) -> Resul
         }
         packed.resize(wp.size() / 2, 0);
         wp.read(0, &mut packed)?;
+        // The ordinary packer uses a different signed-byte conversion.
+        // Its only fragment must match the leading half of the split packer.
+        // SAFETY: wp has room for twice the requested number of halves.
+        unsafe {
+            dev.run(
+                "panel_w",
+                [width.div_ceil(64) as u32, COLS as u32 / 16, 1],
+                256,
+                Launch::args(&[weights.addr(), wp.addr()], &[width as u32, COLS as u32]),
+            )?;
+        }
+        dev.sync()?;
+        let mut plain = vec![0u16; COLS * width];
+        wp.read(0, &mut plain)?;
         let (mut sq, mut err) = (0., 0.);
         for (j, row) in src.chunks_exact(bytes).enumerate() {
             let mut expanded = Vec::with_capacity(width);
@@ -367,6 +381,11 @@ fn check_split_panels(w: &Weights, dev: &Device, monitor: &mut Monitor) -> Resul
             }
             for (i, &v) in expanded.iter().enumerate() {
                 check(&packed, j, i, v as f32)?;
+                let at = (j / 16 * width + i / 16 * 16 + j % 16) * 16 + i % 16;
+                ensure!(
+                    plain[at] == half::f16::from_f64(v).to_bits(),
+                    "{name} ordinary packed weight differs at {j},{i}"
+                );
             }
             for (i, x) in input.chunks_exact(width).enumerate() {
                 let dot: f64 = x

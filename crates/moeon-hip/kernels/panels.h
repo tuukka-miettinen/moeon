@@ -25,17 +25,20 @@ template<bool Quantized,bool Split> DEVICE void pack_panel(Args a){
     if constexpr(!Split && Quantized){
         const auto src=a.at<u8>(0)+(u64)34*((u64)r*npack+packet);
         const u32 code=load4(src+2+side*16+c4*4);
-        const f16 scale=*reinterpret_cast<const f16 GLOBAL*>(src);
-        h4 out;
-        #pragma unroll
-        for(int i=0;i<4;i++){
-            u8 q=(u8)(code>>(8*i));
-            u16 bits=(u16)(0x6400u|(q^128u));
-            f16 d=__builtin_bit_cast(f16,bits)-(f16)1152;
-            asm("" : "+v"(d));
-            out[i]=d*scale;
-        }
-        *dst=out;
+        // Keep the entire destination register live for the scale load.
+        // On gfx1100 the d16 load can share a register with the first
+        // unpacked byte while that load is still outstanding.
+        u32 scale_bits=*reinterpret_cast<const u16 GLOBAL*>(src);
+        asm("" : "+v"(scale_bits));
+        const f16 scale=__builtin_bit_cast(f16,(u16)scale_bits);
+        // Insert each biased byte into a half mantissa, then subtract
+        // the bias exactly before multiplying (including signed zero).
+        const u32 flip=code^0x80808080u;
+        const u32 lo=__builtin_amdgcn_perm(0x64646464u,flip,0x04010400u);
+        const u32 hi=__builtin_amdgcn_perm(0x64646464u,flip,0x04030402u);
+        h4 d=__builtin_bit_cast(h4,((u64)hi<<32)|lo)-(f16)1152;
+        asm("" : "+v"(d));
+        *dst=d*scale;
     }else{
         f4 x;
         if constexpr(Quantized){
