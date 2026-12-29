@@ -1,0 +1,259 @@
+{
+  "engine_revision": "4da23cd",
+  "host": "Ryzen 7 5700X, 96 GiB DDR4-3200, Radeon RX 7900 XTX at 283 W",
+  "model": "NemoChonk Nano 95B A7B Preview Uncensored MXFP4_MOE",
+  "http": {
+    "config": "AM4, 174 permanent experts per routed layer on average, Q8_0 MTP, batch 16384, one client, no cached prompt tokens. GPU junction pacing 84 C, CPU target 85 C. Rates include cooling. Decode excludes the first token.",
+    "schedule": "One fresh server. Code warm-up and three code requests followed by a warm-up and three rounds of short, 4096 and 16360. Four seconds between requests.",
+    "matching_response_digests": 14,
+    "peak_junction_c": 86.0,
+    "peak_cpu_c": 74.625,
+    "swap_growth_mib": 0,
+    "code": {
+      "tokens": 1058,
+      "output_tokens": [1, 1, 1],
+      "prefill_tps": [1754.747608, 1858.172814, 1805.98399],
+      "first_token_ms": [604.983646, 571.42352, 587.822913],
+      "total_pause_ms": [17.747839, 0.0, 21.658993]
+    },
+    "short": {
+      "tokens": 44,
+      "output_tokens": [512, 512, 470],
+      "prefill_tps": [272.5028, 250.288257, 261.19236],
+      "first_token_ms": [182.324165, 196.824948, 190.181863],
+      "total_pause_ms": [48.321411, 0.0, 0.0],
+      "decode_tps": [152.096407, 150.565085, 157.326588]
+    },
+    "prompt-4k": {
+      "tokens": 4096,
+      "output_tokens": [431, 346, 374],
+      "prefill_tps": [2758.685579, 2742.675469, 2698.440192],
+      "first_token_ms": [1511.738148, 1519.646686, 1542.780145],
+      "total_pause_ms": [315.943819, 318.105107, 344.556661],
+      "decode_tps": [152.547182, 147.277865, 153.154393]
+    },
+    "prompt-16k": {
+      "tokens": 16360,
+      "output_tokens": [512, 512, 442],
+      "prefill_tps": [2627.302867, 2601.897533, 2558.346969],
+      "first_token_ms": [6252.882167, 6316.764983, 6422.986626],
+      "total_pause_ms": [1440.903682, 1471.849026, 1562.303215],
+      "decode_tps": [145.262457, 147.424632, 150.301805]
+    }
+  },
+  "rounding_experiment": {
+    "base": "700e435 with the large-prompt queue and sensor pacing used for the HTTP measurements. The experimental variants ran in a diagnostic build. Only standard retains the required output bits.",
+    "scope": "Early Q8_0 means the compensated packed dense projections in blocks 0 to 19. Each rounded operand omits its contribution to the first-order correction. The single-operand and both-operand tests retain split packing and FP32 partial sums every 256 products. The ordinary variant switches to the existing later-block projections and grouped experts, including their accumulation order. Attention and decode kernels are unchanged.",
+    "timing": "Fixed 4096 input tokens, final score row. One process, fresh state and restored expert placement for each run. AM4 settings as above. Active rates exclude explicit cooling. Numerical changes can change expert routes. Only compare within the experiment.",
+    "order": [
+      "standard",
+      "rounded_input",
+      "rounded_both",
+      "ordinary_panels_and_experts",
+      "rounded_weights",
+      "standard",
+      "rounded_weights",
+      "ordinary_panels_and_experts",
+      "rounded_both",
+      "rounded_input",
+      "standard",
+      "rounded_both",
+      "rounded_weights",
+      "rounded_input",
+      "ordinary_panels_and_experts",
+      "standard"
+    ],
+    "accuracy": "Same 30 texts, six sets and FP64 reference as am4-77b46d1-accuracy.json. Prompt scoring with hot 166 and batch 16384. One score row per position across the last 384 inputs of each text. The control in the diagnostic build reproduced all 3019898880 archived FP32 scores. Top-1 and KL use the FP64 reference. Changed winners and loss use the standard build. Document standard errors are descriptive.",
+    "score_columns": [
+      "positions",
+      "top1_matches",
+      "changed_winners",
+      "mean_kl_nats",
+      "mean_paired_loss_delta_nats",
+      "document_se_loss_delta"
+    ],
+    "standard": {
+      "active_tps": [3523.7, 3403.1, 3392.9, 3373.2],
+      "wall_tps": [2812.3, 2520.4, 2512.5, 2452.4],
+      "scores": {
+        "original": [
+          1536,
+          1535,
+          0,
+          8.432e-06,
+          0.0,
+          0.0
+        ],
+        "additional": [
+          1152,
+          1148,
+          0,
+          6.3432e-05,
+          0.0,
+          0.0
+        ],
+        "cross_check": [1536, 1533, 0, 0.000123632, 0.0, 0.0],
+        "secondary_check": [
+          1152,
+          1152,
+          0,
+          7.146e-06,
+          0.0,
+          0.0
+        ],
+        "independent_check": [
+          1536,
+          1535,
+          0,
+          3.245e-05,
+          0.0,
+          0.0
+        ],
+        "replication_check": [
+          4608,
+          4600,
+          0,
+          3.292e-05,
+          0.0,
+          0.0
+        ],
+        "all": [
+          11520,
+          11503,
+          0,
+          4.2161e-05,
+          0.0,
+          0.0
+        ]
+      }
+    },
+    "rounded_input": {
+      "active_tps": [3931.6, 3832.6, 3781.7],
+      "wall_tps": [2956.8, 2809.7, 2729.0],
+      "scores": {
+        "original": [1536, 1522, 13, 0.000407554, -0.001364645, 0.001133286],
+        "additional": [1152, 1142, 10, 0.00028728, 0.000979674, 0.000118578],
+        "cross_check": [1536, 1525, 8, 0.000541344, 0.00048437, 0.000770425],
+        "secondary_check": [1152, 1147, 5, 0.000349789, 0.001183282, 0.001019477],
+        "independent_check": [1536, 1521, 14, 0.000389228, -0.001143934, 0.000537212],
+        "replication_check": [4608, 4593, 19, 0.000232243, -0.000502313, 0.000332986],
+        "all": [11520, 11450, 69, 0.000335021, -0.000254524, 0.00028109]
+      }
+    },
+    "rounded_both": {
+      "active_tps": [4184.5, 4150.0, 4039.8],
+      "wall_tps": [3115.7, 3048.2, 2991.3],
+      "scores": {
+        "original": [1536, 1523, 13, 0.000365041, 0.000373517, 0.000702513],
+        "additional": [1152, 1141, 9, 0.00034836, 0.001601946, 0.000548156],
+        "cross_check": [1536, 1521, 12, 0.000552073, -0.000407568, 0.001128575],
+        "secondary_check": [1152, 1144, 8, 0.000357852, 0.001299455, 0.001055558],
+        "independent_check": [1536, 1521, 14, 0.0004426, -0.000242774, 0.000949772],
+        "replication_check": [
+          4608,
+          4594,
+          18,
+          0.000272331,
+          -6.0324e-05,
+          0.000352901
+        ],
+        "all": [11520, 11444, 74, 0.000360849, 0.0002291, 0.000282945]
+      }
+    },
+    "ordinary_panels_and_experts": {
+      "active_tps": [4919.1, 4999.6, 4888.3],
+      "wall_tps": [3678.6, 3597.7, 3462.1],
+      "scores": {
+        "original": [1536, 1525, 10, 0.000338252, 0.000433398, 0.000746981],
+        "additional": [1152, 1142, 10, 0.000345134, 0.000231588, 0.000143838],
+        "cross_check": [1536, 1521, 16, 0.000498351, 0.001224858, 0.001163464],
+        "secondary_check": [
+          1152,
+          1144,
+          8,
+          0.000344766,
+          0.000259233,
+          3.5452e-05
+        ],
+        "independent_check": [1536, 1525, 10, 0.000424323, -0.000308713, 0.000680261],
+        "replication_check": [4608, 4594, 14, 0.000297125, -0.000304693, 0.000402085],
+        "all": [11520, 11451, 68, 0.000355963, 0.000107144, 0.000258712]
+      }
+    },
+    "rounded_weights": {
+      "active_tps": [3821.4, 3844.3, 3812.3],
+      "wall_tps": [2846.8, 2819.9, 2760.5],
+      "scores": {
+        "original": [
+          1536,
+          1526,
+          10,
+          0.000312804,
+          -8.7634e-05,
+          0.000878351
+        ],
+        "additional": [
+          1152,
+          1139,
+          9,
+          0.000382904,
+          1.0304e-05,
+          0.000816614
+        ],
+        "cross_check": [1536, 1523, 12, 0.000450215, 0.000471423, 0.000377776],
+        "secondary_check": [
+          1152,
+          1144,
+          8,
+          0.000365045,
+          0.000459071,
+          4.5065e-05
+        ],
+        "independent_check": [1536, 1523, 12, 0.000425934, -0.003794813, 0.001887213],
+        "replication_check": [4608, 4596, 16, 0.000247619, -0.000380069, 0.00030465],
+        "all": [11520, 11451, 67, 0.000332369, -0.000559893, 0.000373639]
+      }
+    }
+  },
+  "original_four_texts": {
+    "protocol": "Same first four texts, prefix and next-token positions as am4-precision.json. 1536 positions, prefill mode. Reused the archived Pyroclast 0.6.3 capture. Mean KL and TV compare with the independent CPU FP64 calculation.",
+    "results": {
+      "standard": {
+        "top1_matches_fp64": 1535,
+        "top1_matches_pyroclast": 1528,
+        "mean_kl_nats": 8.432e-06,
+        "mean_tv": 0.000482772
+      },
+      "rounded_input": {
+        "top1_matches_fp64": 1522,
+        "top1_matches_pyroclast": 1523,
+        "mean_kl_nats": 0.000407554,
+        "mean_tv": 0.004794197
+      },
+      "rounded_both": {
+        "top1_matches_fp64": 1523,
+        "top1_matches_pyroclast": 1529,
+        "mean_kl_nats": 0.000365041,
+        "mean_tv": 0.004843964
+      },
+      "ordinary_panels_and_experts": {
+        "top1_matches_fp64": 1525,
+        "top1_matches_pyroclast": 1528,
+        "mean_kl_nats": 0.000338252,
+        "mean_tv": 0.004582814
+      },
+      "rounded_weights": {
+        "top1_matches_fp64": 1526,
+        "top1_matches_pyroclast": 1524,
+        "mean_kl_nats": 0.000312804,
+        "mean_tv": 0.00437262
+      },
+      "pyroclast_0.6.3": {
+        "top1_matches_fp64": 1527,
+        "top1_matches_pyroclast": 1536,
+        "mean_kl_nats": 0.000523625,
+        "mean_tv": 0.005146823
+      }
+    }
+  }
+}

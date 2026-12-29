@@ -2,7 +2,7 @@
 
 moeon 0.0.1 is under development. The main question is how long a coding agent waits for the next usable answer. A raw matrix rate, a fixed-history replay and a generated tool call measure different things.
 
-For AM4 and a dedicated RX 7900 XTX, start with [the AM4 profile](#am4-profile). See [accuracy and speed on AM4](#accuracy-and-speed-on-am4) for the latest standard build. Older entries preserve the settings used for each measurement.
+For AM4 and a dedicated RX 7900 XTX, start with [the AM4 profile](#am4-profile). See [AM4 prefill and generation](#am4-prefill-and-generation) for recent timings and [accuracy and speed on AM4](#accuracy-and-speed-on-am4) for the precision baseline. Older entries preserve the settings used for each measurement.
 
 ## AM4 profile
 
@@ -17,6 +17,37 @@ The launcher sets a 16,384-token batch limit, an average of 174 permanent expert
 The [AM4 worker setting](../crates/moeon-core/src/engine/host/am4.rs) counts distinct physical cores in the process affinity mask and respects the parallelism available to the process. It leaves placement to Linux. Without topology information it budgets two logical CPUs per core, rounding up. At most six workers handle small jobs. Large batches of sparse experts can use up to eight, with at least three groups per worker. Consecutive rows for one expert form groups of up to four. The caller counts as one worker, so a 5700X starts seven helpers and normally wakes five. Numeric settings keep a fixed pool of 1–16 workers. Zero turns CPU offload off.
 
 The AM4 launcher also enables [faster cache adaptation for six to eight clients](#expert-placement-with-six-to-eight-clients) and [CPU experts above 4K](#cpu-experts-above-4k). It sets `MOEON_LONG_PREFILL_CPU_ROWS` to the value of `MOEON_PREFILL_CPU_ROWS` (384 by default) unless you specify a separate limit. The setting applies to the number of tokens in a single packed forward pass. Individual conversations can be shorter. The binary and the AVX2 launcher default to zero for both `MOEON_BUSY_CACHE` and the long-prompt limit.
+
+### AM4 prefill and generation
+
+We measured [`4da23cd`](results/am4-4da23cd-prefill.json) on the Ryzen 7 5700X and 283 W RX 7900 XTX using the AM4 profile above. A single client sent uncached prompts to a fresh local server over three rounds. The table shows medians including cooling. Generation starts after the first token. All 14 response digests, including warm-ups, matched the archived `531b1fb` run.
+
+| Prompt tokens | Prefill, tok/s | First token, ms | Generation, tok/s |
+| ---: | ---: | ---: | ---: |
+| 44 | 261.2 | 190 | 152.1 |
+| 1,058 | 1,806.0 | 588 | — |
+| 4,096 | 2,742.7 | 1,520 | 152.5 |
+| 16,360 | 2,601.9 | 6,317 | 147.4 |
+
+The 1,058-token code prompt requested a single output token. The GPU junction pacing target was 84 °C, the CPU target was 85 °C and the peak junction reading was 86 °C. Large prompts now wait for the GPU at least every second large checkpoint so queued work cannot postpone cooling for a full layer. The [earlier HTTP suite](#accuracy-and-speed-on-am4) used 70 °C. Both the engine and pacing changed between those runs. This short check leaves sustained performance and client scaling open.
+
+#### How much do the rounding corrections cost?
+
+A separate fixed-input test varied which [FP16 rounding residuals](precision.md#what-changed-in-the-standard-build) contributed to the large Q8_0 projections in the first 20 blocks. The three tests that dropped one or both corrections kept the same packing and FP32 partial sums. The last used the ordinary later-block kernels for both large projections and grouped MXFP4 experts, which also changes accumulation order. All variants kept the attention corrections. Only the standard path ships.
+
+| Prefill calculation | Active 4K, tok/s | With cooling, tok/s | FP64 top-1 matches / 11,520 | Top choices changed vs standard | Mean KL, nats |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Standard | 3,398 | 2,516 | 11,503 | 0 | 0.0000422 |
+| Round inputs only | 3,833 | 2,810 | 11,450 | 69 | 0.0003350 |
+| Round weights only | 3,821 | 2,820 | 11,451 | 67 | 0.0003324 |
+| Round both | 4,150 | 3,048 | 11,444 | 74 | 0.0003608 |
+| Ordinary panels and experts | 4,919 | 3,598 | 11,451 | 68 | 0.0003560 |
+
+The [individual runs and per-set results](results/am4-4da23cd-prefill.json) use a single diagnostic build based on `700e435` with the new pacing. We interleaved four controls and three runs per variant, restoring the initial expert placement for each 4,096-token replay. Active time excludes explicit cooling pauses. These back-to-back replays can change expert routes when the scores differ.
+
+We scored the last 384 positions on each of the [30 reference texts](precision.md#results-on-30-texts) separately from timing. The standard path in the diagnostic build reproduced all 3,019,898,880 archived FP32 scores. Every experimental variant changed greedy choices. Rounding just the activations also raised mean KL on the cross-check set to 0.0005413 nats, above the 0.0005 limit. These tests measure numerical fidelity to the quantized weights. They cannot establish the quality of generated answers.
+
+On the [four texts also scored with Pyroclast 0.6.3](precision.md#four-fixed-texts-on-am4), standard moeon and Pyroclast agreed directly on 1,528 of 1,536 top choices. Against FP64, standard moeon matched 1,535, Pyroclast matched 1,527 and the ordinary panels and experts variant matched 1,525. The last variant changes how moeon handles rounding. Pyroclast also differs in attention, routing and other operations.
 
 ### Pyroclast 0.6.3 on AM4
 
