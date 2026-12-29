@@ -77,7 +77,7 @@ KL uses the FP64 distribution as the reference. The loss column subtracts the re
 
 ### Single-stream decode kernel optimizations on AM4
 
-Nine precision-preserving kernel and runtime commits (`bd14370` through `e487731`, plus `dd25cbb` updating [the head check](../examples/head.rs)) targeted single-stream decode latency on the AM4 host (Ryzen 7 5700X, 96 GiB DDR4-3200, RX 7900 XTX at 283 W, ROCm 7.1, Clang/LLD 21) without changing arithmetic order or model output.
+Nine kernel and runtime commits (`bd14370` through `e487731`, plus `dd25cbb` updating [the head check](../examples/head.rs)) targeted single-stream decode latency on the AM4 host (Ryzen 7 5700X, 96 GiB DDR4-3200, RX 7900 XTX at 283 W, ROCm 7.1, Clang/LLD 21). The fixed-placement checks matched every saved score. [Live HTTP replies](#live-output-comparison) changed when the server had more memory available for experts.
 
 #### Fixed-input 4K decode progression
 
@@ -109,7 +109,7 @@ On `e487731` / `dd25cbb`, all fixed-input logits matched the unchanged `ebed6b8`
 
 #### Three-round HTTP and agent results on `e487731` / `dd25cbb`
 
-We ran the full 201-request AM4 HTTP suite under the same launcher settings (`--hot 174`, 16,384-token batch limit, Q8_0 MTP, 84 °C GPU junction target, 85/84 °C CPU pacing). Medians below cover three rounds and include cooling.
+We ran the full [201-request AM4 HTTP suite](results/am4-e487731.json) under the same launcher settings (`--hot 174`, 16,384-token batch limit, Q8_0 MTP, 84 °C GPU junction target, 85/84 °C CPU pacing). Medians below cover three rounds and include cooling.
 
 | Median | moeon `aa827b9` | Pyroclast 0.6.3 (8 slots) | Pyroclast 0.6.3 (1 slot) | moeon `e487731` / `dd25cbb` |
 | --- | ---: | ---: | ---: | ---: |
@@ -126,7 +126,19 @@ We ran the full 201-request AM4 HTTP suite under the same launcher settings (`--
 
 Across all nine individual replies, pooled generation rose from 138.9 to **150.4 tok/s** (+8.3% vs `aa827b9`, +12.3% vs 8-slot Pyroclast 0.6.3) with 0.028 s total cooling across those nine requests and 0.000 s median per-request cooling. All 12 sanity checks, 126 workflow turns (1-, 2- and 4-client medians **1.18, 1.91 and 2.66 s**, down from 1.21, 1.98 and 2.79 s), 18 exact rewrites and live Pi and Hermes checks passed. Eight-client bursts delivered 289.8, 296.0 and 284.4 tok/s (median per-stream 95th-percentile update gap **31.6 ms** vs 33 ms previously). Starting from 50 °C GPU junction and 42.6 °C CPU, the 201-request run peaked at **84.0 °C** GPU junction, **69.6 °C** CPU and 1,091 RPM fan with zero swap growth, 0.313 s cooling over the first 50 requests (vs 0.948 s on `aa827b9`) and 0.464 s total cooling overall.
 
-**Residency note on live HTTP hashes:** Storing lossless BF16 router gates (`89d48c7`) freed ~91 MiB of weight VRAM, increasing free VRAM at `--hot 174` from 0.25 to 0.31 GiB before serving. Under tight VRAM, `reserve()` consequently released 15 fewer permanent expert slots during long prompts (`vram_experts` ended at 4,550 vs 4,535 after the 50-request block and 4,615 vs 4,600 after all 201 requests). All three `short` rounds (512, 512 and 470 tokens; rounds 2 and 3 had zero cooling on both builds and improved from 140.7 / 145.0 to 149.6 / 156.4 tok/s), all four `code` rounds, warmup and all 12 sanity checks matched `aa827b9` SHA-256 digests identically (20/26 sequential replies). The six `prompt-4k` and `prompt-16k` replies and 4 of 24 concurrent streams shifted those 15 experts from CPU to GPU, reducing transfers and changing greedy continuations as expected whenever placement moves work between CPU and GPU.
+#### Live output comparison
+
+The [earlier run on `aa827b9`](results/am4-aa827b9.json) and the [run on `e487731`](results/am4-e487731.json) used the same launcher settings. We compared the recorded SHA-256 digests by prompt and round, and by client within each burst.
+
+| Requests | Identical reply digests |
+| --- | ---: |
+| Short, code, warmup and sanity | 20/20 |
+| 4K and 16K prompts | 0/6 |
+| Eight simultaneous clients | 5/8, 6/8 and 6/8, totaling 17/24 |
+
+Both builds produced 512, 512 and 470 tokens on the short prompts. In the two rounds without cooling, generation rose from 140.7 and 145.0 tok/s to 149.6 and 156.4 tok/s.
+
+Storing the router gates in their original BF16 representation (`89d48c7`) saved about 91 MiB. Free VRAM at `--hot 174` rose from 0.25 to 0.31 GiB before serving. The newer run retained 15 more permanent expert slots, with 4,550 versus 4,535 after 50 requests and 4,615 versus 4,600 after 201. CPU and GPU expert sums can round differently. The logs do not isolate the cause of each changed reply. Use the fixed-placement replay for kernel comparisons and treat the changed HTTP continuations as separate workloads.
 
 #### Hardware findings and rejected decode experiments
 
