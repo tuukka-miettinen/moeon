@@ -51,8 +51,21 @@ pub fn boundaries(
 
 type SharedBytes<T> = fn(&T, &mut std::collections::HashSet<u64>) -> usize;
 
+// Chats with several recent edits often differ only at the end of
+// the stored prefix. Always compare every token before using a hit.
+fn has_prefix(ids: &[u32], prefix: &[u32]) -> bool {
+    let Some(candidate) = ids.get(..prefix.len()) else {
+        return false;
+    };
+    let split = prefix.len().saturating_sub(32);
+    candidate[split..] == prefix[split..] && candidate[..split] == prefix[..split]
+}
+
 struct Entry<T> {
     ids: Arc<[u32]>,
+    // Length of the next shorter checkpoint for these exact tokens.
+    // Used only to estimate the cost of eviction, never to restore state.
+    fallback: usize,
     state: T,
     bytes: usize,
     last: u64,
@@ -62,7 +75,9 @@ struct Entry<T> {
 
 /// Byte- and count-bounded store. Age is measured in admissions, so waiting
 /// for a tool never evicts state on its own. Expensive and frequently reused
-/// branches survive one-off prompts. No partial or approximate state hits.
+/// branches survive one-off prompts. Keep the bounded list ordered by
+/// length. A long exact hit then needs one prefix comparison even after
+/// a thread has accumulated many shorter snapshots.
 pub struct PrefixCache<T> {
     entries: Vec<Entry<T>>,
     shared: Option<SharedBytes<T>>,
@@ -126,9 +141,9 @@ impl<T> PrefixCache<T> {
     pub fn matched(&self, ids: &[u32], accept: impl Fn(usize, &T) -> bool) -> Option<usize> {
         self.entries
             .iter()
-            .filter(|e| ids.starts_with(&e.ids) && accept(e.ids.len(), &e.state))
+            .rev()
+            .find(|e| has_prefix(ids, &e.ids) && accept(e.ids.len(), &e.state))
             .map(|e| e.ids.len())
-            .max()
     }
 
     /// Reject unusable hits before ranking by length. An exact endpoint
@@ -142,8 +157,8 @@ impl<T> PrefixCache<T> {
         let hit = self
             .entries
             .iter_mut()
-            .filter(|e| ids.starts_with(&e.ids) && accept(e.ids.len(), &e.state))
-            .max_by_key(|e| e.ids.len())?;
+            .rev()
+            .find(|e| has_prefix(ids, &e.ids) && accept(e.ids.len(), &e.state))?;
         hit.last = self.tick;
         hit.hits = hit.hits.saturating_add(1);
         Some((hit.ids.len(), &hit.state))
@@ -172,6 +187,33 @@ impl<T> PrefixCache<T> {
                 .checked_add(size_of_val(ids))
                 .is_some_and(|cost| cost <= self.max_bytes)
     }
+
+    fn remove(&mut self, i: usize) -> Entry<T> {
+        let old = self.entries.remove(i);
+        for e in &mut self.entries {
+            if e.fallback == old.ids.len() && has_prefix(&e.ids, &old.ids) {
+                e.fallback = old.fallback;
+            }
+        }
+        old
+    }
+
+    // Link a new checkpoint to the longest retained prefix. A restored
+    // checkpoint may also be inserted between two existing ones. Track
+    // lengths so moving entries never invalidates a link.
+    fn link(&mut self, ids: &[u32]) -> usize {
+        for e in self.entries.iter_mut().rev() {
+            if e.ids.len() < ids.len() {
+                if has_prefix(ids, &e.ids) {
+                    return e.ids.len();
+                }
+            } else if e.fallback < ids.len() && has_prefix(&e.ids, ids) {
+                e.fallback = ids.len();
+            }
+        }
+        0
+    }
+
     /// Report whole snapshots retired for space to the second tier.
     /// A duplicate or superseded entry does not need to be archived.
     pub fn insert_evicting(
@@ -188,14 +230,18 @@ impl<T> PrefixCache<T> {
         }
         let cost = bytes + size_of_val(ids);
         let mut hits = 0;
-        if let Some(i) = self.entries.iter().position(|e| e.ids.as_ref() == ids) {
+        if let Some(i) = self
+            .entries
+            .iter()
+            .position(|e| e.ids.len() == ids.len() && has_prefix(ids, &e.ids))
+        {
             let old = &mut self.entries[i];
             old.last = self.tick;
             if !upgrade(&old.state, &state) {
                 return false;
             }
             hits = old.hits;
-            self.entries.swap_remove(i);
+            self.remove(i);
         }
         self.used = loop {
             if self.entries.len() < self.limit
@@ -214,8 +260,12 @@ impl<T> PrefixCache<T> {
                         Boundary::Tail | Boundary::Page => 1,
                         _ => 2,
                     };
-                    let value =
-                        (e.ids.len() as u64).saturating_mul(credit + u64::from(e.hits.min(6)));
+                    // Dropping several nearby answers from one batch costs
+                    // only the suffix after the last retained checkpoint.
+                    // Losing another conversation's only checkpoint costs
+                    // the entire prompt.
+                    let saved = e.ids.len() - e.fallback;
+                    let value = (saved as u64).saturating_mul(credit + u64::from(e.hits.min(6)));
                     // Completing a reply inserts a second checkpoint.
                     // Give its just-used prompt priority over unrelated
                     // older work, even if that work was much longer.
@@ -223,17 +273,23 @@ impl<T> PrefixCache<T> {
                 })
                 .unwrap()
                 .0;
-            let old = self.entries.swap_remove(victim);
+            let old = self.remove(victim);
             evict(old.ids, old.kind, old.state);
         };
-        self.entries.push(Entry {
-            ids: ids.into(),
-            state,
-            bytes: cost,
-            last: self.tick,
-            hits,
-            kind,
-        });
+        let fallback = self.link(ids);
+        let at = self.entries.partition_point(|e| e.ids.len() <= ids.len());
+        self.entries.insert(
+            at,
+            Entry {
+                ids: ids.into(),
+                fallback,
+                state,
+                bytes: cost,
+                last: self.tick,
+                hits,
+                kind,
+            },
+        );
         true
     }
     pub fn clear(&mut self) {
@@ -332,6 +388,22 @@ mod tests {
         assert!(c.longest(&[1]).is_none());
         assert!(!c.insert(&[1, 2], Boundary::Tail, 30, "duplicate"));
     }
+
+    #[test]
+    fn identical_endings_do_not_hide_an_edit_in_the_middle() {
+        let mut c = PrefixCache::new(4, 4096);
+        let mut ids = [42; 256];
+        assert!(c.insert(&ids, Boundary::Tail, 32, "original"));
+        assert!(c.insert(&ids[..64], Boundary::Page, 32, "shared"));
+        ids[126] = 77;
+        assert_eq!(c.matched(&ids, |_, _| true), Some(64));
+        assert_eq!(c.longest(&ids), Some((64, &"shared")));
+        assert!(c.insert(&ids, Boundary::Tail, 32, "edited"));
+        assert_eq!(c.longest(&ids), Some((256, &"edited")));
+        ids[126] = 42;
+        assert_eq!(c.longest(&ids), Some((256, &"original")));
+    }
+
     #[test]
     fn short_prompt_survives_its_own_reply_after_a_long_read() {
         let mut c = PrefixCache::new(4, 1 << 20);
@@ -346,6 +418,52 @@ mod tests {
         assert_eq!(c.longest(&[2, 3, 4, 5, 6, 7]), Some((5, &5)));
         assert_eq!(c.longest(&[1; 11264]), Some((11264, &11264)));
         assert_eq!(c.len(), 4);
+    }
+
+    #[test]
+    fn edited_prompts_survive_several_branches_of_one_large_request() {
+        let mut c = PrefixCache::new(8, 1 << 20);
+        let mut old = vec![1; 18432];
+        c.insert(&old, Boundary::Page, 32, ());
+        for i in 0..7 {
+            old.push(i);
+            c.insert(&old, Boundary::Tail, 32, ());
+            old.pop();
+        }
+        for id in 2..=4 {
+            let prompt = vec![id; 16384];
+            assert!(c.longest(&prompt).is_none());
+            c.insert(&prompt[..16128], Boundary::Page, 32, ());
+            c.insert(&prompt, Boundary::Tail, 32, ());
+        }
+        for id in 2..=4 {
+            let mut edited = vec![id; 16384];
+            edited[16200] = 9;
+            assert_eq!(c.longest(&edited), Some((16128, &())));
+        }
+    }
+
+    #[test]
+    fn prefix_links_follow_upgrades_eviction_and_out_of_order_insertions() {
+        let mut c = PrefixCache::new(9, 500);
+        for i in 0..240 {
+            let mut ids = vec![1; (i * 13) % 17 + 1];
+            if ids.len() > 2 {
+                ids[2] = ((i / 3) % 4) as u32;
+            }
+            c.longest(&ids);
+            c.insert_if(&ids, Boundary::Tail, (i * 7) % 80, i, |_, _| true);
+            for entry in &c.entries {
+                let expected = c
+                    .entries
+                    .iter()
+                    .filter(|e| e.ids.len() < entry.ids.len() && entry.ids.starts_with(&e.ids))
+                    .map(|e| e.ids.len())
+                    .max()
+                    .unwrap_or_default();
+                assert_eq!(entry.fallback, expected);
+            }
+        }
     }
 
     #[test]

@@ -42,6 +42,8 @@ The main arithmetic paths are WMMA matrix tiles for groups of similar inputs and
 
 Two settings address different types of reuse. `--cache-mib` sets the device budget for completed prefixes. `MOEON_HOST_CACHE_MIB` can add space in RAM for older conversation checkpoints. Neither controls the number of resident expert weights. Use `--hot` for that.
 
+Each cache tracks the longest shorter checkpoint that matches every token up to that point. When choosing an entry to evict, it weighs the number of positions that would need recomputation along with recency and hit count. For example, four answers to the same 16K prompt can each fall back to that prompt. Evicting a different conversation's only checkpoint may cost its entire history.
+
 For active conversations, [KV streaming](setup.md#keeping-older-live-kv-pages-in-ram) moves sealed blocks into registered host memory. The newest pages remain writable in VRAM. A prefill can reuse two temporary GPU allocations across all eight attention layers. The scheduler restores the original page pointers before running the draft or interrupting the pass. Run `cargo run --locked --release --example spill` with `MOEON_MODEL` and `MOEON_MTP` to compare scores, proposals, rollback and restores with the resident path.
 
 The target and draft search the same page layout. An optional parallel page table points to the GPU copies of the 128 index columns. Zero entries use the original 640-column rows. During decode, the model can reuse the score buffer to gather up to 2,048 selected key/value pairs per query and share them across its 16 heads. Each query keeps its own causal limit.
