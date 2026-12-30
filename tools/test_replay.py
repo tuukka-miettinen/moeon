@@ -100,13 +100,16 @@ class UsageTest(unittest.TestCase):
     def test_usage_counts_deltas_and_keeps_current_limits(self):
         old = dict(process_cpu_s=2.5, expert_bytes=200, vram_experts=42)
         new = dict(process_cpu_s=3.25, expert_bytes=800, vram_experts=38, busy_cache=True,
-                   cpu_workers=6, long_prefill_cpu_rows=384)
+                   cpu_workers=6, long_prefill_cpu_rows=384,
+                   gpu_pacing=dict(junction_c=90, prefill_junction_c=86, stop_c=95))
         phase = usage(old, new)
         self.assertEqual(phase["process_cpu_s"], 0.75)
         self.assertEqual(phase["expert_bytes"], 600)
         self.assertEqual(phase["vram_experts"], 38)
         self.assertEqual(phase["cpu_workers"], 6)
         self.assertEqual(phase["long_prefill_cpu_rows"], 384)
+        self.assertEqual(phase["gpu_pacing"], new["gpu_pacing"])
+        self.assertIsNone(usage({}, old)["gpu_pacing"])
         self.assertIs(phase["busy_cache"], True)
 
     def test_missing_and_reset_counters_do_not_look_like_savings(self):

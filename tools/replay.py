@@ -163,7 +163,7 @@ def usage(before, after):
         a, b = before.get(key), after.get(key)
         result[key] = b - a if a is not None and b is not None and b >= a else None
     for key in ("cpu_workers", "bulk_cpu_workers", "prefill_cpu_rows", "long_prefill_cpu_rows",
-                "busy_cache", "vram_experts", "workspace_experts", "cpu_pacing",
+                "busy_cache", "vram_experts", "workspace_experts", "cpu_pacing", "gpu_pacing",
                 "kv_spill_gib", "kv_window", "kv_spill_bytes", "kv_index_bytes"):
         result[key] = after.get(key)
     return result

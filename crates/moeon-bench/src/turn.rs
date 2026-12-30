@@ -230,7 +230,7 @@ pub fn bench(dir: &Path, c: Config, prefill: usize, steps: usize, clients: &[usi
         "scope":"model only, synchronized logits and CPU argmax, forced continuation, warm expert cache shared across client counts",
         "gpu":e.device_info().name,"load_s":load,"batch":c.batch,"resident_experts_per_layer":c.hot,"context":c.context,
         "cpu_workers": workers,"bulk_cpu_workers":bulk,"cpu_sensor":e.monitor.cpu,
-        "cpu_pacing":e.monitor.cpu_pacing(),
+        "cpu_pacing":e.monitor.cpu_pacing(),"gpu_pacing":e.monitor.gpu_pacing(),
         "prefill_cpu_rows":rows,"long_prefill_cpu_rows":long_rows,
         "busy_cache":e.busy_cache_enabled(),
         "prefill":{"tokens":prefill,"seconds":cold,"tokens_per_second":prefill as f64/cold,

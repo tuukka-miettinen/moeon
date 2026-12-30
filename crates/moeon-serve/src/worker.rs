@@ -533,7 +533,7 @@ impl Queue {
         let mut s = json!({"active":n,"queued":self.pending.len(),"running":n,
             "precision_profile":model.precision_profile(),
             "cpu_workers":small,"bulk_cpu_workers":bulk,
-            "cpu_pacing":model.monitor.cpu_pacing(),
+            "cpu_pacing":model.monitor.cpu_pacing(),"gpu_pacing":model.monitor.gpu_pacing(),
             "prefill_cpu_rows":rows,"long_prefill_cpu_rows":long_rows,
             "busy_cache":model.busy_cache_enabled(),
             "expert_bytes":model.traffic.expert_bytes(),

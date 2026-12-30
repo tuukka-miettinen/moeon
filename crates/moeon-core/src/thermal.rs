@@ -38,6 +38,27 @@ pub struct Sensor {
     path: PathBuf,
 }
 
+const DEFAULT_JUNCTION_C: u8 = 90;
+
+/// Effective hotspot pause thresholds at the last fan reading, and the
+/// independent stop temperature for every monitored GPU sensor.
+#[derive(Clone, Debug, Serialize)]
+pub struct GpuPacing {
+    junction_c: f32,
+    prefill_junction_c: f32,
+    stop_c: f32,
+}
+
+impl GpuPacing {
+    fn check(&self, name: &str, c: f32) -> Result<()> {
+        ensure!(
+            c > 0. && c < self.stop_c,
+            "GPU thermal stop at {name} {c} °C"
+        );
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct CpuPacing {
     target_c: f32,
@@ -90,13 +111,15 @@ pub struct Monitor {
     resumed: Instant,
 }
 fn junction_target(setting: Option<&str>) -> Result<f32> {
-    let Some(value) = setting else { return Ok(79.) };
+    let Some(value) = setting else {
+        return Ok(f32::from(DEFAULT_JUNCTION_C));
+    };
     let c = value
         .parse::<u8>()
         .context("MOEON_JUNCTION_C needs an integer in Celsius")?;
     ensure!(
-        (65..=85).contains(&c),
-        "MOEON_JUNCTION_C needs a value from 65 to 85"
+        (65..=DEFAULT_JUNCTION_C).contains(&c),
+        "MOEON_JUNCTION_C needs a value from 65 to {DEFAULT_JUNCTION_C}"
     );
     Ok(f32::from(c))
 }
@@ -141,8 +164,6 @@ impl Monitor {
         } else {
             None
         };
-        // Leave extra margin for long dispatches. The independent 90 °C
-        // read limit and the quiet profile do not depend on this setting.
         let junction_c = junction_target(std::env::var("MOEON_JUNCTION_C").ok().as_deref())?;
         let cpu_pacing =
             CpuPacing::new(quiet, std::env::var("MOEON_CPU_TARGET_C").ok().as_deref())?;
@@ -179,6 +200,24 @@ impl Monitor {
     pub fn sensors(&self) -> &[Sensor] {
         &self.sensors
     }
+    pub fn gpu_pacing(&self) -> GpuPacing {
+        // Keep the existing 3 °C margin for lower targets. Longer dispatches
+        // need extra headroom at the new 90 °C default.
+        let prefill = (self.junction_c - 3.).min(86.);
+        let (junction_c, prefill_junction_c) = if self.quiet {
+            (69., 69.)
+        } else if self.rpm == 0 {
+            // Allow automatic fans to start. A missing reading also maps to zero.
+            (self.junction_c.min(74.), prefill.min(72.))
+        } else {
+            (self.junction_c, prefill)
+        };
+        GpuPacing {
+            junction_c,
+            prefill_junction_c,
+            stop_c: 95.,
+        }
+    }
     pub fn cpu_pacing(&self) -> Option<&CpuPacing> {
         self.cpu.as_ref().map(|_| &self.cpu_pacing)
     }
@@ -187,9 +226,10 @@ impl Monitor {
     }
     pub fn read(&mut self) -> Result<f32> {
         let mut high = 0f32;
+        let gpu = self.gpu_pacing();
         for sensor in &mut self.sensors {
             let v = fs::read_to_string(&sensor.path)?.trim().parse::<i32>()? as f32 / 1000.;
-            ensure!(v > 0. && v < 90., "thermal stop at {} {v} °C", sensor.name);
+            gpu.check(&sensor.name, v)?;
             sensor.current_c = v;
             sensor.peak_c = sensor.peak_c.max(v);
             high = high.max(v);
@@ -212,6 +252,7 @@ impl Monitor {
         self.pace(d, false)
     }
     fn should_pause(&self, large: bool, margin: f32) -> bool {
+        let gpu = self.gpu_pacing();
         let cpu_limit = if margin > 0. {
             self.cpu_pacing.resume_below_c
         } else {
@@ -220,23 +261,17 @@ impl Monitor {
         self.cpu.as_ref().is_some_and(|s| s.current_c >= cpu_limit)
             || self.sensors.iter().any(|s| {
                 let threshold = match s.name.as_str() {
-                    "junction" if self.quiet => 69.,
+                    "junction" if large => gpu.prefill_junction_c,
+                    "junction" => gpu.junction_c,
                     "edge" if self.quiet => 57.,
                     "mem" if self.quiet => 72.,
-                    // Automatic fans can be stationary after an idle period.
-                    // Ramp up on a lower budget until the tachometer reports
-                    // rotation. A missing reading keeps the same margin.
-                    "junction" if self.rpm == 0 && large => (self.junction_c - 3.).min(72.),
-                    "junction" if self.rpm == 0 => self.junction_c.min(74.),
-                    "junction" if large => self.junction_c - 3.,
-                    "junction" => self.junction_c,
                     "mem" => 83.,
                     _ => 76.,
                 };
                 s.current_c >= threshold - margin
             })
     }
-    // Increase cooling gradually as we approach any thermal limit. The
+    // Increase cooling gradually near any thermal limit. The
     // separate RPM term keeps a warm heatsink from oscillating between
     // short bursts and long rests when the junction cools quickly.
     fn cooling_ratio(&self, large: bool) -> f64 {
@@ -359,9 +394,11 @@ mod tests {
     }
     #[test]
     fn pacing_target_has_a_bounded_range() {
-        assert_eq!(junction_target(None).unwrap(), 79.);
-        assert_eq!(junction_target(Some("85")).unwrap(), 85.);
-        for setting in ["64", "86", "90", "-1", "bad", "NaN", ""] {
+        assert_eq!(junction_target(None).unwrap(), 90.);
+        for c in 65..=90 {
+            assert_eq!(junction_target(Some(&c.to_string())).unwrap(), c as f32);
+        }
+        for setting in ["64", "91", "95", "90.5", "-1", "bad", "NaN", ""] {
             assert!(junction_target(Some(setting)).is_err());
         }
     }
@@ -369,7 +406,7 @@ mod tests {
         Monitor {
             quiet,
             cpu_pacing: CpuPacing::new(quiet, target).unwrap(),
-            junction_c: 79.,
+            junction_c: junction_target(None).unwrap(),
             sensors: vec![
                 sensor("junction", 59.),
                 sensor("mem", 60.),
@@ -382,6 +419,51 @@ mod tests {
             rpm: 0,
             peak_rpm: 0,
             paused: Duration::ZERO,
+        }
+    }
+
+    #[test]
+    fn hotspot_pause_and_resume_follow_fan_state_and_batch_size() {
+        for (quiet, rpm, setting, small, prefill) in [
+            (false, 800, None, 90., 86.),
+            (false, 800, Some("90"), 90., 86.),
+            (false, 800, Some("89"), 89., 86.),
+            (false, 800, Some("84"), 84., 81.),
+            (false, 0, None, 74., 72.),
+            (false, 0, Some("65"), 65., 62.),
+            (true, 800, None, 69., 69.),
+            (true, 0, None, 69., 69.),
+        ] {
+            let mut m = monitor(quiet, None);
+            m.rpm = rpm;
+            m.junction_c = junction_target(setting).unwrap();
+            for (large, pause) in [(false, small), (true, prefill)] {
+                for margin in [0., 1.] {
+                    m.sensors[0].current_c = pause - margin;
+                    assert!(m.should_pause(large, margin));
+                    m.sensors[0].current_c -= 0.001;
+                    assert!(!m.should_pause(large, margin));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_and_cpu_stops_are_independent_of_pacing() {
+        for quiet in [false, true] {
+            let mut m = monitor(quiet, Some("85"));
+            for rpm in [0, 800] {
+                m.rpm = rpm;
+                let gpu = m.gpu_pacing();
+                for sensor in &m.sensors {
+                    assert!(gpu.check(&sensor.name, 90.).is_ok());
+                    assert!(gpu.check(&sensor.name, 94.999).is_ok());
+                    for c in [0., -1., 95., 95.001, f32::NAN] {
+                        assert!(gpu.check(&sensor.name, c).is_err());
+                    }
+                }
+                assert!(m.cpu_pacing.check(90.).is_err());
+            }
         }
     }
 
@@ -401,7 +483,7 @@ mod tests {
         assert!(!m.sample_due(false, now + Duration::from_millis(14)));
         assert!(m.sample_due(false, now + Duration::from_millis(15)));
         // A sample taken during decode can already exceed the prefill limit.
-        m.sensors[0].current_c = m.junction_c - 3.;
+        m.sensors[0].current_c = 86.;
         assert!(m.sample_due(true, now));
         assert!(!m.sample_due(false, now));
         m = monitor(true, None);
@@ -483,21 +565,6 @@ mod tests {
         m.sensors[1].current_c = 60.;
         m.cpu = Some(sensor("cpu", 66.));
         assert!(m.cooling_ratio(false) >= 1.);
-        m = monitor(false, None);
-        assert!(!m.should_pause(false, 0.));
-        m.junction_c = 85.;
-        m.rpm = 0;
-        m.sensors[0].current_c = 72.;
-        assert!(m.should_pause(true, 0.));
-        assert!(!m.should_pause(false, 0.));
-        m.sensors[0].current_c = 74.;
-        assert!(m.should_pause(false, 0.));
-        m.rpm = 450;
-        m.sensors[0].current_c = 82.;
-        assert!(m.should_pause(true, 0.));
-        assert!(!m.should_pause(false, 0.));
-        m.sensors[0].current_c = 85.;
-        assert!(m.should_pause(false, 0.));
         m = monitor(true, None);
         for rpm in [800, 850, 950, 1050, 1150] {
             let prev = m.cooling_ratio(false);
