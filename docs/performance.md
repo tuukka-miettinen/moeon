@@ -1690,6 +1690,8 @@ python3 tools/interleave.py --marker 441317 --length 8192 --tokens 128 --long-fi
 
 The first command starts the long read on the first text event of a coding reply. The second waits for admission of the long read and then sends the coding request. Both use a synthetic approval code for the long request. This client reports gaps between text events, so the numbers include transport jitter and the effects of speculative bursts.
 
+To measure a large append to an existing conversation, start an idle server with at least two slots, `--context 262144` and `--cache-mib 4096`. Run `python3 tools/interleave.py --marker 724381 --history 131072 --length 147456 --tokens 384 --long-first`. The client checks the approval code before and after the append and requires reuse through the last page checkpoint. The separate `history` timing covers the cold read. Choose a fresh marker when repeating the test on the same server.
+
 | Test | First coding text | Largest coding gap | Coding reply total | Long read total |
 | --- | ---: | ---: | ---: | ---: |
 | Coding first, earlier scheduler | 257 ms | 2,988 ms | 8.89 s | 5.82 s |

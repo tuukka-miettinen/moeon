@@ -10,11 +10,12 @@ from agents import complete
 from replay import get, idle, per_second
 
 
-def fixture(marker, rows, pad, percent):
-    """The embedded code occurs exactly once."""
+def fixture(marker, rows, pad, percent, *, prefix_rows=None):
+    """Keep the one approval code in the same row when extending a prefix."""
     lines = [f"job {i:06d} queue {i % 5} state ready runtime {i % 100:02d}\n" for i in range(rows)]
     answer = f"{(marker * 1777) % 900000 + 100000:06d}"
-    lines.insert(rows * percent // 100, f"build approval code = {answer}\n")
+    start = rows if prefix_rows is None else prefix_rows
+    lines.insert(start * percent // 100, f"build approval code = {answer}\n")
     prompt = (f"Run {marker:06d}\n" + "".join(lines) + " ok" * pad +
               "\nWhich six digits are the build approval code? Output only the six digits.")
     return [dict(role="user", content=prompt)], answer

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Measure a streaming reply interrupted by a long prompt or a large image.
 
-The long prompt starts when the interactive stream has returned its first
-text. Record gaps between visible streaming events. No tool execution.
+Start the background prompt on the first coding text event, or admit the
+background work first with --long-first. An optional --history request
+warms the log prefix before timing either stream. No tool execution.
 """
 import argparse
 import concurrent.futures
@@ -13,8 +14,34 @@ import threading
 import time
 import urllib.request
 
+from agents import complete
 from context import fixture
 from replay import get, idle, prompt
+
+
+def log_prompt(marker, length, history=0):
+    rows = (length - 35) // 13
+    prefix = (history - 35) // 13 if history else None
+    return fixture(marker, rows, length - 34 - rows * 13, 5, prefix_rows=prefix)
+
+
+def prime(args):
+    """Create a long history before either timed request begins."""
+    messages, answer = log_prompt(args.marker, args.history)
+    msg, timing = complete(args.base, messages=messages, reasoning_effort="none", max_tokens=32,
+                           timeout=14400 if args.history >= 262144 else 600)
+    if timing["cache_n"] or timing["prompt_n"] != args.history:
+        raise RuntimeError("expected a cold history of the requested size, try a fresh marker")
+    if msg["content"].strip() != answer or timing["finish"] != "stop":
+        raise RuntimeError("failed to retrieve the approval code before extending the history")
+    return timing
+
+
+def check_history(history, cached):
+    # The server retains a page boundary before the last 128 tokens.
+    # The new log rows replace the old trailing padding and question.
+    if history and not (history - 128) // 256 * 256 <= cached <= history:
+        raise RuntimeError(f"expected a prefix near {history} tokens, got {cached}, check --cache-mib")
 
 
 def stream(args, started, interactive):
@@ -28,8 +55,7 @@ def stream(args, started, interactive):
         messages = [dict(role="user", content=task(solid(blue, 1540, 1540)))]
         expected = "blue"
     else:
-        n = (args.length - 35) // 13
-        messages, expected = fixture(args.marker, n, args.length - 34 - n * 13, 5)
+        messages, expected = log_prompt(args.marker, args.length, args.history)
     body = dict(model="nemochonk", messages=messages, temperature=0, seed=1,
                 reasoning_effort="none", priority=1 if interactive else 0,
                 max_tokens=args.tokens if interactive else 32, stream=True,
@@ -96,6 +122,8 @@ def main():
     background = parser.add_mutually_exclusive_group()
     background.add_argument("--length", type=int, default=8192)
     background.add_argument("--image", action="store_true", help="use a cold full-size PNG with --mmproj")
+    parser.add_argument("--history", type=int, default=0,
+                        help="warm this many log tokens before testing an extension to --length")
     parser.add_argument("--long-first", action="store_true", help="admit the long prompt first")
     parser.add_argument("--tokens", type=int, default=128)
     args = parser.parse_args()
@@ -110,7 +138,10 @@ def main():
     if not (0 <= args.marker <= 999999 and 128 <= args.length <= health["max_ctx"]-32
             and 16 <= args.tokens <= 4096):
         parser.error("check marker, length and tokens")
+    if args.history and (args.image or not 1024 <= args.history < args.length):
+        parser.error("--history requires a text prompt and 1024 <= history < length")
     ready = threading.Event()
+    history = prime(args) if args.history else None
     before = idle(args.base)
     with concurrent.futures.ThreadPoolExecutor(2) as pool:
         first = pool.submit(stream, args, ready, not args.long_first)
@@ -124,7 +155,7 @@ def main():
             a, b = b, a
     after = idle(args.base)
     projections = after.get("image_projections", 0) - before.get("image_projections", 0)
-    print(json.dumps(dict(marker=args.marker, long_first=args.long_first,
+    print(json.dumps(dict(marker=args.marker, long_first=args.long_first, history=history,
                           image_projections=projections,
                           interleaved_steps=after.get("interleaved_steps", 0)
                           - before.get("interleaved_steps", 0), interactive=a, background=b,
@@ -132,6 +163,7 @@ def main():
                           passes=after["passes"]-before["passes"],
                           sensors=after["sensors"], peak_rpm=after["peak_fan_rpm"]), indent=2))
     t = b["timing"]
+    check_history(args.history, t["cache_n"])
     if args.image and projections != 1:
         raise SystemExit("expected one new projection, use an idle server and a fresh marker")
     if not (a["correct"] and b["correct"] and t["cache_n"]+t["prompt_n"] == args.length):

@@ -7,10 +7,39 @@ from argparse import Namespace
 from unittest.mock import patch
 
 from draft import LONG_CASE, task
-from interleave import stream
+from interleave import check_history, log_prompt, prime, stream
 
 
 class ConcurrentRequests(unittest.TestCase):
+    def test_long_log_extension_keeps_the_approval_code_in_place(self):
+        warm, code = log_prompt(418023, 32768)
+        long, expected = log_prompt(418023, 49152, 32768)
+        prefix = warm[0]["content"].rsplit("\n", 2)[0]
+        self.assertIn(f"build approval code = {code}", prefix)
+        self.assertEqual(expected, code)
+        self.assertTrue(long[0]["content"].startswith(prefix + "\njob "))
+        self.assertEqual(long[0]["content"].count("build approval code ="), 1)
+
+    def test_history_must_be_reused_to_the_last_checkpoint(self):
+        check_history(0, 0)
+        check_history(32768, 32512)
+        check_history(32769, 32512)
+        for cached in (0, 32256, 32769):
+            with self.subTest(cached=cached), self.assertRaises(RuntimeError):
+                check_history(32768, cached)
+
+    @patch("interleave.complete")
+    def test_priming_needs_a_cold_prompt_and_correct_answer(self, complete):
+        args = Namespace(base="http://example.invalid", marker=418023, history=32768)
+        timing = dict(cache_n=0, prompt_n=args.history, finish="stop")
+        complete.return_value = (dict(content="426871"), timing)
+        self.assertEqual(prime(args), timing)
+        for text, stats in [("123456", timing), ("426871", dict(timing, cache_n=1)),
+                            ("426871", dict(timing, finish="length"))]:
+            complete.return_value = (dict(content=text), stats)
+            with self.assertRaises(RuntimeError):
+                prime(args)
+
     def test_long_draft_prompt_is_opt_in(self):
         long = task(LONG_CASE)
         self.assertEqual(long.count("\njob "), 2480)

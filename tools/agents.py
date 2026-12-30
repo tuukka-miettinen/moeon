@@ -17,9 +17,9 @@ TOOLS = [
 ]
 
 
-def complete(base, *, timeout=600, **body):
+def complete(base, *, timeout=600, max_tokens=128, **body):
     payload = dict(model="nemochonk", stream=True, stream_options={"include_usage": True},
-                   temperature=0, max_tokens=128, **body)
+                   temperature=0, max_tokens=max_tokens, **body)
     req = urllib.request.Request(
         base.rstrip("/") + "/v1/chat/completions", json.dumps(payload).encode(),
         {"Content-Type": "application/json"})
