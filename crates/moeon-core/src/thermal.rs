@@ -182,6 +182,9 @@ impl Monitor {
     pub fn cpu_pacing(&self) -> Option<&CpuPacing> {
         self.cpu.as_ref().map(|_| &self.cpu_pacing)
     }
+    pub fn is_quiet(&self) -> bool {
+        self.quiet
+    }
     pub fn read(&mut self) -> Result<f32> {
         let mut high = 0f32;
         for sensor in &mut self.sensors {

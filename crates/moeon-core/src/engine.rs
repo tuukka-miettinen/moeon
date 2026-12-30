@@ -1310,8 +1310,10 @@ impl Engine {
             let start = next;
             for i in start..last_layer {
                 pass.compensate = i < compensated;
-                pass.pace(count >= 512)?;
-                pass.tick("pace")?;
+                if count >= 512 || pass.quiet_pacing() {
+                    pass.pace(count >= 512)?;
+                    pass.tick("pace")?;
+                }
                 let next_read = if can_fuse_next {
                     if i + 1 < last_layer {
                         let nb = &self.model.blocks[i + 1];
@@ -1506,6 +1508,11 @@ impl Engine {
             }
             pass.tick("draftKV")?;
             let end = pass.host_start();
+            // Overlap normal short-batch sensor reads with the in-flight
+            // lm_head and draft KV work instead of idling the GPU mid-pass.
+            if count < 512 && !pass.quiet_pacing() {
+                pass.pace(false)?;
+            }
             d.sync()?;
             pass.host_mark("output_wait", end);
             let mut predictions = vec![];
@@ -1672,6 +1679,9 @@ struct Pass<'a> {
     profile: Option<std::cell::RefCell<std::collections::BTreeMap<&'static str, u64>>>,
 }
 impl Pass<'_> {
+    fn quiet_pacing(&self) -> bool {
+        self.monitor.as_ref().is_some_and(|m| m.borrow().is_quiet())
+    }
     fn pace(&self, large: bool) -> Result<()> {
         if let Some(m) = &self.monitor {
             m.borrow_mut().pace(self.d, large)?;
@@ -2960,6 +2970,11 @@ impl Pass<'_> {
         let before = self.profile.as_ref().map(|_| std::time::Instant::now());
         // Only the shortcut must have completed. The following attention
         // and shared FFN dispatches can run concurrently with the DMA.
+        // In normal short batches, check thermal sensors here while the
+        // GPU is busy running attention and routing toward b.routed.
+        if self.count < 512 && !self.quiet_pacing() {
+            self.pace(false)?;
+        }
         let t = self.host_start();
         self.wait_routed()?;
         self.host_mark("route_wait", t);
