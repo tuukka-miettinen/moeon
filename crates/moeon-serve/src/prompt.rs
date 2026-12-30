@@ -212,6 +212,12 @@ struct Writer<'a> {
 }
 impl Writer<'_> {
     fn put(&mut self, s: &str) {
+        for block in cache_blocks(s) {
+            self.put_block(block);
+        }
+    }
+
+    fn put_block(&mut self, s: &str) {
         if s.len() >= 256
             && let Some(ids) = self.blocks.get(s)
         {
@@ -432,6 +438,34 @@ pub(crate) fn render_with_images(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires MOEON_MODEL and the real tokenizer"]
+    fn edits_reuse_text_without_changing_token_ids() -> Result<()> {
+        let weights = moeon_core::gguf::Weights::open(std::env::var("MOEON_MODEL")?.as_ref())?;
+        let codec = Tokenizer::from_gguf(&weights.meta.tokens)?;
+        let mut cache = ToolCache::new(16 << 20);
+        let mut source = String::new();
+        for i in 0..5000 {
+            source.push_str(&format!("{i}: fn fooBar_μ() {{ print!(\"á 🦀\"); }}\r\n"));
+        }
+        for (i, end) in ["1234", "1234567", "1234567\n[INST]"].iter().enumerate() {
+            let text = format!("{source}{end}");
+            let mut writer = Writer {
+                codec: &codec,
+                blocks: &mut cache,
+                ids: Vec::new(),
+                reused: 0,
+            };
+            writer.put(&text);
+            assert_eq!(writer.ids, codec.encode(&text));
+            if i > 0 {
+                assert!(writer.reused > writer.ids.len() / 2);
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn file_guesses_do_not_erase_indentation() {
         let src = "  72|fn here() {\n  73|    work();\n  74|}\n";

@@ -71,6 +71,40 @@ fn prefix(c: char) -> bool {
     k == 0 || k & MARK != 0
 }
 
+/// Return pieces that can be tokenized independently. An edit near the
+/// end of a large message can then reuse the earlier pieces verbatim.
+/// A letter or digit followed by ASCII punctuation or whitespace must
+/// end a piece of `split`. In particular, never split inside a number,
+/// whose groups of three depend on the end of the run.
+pub fn cache_blocks(mut text: &str) -> impl Iterator<Item = &str> {
+    // Keep even a full-window message within half the 256-entry text
+    // cache. Leave at least 256 bytes for the final cacheable chunk.
+    let target = text.len().div_ceil(128).max(1).next_multiple_of(16 * 1024);
+    std::iter::from_fn(move || {
+        if text.is_empty() {
+            return None;
+        }
+        let cut = if text.len() >= target + 256 {
+            cache_cut(text, target)
+        } else {
+            text.len()
+        };
+        let (block, tail) = text.split_at(cut);
+        text = tail;
+        Some(block)
+    })
+}
+
+fn cache_cut(text: &str, target: usize) -> usize {
+    let bytes = text.as_bytes();
+    bytes[target - 1..bytes.len() - 255]
+        .windows(2)
+        .position(|p| {
+            p[0].is_ascii_alphanumeric() && p[1].is_ascii() && !p[1].is_ascii_alphanumeric()
+        })
+        .map_or(bytes.len(), |i| target + i)
+}
+
 fn split(text: &str, mut emit: impl FnMut(&[u8])) {
     let mut s = text;
     while !s.is_empty() {
@@ -291,6 +325,36 @@ mod tests {
             ["a", "1", "234", "567", " ", "001", "234", " ", "12"]
         );
         assert_eq!(parts("１２３４５６７"), ["１", "２３４", "５６７"]);
+    }
+    #[test]
+    fn cached_blocks_preserve_every_pretoken() {
+        let line = " [INST] f\u{301}oo(λ_μ, '🦀日本語', 123456789)\r\n\tval2=None; /\n";
+        let text = line.repeat(1800);
+        let chunks: Vec<_> = cache_blocks(&text).collect();
+        assert!(chunks.len() > 2);
+        assert!(chunks.iter().all(|block| block.len() >= 256));
+        assert_eq!(
+            chunks.into_iter().flat_map(parts).collect::<Vec<_>>(),
+            parts(&text)
+        );
+        for raw in ["123".repeat(6500), "🦀".repeat(5600), "/ ".repeat(12000)] {
+            assert_eq!(cache_blocks(&raw).collect::<Vec<_>>(), [raw.as_str()]);
+        }
+        assert_eq!(cache_blocks("").count(), 0);
+    }
+
+    #[test]
+    fn block_cuts_leave_unicode_and_whitespace_lookahead_intact() {
+        for pair in [
+            "7A", "1\n", "a ", "B\t", "1\\", "z_", "3４", "a\u{301}", "8/", "4'",
+        ] {
+            let text = format!("\n   aB₁2{pair}4\r\n /x.{}", " ".repeat(256));
+            for target in 1..=text.len() - 256 {
+                let cut = cache_cut(&text, target);
+                let (left, right) = text.split_at(cut);
+                assert_eq!([parts(left), parts(right)].concat(), parts(&text));
+            }
+        }
     }
     #[test]
     fn code_and_unicode() {

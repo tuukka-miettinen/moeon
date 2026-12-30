@@ -252,8 +252,8 @@ impl Block {
     }
 }
 
-/// Recent tool catalogs and results are separated by control tokens, so
-/// caching the full text of such a block cannot change a BPE boundary.
+/// Cache text between control tokens or at boundaries that the
+/// tokenizer guarantees it can encode independently.
 pub struct ToolCache {
     queue: VecDeque<Block>,
     used: usize,
