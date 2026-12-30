@@ -9,7 +9,7 @@ First preview for running [Pi and Hermes](docs/agents.md) on Linux with AM4, DDR
 - Stream text and tool calls through the local chat completions endpoint. Multiple conversations can share prompt computation and reuse cached prefixes.
 - Use an optional Q8_0 MTP head for speculative decoding. The target model verifies proposals. The client controls tool execution.
 - Supply inline images with the optional BF16 projector. Extend the default 65,536 positions up to 1,048,576 and optionally [keep older live KV pages in RAM](docs/setup.md#keeping-older-live-kv-pages-in-ram).
-- [Built-in thermal management](docs/setup.md#thermal-management) pauses and resumes inference automatically on AM4. Check temperatures, fan speed and time spent cooling in `/stats`. Moeon leaves fan curves and power limits unchanged.
+- [Built-in thermal management](docs/setup.md#thermal-management) pauses and resumes inference automatically on AM4. With fans running, the default hotspot target is 90 °C and large prefills pause at 86 °C. The CPU target is 85 °C. GPU readings of 95 °C or CPU readings of 90 °C stop inference. Check the effective thresholds and cooling time in `/stats`.
 
 ### Precision
 
@@ -20,4 +20,4 @@ First preview for running [Pi and Hermes](docs/agents.md) on Linux with AM4, DDR
 
 - Keep the unauthenticated server on loopback. GPU kernels target gfx1100. Other cards, models and quantizations have no release validation.
 - A cold long prompt can take minutes. A retained prefix makes a small edit much faster. Server restarts, eviction or changes near the beginning can require a full replay.
-- [HTTP measurements](docs/performance.md#v010-source-preview) include both public defaults and a tuned configuration. Cooling reduced sustained prefill throughput at 4K and 16K. [Adaptive thermal pacing](docs/handoff.md#adaptive-thermal-pacing) is planned for v0.1.1.
+- [HTTP measurements](docs/performance.md#http-replay-with-the-new-thermal-defaults) cover the 90 °C default and [earlier runs](docs/performance.md#v010-source-preview) at 79 °C and 84 °C. Cooling can reduce sustained prefill throughput. [Adaptive thermal pacing](docs/handoff.md#adaptive-thermal-pacing) is planned for v0.1.1.

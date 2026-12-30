@@ -2,7 +2,23 @@
 
 The main question is how long a coding agent waits for the next usable answer. A raw matrix rate, a fixed-history replay and a generated tool call measure different things.
 
-For AM4 and a dedicated RX 7900 XTX, start with [the AM4 profile](#am4-profile). See [the v0.1.0 replays](#v010-source-preview) for the public defaults and [the engine comparison](#engine-comparison-on-am4) for matching HTTP requests. Earlier entries preserve their original revisions and settings.
+For AM4 and a dedicated RX 7900 XTX, start with [the AM4 profile](#am4-profile). See the [current thermal defaults](#http-replay-with-the-new-thermal-defaults), [earlier v0.1.0 replays](#v010-source-preview) at 79 °C and 84 °C, and [engine comparison](#engine-comparison-on-am4) with matching HTTP requests. Earlier entries preserve their original revisions and settings.
+
+## HTTP replay with the new thermal defaults
+
+Moeon `d3e2cc0` repeated the [v0.1.0 requests](#v010-source-preview) on the same Ryzen 7 5700X and RX 7900 XTX at 283 W. The [AM4 launcher](#am4-profile) used the default Moeon profile and a fresh server for each row. With the fans running, the [hotspot thresholds](setup.md#thermal-management) were 90 °C for small batches and 86 °C for large prefills. The CPU target stayed at 85 °C. The independent test supervisor kept its 89 °C GPU and 88 °C CPU stops.
+
+The 4K and 16K columns show median **prefill / decode tok/s** including cooling, with 4,096 or 16,360 uncached input tokens and 128 generated tokens. Start and peak are the server’s junction readings before the first request and through the replay. The draft rows used the Q8_0 head and a local expert histogram.
+
+| Settings | Rounds | Start | Peak | 4K prefill / decode | 16K prefill / decode |
+|---|---:|---:|---:|---:|---:|
+| Text only | 1–3 | 35 °C | 74 °C | 5,347 / 123.2 | 5,196 / 131.0 |
+| Draft and profile | 1–3 | 45 °C | 80 °C | 5,201 / 168.2 | 5,130 / 173.2 |
+| Draft and profile | 4–6 | 49 °C | 86 °C | 5,199 / 167.6 | 5,087 / 171.3 |
+
+The [three replays](results/am4-v010-thermal.json) matched both request and response hashes for all 24 uncached prompts from `07cb3e8`. Four follow-ups with drafting also matched. Repeating the 16K prompt reused all 16,360 positions and took 20 ms to the first reasoning token. The 128-token generations used the entire budget on reasoning.
+
+Across all 12 requests in the six-round run, cooling took 204 ms, including 152 ms on the first 4K request. The server recorded no decode cooling. The [earlier six-round run](results/am4-v010-http.json) at 84 °C started at 54 °C and recorded 6.40 s of cooling. The new run started 5 °C cooler. Starting temperature and fan behavior also affect these numbers, so the difference cannot be attributed to the target change alone.
 
 ## v0.1.0 source preview
 
@@ -29,7 +45,7 @@ Throughput is in tokens per second. Start °C is the junction temperature before
 | Rebuilt Moeon (increased precision) | 1–3 | 53 | 4,096 | 2,810 / 3,608 | 164.8 / 164.8 | 305 ms | 1.48 s |
 | Rebuilt Moeon (increased precision) | 1–3 | 53 | 16,360 | 2,750 / 3,515 | 168.5 / 168.5 | 1,295 ms | 5.98 s |
 
-The first four rows use the public 79 °C target without a local expert profile. They use the v0.1.0 engine. The remaining rows use the Q8_0 draft head, a [local expert histogram](#build-a-local-expert-profile) and an 84 °C target. Those settings are specific to this machine. A different expert placement can change both timing and outputs.
+The first four rows used the former 79 °C target and a 76 °C large-prefill threshold without a local expert profile. The remaining rows used the Q8_0 draft head, a [local expert histogram](#build-a-local-expert-profile) and an 84 °C target with an 81 °C large-prefill threshold. A different expert placement can change both timing and outputs. All these runs predate the [90 °C and 86 °C defaults](setup.md#thermal-management).
 
 The previous build (`7c9140d`) and v0.1.0 ran matching requests with the default profile. The previous build ran first in the three-round comparison. The order reversed for the two six-round runs. Scaled Q8 reduced median active prefill throughput by **1.45–1.87%** across the four comparisons. It [passed the independent accuracy checks](precision.md#scaled-q8-in-the-default-profile). The original default profile had missed the four-text decode KL limit. The corrected build reproduced the validated Q8 scores exactly. Compared with the previous build, 17 of 18 generated reasoning streams changed. The single-token kernels are unchanged, but changed prompt states affect the generated tokens and draft acceptance.
 
@@ -37,7 +53,7 @@ A [fresh build from a source archive](results/am4-v010-release.json) repeated th
 
 Tuned v0.1.0 with the default profile exceeded 5,000 active prefill tok/s and 160 wall decode tok/s at both lengths. Sustained wall prefill remained below 5,000 tok/s at **both** lengths on this warmed card. The [cooler runs at `4287a64`](handoff.md#before-scaled-q8-at-4287a64) used earlier arithmetic. The power limit, pacing and external guards stayed in place. Further sustained prefill work is planned for v0.1.1.
 
-In the [coding checks](results/am4-v010-agents.json), both six-turn sessions returned the expected calls and answers. Together they took 2.05 s with the text-only defaults, 2.10 s with the draft head at 79 °C and 1.82 s in the tuned configuration. On a separate eight-client burst, median combined throughput was 235.0 tok/s with the draft head at 79 °C and 269.6 tok/s in the tuned configuration. These rates include prompt processing and cooling. The clients generated 920 tokens altogether in each burst.
+In the [coding checks](results/am4-v010-agents.json), both six-turn sessions returned the expected calls and answers. At a 79 °C target they took 2.05 s together without drafting and 2.10 s with the draft head. The tuned configuration took 1.82 s. On a separate eight-client burst, median combined throughput was 235.0 tok/s with the draft head at 79 °C and 269.6 tok/s in the tuned configuration. These rates include prompt processing and cooling. The clients generated 920 tokens altogether in each burst.
 
 The [mixed drafting check](../tools/draft_batch.py) on a fresh tuned server matched 28 of 28 replies and finish reasons across 2, 4 and 8 clients. The model also reproduced six exact file edits. In a separate overlap check, a short interactive reply started in 210 ms during a 32,768-token prompt. All of these checks used synthetic data. See [client setup and verification](agents.md#client-and-workflow-checks).
 
@@ -91,7 +107,7 @@ The GGUF template maps `reasoning_effort: none` to low reasoning and has no fiel
 
 ## AM4 profile
 
-After the [standard setup](#standard-mode-on-the-radeon-rx-7900-xtx), run the [AM4 launcher](../examples/am4-xtx.sh) from the repository root. It targets a 24 GiB card, AVX2, FMA, F16C and the Linux k10temp sensor. It uses your existing model, draft and expert profile. The launcher sets [CPU pacing](#cpu-pacing-with-the-standard-gpu-settings) to 85 °C unless you specify another target. GPU settings stay unchanged.
+After the [standard setup](#standard-mode-on-the-radeon-rx-7900-xtx), run the [AM4 launcher](../examples/am4-xtx.sh) from the repository root. It targets a 24 GiB card, AVX2, FMA, F16C and the Linux k10temp sensor. It uses your existing model, draft and expert profile. The launcher sets [CPU pacing](#cpu-pacing-with-the-standard-gpu-settings) to 85 °C unless you specify another target. The engine defaults to [90 °C for the GPU hotspot and 86 °C during large prefills](setup.md#thermal-management) with the fans running. Hardware controls stay unchanged.
 
 ```sh
 sh examples/am4-xtx.sh --port 8080
@@ -461,7 +477,7 @@ The larger tile increased active prefill throughput. With cooling included, pref
 
 Both builds ran the full [201-request suite](results/am4-77b46d1.json) with the [AM4 settings](#am4-profile), an 85 °C CPU target and an explicit **70 °C GPU junction target**. The first attempt on `77b46d1` at 84 °C returned no timings or text on the first 16K request. The supervisor observed 88 °C and did not trip. The cause was not recorded. At 78 °C the supervisor stopped the second 16K request at 89 °C. Both incomplete attempts are excluded. The lower GPU target applied only to these tests. The engine and supervisor limits stayed unchanged.
 
-The [older 84 °C results](#standard-profile-verification-on-am4) use less cooling. The engine starts cooling large prompts three degrees below the configured junction target, or earlier when the fans are idle. Use the paired measurements below to judge the change. The two builds spent 48.19 and 52.62 seconds cooling across their respective suites. The medians include cooling. Pooled generation divides all tokens after the first token of each of the nine single replies by the corresponding total decode time. Eight clients ran in three bursts with four seconds between them.
+The [older 84 °C results](#standard-profile-verification-on-am4) use less cooling. Both builds started cooling large prompts three degrees below the configured junction target, or earlier when the fans were idle. Use the paired measurements below to judge the change. The two builds spent 48.19 and 52.62 seconds cooling across their respective suites. The medians include cooling. Pooled generation divides all tokens after the first token of each of the nine single replies by the corresponding total decode time. Eight clients ran in three bursts with four seconds between them.
 
 | Metric | `dcca809` rerun | `77b46d1` | Change |
 | --- | ---: | ---: | ---: |
@@ -2843,9 +2859,9 @@ The [fixed 4K continuation](#timing-the-same-404-token-continuation) test compar
 
 ## Adjusting software cooling pauses
 
-`MOEON_JUNCTION_C` sets the [GPU hotspot](https://docs.kernel.org/gpu/amdgpu/thermal.html) temperature at which standard mode pauses small batches. It accepts a whole number from 65 to 85 °C. Large batches pause three degrees earlier because a single dispatch can run longer between samples. The default remains 79 °C for small batches and 76 °C for large ones. For example, `MOEON_JUNCTION_C=84` selects 84 and 81 °C. Quiet mode continues to use its own thresholds.
+`MOEON_JUNCTION_C` sets the [GPU hotspot](https://docs.kernel.org/gpu/amdgpu/thermal.html) target in whole degrees from 65 to 90 °C. In standard mode with the fans running, the defaults are 90 °C for small batches and 86 °C for large prefills. Lower targets keep a 3 °C prefill margin, so `MOEON_JUNCTION_C=84` selects 84 and 81 °C. Large dispatches can run longer between samples. [Fan startup and quiet mode](setup.md#thermal-management) use lower thresholds.
 
-This changes when inference yields. It leaves GPU clocks, fan curves, power settings, memory and CPU thresholds alone. Sensor readings can rise above the pause trigger between checks. The runtime still fails a temperature check at 90 °C. On the development machine a separate supervisor stops the test at 89 °C GPU or 72 °C CPU. That supervisor is external to moeon.
+This setting leaves GPU clocks, fan curves, power settings, memory and CPU thresholds alone. Sensor readings can rise above the pause trigger between checks. Moeon stops inference at a GPU reading of 95 °C or a monitored CPU reading of 90 °C. An independent supervisor can stop a test earlier. The initial trials below used external stops of 89 °C GPU and 72 °C CPU.
 
 A first trial at 84 °C used a development build with the grouped attention kernels, 16 extra temporary expert slots per layer, a 50% CPU-first rule during short batches and GPU work queued ahead of the CPU results. The preceding run used the same placement rules with default cooling and the previous split attention kernel. All three continuations matched exactly. These are one-run results and include both changes.
 
@@ -2890,7 +2906,7 @@ The three experiments peaked at or below 83 °C GPU junction and 69.625 °C CPU.
 
 In one 4K cold start the external supervisor stopped the process during prefill. The hotspot had reached the supervisor's 82 °C check before the fan tachometer reported rotation. The last logged frame was 79 °C. Both the automatic fan profile and the 283 W cap were still active. The run produced no timing result.
 
-Standard mode now caps the software pause thresholds at 69 °C for large batches and 72 °C for short passes whenever the fan reports zero RPM or the reading is unavailable. The engine checks more often while the fan is stationary. A lower user setting still applies. As soon as rotation is reported, the normal thresholds apply again. This changes neither the fan profile nor the power limit.
+That retry capped the pause thresholds at 69 °C for large batches and 72 °C for short passes while the fan was stationary or its speed unavailable. The [current startup limits](setup.md#thermal-management) are 72 °C and 74 °C respectively. The engine checks more often while the fan is stationary. A lower user setting still applies. As soon as rotation is reported, the normal thresholds apply again.
 
 On the retry, the first logged nonzero speed was 251 RPM at 67 °C. The highest logged junction sample before spin-up was 68 °C.
 

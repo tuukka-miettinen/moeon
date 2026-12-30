@@ -57,9 +57,9 @@ Run `python3 tools/demo.py` from the source directory with an otherwise idle ser
 
 `read_file_ms` measures time to the streamed tool call. `tool_answer_first_text_ms` starts when the tool result goes back to the server. `tool_answer_before_log` reports whether the short exchange finished before the log reply. Check `edit_reused` and `edit_first_text_ms` for the follow-up. Every run uses a new log marker unless you set `--marker`.
 
-In [one run at `07cb3e8`](results/am4-v010-agents.json) with the [text-only defaults](setup.md#start-the-server) and `--marker 371213`, the tool call arrived in 704 ms. After the simulated read, the first answer text took 373 ms and the short client finished before the long one. The log returned `945501` with first text at 5.02 s. The edit reused 16,128 tokens, evaluated 234 new tokens and returned `PASS-945501` with first text at 274 ms.
+In [one run at `07cb3e8`](results/am4-v010-agents.json) with [text-only serving](setup.md#start-the-server) and `--marker 371213`, the tool call arrived in 704 ms. After the simulated read, the first answer text took 373 ms and the short client finished before the long one. The log returned `945501` with first text at 5.02 s. The edit reused 16,128 tokens, evaluated 234 new tokens and returned `PASS-945501` with first text at 274 ms.
 
-In a [second run from the source archive](results/am4-v010-engines.json) at `b31f785`, the same demo returned both expected answers. The first text arrived in 5.49 s for the log and 282 ms for the edit, with the same 16,128 tokens reused. Both demonstrations include cooling.
+In a [second run from the source archive](results/am4-v010-engines.json) at `b31f785`, the same demo returned both expected answers. The first text arrived in 5.49 s for the log and 282 ms for the edit, with the same 16,128 tokens reused. Both demonstrations used a 79 °C target and include cooling.
 
 The [v0.1.0 client tests](results/am4-v010-agents.json) used isolated client profiles and local fixtures. Pi 1.12.0 read the test file and returned its phrase. Hermes Agent 1.1.1 had one registered function and the 65,536-token configuration above. Both Hermes profiles called the function exactly once with the expected ticket and returned the right phrase.
 
@@ -78,7 +78,7 @@ python3 tools/workflow.py --clients 2 --rows 32 --marker 719063
 
 The two simulated agents read a Python fixture, make an edit, receive a failing test, apply the suggested fix, run the test again and report a code. One uses plain tool output, the other uses JSON strings. The client checks every function name, argument and final answer. It never writes a project file or executes a command. By default the model chooses the tool. Use `--named` to constrain each call, or `--target-only` for direct decoding. Use separate fresh processes with the same marker for comparisons.
 
-On v0.1.0, [both six-turn sessions](results/am4-v010-agents.json) passed in 2.05 s with the text-only defaults, 2.10 s with the draft head at 79 °C and 1.82 s in the [tuned configuration](performance.md#v010-source-preview). Each time covers both clients running together.
+At a 79 °C target, [both six-turn sessions](results/am4-v010-agents.json) passed in 2.05 s without drafting and 2.10 s with the draft head. The [tuned configuration](performance.md#v010-source-preview) at 84 °C took 1.82 s. Each time covers both clients running together.
 
 <a id="two-clients-using-normal-gpu-pacing"></a>
 

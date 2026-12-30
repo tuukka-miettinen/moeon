@@ -2,7 +2,7 @@
 
 **Local candidate for a source-only [GitHub pre-release](https://docs.github.com/en/repositories/releasing-projects-on-github/managing-releases-in-a-repository).** The first milestone is an independent user getting a correct tool call and a fast follow-up on Linux, AM4, DDR4 and one RX 7900 XTX.
 
-The engine revision is `07cb3e871db065538a1a823d84ef0b96ff1893fe` on `release/v0.1.0`. It includes `f4c1219` for scaled Q8 and the 0.1.0 workspace version. The starting point was `88b9664`, 45 commits ahead of [public main](https://github.com/tuukka-miettinen/moeon) at `a683631` on 30 December 2026. Recheck the remote and tag list before publication.
+The engine revision on `release/v0.1.0` is `d3e2cc0`. It adds new GPU pacing defaults to the `07cb3e8` benchmark baseline, which includes `f4c1219` for scaled Q8 and the 0.1.0 workspace version. The starting point was `88b9664`, 45 commits ahead of [public main](https://github.com/tuukka-miettinen/moeon) at `a683631` on 30 December 2026. Recheck the remote and tag list before publication.
 
 **Scope.** v0.1.0 includes the accuracy correction and [built-in thermal management](setup.md#thermal-management). The v0.1.1 roadmap includes [adaptive thermal pacing](handoff.md#adaptive-thermal-pacing) for sustained prefill. Preserve hardware protections throughout. Leave new model families, additional GPU targets, binary packaging and sponsorship for later.
 
@@ -31,7 +31,7 @@ The [AtomicChat model folder](https://huggingface.co/AtomicChat/NemoChonk-Nano-9
 
 ## 3. Test the exact source users will receive
 
-The tests used the engine at `07cb3e8` and [a fresh archive of `0f7fe4e`](results/am4-v010-release.json) in separate build directories. Both contain the same application, kernel, example and Cargo inputs. Run GPU checks individually and leave thermal guards in place.
+The original checks used `07cb3e8` and [a fresh archive of `0f7fe4e`](results/am4-v010-release.json) in separate build directories. Both predate the [new GPU thresholds](setup.md#thermal-management) and `gpu_pacing` reporting. Run GPU checks individually and leave thermal guards in place.
 
 | Check | Candidate evidence |
 |---|---|
@@ -42,7 +42,8 @@ The tests used the engine at `07cb3e8` and [a fresh archive of `0f7fe4e`](result
 | Vision | The [BF16 projector](results/am4-v010-release.json) passed picture identity, a maximum-size grid and concurrent text checks. Both image repeats after a 32K log restored 32,852 positions. |
 | KV and interleaving | [RAM-backed KV](../examples/spill.rs) matched 3,932,160 FP32 scores and three proposals against resident pages. [A long append](../examples/interrupt.rs) matched 63,438,848 FP32 scores and three proposals across 239 interruptions. |
 | Long context | [One 1,048,320-token retrieval](performance.md#full-window-retrieval-and-edits) took 9 min 29 s cold. The cached edit took 615 ms to first text. Both answers and all four concurrent branches were correct. Draft depths zero, three and automatic returned the same Rust reply. Peak junction was 88 °C with an 82 °C target. |
-| Performance and thermals | [Three-round and sustained six-round HTTP replays](performance.md#v010-source-preview) covered 48 uncached requests, then 12 more on an independent build across the two profiles. All six requests with the default profile and four follow-ups matched the original candidate’s request and reply hashes. Decode exceeded 160 tok/s in the tuned configuration. Sustained wall prefill on a warm card missed 5,000 tok/s at both lengths. Keep the timing and cooling disclosures in the release. |
+| Current thermal defaults | [Three replays on `d3e2cc0`](results/am4-v010-thermal.json) matched all 24 uncached request and reply hashes and four follow-ups. The six-round run reached 86 °C junction and recorded 204 ms of cooling with no swap growth. Both text-only coding sessions passed. Each precision profile again matched all 12,845,056 FP32 logits, three greedy choices and 30 draft proposals. The external test supervisor retained 89 °C GPU and 88 °C CPU stops. |
+| Earlier performance and thermals | [Three-round and sustained six-round HTTP replays](performance.md#v010-source-preview) covered 48 uncached requests, then 12 more on an independent build across the two profiles. All six requests with the default profile and four follow-ups matched the original candidate’s request and reply hashes. Decode exceeded 160 tok/s in the tuned configuration. Sustained wall prefill on a warm card missed 5,000 tok/s at both lengths. Keep the timing and cooling disclosures in the release. |
 
 **Hold the release** for a broken clean install, incorrect tool output, cache corruption, unexplained numerical regression, unsafe thermal behavior or memory exhaustion on the documented path. Fix or narrow an unverified optional feature claim. The 5,000 prefill and 160 decode tok/s targets remain development goals. Report measured wall rates first.
 

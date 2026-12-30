@@ -8,7 +8,7 @@
 
 **Prefill** reads new input. **Decode** generates tokens after the first one, including reasoning. The table shows median **tokens per second** across three rounds, including cooling. Higher is faster. In both comparison tables, **Moeon** means the default [prefill profile](#numerical-accuracy).
 
-Moeon v0.1.0, Pyroclast and llama.cpp b13762 ran on a Ryzen 7 5700X, 96 GiB DDR4-3200 and an RX 7900 XTX capped at 283 W. All three used the same Uncensored MXFP4_MOE weights and [Q8_0 draft head](docs/setup.md#optional-multi-token-prediction).
+Moeon v0.1.0, Pyroclast and llama.cpp b13762 ran on a Ryzen 7 5700X, 96 GiB DDR4-3200 and an RX 7900 XTX capped at 283 W. All three used the same Uncensored MXFP4_MOE weights and [Q8_0 draft head](docs/setup.md#optional-multi-token-prediction). Moeon and Pyroclast used an 84 °C hotspot target for this comparison.
 
 | Engine | GPU start | 4K prefill | 4K decode | 16K prefill | 16K decode | 8 clients total |
 |---|---:|---:|---:|---:|---:|---:|
@@ -21,7 +21,7 @@ Moeon v0.1.0, Pyroclast and llama.cpp b13762 ran on a Ryzen 7 5700X, 96 GiB DDR4
 Moeon and llama.cpp replayed the [requests from an earlier Pyroclast run](docs/performance.md#engine-comparison-on-am4) on this host. Cache settings, cooling and [chat templates](docs/performance.md#llamacpp-on-vulkan) differed. GPU start is the junction temperature before model loading. The single-stream tests used 4,096 or 16,360 fresh input tokens and up to 512 output tokens. The eight-client rate combines all replies and includes prompt processing.
 
 - **Temperature affects prefill.** Pyroclast read the [1,058-token code prompt](docs/performance.md#what-the-client-measured) at 2,158 tok/s versus 1,957–1,966 for Moeon. At 4K and 16K, Pyroclast’s prefill rates fell between the two results for Moeon’s default profile. On the warmer 16K run, Moeon spent 0.85 s cooling. The first token arrived at 4.08 s and the first visible answer at 6.14 s.
-- **The quick start runs without a draft head.** In a [separate 128-token replay](docs/performance.md#v010-source-preview), the defaults delivered 4,026 prefill and 123 decode tok/s at 4K. With drafting, profiled expert placement and an 84 °C target, sustained 4K decode reached 167 tok/s.
+- **The quick start runs without a draft head.** In a [separate three-round replay at the new 90 °C target](docs/performance.md#http-replay-with-the-new-thermal-defaults), text-only serving delivered 5,347 prefill and 123 decode tok/s at 4K. With drafting and profiled expert placement, 4K decode reached 168 tok/s. The two runs started at different temperatures.
 
 <a id="accuracy-first"></a>
 <a id="precision-rule"></a>
@@ -54,7 +54,7 @@ The default context is **65,536 tokens** including the reply. For up to **1,048,
 
 | Time to first visible text | New prompt | Edited last question | Tokens reused |
 |---|---:|---:|---:|
-| [16K log, text-only defaults](docs/agents.md#client-and-workflow-checks) | 5.02–5.49 s | 274–282 ms | 16,128 |
+| [16K log, text only at 79 °C](docs/agents.md#client-and-workflow-checks) | 5.02–5.49 s | 274–282 ms | 16,128 |
 | [1,048,320-token log, KV spill](docs/performance.md#full-window-retrieval-and-edits) | 9 min 29 s | 615 ms | 1,048,064 |
 
 The table covers two runs on the synthetic 16K log and one on the million-token log. The longer run used a 16 GiB prefix cache. A restart, cache eviction or edit near the beginning can require reading the whole history again.
@@ -63,9 +63,11 @@ The table covers two runs on the synthetic 16K log and one on the million-token 
 
 The AM4 launcher enables CPU and GPU temperature monitoring by default. If a temperature reaches its threshold, Moeon pauses inference until both the CPU and GPU cool down. It leaves fan curves and power limits unchanged.
 
-With the fans running, the default GPU junction (hotspot) target is **79 °C**. During large prefills, Moeon limits queued GPU work and starts cooling at **76 °C**. The CPU target is **85 °C**. Temperatures can overshoot between checks. A reading of **90 °C** or higher on any monitored temperature sensor stops inference.
+With the fans running, the default GPU junction (hotspot) target is **90 °C**. During large prefills, Moeon limits queued GPU work and starts cooling at **86 °C**. The CPU target is **85 °C**. Fan startup and quiet mode use lower hotspot thresholds.
 
-Check `/stats` for current and peak temperatures, fan speed and total cooling time in `thermal_pause_s`. The [thermal settings guide](docs/setup.md#thermal-management) explains the 84 °C benchmark target, quiet mode and how to measure cooling for a single request.
+Temperatures can overshoot between checks. Moeon stops inference if any GPU sensor reads **95 °C or higher** or the monitored CPU reaches **90 °C**.
+
+Check `/stats` for effective thresholds, current and peak temperatures, fan speed and total cooling time in `thermal_pause_s`. The [thermal settings guide](docs/setup.md#thermal-management) explains how to lower the targets and measure cooling for a single request.
 
 <a id="getting-started-for-ai-agents"></a>
 
@@ -100,7 +102,7 @@ Connect [Pi or Hermes](docs/agents.md) to `http://127.0.0.1:8080/v1` with model 
 
 ## Development
 
-The [v0.1.1 roadmap](docs/handoff.md#adaptive-thermal-pacing) includes **adaptive thermal pacing**. The proposed feature would adjust the current 3 °C prefill margin using temperature trends and fan speed to reduce delays on long prompts.
+The [v0.1.1 roadmap](docs/handoff.md#adaptive-thermal-pacing) includes **adaptive thermal pacing**. The proposed feature would adjust the default 4 °C prefill margin using temperature trends and fan speed to reduce delays on long prompts.
 
 With inputs, settings and expert placement fixed, speed changes must reproduce every FP32 logit, greedy choice and draft proposal in [each profile’s replay](docs/optimizations.md#between-optimizations). For both prefill and decode, numerical corrections require [at least 99% top-1 agreement, mean KL at most 0.0005 nats and a paired loss check](docs/precision.md#accuracy-requirements). See the [AM4 handoff](docs/handoff.md) for experiments and next steps.
 

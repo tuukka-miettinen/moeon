@@ -1,6 +1,6 @@
 # AM4 optimization handoff · 30 December 2026
 
-The v0.1.0 engine is at `07cb3e8`. It includes the [scaled Q8 correction](precision.md#scaled-q8-in-the-default-profile) in the default prefill profile from `f4c1219`. Preserve the `fast-scaled-q8` replay ID for Moeon and the existing baselines for Moeon (increased precision) and FP32. The [release checklist](release-plan.md) tracks verification. Sustained 16K thermal tuning is planned for **v0.1.1**.
+The v0.1.0 engine at `d3e2cc0` updates the GPU thresholds from the `07cb3e8` benchmark baseline. It includes the [scaled Q8 correction](precision.md#scaled-q8-in-the-default-profile) in the default prefill profile from `f4c1219`. Preserve the `fast-scaled-q8` replay ID for Moeon and the existing baselines for Moeon (increased precision) and FP32. The [release checklist](release-plan.md) tracks verification. Sustained 16K thermal tuning is planned for **v0.1.1**.
 
 The priority is responsive coding in Pi and Hermes. Aim for **5,000 prefill tok/s and 160 decode tok/s** in the median single-client HTTP request at **both** 4K and 16K, including cooling. Preserve correctness, time to first visible text, streaming latency and throughput with two, four and eight clients. Track cached edits separately. A short edit and a full cold prefill have very different costs.
 
@@ -8,13 +8,13 @@ The priority is responsive coding in Pi and Hermes. Aim for **5,000 prefill tok/
 
 ## Starting point for v0.1.1
 
-Use the [v0.1.0 replays](performance.md#v010-source-preview) for comparisons. With the local expert profile and Q8_0 draft head at the 84 °C target, median wall prefill in rounds 4–6 was **4,074 tok/s at 4K** and **3,952 tok/s at 16K**. The corresponding active rates were 5,178 and 5,044 tok/s. Wall decode was 167.0 and 170.3 tok/s. Keep the 283 W cap and separate cooling from active time. Repeat 4K as a control when working on sustained 16K.
+With the local expert profile and Q8_0 draft head, [rounds 4–6 at the new defaults](performance.md#http-replay-with-the-new-thermal-defaults) reached **5,199 prefill and 167.6 decode tok/s at 4K** and **5,087 prefill and 171.3 decode tok/s at 16K** including cooling. The [earlier 84 °C run](performance.md#v010-source-preview) started 5 °C warmer and reached 4,074 and 3,952 wall prefill tok/s. Repeat at matched starting temperatures before attributing a speedup to the new defaults. Keep the 283 W cap and separate cooling from active time.
 
 The [rebuilt Moeon binary with the default profile](results/am4-v010-release.json) matched all ten request and reply hashes from the three-round run and its follow-ups. For an arithmetic comparison, use [the frozen captures](results/am4-v010-parity.json) and the `fast-scaled-q8` fixture. Earlier builds of the default profile use different arithmetic.
 
 ### Adaptive thermal pacing
 
-**Planned for v0.1.1.** With the GPU fans running, v0.1.0 uses a [fixed 3 °C margin](setup.md#thermal-management) for large prefills. In the [six-round release replay](results/am4-v010-http.json), cooling took 6.40 s of 30.62 s of prefill across 12 requests, about 21%. Decode recorded no cooling pauses. The server measured a peak junction temperature of 87 °C with the target set to 84 °C.
+**Planned for v0.1.1.** With the GPU fans running, the [default hotspot target](setup.md#thermal-management) is 90 °C and large prefills pause at 86 °C. The earlier benchmarks used lower targets with a 3 °C margin. Cooling took 204 ms across 12 requests in the [90 °C replay](results/am4-v010-thermal.json) and 6.40 s in the [84 °C replay](results/am4-v010-http.json). The server recorded peaks of 86 °C and 87 °C respectively. Neither run paused during decode.
 
 Test whether recent changes in junction temperature, fan speed and batch duration can guide the prefill margin. Allow extra time to cool when the hotspot rises quickly. Compare the candidate with the fixed margin at the same target, including warm starts and sustained 16K prompts. Preserve the queue bound, fan startup thresholds, independent temperature stops and hardware settings.
 
@@ -41,12 +41,15 @@ The [earlier 5K result](results/am4-dcca809.json) was real. At `dcca809` the old
 
 ## Reproduce the baseline
 
-Follow [setup](setup.md) and set `MOEON_MODEL` and `MOEON_MTP` to the matching local files. Use an idle GPU. These measurements used the AM4 launcher, 174 hot experts per routed layer, batch 16,384, 512 MiB prefix cache, 84 °C junction target and 85 °C CPU target. The launcher's default GPU target is 79 °C. Leave hardware power, fan controls and thermal guards in place.
+Follow [setup](setup.md) and set `MOEON_MODEL` and `MOEON_MTP` to the matching local files. Use an idle GPU and the same local expert histogram for comparisons. The [current replay](performance.md#http-replay-with-the-new-thermal-defaults) used the AM4 launcher, 174 hot experts per routed layer, batch 16,384, a 512 MiB prefix cache and an 85 °C CPU target. Leave hardware power, fan controls and thermal guards in place.
 
 ```sh
 cargo build --locked --release --bin moeon
-MOEON_JUNCTION_C=84 MOEON_CACHE_MIB=512 sh examples/am4-xtx.sh --context 65536
+unset MOEON_JUNCTION_C
+MOEON_CACHE_MIB=512 sh examples/am4-xtx.sh --context 65536
 ```
+
+To reproduce the earlier 84 °C and 81 °C hotspot thresholds, set `MOEON_JUNCTION_C=84` on the launcher command. For the six-round protocol, start a fresh server and use [the second replay command](performance.md#v010-source-preview).
 
 In another terminal, after `/health` is ready, run the following against the fresh server. The first command alternates sizes and increments the prompt marker each round. The second deliberately reuses the last 16K marker. It also checks a one-token response and a two-client burst.
 
@@ -61,7 +64,7 @@ The repeated prompt restored all 16,360 positions and reached the first reasonin
 
 1. **Thermal isolation.** The comparison covered `dcca809`, the same build with `4da23cd`’s `thermal.rs`, and `a77dc71` in both orders at `MOEON_JUNCTION_C=84`. Unbounded queuing on the warm GPU reached the external 89 °C stop. Alternating stream drains kept the peak at 85 °C but added about 28 ms active at 4K and 88 ms at 16K. Compensated MQA in `a77dc71` added another 50 ms at 16K. The two fences in `445cf61` limited the queue to one checkpoint without those active-fan drains. Peak junction was 85 °C across six consecutive 4K and 16K rounds.
 2. **Scaled Q8 integration for v0.1.0.** The [independent 12-text evaluation](results/am4-scaled-validation.json) passed both prefill and decode. The release uses the faster implementation of that arithmetic. Preserve the [frozen inputs](results/am4-scaled-validation-inputs.json) for verification. Keep development experiments separate.
-3. **v0.1.1 follow-up.** Improve heat-soaked 16K wall prefill toward 5,000 tok/s and decode. Before scaled Q8, at 4,097 tokens (`762 ms` active), the largest remaining active prefill blocks were Q8 dense GEMMs (`panel24`/`panel_up24`/`gdp_prepare`, ~305 ms, already near 100–115 TF/s WMMA peak), MXFP4 MoE tiles (`tile_experts`, ~195 ms), tiled MQA (`mqa_sum4`, ~57 ms at 4K, ~230+ ms at 16K with 3×-WMMA compensated MQA and `mqa_sum4` is register-bound at `V=4`), and `delta_long` (~48 ms). For decode on varied coding turns, compare automatic depth to target-only and fixed depth three, test `MOEON_MTP_VOCAB` (`65536` / `32768` / `16384`) on synthetic coding fixtures with source lookup on/off, and rerun 2/4/8-client and [Pi and Hermes](agents.md) checks.
+3. **v0.1.1 follow-up.** Check whether 16K wall prefill stays above 5,000 tok/s and decode above 160 tok/s across warmer starts and longer sessions. Before scaled Q8, at 4,097 tokens (`762 ms` active), the largest remaining active prefill blocks were Q8 dense GEMMs (`panel24`/`panel_up24`/`gdp_prepare`, ~305 ms, already near 100–115 TF/s WMMA peak), MXFP4 MoE tiles (`tile_experts`, ~195 ms), tiled MQA (`mqa_sum4`, ~57 ms at 4K, ~230+ ms at 16K with 3×-WMMA compensated MQA and `mqa_sum4` is register-bound at `V=4`), and `delta_long` (~48 ms). For decode on varied coding turns, compare automatic depth to target-only and fixed depth three, test `MOEON_MTP_VOCAB` (`65536` / `32768` / `16384`) on synthetic coding fixtures with source lookup on/off, and rerun 2/4/8-client and [Pi and Hermes](agents.md) checks.
 4. **Test long mixed batches.** The next prototype applies the exact index filtering in [screen.rs](../crates/moeon-core/src/engine/screen.rs) separately to each sequence. Check packed row offsets, fresh FP32 keys, causal cutoffs, ties, rollback and the full-search fallback. Compare solo and mixed appends to a 245,760-token history. Test both spilled and resident KV. The prototype still needs compilation and correctness checks.
 
 ## Accuracy boundary

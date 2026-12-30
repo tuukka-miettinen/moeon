@@ -204,21 +204,21 @@ The [AM4 launcher](../examples/am4-xtx.sh) enables [CPU pacing](performance.md#c
 
 These are the AM4 defaults in standard mode with the GPU fans running.
 
-| Sensor | Pause at | Resume below |
-|---|---:|---:|
-| GPU junction (hotspot), decode and small batches | 79 °C | 78 °C |
-| GPU junction, large prefill batches | 76 °C | 75 °C |
-| GPU memory | 83 °C | 82 °C |
-| GPU edge | 76 °C | 75 °C |
-| CPU | 85 °C | 84 °C |
+| Sensor | Pause at | Resume below | Stop at |
+|---|---:|---:|---:|
+| GPU junction (hotspot), decode and small batches | 90 °C | 89 °C | 95 °C |
+| GPU junction, large prefill batches | 86 °C | 85 °C | 95 °C |
+| GPU memory | 83 °C | 82 °C | 95 °C |
+| GPU edge | 76 °C | 75 °C | 95 °C |
+| CPU | 85 °C | 84 °C | 90 °C |
 
-During large prefills, Moeon limits queued GPU work between checks and starts cooling 3 °C earlier. If the fan reports zero RPM or the reading is unavailable, the junction threshold is at most 74 °C for small batches and 72 °C for large ones. This gives the fans time to start.
+During large prefills, Moeon limits queued GPU work between checks and starts cooling 4 °C earlier by default. If the fan reports zero RPM or the reading is unavailable, the junction threshold is at most 74 °C for small batches and 72 °C for large ones. This gives the fans time to start.
 
-You can change either target at startup. `MOEON_JUNCTION_C` accepts whole degrees from 65 to 85 °C. `MOEON_CPU_TARGET_C` accepts values from 60 to 85 °C. The [tuned 4K and 16K runs](performance.md#v010-source-preview) used `MOEON_JUNCTION_C=84`, which set the large-prefill threshold to 81 °C with the fans running. The [full-window check](handoff.md#million-token-sessions-images-and-concurrency) used a junction target of 82 °C.
+You can lower either target at startup. `MOEON_JUNCTION_C` accepts whole degrees from 65 to 90 °C. For targets below 90 °C, large prefills pause 3 °C below the target with the fans running. For example, the [tuned 4K and 16K runs](performance.md#v010-source-preview) used `MOEON_JUNCTION_C=84`, which starts cooling at 81 °C during large prefills. The [full-window check](handoff.md#million-token-sessions-images-and-concurrency) used a junction target of 82 °C. `MOEON_CPU_TARGET_C` accepts values from 60 to 85 °C.
 
 For quieter operation, `MOEON_QUIET=1` selects [lower thresholds](performance.md#quiet-operation) and adds rest periods based on current temperatures and fan speed.
 
-Temperatures can exceed the targets between checks. The engine stops inference if any monitored temperature reaches 90 °C or if a cooling pause reaches 30 seconds without sufficient cooling. Moeon leaves fan controls and power limits unchanged. Keep hardware protections and independent monitoring in place, including during loading and shutdown.
+Temperatures can exceed the targets between checks. Any GPU reading of at least 95 °C or CPU reading of at least 90 °C stops inference, regardless of the targets. A cooling pause that lasts 30 seconds without sufficient cooling also stops inference. Moeon leaves fan controls and power limits unchanged. Keep hardware protections and independent monitoring in place, including during loading and shutdown.
 
 ### Measuring cooling time
 
@@ -227,6 +227,8 @@ Run this in another terminal while the server is running.
 ```sh
 curl -fsS http://127.0.0.1:8080/stats
 ```
+
+`gpu_pacing.junction_c` and `gpu_pacing.prefill_junction_c` show the effective hotspot thresholds at the last fan reading. `gpu_pacing.stop_c` applies to every monitored GPU sensor. `cpu_pacing` shows the CPU thresholds when CPU monitoring is enabled.
 
 Look for `sensors` and `cpu_sensor` (current and peak temperatures), `fan_rpm`, `peak_fan_rpm` and `thermal_pause_s` (cumulative seconds). For a single response, `timings.prompt_pause_ms` measures cooling up to the first token and `timings.predicted_pause_ms` measures cooling afterward. Concurrent requests can share a pause. For a batch, compare `thermal_pause_s` before and after the batch.
 
