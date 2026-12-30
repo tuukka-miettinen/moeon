@@ -1,6 +1,7 @@
 import unittest
 
 from draft import check_drafting, task
+from draft_batch import check_batch
 from interleave import log_prompt
 
 
@@ -10,6 +11,25 @@ def counters(passes, proposed, accepted):
 
 
 class DraftChecks(unittest.TestCase):
+    def test_multi_client_can_skip_automatic_but_never_fake_proposals(self):
+        check_drafting("auto", 127, 127, counters(0, 0, 0), allow_skip=True)
+        with self.assertRaises(RuntimeError):
+            check_drafting("auto", 127, 127, counters(1, 0, 0), allow_skip=True)
+
+    def test_overlapping_drafts_share_target_batches_but_keep_their_own_guesses(self):
+        before = dict(requests=4, passes=12, speculation=counters(2, 4, 2), thermal_pause_s=0)
+        after = dict(requests=7, passes=19, speculation=counters(6, 11, 6), thermal_pause_s=0,
+                     max_packed=3)
+        rows = [dict(decode_passes=7, speculation=counters(0, 0, 0)),
+                dict(decode_passes=5, speculation=counters(3, 5, 2)),
+                dict(decode_passes=5, speculation=counters(2, 2, 2))]
+        self.assertEqual(check_batch(before, after, rows)["speculation"], counters(4, 7, 4))
+        for change in (dict(requests=8), dict(passes=29), dict(passes=18),
+                       dict(speculation=counters(4, 11, 6)), dict(speculation=counters(8, 11, 6)),
+                       dict(speculation=counters(6, 11, 5)), dict(speculation=counters(6, 10, 6))):
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                check_batch(before, dict(after, **change), rows)
+
     def test_long_history_replaces_only_the_retrieval_question(self):
         messages, code = log_prompt(418023, 131072)
         log, question = messages[0]["content"].rsplit("\n", 1)

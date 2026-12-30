@@ -228,6 +228,8 @@ struct Lane {
     input_len: usize,
     cache_hit: usize,
     shared: usize,
+    decode_passes: usize,
+    spec: Speculation,
     marks: Vec<(usize, Boundary)>,
     lookup: Option<Lookup>,
     rejections: u8,
@@ -247,7 +249,13 @@ impl Lane {
         }
         Ok(())
     }
-    fn advance(&mut self, tokenizer: &Tokenizer, logits: &Scores) -> Result<()> {
+    fn advance(&mut self, tokenizer: &Tokenizer, logits: &Scores, row: usize) -> Result<()> {
+        // A verified run can yield multiple tokens from a single target
+        // pass. An ordinary decode pass supplies just row zero. Exclude
+        // the first token, which comes from prefill or a cache hit.
+        if row == 0 && self.first.is_some() {
+            self.decode_passes += 1;
+        }
         let token = self.job.decoder.sample(logits)?;
         self.job.prompt.push(token);
         let chunk = self.job.decoder.accept(token, tokenizer)?;
@@ -262,6 +270,7 @@ impl Lane {
             let first = self.first.unwrap();
             let ms = |b: Instant, a: Instant| b.duration_since(a).as_secs_f64() * 1000.;
             let n = self.job.decoder.count;
+            debug_assert_eq!(n, 1 + self.decode_passes + self.spec.accepted as usize);
             let mut usage = json!({"prompt_tokens":self.input_len,"completion_tokens":n,
                 "total_tokens":self.input_len+n,"prompt_tokens_details":{"cached_tokens":self.cache_hit},
                 "completion_tokens_details":{"reasoning_tokens":self.job.decoder.reason_count}});
@@ -276,7 +285,7 @@ impl Lane {
                 usage["prompt_tokens_details"]["image_tokens"] = rows.into();
             }
             let timings = json!({"prompt_n":self.input_len-self.cache_hit,"cache_n":self.cache_hit,"predicted_n":n,
-                "shared_n":self.shared,
+                "shared_n":self.shared,"decode_passes":self.decode_passes,"speculation":self.spec,
                 "prompt_ms":ms(first,self.started),"predicted_ms":ms(end,first),
                 "queue_ms":ms(self.started,self.job.submitted),"cached_text_n":self.job.prompt.reused_text_tokens});
             let _ = self.job.sink.try_send(Packet::Done {
@@ -398,6 +407,21 @@ struct Speculation {
     accepted: u64,
     mtp_proposed: u64,
     mtp_accepted: u64,
+}
+impl Speculation {
+    fn offer(&mut self, count: usize, neural: bool) {
+        self.proposed += count as u64;
+        if neural {
+            self.mtp_proposed += count as u64;
+        }
+    }
+
+    fn accept(&mut self, neural: bool) {
+        self.accepted += 1;
+        if neural {
+            self.mtp_accepted += 1;
+        }
+    }
 }
 pub struct Worker {
     model: Engine,
@@ -525,6 +549,8 @@ impl Queue {
             job,
             cache_hit,
             shared: 0,
+            decode_passes: 0,
+            spec: Speculation::default(),
             marks,
             input_len,
             started,
@@ -532,7 +558,7 @@ impl Queue {
             done: false,
         };
         if let Some(logits) = logits {
-            lane.advance(&model.tokenizer, &logits)?;
+            lane.advance(&model.tokenizer, &logits, 0)?;
         }
         self.active.push(lane);
         Ok(())
@@ -681,7 +707,6 @@ impl Queue {
                 .zip(proposed)
             {
                 let keep = count.min(row.len());
-                self.spec.mtp_proposed += keep as u64;
                 budget += count - keep;
                 inputs[i].extend_from_slice(&row[..keep]);
             }
@@ -689,8 +714,6 @@ impl Queue {
         if budget == spare {
             return Ok(false);
         }
-        self.spec.passes += 1;
-        self.spec.proposed += (spare - budget) as u64;
         // A matched CALL can move a lane into a tool-name mask halfway
         // through a trial. A mismatched CALL already ends that trial.
         let greedy = self
@@ -710,6 +733,9 @@ impl Queue {
             })
             .collect::<Vec<_>>();
         let trials = model.verify_scores(&mut batch, greedy)?;
+        // The global counter counts each verification batch once. A
+        // request only counts batches that verified its own proposals.
+        self.spec.passes += 1;
         self.steps += 1;
         self.max_packed = self.max_packed.max(n);
         for (((lane, trial), ids), neural) in self
@@ -719,12 +745,18 @@ impl Queue {
             .zip(inputs)
             .zip(use_draft)
         {
+            let mtp = neural > 0;
+            if ids.len() > 1 {
+                lane.spec.passes += 1;
+                lane.spec.offer(ids.len() - 1, mtp);
+                self.spec.offer(ids.len() - 1, mtp);
+            }
             let mut keep = 0;
             for (row, logits) in trial.logits.iter().enumerate() {
                 keep = row + 1;
                 // Draw only from the ordinary target distribution. On a
                 // disagreement the freshly sampled token becomes pending.
-                if let Err(e) = lane.advance(&tok, logits) {
+                if let Err(e) = lane.advance(&tok, logits, row) {
                     lane.job.error(&e.to_string());
                     lane.done = true;
                     break;
@@ -741,10 +773,9 @@ impl Queue {
                     }
                     break;
                 }
-                self.spec.accepted += 1;
-                if neural > 0 {
-                    self.spec.mtp_accepted += 1;
-                } else {
+                self.spec.accept(mtp);
+                lane.spec.accept(mtp);
+                if !mtp {
                     lane.rejections = 0;
                 }
             }
@@ -1097,7 +1128,7 @@ impl Queue {
                 lane.marks.remove(0);
             }
             if let Some(logits) = prediction
-                && let Err(e) = lane.advance(&model.tokenizer, &logits)
+                && let Err(e) = lane.advance(&model.tokenizer, &logits, 0)
             {
                 lane.job.error(&e.to_string());
                 lane.done = true;
@@ -1352,6 +1383,18 @@ mod tests {
             assert!(n * (1 + k) <= 8);
         }
         assert_eq!(tool_limit(8, 6), 6);
+    }
+
+    #[test]
+    fn lookup_and_neural_guesses_are_counted_separately() {
+        let mut stats = Speculation::default();
+        stats.offer(3, true);
+        stats.accept(true);
+        stats.offer(4, false);
+        stats.accept(false);
+        stats.accept(false);
+        assert_eq!((stats.proposed, stats.accepted), (7, 3));
+        assert_eq!((stats.mtp_proposed, stats.mtp_accepted), (3, 1));
     }
 
     #[test]

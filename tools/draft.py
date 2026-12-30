@@ -63,8 +63,8 @@ def complete(base, text, depth, tokens, timeout):
     return result["timings"], hashlib.sha256(payload).hexdigest()
 
 
-def check_drafting(depth, size, passes, spec):
-    """Check one cached solo turn with source lookup disabled."""
+def check_drafting(depth, size, passes, spec, *, allow_skip=False):
+    """Check a cached turn with source lookup disabled."""
     limit = 4 if depth == "auto" else int(depth)
     proposed, accepted = spec["mtp_proposed"], spec["mtp_accepted"]
     if (proposed, accepted) != (spec["proposed"], spec["accepted"]):
@@ -77,7 +77,7 @@ def check_drafting(depth, size, passes, spec):
     if size != passes + accepted:
         raise RuntimeError(f"{size} decode tokens from {passes} passes and {accepted} accepted guesses")
     # A two-token reply can have just one pending row and no space to draft.
-    if limit and size > 1 and not proposed:
+    if limit and size > 1 and not proposed and not allow_skip:
         raise RuntimeError(f"no neural proposals at depth {depth}")
 
 
@@ -96,6 +96,8 @@ def measure(args, case, text, depth, cycle):
         raise RuntimeError("need at least two generated tokens")
     spec = {k: v - a["speculation"][k] for k, v in b["speculation"].items()}
     passes = b["passes"] - a["passes"]
+    if "speculation" in timing and (timing["speculation"] != spec or timing["decode_passes"] != passes):
+        raise RuntimeError("solo reply and server counters disagree")
     check_drafting(depth, size, passes, spec)
     return dict(case=case, depth=depth, round=cycle + 1,
                 cached=timing["cache_n"], decode_tokens=size, decode_s=seconds,

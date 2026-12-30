@@ -108,6 +108,10 @@ To exercise the full window on a local server with the settings above, run `pyth
 
 For a shorter check of drafting with live KV in RAM, enable MTP and start the server with `MOEON_CACHE_MIB=1024 sh examples/am4-xtx.sh --kv-spill 1 --kv-window 1`. Then run `python3 tools/draft.py --cases jobs-32k --depths 0 3 auto --rounds 2` against the idle server. It warms a 32,279-token prompt, disables source lookup and checks the full response and finish reason across draft depths. Each trial reports the number of cached tokens, live bytes in RAM, GPU index bytes and accepted proposals.
 
+Run `python3 tools/draft_batch.py --clients 4` on an idle server with MTP and prefix caching to mix draft settings in a single burst. It compares each coding reply against its solo result with drafting off. It checks that target passes overlap and that the individual proposal and acceptance counts sum to the server totals. Automatic depth can skip neural guesses while three or more agents decode together.
+
+Each response includes `timings.decode_passes` and `timings.speculation`. After the first token, each target pass contributes one token plus the accepted guesses. The request's `speculation.passes` counts passes with proposals for that request. The server's `/stats` counts a shared verification batch once. The `mtp_proposed` and `mtp_accepted` fields count just the neural guesses within the totals.
+
 To reuse the prefix after an edit, allow room for a full checkpoint. The AM4 launcher's default 512 MiB cache is too small for this case. With MTP, a full window contains 11.25 GiB of pages plus the index, recurrent state and metadata. The retention budget counts both live GPU and spilled pages. It does not allocate the entire budget at startup or increase the pinned RAM limit. Sharing a prefix between snapshots counts each shared allocation once.
 
 ```sh
