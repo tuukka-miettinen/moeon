@@ -2,7 +2,7 @@
 
 We measure two different things. **Numerical accuracy** asks how closely the engine evaluates the weights stored in the model. **Compatibility** asks whether two implementations pick the same token. A close race between two tokens can change the winner even when the distributions are almost identical.
 
-The [AM4 results](performance.md#precision-checks-on-am4) use the same two NemoChonk MXFP4_MOE GGUF shards for every engine. The independent CPU calculation expands the stored weights to FP64 in blocks and keeps the recurrent state, attention and expert routing in FP64. Increasing arithmetic precision cannot recover information lost when the checkpoint was quantized. For compatibility, the two llama.cpp runs use FP16 or FP32 for the key and value cache. Those settings describe the cache alone.
+The [AM4 engine comparison](#engine-comparison-on-am4) uses the same two NemoChonk MXFP4_MOE GGUF shards for every engine. The independent CPU calculation expands the stored weights to FP64 in blocks and keeps the recurrent state, attention and expert routing in FP64. Increasing arithmetic precision cannot recover information lost when the checkpoint was quantized. The llama.cpp labels FP16 and FP32 describe its key and value cache.
 
 ## Accuracy requirements
 
@@ -36,7 +36,7 @@ The release engine at `07cb3e8` reproduced the evaluated Q8 build exactly in a [
 
 ### Results on 30 texts
 
-The [six development groups](results/am4-scaled-development.json) cover 11,520 positions per mode. The initial fast profile **missed the four-text decode KL limit** at 0.000508 against 0.0005. Scaled Q8 brought that group to 0.000361. All six groups passed the top-1, mean KL and mean loss limits. Some small groups exceeded the loss margin after adding two standard errors. That uncertainty motivated the independent test above.
+The [six development groups](results/am4-scaled-development.json) cover 11,520 positions per mode. The initial fast profile **missed the decode KL limit on the four-text cross-check** at 0.000508 against 0.0005. Scaled Q8 brought that group to 0.000361. Those texts differ from the original four in the [engine comparison](#engine-comparison-on-am4). All six groups passed the top-1, mean KL and mean loss limits. Some small groups exceeded the loss margin after adding two standard errors. That uncertainty motivated the independent test above.
 
 | Arithmetic | Prefill top-1 matches | Decode top-1 matches | Prefill mean KL | Decode mean KL |
 | --- | ---: | ---: | ---: | ---: |
@@ -180,9 +180,32 @@ On the original four texts, decode agreed with llama.cpp on 1,511 of 1,536 choic
 
 Use [`compare --check-accuracy`](#comparing-captures) with the unchanged build as `--baseline` for a numerical correction. Review increases in [paired loss](#loss-limit-for-numerical-corrections) and report the independent validation result separately. For a speed change, require [bit-for-bit agreement](../README.md#accuracy-first) even when both builds meet the numerical limits.
 
+## Engine comparison on AM4
+
+To compare v0.1.0 with other engines, we used the [original four texts and frozen token IDs](#inputs-and-execution). This set was used during development. The [12-text test of scaled Q8](#scaled-q8-in-fast-prefill) uses different documents and does not include other engines.
+
+We scored the final 384 positions of each text twice. Prefill submitted all inputs together. Decode submitted the prefix together, then fed each remaining token from the text one at a time. Every engine saw the same history even after a disagreement. No engine sampled or drafted tokens.
+
+| Engine | Prefill matches | Prefill KL ± SE | Decode matches | Decode KL ± SE |
+| --- | ---: | ---: | ---: | ---: |
+| Moeon fast | 1,528/1,536 | 0.000288 ± 0.000023 | 1,531/1,536 | 0.000227 ± 0.000020 |
+| Moeon accurate | 1,535/1,536 | 0.000008 ± 0.000001 | 1,536/1,536 | 0.000057 ± 0.000013 |
+| Pyroclast 0.6.3 | 1,527/1,536 | 0.000524 ± 0.000119 | 1,524/1,536 | 0.000448 ± 0.000055 |
+| llama.cpp Vulkan, FP16 KV | 1,505/1,536 | 0.001621 ± 0.000126 | 1,517/1,536 | 0.000970 ± 0.000078 |
+| llama.cpp CPU, FP16 KV | 1,519/1,536 | 0.001249 ± 0.000083 | 1,511/1,536 | 0.001249 ± 0.000090 |
+| llama.cpp CPU, FP32 KV | 1,518/1,536 | 0.001513 ± 0.000198 | 1,508/1,536 | 0.001292 ± 0.000099 |
+
+Matches count the positions where the most likely token agreed with the independent CPU calculation on the quantized weights. KL(FP64 ‖ engine) measures the difference across all 262,144 next-token probabilities, in nats. The ± values give descriptive standard errors over positions. Nearby predictions share context. A one-position change moves the reported agreement by 0.065 percentage points.
+
+Moeon fast and Pyroclast chose different tokens nine times in prefill and 13 times in decode. FP64 agreed with Moeon on five and ten of those positions, respectively. It agreed with Pyroclast on the other four and three. Moeon fast had lower mean KL on all four texts for prefill and three for decode. The paired change in loss on the observed next tokens was −0.000346 ± 0.001093 nats in prefill and +0.000459 ± 0.000983 in decode. Both differences are smaller than one standard error.
+
+Moeon fast and llama.cpp Vulkan differed on 31 prefill choices and 20 decode choices. FP64 agreed with Moeon on 27 and 17 of those disagreements. With FP16 KV on the CPU, llama.cpp matched FP64 more often in prefill and less often in decode than on Vulkan. The backend, expert placement and microbatch size all differed between these runs. Changing only the CPU cache format to FP32 did not improve overall agreement on this sample.
+
+For [these results](results/am4-v010-fidelity.json) we ran `precision capture` from `07cb3e8` in 16 fresh processes, with `--hot 166 --batch 16384`, a local expert profile and the Q8_0 head loaded. We also captured [llama.cpp b13762 on Vulkan](#comparing-with-llamacpp-on-vulkan) with the same library builds and expert placement as the timing run. We verified the hashes of the [archived FP64, Pyroclast and llama.cpp CPU scores](results/am4-precision.json) and rescored all six configurations with the same [comparator](#comparing-captures). The [HTTP speed comparison](performance.md#engine-comparison-on-am4) uses different requests and settings.
+
 ## Four fixed texts on AM4
 
-This section records the earlier comparison using `aec25bf`. See [the current results](#accuracy-requirements) for the updated standard build.
+This section records the earlier comparison using `aec25bf`. See the [v0.1.0 results](#engine-comparison-on-am4) for the current fast and accurate profiles.
 
 We recorded 384 predictions per document, each with a known next token. Every engine received exactly the same history at each position. The [per-document results](results/am4-precision.json) include the token sequence digests, test settings, and counts for each comparison. The earlier [404-position decode replay](performance.md#precision-checks-on-am4) is a separate test.
 
@@ -440,6 +463,68 @@ done
 Check the log for the cache type, backend and Flash Attention setting. The optional last argument sets the microbatch size, which defaults to 512. Prefill takes up to 8,192 inputs in one submission. For a prefill longer than 4,096 inputs, the program increases the batch size to the input length and keeps the selected microbatch size. Decode feeds the unscored prefix in chunks of up to 4,096, followed by one input at a time. Use fresh output filenames when repeating a measurement.
 
 We checked this program on the Python input in both modes with both cache types. All four runs matched their original captures bit for bit, with 100,663,296 FP32 scores per run.
+
+### Comparing with llama.cpp on Vulkan
+
+To repeat the Vulkan row above, work from a **separate copy** of [the CPU capture program](../examples/precision/llama-capture.c), the b13762 headers and the shared libraries from that build. The host stores expert weights for layers below 36, as in the [server run](performance.md#llamacpp-on-vulkan). A single sequence occupies one of eight slots. We keep the 4,096-token logical batch from the CPU comparison so every prefill fits in a single submission. The 2,048-token microbatch, expert cache, context and KV format match the Vulkan server. We omit the draft head and request the full vocabulary at every scored position.
+
+<details>
+<summary>Vulkan capture settings and invocation</summary>
+
+Update the first comment and the context error message from CPU to Vulkan. After the CPU device check, replace the block from `llama_backend_init();` through `model_params.load_mtp = false;` with this setup.
+
+```c
+    const char *backend = getenv("LLAMA_VULKAN");
+    require(backend && ggml_backend_load(backend), "Cannot load Vulkan backend");
+    ggml_backend_dev_t gpu = ggml_backend_dev_by_name("Vulkan0");
+    require(gpu && ggml_backend_dev_type(gpu) == GGML_BACKEND_DEVICE_TYPE_GPU,
+            "Expected Vulkan0 GPU");
+    ggml_backend_dev_t devices[] = {gpu, NULL};
+    const struct llama_model_tensor_buft_override overrides[] = {
+        {"^blk\\.([0-9]|[12][0-9]|3[0-5])\\.ffn_(up|down)_exps\\.weight$",
+         ggml_backend_cpu_buffer_type()},
+        {NULL, NULL},
+    };
+    llama_backend_init();
+    struct llama_model_params model_params = llama_model_default_params();
+    model_params.devices = devices;
+    model_params.tensor_buft_overrides = overrides;
+    model_params.n_gpu_layers = -1;
+    model_params.load_mode = LLAMA_LOAD_MODE_NONE;
+    model_params.load_mtp = false;
+```
+
+Replace the single assignment starting with `p.offload_kqv =` with these settings. Each text in this test scores 384 positions. With eight slots, the context must reserve at least eight output rows even when decoding one token.
+
+```c
+    p.n_ctx = LIMIT;
+    p.n_seq_max = 8;
+    // Reserve room for all eight slots even when scoring one token.
+    p.n_outputs_max = p.n_outputs_max_per_seq = end - from;
+    p.kv_unified = true;
+    p.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    p.moe_cache_size = (size_t)8064 << 20;
+    p.moe_cache_cpu_share = 0;
+    p.offload_kqv = p.op_offload = true;
+    p.embeddings = false;
+```
+
+Compile this copy with the same compiler options as the CPU program and use a distinct output name. Place the resulting executable at `$work/vkcapture`. Keep Vulkan0 idle and use independent hardware monitoring. Set the input file and interval from the [table of inputs](#inputs-and-execution). For example, the Rust text starts scoring after 2,688 inputs.
+
+```sh
+export LLAMA_VULKAN="$LLAMA_LIB/libggml-vulkan.so"
+set -- "$MOEON_MODEL"/*-00001-of-00002.gguf
+for mode in decode prefill
+do
+    OMP_NUM_THREADS=8 OMP_DYNAMIC=FALSE "$work/vkcapture" \
+        "$LLAMA_LIB/libggml-cpu-haswell.so" "$1" "$work/test.ids" \
+        2688 3072 "$mode" f16 "$work/vulkan-$mode.bin" 2048
+done
+```
+
+Check the device and cache sizes in the log. On this host the 8,064 MiB request allocated 8,061.19 MiB for 2,528 cache slots with 42,432 MiB of host experts. Use FP64 as the reference when [comparing the outputs](#comparing-captures).
+
+</details>
 
 ### Comparing captures
 

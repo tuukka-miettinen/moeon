@@ -1,16 +1,69 @@
-![moeon](docs/figures/moeon-angular.svg)
+![Moeon](docs/figures/moeon-angular.svg)
 
-moeon is a Rust inference engine for coding agents. It runs [NemoChonk Nano 95B A7B](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) locally on **AM4 systems with DDR4 and a Radeon RX 7900 XTX**.
+**Moeon is a local Rust inference server for coding agents on AMD hardware.** It runs [NemoChonk Nano 95B A7B](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) on one 24 GiB Radeon RX 7900 XTX by splitting the model between VRAM and system RAM. [Pi and Hermes](docs/agents.md) can share the server, stream replies, call tools, send screenshots and reuse conversation history.
 
-**[v0.1.0 · source preview](CHANGELOG.md)** · [Setup](docs/setup.md) · [Pi and Hermes](docs/agents.md) · [How it works](docs/design.md) · [Measurements](docs/performance.md#v010-source-preview)
+[Quick start](#quick-start) · [Speed](#speed-on-am4) · [Accuracy](#numerical-accuracy) · [Cached edits](#cached-edits-and-long-context) · [Design](docs/design.md) · [v0.1.0 preview](CHANGELOG.md)
+
+## Speed on AM4
+
+**Prefill** reads new input. **Decode** generates tokens after the first one, including reasoning. The table shows median **tokens per second** across three rounds, including cooling. Higher is faster.
+
+We tested Moeon v0.1.0, Pyroclast and llama.cpp b13762 on a Ryzen 7 5700X, 96 GiB DDR4-3200 and an RX 7900 XTX capped at 283 W. All three used the same Uncensored MXFP4_MOE weights and [Q8_0 draft head](docs/setup.md#optional-multi-token-prediction).
+
+| Engine | GPU start | 4K prefill | 4K decode | 16K prefill | 16K decode | 8 clients total |
+|---|---:|---:|---:|---:|---:|---:|
+| Moeon fast | 37 °C | 5,140 | 153.7 | 5,154 | 155.8 | 299.3 |
+| Moeon fast | 56 °C | 4,026 | 154.4 | 4,033 | 155.2 | 296.8 |
+| Moeon accurate | 46 °C | 3,486 | 153.2 | 2,835 | 152.9 | 290.9 |
+| Pyroclast 0.6.3 | 48 °C | 4,204 | 129.5 | 4,516 | 129.1 | 169.9 |
+| llama.cpp Vulkan | 48 °C | 992 | 43.6 | 980 | 42.6 | 54.6 |
+
+We matched the [requests from an earlier Pyroclast run](docs/performance.md#engine-comparison-on-am4) on this host. Cache settings, cooling and [chat templates](docs/performance.md#llamacpp-on-vulkan) differed. GPU start is the junction temperature before model loading. The single-stream tests used 4,096 or 16,360 fresh input tokens and up to 512 output tokens. The eight-client rate combines all replies and includes prompt processing.
+
+- **Temperature affects prefill.** Pyroclast read the [1,058-token code prompt](docs/performance.md#what-the-client-measured) at 2,158 tok/s versus 1,957–1,966 for Moeon fast. Its longer prefill rates fell between the two Moeon fast runs. On the warmer 16K run, Moeon fast spent 0.85 s cooling. The first token arrived at 4.08 s and the first visible answer at 6.14 s.
+- **The quick start runs without a draft head.** In a [separate 128-token replay](docs/performance.md#v010-source-preview), the defaults delivered 4,026 prefill and 123 decode tok/s at 4K. With drafting, profiled expert placement and an 84 °C target, sustained 4K decode reached 167 tok/s.
+
+<a id="accuracy-first"></a>
+<a id="precision-rule"></a>
+
+## Numerical accuracy
+
+Use **fast** (default) for interactive work. Use **accurate** for higher precision at the cost of slower prefill. Both profiles use the same decode kernels. A change to the prompt state can still change the reply.
+
+We compared each engine to a 64-bit CPU calculation (**FP64**) on the same quantized model. Each engine saw the same preceding tokens at **1,536 positions per mode** across [four texts](docs/precision.md#engine-comparison-on-am4). We disabled drafting. KV refers to the key/value cache.
+
+- **Top-1 agreement** counts how often the most likely token matched FP64. Higher is better.
+- **Mean KL divergence** compares all next-token probabilities with FP64, in nats. Lower is better. Zero means the probabilities match.
+
+| Engine | Prefill top-1 | Prefill KL | Decode top-1 | Decode KL |
+|---|---:|---:|---:|---:|
+| Moeon fast | 99.48% | 0.000288 | 99.67% | 0.000227 |
+| Moeon accurate | 99.93% | 0.000008 | 100.00% | 0.000057 |
+| Pyroclast 0.6.3 | 99.41% | 0.000524 | 99.22% | 0.000448 |
+| llama.cpp · Vulkan, FP16 KV | 97.98% | 0.001621 | 98.76% | 0.000970 |
+| llama.cpp · CPU, FP16 KV | 98.89% | 0.001249 | 98.37% | 0.001249 |
+| llama.cpp · CPU, FP32 KV | 98.83% | 0.001513 | 98.18% | 0.001292 |
+
+Moeon fast and Pyroclast disagreed on nine prefill choices. FP64 agreed with Moeon five times and Pyroclast four times. Moeon accurate matched all 1,536 decode choices, yet the probabilities still differed. These scores cannot predict how many coding tasks the model will solve.
+
+In a [separate 12-text validation of scaled Q8](docs/precision.md#scaled-q8-in-fast-prefill), fast matched FP64 on 99.41% of prefill choices and 99.48% of decode choices. Mean KL was 0.000221 and 0.000193 respectively. Both passed the [loss check](docs/precision.md#loss-limit-for-numerical-corrections) on the actual next tokens.
+
+## Cached edits and long context
+
+The default context is **65,536 tokens** including the reply. For up to **1,048,576 tokens**, raise `--context` and [move older KV pages to RAM](docs/setup.md#keeping-older-live-kv-pages-in-ram).
+
+| Time to first visible text | New prompt | Edited last question | Tokens reused |
+|---|---:|---:|---:|
+| [16K log, text-only defaults](docs/agents.md#client-and-workflow-checks) | 5.02–5.49 s | 274–282 ms | 16,128 |
+| [1,048,320-token log, KV spill](docs/performance.md#full-window-retrieval-and-edits) | 9 min 29 s | 615 ms | 1,048,064 |
+
+We tested the synthetic 16K log twice and the million-token log once. The longer run used a 16 GiB prefix cache. A restart, cache eviction or edit near the beginning can require reading the whole history again.
 
 <a id="getting-started-for-ai-agents"></a>
 
 ## Quick start
 
-You’ll need Linux x86-64, a dedicated 24 GiB RX 7900 XTX (gfx1100), at least 50 GiB of **available** host RAM, Rust 1.90+, HIP, Clang and LLD. Check the [CPU and sensor requirements](docs/setup.md#requirements) first.
-
-[Download and verify the two Uncensored MXFP4_MOE shards](docs/setup.md#get-the-model). Start in the extracted source directory with just the text model. The first run needs no draft head, vision projector or expert profile.
+You’ll need Linux x86-64, a dedicated RX 7900 XTX (gfx1100), at least **50 GiB of available host RAM**, Rust 1.90+, HIP, Clang and LLD. Check the [CPU and sensor requirements](docs/setup.md#requirements), then [download and verify the two Uncensored MXFP4_MOE shards](docs/setup.md#get-the-model). Run these commands from the source directory. Only the two shards are required for text inference.
 
 ```sh
 export MOEON_MODEL="$HOME/models/nemochonk-mxfp4"
@@ -20,9 +73,7 @@ target/release/moeon inspect nemochonk
 sh examples/am4-xtx.sh --port 8080
 ```
 
-<a id="optional-multi-token-prediction"></a>
-
-Keep the API on loopback because it has no authentication. Once the model loads, run this in another terminal. Look for version `0.1.0` in the health response and `4` in `choices[0].message.content`.
+Keep the unauthenticated API on loopback. After loading, run this in another terminal. Look for version `0.1.0` and an answer of `4`.
 
 ```sh
 curl -fsS http://127.0.0.1:8080/health
@@ -31,23 +82,17 @@ curl -fsS http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model":"nemochonk","messages":[{"role":"user","content":"What is 2+2? Reply with only the number."}],"reasoning_effort":"none","temperature":0,"max_tokens":16}'
 ```
 
-Connect [Pi or Hermes](docs/agents.md) to `http://127.0.0.1:8080/v1` with model `nemochonk`. The default limit is 65,536 positions per conversation. Add the [optional Q8_0 draft head](docs/setup.md#optional-multi-token-prediction) for speculative decoding.
+<a id="optional-multi-token-prediction"></a>
 
-Try `python3 tools/demo.py` on an idle server for a [two-client tool call and cached edit](docs/agents.md#client-and-workflow-checks). The demo uses synthetic data and runs no model-generated commands. On a Ryzen 7 5700X with 96 GiB DDR4 and an RX 7900 XTX, one text-only run took 5.02 s to show the first text for a 16K log. After changing the last question, the server reused 16,128 tokens and showed the first text in 274 ms.
+Connect [Pi or Hermes](docs/agents.md) to `http://127.0.0.1:8080/v1` with model `nemochonk`. On an idle server, `python3 tools/demo.py` runs the 16K example alongside a simulated tool call.
 
-For screenshots, load the [BF16 vision projector](docs/setup.md#image-input). For long sessions, raise `--context` up to 1,048,576 positions and optionally [move older KV pages into RAM](docs/setup.md#keeping-older-live-kv-pages-in-ram).
+- For speculative decoding, add the [Q8_0 draft head](docs/setup.md#optional-multi-token-prediction). The target model verifies proposed tokens.
+- For higher precision, start with `sh examples/am4-xtx.sh --prefill accurate`. Both [prefill profiles](docs/setup.md#choosing-a-prefill-profile) use the same weights.
+- For screenshots, load the [BF16 vision projector](docs/setup.md#image-input).
 
-<a id="precision-rule"></a>
+## Development
 
-## Accuracy first
-
-**Fast prefill is the default.** v0.1.0 uses [scaled Q8](docs/precision.md#scaled-q8-in-fast-prefill) in selected early projections. For the more expensive arithmetic across the first 20 layers, run `sh examples/am4-xtx.sh --prefill accurate`. Both settings use the same checkpoint and KV cache format. A different prompt state can change the reply. See [choosing a prefill profile](docs/setup.md#choosing-a-prefill-profile).
-
-Keep performance changes bit-exact **within each profile**. At fixed inputs, settings and expert placement, every FP32 logit, greedy choice and draft proposal must match the corresponding baseline. Run the [quick replay](docs/optimizations.md#between-optimizations) after each optimization.
-
-Numerical corrections require at least **99% top-1 agreement** with FP64, mean KL at most **0.0005 nats** and a [paired loss check](docs/precision.md#loss-limit-for-numerical-corrections) for both prefill and decode. The original fast profile [missed a decode cross-check](docs/precision.md#results-on-30-texts). Scaled Q8 passed the [independent 12-text evaluation](docs/precision.md#scaled-q8-in-fast-prefill).
-
-The [AM4 handoff](docs/handoff.md) covers earlier HTTP measurements, full-window checks and experiments to resume.
+With inputs, settings and expert placement fixed, speed changes must reproduce every FP32 logit, greedy choice and draft proposal in [each profile’s replay](docs/optimizations.md#between-optimizations). For both prefill and decode, numerical corrections require [at least 99% top-1 agreement, mean KL at most 0.0005 nats and a paired loss check](docs/precision.md#accuracy-requirements). See the [AM4 handoff](docs/handoff.md) for experiments and next steps.
 
 ## License
 

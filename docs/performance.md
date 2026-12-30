@@ -2,7 +2,7 @@
 
 The main question is how long a coding agent waits for the next usable answer. A raw matrix rate, a fixed-history replay and a generated tool call measure different things.
 
-For AM4 and a dedicated RX 7900 XTX, start with [the AM4 profile](#am4-profile). The [v0.1.0 measurements](#v010-source-preview) use the corrected fast profile. Earlier entries preserve their original revisions and settings.
+For AM4 and a dedicated RX 7900 XTX, start with [the AM4 profile](#am4-profile). See [the v0.1.0 replays](#v010-source-preview) for the public defaults and [the engine comparison](#engine-comparison-on-am4) for matching HTTP requests. Earlier entries preserve their original revisions and settings.
 
 ## v0.1.0 source preview
 
@@ -49,6 +49,45 @@ To reproduce the request mix, launch the [AM4 server](setup.md#start-the-server)
 python3 tools/replay.py --cases 4k 16k --tokens 128 --rounds 3 --run 31014323 --clients 2 --pause 1 --require-cold
 python3 tools/replay.py --cases 4k 16k --tokens 128 --rounds 6 --run 31014326 --clients 2 --pause 1 --require-cold
 ```
+
+## Engine comparison on AM4
+
+We ran Moeon v0.1.0 at `07cb3e8` with the same external benchmark clients as the [eight-slot Pyroclast 0.6.3 run](#pyroclast-063-on-am4) at `4342abb`. We also sent those requests to [llama.cpp b13762 on Vulkan](#llamacpp-on-vulkan). The [measurements](results/am4-v010-engines.json) include all three timed rounds, the 12 functional checks, the settings and hashes of the reconstructed request bodies. We checked that both clients constructed the same requests and reproduced the published Pyroclast medians from the archived logs. These are separate runs on the same host.
+
+The test host had a 5700X, 96 GiB DDR4-3200 and a 24 GiB RX 7900 XTX. Moeon and Pyroclast used the same two [MXFP4_MOE shards](nemochonk.sha256), Q8_0 draft head and local expert histogram. Both servers allowed 65,536 positions, 16,384 input tokens per batch and eight conversations. The card had a 283 W cap. Both setups targeted 84 °C junction and 85 °C CPU. Moeon used the AM4 launcher with 4,872 resident expert slots and a 512 MiB prefix cache. Pyroclast loaded 4,891 slots. Its external pacing could pause the process while GPU work continued. Moeon paced internally. All rates include cooling.
+
+### What the client measured
+
+For each configuration we started a fresh server on loopback. The [benchmark clients at `a1c0bbe`](https://github.com/tuukka-miettinen/Pyroclast/tree/a1c0bbef2b1121d3a86ad467b807b3ed2e621c66/tools) used marker `34b2ea43` for code and concurrent requests and nonce `a68c1225` for chat. We repeated the same sequence on all three engines.
+
+1. Warm up on code, then time three requests for one token after 1,058 fresh input tokens (1,068 on llama.cpp). Discard the readiness check.
+2. Repeat a 44-token question, a 4,096-token prompt and a 16,360-token prompt in that order three times. The latter prompts have 289 and 1,165 synthetic records. Use greedy generation, low reasoning effort and a 512-token cap. Every timed prompt had zero cached tokens.
+3. Check four instructions, four retrieval tasks and four tool calls requesting no reasoning. Both Moeon profiles and Pyroclast passed all 12. The llama.cpp template handled this request differently, as described below.
+4. Send three bursts of eight simultaneous requests. Each burst generated 1,024 tokens. Divide that total by elapsed time from the first request to the last finish, including prefill.
+
+Wait four seconds between cases or bursts. Each value below is a median of three observations. First token measures the first streamed fragment, including reasoning. First text measures time to the first visible answer fragment, including the wait for any preceding reasoning. A dash means the engine did not provide a separate answer stream. Generation rates exclude the first token. The engines produced different replies and accepted different numbers of draft tokens.
+
+| Engine and start junction | Code prefill, tok/s | Short decode, tok/s | 4K first token / text (s) | 16K first token / text (s) | 8 clients, tok/s |
+|---|---:|---:|---:|---:|---:|
+| Moeon fast, 37 °C | 1,957 | 155.1 | 0.82 / 2.47 | 3.20 / 5.26 | 299.3 |
+| Moeon fast, 56 °C | 1,966 | 151.6 | 1.04 / 2.68 | 4.08 / 6.14 | 296.8 |
+| Moeon accurate, 46 °C | 1,832 | 154.6 | 1.20 / 2.83 | 5.80 / 8.38 | 290.9 |
+| Pyroclast 0.6.3, 48 °C | 2,158 | 148.4 | 1.01 / 2.76 | 3.66 / 6.67 | 169.9 |
+| llama.cpp Vulkan, 48 °C | 643 | 45.8 | 4.23 / — | 16.80 / — | 54.6 |
+
+The two fast runs started at different junction temperatures before loading the model. The nine single-stream replies and 24 concurrent replies matched between runs, including their finish reasons. Median cooling during the 16K prompt rose from under 5 ms to 847 ms. Prefill fell from 5,154 to 4,033 tok/s while decode shifted from 155.8 to 155.2 tok/s. Pyroclast had one run at these settings. Treat these differences as observations on this machine. For the text-only defaults and the shorter 128-token replay, see [the source preview measurements](#v010-source-preview). For a comparison with fixed token histories, see [numerical accuracy](precision.md#engine-comparison-on-am4).
+
+### llama.cpp on Vulkan
+
+The [run settings and measurements](results/am4-v010-engines.json) include the complete server arguments and the executable and library hashes for `llama-server` b13762. We used the Vulkan backend with the same model, Q8_0 draft head, 65,536-token context and eight slots. We enabled Flash Attention, a unified KV cache and `draft-mtp`, set both thread counts to eight and disabled prompt reuse. Across the three 4K requests it accepted 707 of 1,701 draft tokens. At 16K it accepted 824 of 1,933.
+
+The cache size selected by `--moe-cache-fit` exceeded the Vulkan buffer limit. We set `--moe-cache-mib 8064 --n-cpu-moe 36 --load-mode none`, leaving the last two routed layers on the GPU. We tried handling 0%, 62% and 100% of cache misses on the CPU. The 0% trial gave the highest rate on both a code prefill and a short decode capped at 160 tokens. We used that setting for all three full rounds. The preliminary trials do not count toward the medians.
+
+An external wrapper started pausing at 79 °C junction with active fans and 72 °C during fan startup. Median paused time over the full request was 0.19 s at 4K and 1.47 s at 16K. Some GPU work can continue during those pauses. The other engines used an 84 °C target and a local expert placement profile that llama.cpp did not use. These are results for specific configurations on one machine.
+
+The 4K and 16K token counts matched. On the code request the GGUF chat template produced 1,068 input tokens and the single generated token yielded no visible text. On longer requests it returned reasoning in the content field, so the first answer time is unavailable. The table shows the first streamed content event for this build.
+
+The GGUF template maps `reasoning_effort: none` to low reasoning and has no field for tool definitions. With this template, 0 of the 12 raw API checks passed. The first eight replies missed the exact text or JSON format and the last four produced no structured tool call. A different template or response parser could change this result. Use the [fixed-history comparison](precision.md#engine-comparison-on-am4) for numerical accuracy.
 
 ## AM4 profile
 

@@ -57,7 +57,9 @@ Run `python3 tools/demo.py` from the source directory with an otherwise idle ser
 
 `read_file_ms` measures time to the streamed tool call. `tool_answer_first_text_ms` starts when the tool result goes back to the server. `tool_answer_before_log` reports whether the short exchange finished before the log reply. Check `edit_reused` and `edit_first_text_ms` for the follow-up. Every run uses a new log marker unless you set `--marker`.
 
-In [one run at `07cb3e8`](results/am4-v010-agents.json) with the [text-only defaults](setup.md#start-the-server) and `--marker 371213`, the tool call arrived in 704 ms. After the simulated read, the first answer text took 373 ms and the short client finished before the long one. The log returned `945501` with first text at 5.02 s. The edit reused 16,128 tokens, evaluated 234 new tokens and returned `PASS-945501` with first text at 274 ms. This is a single demonstration including cooling.
+In [one run at `07cb3e8`](results/am4-v010-agents.json) with the [text-only defaults](setup.md#start-the-server) and `--marker 371213`, the tool call arrived in 704 ms. After the simulated read, the first answer text took 373 ms and the short client finished before the long one. The log returned `945501` with first text at 5.02 s. The edit reused 16,128 tokens, evaluated 234 new tokens and returned `PASS-945501` with first text at 274 ms.
+
+In a [second run from the source archive](results/am4-v010-engines.json) at `b31f785`, the same demo returned both expected answers. The first text arrived in 5.49 s for the log and 282 ms for the edit, with the same 16,128 tokens reused. Both demonstrations include cooling.
 
 We checked the [v0.1.0 engine](results/am4-v010-agents.json) with isolated client profiles and local fixtures. Pi 1.12.0 read the test file and returned its phrase. Hermes Agent 1.1.1 had one registered function and the 65,536-token configuration above. Both Hermes profiles called the function exactly once with the expected ticket and returned the right phrase.
 
