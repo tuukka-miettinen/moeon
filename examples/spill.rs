@@ -1,6 +1,6 @@
 //! Compare resident and live-spilled KV using identical GPU expert arithmetic.
-//! Exercise a packed prompt, a shared snapshot, archive restore and a rejected
-//! speculative suffix which crosses an attention page boundary.
+//! Exercise a packed prompt, forks before and after eviction, archive restore
+//! and a rejected speculative suffix across an attention page boundary.
 use anyhow::{Result, ensure};
 use moeon_core::{
     engine::{Config, Engine, Input},
@@ -30,7 +30,10 @@ fn replay(e: &mut Engine, spill: bool) -> Result<(Vec<u32>, Vec<u32>)> {
         bits.extend(row.iter().map(|x| x.to_bits()));
         Ok(())
     };
-    add(&e.forward(&mut [input(&mut s, &ids[..8192])])?[0])?;
+    let (first, mut saved) = e.forward_marked(&mut [input(&mut s, &ids[..8192])], &[4095])?;
+    add(first[0].all().unwrap())?;
+    let mut shorter = saved.pop().flatten().unwrap();
+    let mut sibling = e.snapshot(&s)?;
     let end = 8192 + PAGE - 2;
     for row in e.forward(&mut [
         input(&mut other, &ids[..128]),
@@ -46,14 +49,38 @@ fn replay(e: &mut Engine, spill: bool) -> Result<(Vec<u32>, Vec<u32>)> {
     };
     ensure!(active == expected && moved == expected);
     ensure!(e.kv_index_bytes() == expected / 5);
-    ensure!(
-        e.kv_staged_bytes()
-            == if spill {
-                4096 / PAGE * moeon_core::state::PAGE_BYTES
-            } else {
-                0
-            }
-    );
+    let staged = if spill {
+        4096 / PAGE * moeon_core::state::PAGE_BYTES
+    } else {
+        0
+    };
+    ensure!(e.kv_staged_bytes() == staged);
+    // The sibling still names the original device pages. One batch
+    // should share both their host copy and each layer's DMA transfer.
+    let mut newer = e.snapshot(&s)?;
+    for row in e.forward(&mut [
+        input(&mut sibling, &ids[8192..8216]),
+        input(&mut newer, &ids[end..end + 20]),
+    ])? {
+        add(&row)?;
+    }
+    let prefix = |state: &State| state.page_ids().take(4096 / PAGE).collect::<Vec<_>>();
+    ensure!(prefix(&sibling) == prefix(&newer));
+    ensure!(e.kv_spill_bytes() == (expected, expected));
+    ensure!(e.kv_staged_bytes() == 2 * staged);
+    drop(sibling);
+    drop(newer);
+    // The checkpoint can own the last device reference to its partial
+    // page. Replacing just the final token must invalidate its old mirror.
+    let mut changed = ids[4095..8192].to_vec();
+    changed[0] = (changed[0] + 1) % 262144;
+    add(&e.forward(&mut [input(&mut shorter, &changed)])?[0])?;
+    add(&e.forward(&mut [input(&mut shorter, &ids[8192..8194])])?[0])?;
+    ensure!(prefix(&shorter).last() != prefix(&s).last() || !spill);
+    ensure!(e.kv_spill_bytes() == (2 * expected, 2 * expected));
+    ensure!(e.kv_index_bytes() == 2 * expected / 5);
+    drop(shorter);
+    ensure!(e.kv_spill_bytes() == (expected, 2 * expected));
     let snapshot = e.snapshot(&s)?;
     let archived = e.archive(&s)?;
     // A dense short lane and a sparse spilled lane must use their
@@ -108,7 +135,7 @@ fn replay(e: &mut Engine, spill: bool) -> Result<(Vec<u32>, Vec<u32>)> {
     );
     add(&direct)?;
     drop(restored);
-    ensure!(e.kv_spill_bytes() == (0, expected));
+    ensure!(e.kv_spill_bytes() == (0, 2 * expected));
     ensure!(e.kv_index_bytes() == 0);
     Ok((bits, proposals))
 }
@@ -132,7 +159,7 @@ fn main() -> Result<()> {
         "live KV spill changed scores or draft IDs"
     );
     println!(
-        "Matched {} FP32 scores and {} proposals, including rollback and restore",
+        "Matched {} FP32 scores and {} proposals, including shared pages, rollback and restore",
         baseline.0.len(),
         baseline.1.len()
     );

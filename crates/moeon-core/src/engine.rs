@@ -1179,6 +1179,13 @@ impl Engine {
         let mut next = 0;
         let mut spare = Spare::default();
         let has_marks = cuts.iter().any(|&v| v > 0);
+        // Reserve and copy only distinct host slices. Reuse the same
+        // mapping if another request interrupts this prefill.
+        let aliases = if count >= 32 && batch.len() > 1 && !pinned.is_empty() {
+            spill::deduplicate(&pages, &mut pinned)
+        } else {
+            Vec::new()
+        };
         loop {
             // Only wide prefills reuse a spilled layer enough to stage it.
             // At high occupancy, fall back to direct mapped reads.
@@ -1221,7 +1228,7 @@ impl Engine {
                 )
                 && pinned.iter().all(|&p| index_pages[p] != 0);
             let mut staging = if let Some(layer) = first.filter(|_| stage && !gather_tiled) {
-                Some(spill::Streamed::new(d, &pages, &pinned, layer)?)
+                Some(spill::Streamed::new(d, &pages, &pinned, &aliases, layer)?)
             } else {
                 None
             };

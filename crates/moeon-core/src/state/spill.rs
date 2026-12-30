@@ -114,11 +114,22 @@ impl State {
     pub(crate) fn spill(&mut self, dev: &Device, pool: &mut Spill) -> Result<()> {
         let end = old_pages(self.seen, pool.window);
         for pages in self.pages[..end].as_chunks_mut::<PAGES>().0 {
+            if pages.iter().any(|page| page.data.is_pinned()) {
+                continue;
+            }
+            // A branch made before eviction still has the original
+            // device pages. Check every page because branches can split
+            // inside a block. Reuse costs no budget even if the pool is
+            // full. The sole inference thread owns all the strong refs.
+            if pages.iter().all(|p| p.spilled.borrow().strong_count() > 0) {
+                for p in pages {
+                    let shared = p.spilled.borrow().upgrade().unwrap();
+                    *p = shared;
+                }
+                continue;
+            }
             let bytes = self.page_bytes * PAGES;
             if bytes > pool.limit - pool.used() {
-                break;
-            }
-            if pages.iter().any(|page| page.data.is_pinned()) {
                 continue;
             }
             let block = dev.registered(bytes)?;
@@ -165,7 +176,11 @@ impl State {
                 usage: pool.usage.clone(),
             });
             for (i, p) in pages.iter_mut().enumerate() {
-                *p = Page::new(data.clone(), i * self.page_bytes);
+                let moved = Page::new(data.clone(), i * self.page_bytes);
+                if Rc::strong_count(p) > 1 {
+                    *p.spilled.borrow_mut() = Rc::downgrade(&moved);
+                }
+                *p = moved;
             }
         }
         Ok(())

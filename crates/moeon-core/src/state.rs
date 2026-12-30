@@ -17,6 +17,9 @@ struct Page {
     data: Rc<Storage>,
     offset: usize,
     host: RefCell<Weak<HostPage>>,
+    // A sibling may have already moved this page out of VRAM. Keep
+    // the link weak so a device snapshot cannot retain a spill block.
+    spilled: RefCell<Weak<Page>>,
 }
 impl Page {
     fn new(data: Rc<Storage>, offset: usize) -> Rc<Self> {
@@ -24,6 +27,7 @@ impl Page {
             data,
             offset,
             host: Default::default(),
+            spilled: Default::default(),
         })
     }
     fn allocate(dev: &Device, bytes: usize, mut count: usize) -> Result<Vec<Rc<Self>>> {
@@ -207,10 +211,14 @@ impl State {
                     dev.stream.rest()?;
                 }
                 self.pages[i] = fresh;
-            } else if let Some(mirror) = self.pages[i].host.take().upgrade() {
-                // The device copy is private. A parked prefix keeps the
-                // unmodified host bytes but must no longer reuse this page.
-                *mirror.device.borrow_mut() = Weak::new();
+            } else {
+                // This private page can belong to a shorter checkpoint
+                // than a parked or spilled sibling. Appending changes
+                // the bytes, so detach both immutable mirrors first.
+                self.pages[i].spilled.take();
+                if let Some(mirror) = self.pages[i].host.take().upgrade() {
+                    *mirror.device.borrow_mut() = Weak::new();
+                }
             }
         }
         let target = (self.seen + count).div_ceil(PAGE);
