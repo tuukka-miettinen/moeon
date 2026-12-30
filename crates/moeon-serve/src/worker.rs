@@ -71,9 +71,16 @@ fn draft_limit(override_depth: Option<usize>, lanes: usize) -> usize {
 }
 
 // Cold arrivals should cost a solo request at most one short window.
-// Extend that window only for a peer that is still being tokenized.
-fn gather_delay(slots: usize, ready: usize, in_flight: usize, elapsed: Duration) -> Duration {
-    if ready >= slots {
+// A warm request waits only if a peer is already in tokenization.
+// Time spent in the queue counts towards both deadlines.
+fn gather_delay(
+    slots: usize,
+    ready: usize,
+    in_flight: usize,
+    elapsed: Duration,
+    warm: bool,
+) -> Duration {
+    if ready >= slots || (warm && in_flight <= ready) {
         return Duration::ZERO;
     }
     let limit_us = if in_flight > ready { 5000 } else { 1500 };
@@ -177,11 +184,12 @@ impl Job {
     /// A permit is held during tokenization as well as inference.
     /// On an idle server we can see a second prompt being prepared
     /// before the channel has received it. Never wait for a full batch.
-    fn gather(&self, rx: &mpsc::Receiver<Job>, slots: usize) {
+    fn gather(&self, rx: &mpsc::Receiver<Job>, slots: usize, warm: bool) {
         let capacity = rx.max_capacity();
         loop {
             let in_flight = capacity.saturating_sub(self.permit.semaphore().available_permits());
-            let wait = gather_delay(slots, 1 + rx.len(), in_flight, self.submitted.elapsed());
+            let ready = 1 + rx.len();
+            let wait = gather_delay(slots, ready, in_flight, self.submitted.elapsed(), warm);
             if wait.is_zero() {
                 break;
             }
@@ -212,6 +220,7 @@ struct Lane {
     state: State,
     input_len: usize,
     cache_hit: usize,
+    shared: usize,
     marks: Vec<(usize, Boundary)>,
     lookup: Option<Lookup>,
     rejections: u8,
@@ -220,7 +229,7 @@ struct Lane {
 impl Lane {
     fn status(&self) -> Value {
         json!({"priority":self.job.priority,"generated":self.job.decoder.count,
-            "processed":self.state.len(),"prompt":self.input_len,"cached":self.cache_hit})
+            "processed":self.state.len(),"prompt":self.input_len,"cached":self.cache_hit, "shared":self.shared})
     }
 
     fn emit(&self, delta: Option<Value>) -> Result<()> {
@@ -260,6 +269,7 @@ impl Lane {
                 usage["prompt_tokens_details"]["image_tokens"] = rows.into();
             }
             let timings = json!({"prompt_n":self.input_len-self.cache_hit,"cache_n":self.cache_hit,"predicted_n":n,
+                "shared_n":self.shared,
                 "prompt_ms":ms(first,self.started),"predicted_ms":ms(end,first),
                 "queue_ms":ms(self.started,self.job.submitted),"cached_text_n":self.job.prompt.reused_text_tokens});
             let _ = self.job.sink.try_send(Packet::Done {
@@ -273,6 +283,85 @@ impl Lane {
         Ok(())
     }
 }
+/// Only entirely cached or already shared histories are candidates.
+/// Independent passes may have taken different arithmetic paths.
+#[derive(Clone, Copy)]
+struct Branch<'a> {
+    ids: &'a [u32],
+    marks: &'a [(usize, Boundary)],
+    pos: usize,
+    priority: i32,
+    gpu_only: bool,
+}
+
+impl Lane {
+    fn branch(&self) -> Option<Branch<'_>> {
+        let pos = self.state.len();
+        if self.first.is_some()
+            || !self.job.prompt.images.is_empty()
+            || pos != self.cache_hit + self.shared
+        {
+            return None;
+        }
+        Some(Branch {
+            ids: &self.job.prompt.ids,
+            marks: &self.marks,
+            pos,
+            priority: self.job.priority,
+            gpu_only: self.job.gpu_only,
+        })
+    }
+}
+
+/// Keep each request's last row for its own prediction. For short
+/// matches, copying a 30 MiB recurrent state can cost more than batching.
+fn shared_rows<'a>(
+    mut branches: impl ExactSizeIterator<Item = Option<Branch<'a>>>,
+    limit: usize,
+) -> usize {
+    if branches.len() < 2 {
+        return 0;
+    }
+    let Some(Some(head)) = branches.next() else {
+        return 0;
+    };
+    let pos = head.pos;
+    let mut end = (pos + limit).min(head.ids.len().saturating_sub(1));
+    for peer in branches {
+        let Some(peer) = peer else {
+            return 0;
+        };
+        if peer.pos != pos
+            || peer.priority != head.priority
+            || peer.gpu_only != head.gpu_only
+            || head.ids[..pos] != peer.ids[..pos]
+        {
+            return 0;
+        }
+        end = end.min(peer.ids.len().saturating_sub(1));
+        if end < pos + 192 {
+            return 0;
+        }
+        if let Some(i) = head.ids[pos..end]
+            .iter()
+            .zip(&peer.ids[pos..end])
+            .position(|(a, b)| a != b)
+        {
+            end = pos + i;
+        }
+        if end < pos + 192
+            || !head
+                .marks
+                .iter()
+                .take_while(|m| m.0 <= end)
+                .eq(peer.marks.iter().take_while(|m| m.0 <= end))
+        {
+            return 0;
+        }
+    }
+    end - pos
+}
+
 struct Saved {
     gpu_only: bool,
     state: State,
@@ -428,6 +517,7 @@ impl Queue {
             state,
             job,
             cache_hit,
+            shared: 0,
             marks,
             input_len,
             started,
@@ -842,9 +932,39 @@ impl Queue {
         lanes: &mut [Lane],
         rx: Option<&mut mpsc::Receiver<Job>>,
     ) -> Result<()> {
+        let budget = model.config().batch;
+        if self.cache.enabled() {
+            let common = shared_rows(lanes.iter().map(Lane::branch), budget);
+            if common > 0 {
+                let (head, others) = lanes.split_at_mut(1);
+                let before = head[0].state.len();
+                self.forward_batch(model, head, rx, common)?;
+                let head = &mut head[0];
+                // An interior checkpoint may have shortened this pass.
+                let pos = head.state.len();
+                let rows = pos - before;
+                if model.reserve((96 << 20) + STATE_BYTES)? {
+                    head.shared += rows;
+                    for l in others {
+                        l.state = model.snapshot(&head.state)?;
+                        l.shared += rows;
+                        l.marks.retain(|&(n, _)| n > pos);
+                    }
+                }
+                return Ok(());
+            }
+        }
+        self.forward_batch(model, lanes, rx, budget)
+    }
+    fn forward_batch(
+        &mut self,
+        model: &mut Engine,
+        lanes: &mut [Lane],
+        rx: Option<&mut mpsc::Receiver<Job>>,
+        budget: usize,
+    ) -> Result<()> {
         let n = lanes.len();
         let mut batch = vec![];
-        let budget = model.config().batch;
         // First give every live decoder its next token. Divide the rest
         // among prefill jobs. One intermediate checkpoint per sequence
         // fits into the verification scratch space even for a full batch.
@@ -995,11 +1115,9 @@ impl Queue {
                         // Give a simultaneous cold burst one prefill instead
                         // of running whichever socket happened to win alone.
                         // Already queued time counts against the entire window.
-                        if self.slots > 1
-                            && j.priority == 0
-                            && self.cache.matched(j.prompt.cache_key(), j.gpu_only) == 0
-                        {
-                            j.gather(&rx, self.slots);
+                        if self.slots > 1 && j.priority == 0 {
+                            let warm = self.cache.matched(j.prompt.cache_key(), j.gpu_only) != 0;
+                            j.gather(&rx, self.slots, warm);
                         }
                         self.pending.push(j);
                     }
@@ -1129,13 +1247,82 @@ mod tests {
     #[test]
     fn idle_bursts_observe_bounds() {
         let us = Duration::from_micros;
-        assert_eq!(gather_delay(1, 1, 1, us(0)), us(0));
-        assert_eq!(gather_delay(8, 8, 9, us(0)), us(0));
-        assert_eq!(gather_delay(8, 1, 1, us(1400)), us(100));
-        assert_eq!(gather_delay(8, 2, 2, us(1800)), us(0));
-        assert_eq!(gather_delay(8, 1, 2, us(1800)), us(300));
-        assert_eq!(gather_delay(8, 1, 2, us(4900)), us(100));
-        assert_eq!(gather_delay(8, 1, 2, us(5000)), us(0));
+        assert_eq!(gather_delay(1, 1, 1, us(0), false), us(0));
+        assert_eq!(gather_delay(8, 8, 9, us(0), false), us(0));
+        assert_eq!(gather_delay(8, 1, 1, us(1400), false), us(100));
+        assert_eq!(gather_delay(8, 2, 2, us(1800), false), us(0));
+        assert_eq!(gather_delay(8, 1, 2, us(1800), false), us(300));
+        assert_eq!(gather_delay(8, 1, 2, us(4900), false), us(100));
+        assert_eq!(gather_delay(8, 1, 2, us(5000), false), us(0));
+        assert_eq!(gather_delay(8, 1, 1, us(0), true), us(0));
+        assert_eq!(gather_delay(8, 3, 3, us(0), true), us(0));
+        assert_eq!(gather_delay(8, 1, 2, us(0), true), us(300));
+        assert_eq!(gather_delay(8, 1, 2, us(5000), true), us(0));
+    }
+
+    #[test]
+    fn sharing_requires_the_whole_history_and_compatible_snapshots() {
+        let ids = (0..1000).collect::<Vec<u32>>();
+        let head = Branch {
+            ids: &ids,
+            marks: &[(260, Boundary::Page)],
+            pos: 256,
+            priority: 3,
+            gpu_only: true,
+        };
+        let rows = |b| shared_rows([Some(head), b].into_iter(), 1000);
+        assert_eq!(rows(Some(head)), 743);
+        assert_eq!(shared_rows([Some(head)].into_iter(), 1000), 0);
+        assert_eq!(shared_rows([Some(head); 3].into_iter(), 192), 192);
+        assert_eq!(shared_rows([Some(head); 3].into_iter(), 191), 0);
+        assert_eq!(rows(None), 0);
+        assert_eq!(
+            rows(Some(Branch {
+                priority: 0,
+                ..head
+            })),
+            0
+        );
+        assert_eq!(
+            rows(Some(Branch {
+                gpu_only: false,
+                ..head
+            })),
+            0
+        );
+        assert_eq!(rows(Some(Branch { marks: &[], ..head })), 0);
+        assert_eq!(rows(Some(Branch { pos: 255, ..head })), 0);
+        assert_eq!(
+            rows(Some(Branch {
+                ids: &ids[..256],
+                ..head
+            })),
+            0
+        );
+        assert_eq!(
+            rows(Some(Branch {
+                ids: &ids[..500],
+                ..head
+            })),
+            243
+        );
+        let mut other = ids.clone();
+        other[4] = 0;
+        assert_eq!(
+            rows(Some(Branch {
+                ids: &other,
+                ..head
+            })),
+            0
+        );
+        let mut edit = ids.clone();
+        edit[512] = 9;
+        let peer = Branch { ids: &edit, ..head };
+        assert_eq!(rows(Some(peer)), 256);
+        assert_eq!(
+            shared_rows([Some(head), Some(peer), None].into_iter(), 512),
+            0
+        );
     }
 
     #[test]

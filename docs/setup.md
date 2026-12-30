@@ -124,7 +124,16 @@ MOEON_CACHE_MIB=4096 sh examples/am4-xtx.sh --context 131072 --kv-spill 2 --kv-w
 python3 tools/branches.py --clients 4
 ```
 
-The response separates two forms of reuse. `timings.cache_n` counts positions already in the model's prefix cache. `timings.cached_text_n` counts tokens taken from previously encoded text blocks. Editing the end of a large message can save work in both places. These counts can overlap.
+Use the timing fields to distinguish the work saved when clients edit a shared history.
+
+| Response field | What it counts |
+| --- | --- |
+| `timings.cache_n` | Positions restored from an existing model checkpoint. |
+| `timings.prompt_n` | All remaining prompt positions for this request. Add this to `cache_n` for the prompt length. |
+| `timings.shared_n` | Positions within `prompt_n` evaluated once for several simultaneous clients. Each participating client reports these rows. |
+| `timings.cached_text_n` | Tokens from previously encoded text blocks. This saves tokenizer work and can overlap any of the other counts. |
+
+With prefix caching enabled, simultaneous text requests can share a new stretch of at least 192 tokens after an identical history. The last row stays private so each decoder receives its own prediction. An idle warm request waits for peers only when another request is already being prepared.
 
 ### Choosing a prefill profile
 

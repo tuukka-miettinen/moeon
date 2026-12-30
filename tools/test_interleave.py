@@ -42,6 +42,10 @@ class ConcurrentRequests(unittest.TestCase):
         self.assertTrue(result("B-426871")["correct"])
         self.assertIn("uppercase letter B", complete.call_args.kwargs["messages"][0]["content"])
         self.assertTrue(result("B-426871", cache_n=65792)["correct"])
+        self.assertTrue(result("B-426871", shared_n=480)["correct"])
+        for shared in (-1, 514, 515):
+            with self.subTest(shared=shared), self.assertRaises(RuntimeError):
+                result("B-426871", shared_n=shared)
         self.assertFalse(result("A-426871")["correct"])
         self.assertFalse(result("B-426871", finish="length")["correct"])
         for cached in (0, 66048):

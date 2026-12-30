@@ -26,6 +26,9 @@ def branch(args, prefix, code, barrier, lane):
     # A peer admitted slightly earlier can already have retained a
     # checkpoint in the common extension before the new question.
     check_history(args.history, timing["cache_n"], through=args.length)
+    shared = timing.get("shared_n", 0)
+    if not 0 <= shared < timing["prompt_n"]:
+        raise RuntimeError("shared prefill must leave each branch its own prediction row")
     correct = timing["finish"] == "stop" and msg["content"].strip() == f"{tag}-{code}"
     return dict(branch=tag, correct=correct, **timing)
 
