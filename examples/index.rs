@@ -55,6 +55,9 @@ fn main() -> Result<()> {
             .map(|_| (rng() as i32 as f32) * 8e-10)
             .collect::<Vec<_>>(),
     )?;
+    if !moeon_hip::FP32 {
+        check_mixed(&dev, table.addr(), index_offset, data.addr())?;
+    }
     for (count, len, tied) in [
         (7usize, 2052usize, false),
         (257, 2303, false),
@@ -141,6 +144,14 @@ fn main() -> Result<()> {
             ("index_bank8", 0, 1),
             ("index_bank32", 0, 1),
         ];
+        if count <= 16 && !moeon_hip::FP32 {
+            variants.extend([
+                ("index_decode", 1, 4),
+                ("index_decode_live", 1, 4),
+                ("index_verify", 16, 8),
+                ("index_verify_live", 16, 8),
+            ]);
+        }
         if count <= 32 {
             variants.push(("index_long", 0, 1));
         }
@@ -242,11 +253,18 @@ fn main() -> Result<()> {
                             ),
                         )
                     } else if tile > 0 {
-                        let grid = grid.min(1024);
+                        let decode =
+                            key.starts_with("index_decode") || key.starts_with("index_verify");
+                        let compressed = decode && key.ends_with("_live");
+                        let grid = if decode { grid } else { grid.min(1024) };
                         dev.run(
-                            key,
+                            if compressed {
+                                key.trim_end_matches("_live")
+                            } else {
+                                key
+                            },
                             [grid as u32, count.div_ceil(tile) as u32, 1],
-                            256,
+                            if decode { 128 } else { 256 },
                             Launch::args(
                                 &[
                                     seq.addr(),
@@ -255,7 +273,11 @@ fn main() -> Result<()> {
                                     gate.addr(),
                                     scratch.addr(),
                                     0,
-                                    index_offset,
+                                    if decode && !compressed {
+                                        0
+                                    } else {
+                                        index_offset
+                                    },
                                 ],
                                 &[0, grid as u32, len as u32, count as u32],
                             ),
@@ -350,6 +372,59 @@ fn main() -> Result<()> {
             ));
         }
         println!("{count}x{len} ties={tied} match, µs {}", results.join(" "));
+    }
+    Ok(())
+}
+
+// Mix a dense row, a pair crossing the sparse threshold and a
+// long history. Shift the table bases so ignoring a lane is visible.
+fn check_mixed(dev: &Device, pages: u64, index: u64, query: u64) -> Result<()> {
+    let seq = dev.upload(&[
+        [0u64, pages, 1 << 32, 17],
+        [0, pages + 8, (2 << 32) + 1, 2047],
+        [0, pages + 16, (3 << 32) + 3, 65534],
+    ])?;
+    let rows = dev.upload(&[[0u32, 0], [1, 0], [1, 1], [2, 0], [2, 1], [2, 2]])?;
+    let gates = dev.upload(&[1.0f32, -0.5, 0.1, 1.5].repeat(6))?;
+    let len = 65537usize;
+    let out = dev.allocate(6 * len * 4)?;
+    let mut reference = Vec::new();
+    for (name, offset, keys, threads) in [
+        ("index_scores", 0, 8, 256),
+        ("index_decode", 0, 32, 128),
+        ("index_decode", index, 32, 128),
+    ] {
+        let grid = len.div_ceil(keys) as u32;
+        // SAFETY: all six rows address initialized shuffled pages
+        // and have room for the longest lane, including the padding.
+        unsafe {
+            dev.stream.zero(out.addr(), out.size())?;
+            dev.run(
+                name,
+                [grid, 6, 1],
+                threads,
+                Launch::args(
+                    &[
+                        seq.addr(),
+                        rows.addr(),
+                        query,
+                        gates.addr(),
+                        out.addr(),
+                        0,
+                        offset,
+                    ],
+                    &[0, grid, len as u32, 6],
+                ),
+            )?;
+        }
+        dev.sync()?;
+        let mut result = vec![0u32; len * 6];
+        out.read(0, &mut result)?;
+        if reference.is_empty() {
+            reference = result;
+        } else {
+            ensure!(reference == result, "mixed sequence score mismatch");
+        }
     }
     Ok(())
 }

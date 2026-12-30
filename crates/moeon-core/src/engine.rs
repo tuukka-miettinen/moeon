@@ -1692,6 +1692,8 @@ impl Pass<'_> {
             let threads = match key {
                 "mqa_sum4"
                 | "mqa_sum4_gathered"
+                | "index_decode"
+                | "index_verify"
                 | "index_packed"
                 | "index_packed_compact"
                 | "filter_norm"

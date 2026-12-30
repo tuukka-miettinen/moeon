@@ -45,6 +45,17 @@ pub(super) fn prefer_gather(n: usize, words: usize, pages: usize) -> bool {
     pages > 0 && n > 16 && (n < 32 || want * 4 <= layer) && want + n * 16 * 2048 <= words
 }
 
+// Only a single conversation can share its key loads across
+// queries. A mixed batch uses each row's own sequence and offset.
+fn cached_scores(rows: usize, time: usize, single: bool) -> (&'static str, usize, usize) {
+    debug_assert!((1..=16).contains(&rows));
+    if single && rows > 1 {
+        ("index_verify", time.div_ceil(64), 1)
+    } else {
+        ("index_decode", time.div_ceil(32), rows)
+    }
+}
+
 fn part_words(time: usize) -> usize {
     2 + time.div_ceil(PART) * 256
 }
@@ -277,18 +288,26 @@ impl Pass<'_> {
             } else {
                 // A stripe can start mid-page. Consecutive rows from one
                 // conversation can share loads across adjacent queries.
-                let many =
-                    self.use_tiles && self.seq == 1 && (n >= 4 || (n >= 2 && visible >= LONG));
-                let grid = self.time.div_ceil(if many { 16 } else { 8 }).min(1024);
+                let (kernel, grid, groups) =
+                    if self.use_tiles && !moeon_hip::FP32 && self.count <= 16 && fresh == 0 {
+                        cached_scores(n, visible, self.seq == 1)
+                    } else {
+                        let many = self.use_tiles
+                            && self.seq == 1
+                            && (n >= 4 || (n >= 2 && visible >= LONG));
+                        let grid = self.time.div_ceil(if many { 16 } else { 8 }).min(1024);
+                        let name = match (many, self.tables.index_offset != 0) {
+                            (true, false) => "index_pair_keys",
+                            (false, false) => "index_scores",
+                            (true, true) => "index_pair_live",
+                            (false, true) => "index_scores_live",
+                        };
+                        (name, grid, if many { n.div_ceil(12) } else { n })
+                    };
                 self.run(
-                    match (many, self.tables.index_offset != 0) {
-                        (true, false) => "index_pair_keys",
-                        (false, false) => "index_scores",
-                        (true, true) => "index_pair_live",
-                        (false, true) => "index_scores_live",
-                    },
+                    kernel,
                     grid,
-                    if many { n.div_ceil(12) } else { n },
+                    groups,
                     &[
                         self.tables.seq,
                         rows,
@@ -352,6 +371,14 @@ impl Pass<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_a_single_history_can_reuse_keys() {
+        assert_eq!(cached_scores(1, 2049, true), ("index_decode", 65, 1));
+        assert_eq!(cached_scores(8, 262145, false), ("index_decode", 8193, 8));
+        assert_eq!(cached_scores(3, 262145, true), ("index_verify", 4097, 1));
+        assert_eq!(cached_scores(16, 1048576, true), ("index_verify", 16384, 1));
+    }
+
     #[test]
     fn stripe_interrupts_only_need_storage_for_very_long_searches() {
         use crate::state::MAX_CONTEXT;

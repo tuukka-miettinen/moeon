@@ -482,6 +482,81 @@ template<int Rows, int Keys, bool Indexed=false> DEVICE void key_block(Args a){
 KERNEL void index_pair_keys(Args a){key_block<12,2>(a);}
 KERNEL void index_pair_live(Args a){key_block<12,2,true>(a);}
 
+// Small decode passes read cached keys only. Reuse each query for
+// consecutive keys and each key across rows of a single conversation.
+// An 8- or 16-lane group evaluates the same 32 independent partial
+// sums as score_keys. Move the first XOR steps into registers.
+template<int Rows,int Keys,int Lanes> DEVICE void decode_scores(Args a){
+    static_assert(Lanes==8||Lanes==16);
+    static_assert(PAGE%Keys==0);
+    constexpr int Parts=32/Lanes;
+    const u32 first=gy()*Rows, lane=tid()%Lanes;
+    auto row=a.at<Row>(1)[first];
+    auto seq=a.at<Sequence>(0)[row.sequence];
+    u32 start=seq.history+row.offset+1;
+    u32 count=a.n[3]-first<Rows?a.n[3]-first:Rows;
+    u32 end=start+count-1;
+    u32 base=(gx()*(128/Lanes)+tid()/Lanes)*Keys;
+    if(end<=2048||base>=end)return;
+
+    auto src=a.p[6]?index_source<true>(seq,a.n[0],base,a.p[6])
+                   :index_source<false>(seq,a.n[0],base,0);
+    float keys[Keys][Parts][4];
+    #pragma unroll
+    for(int j=0;j<Keys;j++){
+        // Duplicate a valid key in padding lanes. Never read a future
+        // location, including the uninitialized tail of the last page.
+        u32 offset=base+j<end?j*src.stride:0;
+        #pragma unroll
+        for(int p=0;p<Parts;p++){
+            #pragma unroll
+            for(int i=0;i<4;i++)keys[j][p][i]=src.key[offset+32*i+p*Lanes+lane];
+        }
+    }
+
+    #pragma clang loop unroll(disable)
+    for(u32 r=0;r<count;r++){
+        if(start+r<=2048||base>=start+r)continue;
+        float values[Keys]={};
+        auto q=a.at(2)+(first+r)*512;
+        auto gate=a.at(3)+(first+r)*4;
+        #pragma unroll
+        for(int h=0;h<4;h++){
+            float v[Parts][4];
+            #pragma unroll
+            for(int p=0;p<Parts;p++){
+                #pragma unroll
+                for(int i=0;i<4;i++)v[p][i]=q[h*128+i*32+p*Lanes+lane];
+            }
+            #pragma unroll
+            for(int j=0;j<Keys;j++){
+                float dots[Parts]={};
+                #pragma unroll
+                for(int p=0;p<Parts;p++){
+                    #pragma unroll
+                    for(int i=0;i<4;i++)dots[p]=fma(v[p][i],keys[j][p][i],dots[p]);
+                }
+                float dot;
+                if constexpr(Parts==4){
+                    dot=(dots[0]+dots[2])+(dots[1]+dots[3]);
+                }else{
+                    dot=dots[0]+dots[1];
+                    dot+=partner<8>(dot);
+                }
+                dot+=partner<4>(dot);
+                dot+=partner<2>(dot);
+                dot+=partner<1>(dot);
+                values[j]=fma(__builtin_fmaxf(dot,0.f),gate[h],values[j]);
+            }
+        }
+        if(lane<Keys&&base+lane<start+r)
+            a.at<u32>(4)[(first+r)*a.n[2]+base+lane]=ordered(values[lane]);
+    }
+}
+KERNEL WG128 void index_decode(Args a){decode_scores<1,4,16>(a);}
+KERNEL WG128 void index_verify(Args a){decode_scores<16,4,8>(a);}
+
+
 // Pack the same four components that each lane of index_scores
 // accumulates in order. Fresh FP32 keys and cached keys share a layout.
 // With long histories, leave the old keys at their stored precision
