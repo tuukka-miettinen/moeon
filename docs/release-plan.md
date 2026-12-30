@@ -2,7 +2,7 @@
 
 **Source-only candidate for a [GitHub pre-release](https://docs.github.com/en/repositories/releasing-projects-on-github/managing-releases-in-a-repository).** The first milestone is an independent user getting a correct tool call and a fast follow-up on Linux, AM4, DDR4 and one RX 7900 XTX.
 
-The [release branch](https://github.com/tuukka-miettinen/moeon/tree/release/v0.1.0) contains the v0.1.0 candidate. The published measurements identify the build used for each run. Revision `d3e2cc0` updated GPU pacing and exposed effective thresholds in `/stats`. The earlier `07cb3e8` measurement build includes the scaled Q8 correction. Check the reviewed tip and existing tags before publication.
+Prepare v0.1.0 on the [release branch](https://github.com/tuukka-miettinen/moeon/tree/release/v0.1.0). The final engine changes added [per-conversation attention filtering](performance.md#mixed-long-context-edits) in `9205c23` and [opt-in adaptive pacing](handoff.md#adaptive-thermal-pacing) in `1e531dd`. The [README comparison](../README.md#speed-on-am4) uses the earlier `538b625` build.
 
 **Scope.** v0.1.0 includes the accuracy correction, mixed long-context search and [built-in thermal management](setup.md#thermal-management). [Adaptive thermal pacing](handoff.md#adaptive-thermal-pacing) is experimental and opt-in. The v0.1.1 roadmap includes sustained prefill tuning. Preserve hardware protections throughout. Leave new model families, additional GPU targets, binary packaging and sponsorship for later.
 
@@ -54,20 +54,26 @@ The 128-token replay generations contained reasoning only. Use the [two-client c
 
 ### Prepare a local source archive
 
-From a clean checkout of the reviewed commit, make a distribution file and verify its checksum. Use the same revision for the eventual release tag. The checksum covers this specific archive. Other services can compress the same source differently.
+From the root of a clean checkout, record the reviewed commit, check the export against the checkout and run the Python tests on the extracted source. Keep `revision` with the archive and checksum. The checksum covers this specific archive. Other services can compress the same source differently.
 
 ```sh
 set -eu
 test -z "$(git status --porcelain)"
 out=$(mktemp -d)
-git rev-parse HEAD > "$out/revision"
-git archive --format=tar.gz --prefix=moeon-0.1.0/ --output="$out/moeon-0.1.0.tar.gz" HEAD
+rev=$(git rev-parse HEAD)
+printf '%s\n' "$rev" > "$out/revision"
+git archive --format=tar.gz --prefix=moeon-0.1.0/ --output="$out/moeon-0.1.0.tar.gz" "$rev"
+git ls-files -z > "$out/tracked"
+xargs -0 sha256sum -- < "$out/tracked" > "$out/files.sha256"
 (
   cd "$out"
   sha256sum moeon-0.1.0.tar.gz > moeon-0.1.0.tar.gz.sha256
   sha256sum -c moeon-0.1.0.tar.gz.sha256
   tar -xzf moeon-0.1.0.tar.gz
   cd moeon-0.1.0
+  find . -type f -printf '%P\0' | LC_ALL=C sort -z > ../exported
+  cmp ../tracked ../exported
+  sha256sum --quiet -c ../files.sha256
   test -s LICENSE
   test -s third_party/Pyroclast-LICENSE
   python3 -B -m unittest discover -s tools
@@ -75,14 +81,16 @@ git archive --format=tar.gz --prefix=moeon-0.1.0/ --output="$out/moeon-0.1.0.tar
 printf 'Local archive and checksum in %s\n' "$out"
 ```
 
-- [ ] Verify the archive of the final reviewed commit, including links, notices and checksums. Compare the unpacked files with the checkout and repeat the [build checks](setup.md#build-and-verify) if application or build inputs changed.
-- [ ] Check that the README rates and accuracy rows agree with the linked evidence. Keep experimental binaries, local logs, model files and expert profiles out of the archive.
+- [x] Verify the local archive against the reviewed source. All 212 files matched the checkout, both license notices were present and the internal links resolved. The archive excludes experimental binaries, local logs, model files and expert profiles.
+- [x] Recompute the 20 [README speed values](../README.md#speed-on-am4) from the individual rounds. Check all six [accuracy rows](../README.md#numerical-accuracy) against the four-text evaluation and the separate scaled Q8 results against the 12-text evaluation.
+
+Repeat the archive checks after any change to the candidate. Repeat the [build and device checks](setup.md#build-and-verify) if application or build inputs change.
 
 ## 4. Publish and learn
 
-- [x] Prepare [release notes](../CHANGELOG.md), a [hardware report template](../.github/ISSUE_TEMPLATE/hardware-report.md) and a [short demo](../tools/demo.py). Use synthetic tool results and expose time to first visible text, reused tokens and output checks.
+- [x] Prepare [release notes](../CHANGELOG.md), a [hardware report template](../.github/ISSUE_TEMPLATE/hardware-report.md) and an [optional local check](../tools/demo.py) for tool calls, time to first visible text and prefix reuse.
 - [x] Draft the announcement below. Avoid cross-engine rankings without matched model files, current versions, hardware, request lengths and cooling conditions.
-- [ ] After publication is authorized, verify the reviewed branch on GitHub, tag the tested commit `v0.1.0` and create the GitHub release draft. Check the tagged source archive, links and notices. Mark it as a preview, publish, and verify an anonymous download. If a serious issue appears, mark the release affected and ship a fixed patch tag without moving the original.
+- [ ] After publication is authorized, match the GitHub branch tip to `revision` and confirm that `v0.1.0` is unused. Tag that commit and draft a GitHub pre-release. Attach `moeon-0.1.0.tar.gz` and `moeon-0.1.0.tar.gz.sha256`. Check the tagged source, links and notices. Publish and verify the checksum of an anonymous download. If a serious issue appears, mark the release affected and ship a fixed patch tag without moving the original.
 - [ ] Invite testers in the AMD and local inference communities. Ask for CPU, GPU, RAM, distro, ROCm, exact revision, model variant, launch settings and sanitized timings. In week one, aim for three independent installs and one repeat Pi or Hermes user. Prioritize recurring installation and correctness problems for `v0.1.1`.
 
 ### Draft announcement
