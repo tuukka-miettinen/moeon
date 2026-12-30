@@ -1,0 +1,90 @@
+{
+  "source": "07cb3e871db065538a1a823d84ef0b96ff1893fe",
+  "precision_executable_sha256": "9fde4f4ae8085817d4b3a2abca1ba541adfb96c2ac338f49de08933caa24562e",
+  "mode": "fast",
+  "validation": "am4-scaled-validation.json",
+  "inputs": "am4-scaled-validation-inputs.json",
+  "comparison": "Every capture matched the evaluated scaled Q8 implementation byte for byte. The input token SHA-256 values were checked against the frozen manifest. Hashes below cover raw FP32 logits in row-major order, without headers.",
+  "placement": "AM4, 166 hot experts per layer, same local expert histogram, batch 16384, Q8_0 draft head, fresh engine per document and mode, GPU junction target 82 C, 283 W cap.",
+  "settings": "Exact hashes apply to this machine, compiler, model and initial placement. The local expert histogram is not distributed.",
+  "environment": {
+    "start_junction_c": 41,
+    "peak_junction_c": 82.0,
+    "peak_cpu_c": 63.625,
+    "peak_fan_rpm": 1042,
+    "peak_vram_mib": 23877,
+    "min_available_ram_mib": 29873,
+    "swap_growth_mib": 0
+  },
+  "rows_per_text": 384,
+  "columns": 262144,
+  "texts": 12,
+  "logits_per_mode": 1207959552,
+  "logits_different": 0,
+  "captures": [
+    {
+      "name": "ind2_00",
+      "prefill_sha256": "06db398800dfdbedd6c4f9c7bf731bacfcd0a85eaecc9c21279bf214a7bb36fa",
+      "decode_sha256": "75ac7b74eae2ebdf08a38624aa92c4800240b8c132f4da64f31e41370467cf5b"
+    },
+    {
+      "name": "ind2_01",
+      "prefill_sha256": "d692d9e48a6ba6206e870ad0f7498461e8fcf1a4019913e33f96c0f53403d49d",
+      "decode_sha256": "8d3b837f5c01c5f87a4a22ffa7822b432b25390c483c4a7de951eb9749a0d725"
+    },
+    {
+      "name": "ind2_02",
+      "prefill_sha256": "52fa8be95347dd56b931853e3a7334f8fab5809ec1828b8b224d808207b8ac2b",
+      "decode_sha256": "33f6c353a72a08fb1ee2963a090988717f34a5229318a91d4d0db46ab59d1ac4"
+    },
+    {
+      "name": "ind2_03",
+      "prefill_sha256": "ea900c1db5a06e1959b9f81e8237787744c7683bad9fcdbbbc89df001ee84fdd",
+      "decode_sha256": "8b2cf51b11dd5255bdcea2358ddad713133660a550bbfc235246956757fa3ac9"
+    },
+    {
+      "name": "ind2_04",
+      "prefill_sha256": "dab29b602c473a33beb1ec111af24d7c3c7eaab728c19421b3abd1a8004e53d5",
+      "decode_sha256": "bc1518962dca91692ebc25667b32f074f0ccb9f70f5a3c1f0820558dcda3be8d"
+    },
+    {
+      "name": "ind2_05",
+      "prefill_sha256": "f716e300509a82b7ed1a3182c6fc259719f56a32c8db2d97384027e155ca9fb2",
+      "decode_sha256": "a81d5d14f95cefab03c15f121726539577fafa546de623da654ba0520b7717a4"
+    },
+    {
+      "name": "ind2_06",
+      "prefill_sha256": "2e4e5f506fb78edae57546264da4f2e9d6308f7c0f57fbd1e9fbe0a02a4f7d31",
+      "decode_sha256": "a36af727712f3416dc7e42ae33d3372c3aaf21fc49ee9e1c26fd358c408c77f6"
+    },
+    {
+      "name": "ind2_07",
+      "prefill_sha256": "54433d2b59eb229d156bca696d6c0a73179de372fd8843e8d46b7c70438d464f",
+      "decode_sha256": "58c1b4a41d5b314e2be40fa829cb2fd8eb5fef0c94507b667cf1beb3869cb63c"
+    },
+    {
+      "name": "ind2_08",
+      "prefill_sha256": "c3fb97f6748c003c07d5f6a98eee7ba06203d188a8cfe57134db7688cecfeae3",
+      "decode_sha256": "0f59aba904d56c2e40e8eed3c9b96e71253291dce36c8ebb2f8e09637442a705"
+    },
+    {
+      "name": "ind2_09",
+      "prefill_sha256": "6ffd6104507f36b226afe41e77bc4068fa3bdbc07518b50537c69ff5c4456e28",
+      "decode_sha256": "1a73d2ad4a5f957a090bf3940fa91edd15869c1e61593861d86c3fba4b73557f"
+    },
+    {
+      "name": "ind2_10",
+      "prefill_sha256": "bd0635c4b2cc40f8309b08d8dcf88c44597f461ad4fc9e11d4b398596028c4d4",
+      "decode_sha256": "c0718928af08bfc8c491b71b93c660ad47f80f0d2ddbde1df143a7e3991ae446"
+    },
+    {
+      "name": "ind2_11",
+      "prefill_sha256": "4fba3484b1ba4f6a832936a811e6e5ae2700cb2ae3d54d6460cf168b47d4afa2",
+      "decode_sha256": "4119aaf061287ee3ff42ec9e7b661cd2fb0ca8faae82600f37ae82bbe1759371"
+    }
+  ],
+  "comparison_rows_sha256": {
+    "prefill": "24eaad310a44a3ba26fd9866266c366f5e2fcc65d35fbe87b04f16e5b2f712d3",
+    "decode": "528e8139d6e58a48de141c0e60cae0db54d2e8b2d419a6af778a715c71f3e323"
+  }
+}

@@ -19,11 +19,31 @@ For speed changes, [replay both builds](optimizations.md#between-optimizations) 
 
 For numerical corrections, require independent evidence of better accuracy. Measure the cost across context lengths and batch sizes. Never tune for specific prompts, tokens or expected answers. Publish the quantization, settings, sample sizes, uncertainty, regressions and missed thresholds alongside reproducible results.
 
+### Scaled Q8 in fast prefill
+
+In v0.1.0, `fast` uses [scaled Q8](../crates/moeon-hip/kernels/levels.h) on GDP and MQA output and the projections into and out of the routed expert bottleneck. This applies to tiled batches of at least 320 rows in layers 0–15. Each signed Q8 level fits in FP16 exactly. The GPU splits the activation into an FP16 value and an FP16 residual, accumulates both products for 32 levels in FP32, then applies the stored scale with an FP32 fused multiply-add. The one-token decode kernels stay the same. Their starting state depends on the prompt, so their outputs can still change.
+
+We froze [12 independent texts](results/am4-scaled-validation-inputs.json) at `18d46c7` before scoring the correction. Each mode used 384 labeled positions per text, the same history for each engine and a fresh process for each text. The baseline was `223035d` fast. The [full evaluation](results/am4-scaled-validation.json) passed `compare --check-accuracy --independent` in both modes.
+
+| Mode | Baseline top-1 | Scaled Q8 top-1 | Baseline KL | Scaled Q8 KL ± SE | Paired loss change ± SE | Loss upper bound |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Prefill | 4,570 | 4,581/4,608 (99.41%) | 0.000295 | 0.000221 ± 0.000013 | +0.000261 ± 0.000579 | +0.001419 |
+| Decode | 4,579 | 4,584/4,608 (99.48%) | 0.000297 | 0.000193 ± 0.000010 | −0.000135 ± 0.000572 | +0.001009 |
+
+KL is in nats with standard errors by position. Loss is in nats per observed token with standard errors by document. Mean KL fell on 9 of 12 texts in each mode. The estimated prefill loss rose slightly, and both document means plus two standard errors stayed below +0.002. These checks measure numerical agreement with FP64 on the stored weights. They do not predict the success rate on a coding task.
+
+The release engine at `07cb3e8` reproduced the evaluated Q8 build exactly in a [full-vocabulary replay](results/am4-v010-parity.json). We checked all 2,415,919,104 FP32 logits across the two modes and reran the independent comparison against the same CPU references. The 9,216 rows of per-position metrics matched the original validation byte for byte. This verifies the integration on the frozen inputs. It does not add a new independent sample.
+
 ### Results on 30 texts
 
-The initial fast profile uses one FP16 fragment per activation in the large panels and expert tiles. On the 30-text AM4 replay it agreed with FP64 at 11,451 of 11,520 prefill positions and 11,453 of 11,520 decode positions. Mean KL was 0.000356 and 0.000339 respectively. **It missed the decode KL limit on the four-text cross-check** at 0.000508. The aggregate means hide this miss. Use `--prefill accurate` when you need the validated arithmetic below.
+The [six development groups](results/am4-scaled-development.json) cover 11,520 positions per mode. The initial fast profile **missed the four-text decode KL limit** at 0.000508 against 0.0005. Scaled Q8 brought that group to 0.000361. All six groups passed the top-1, mean KL and mean loss limits. Some small groups exceeded the loss margin after adding two standard errors. That uncertainty motivated the independent test above.
 
-An experimental scaled Q8 correction for layers 0–15 of fast prefill was evaluated on those [six development groups](results/am4-scaled-development.json) and then tested on the [twelve frozen independent texts](results/am4-scaled-validation-inputs.json). The [independent validation](results/am4-scaled-validation.json) passed both modes against `223035d` fast prefill: prefill matched 4,581/4,608 FP64 choices (99.41%, vs 4,570 baseline) with mean KL 0.000221 ± 0.000013 (−0.000074 vs baseline) and paired loss change +0.000261 ± 0.000579 nats/token (document mean + 2 SE = +0.001419 ≤ +0.002); decode matched 4,584/4,608 (99.48%, vs 4,579 baseline) with mean KL 0.000193 ± 0.000010 (−0.000104 vs baseline) and paired loss change −0.000135 ± 0.000572 nats/token (document mean + 2 SE = +0.001009 ≤ +0.002). Scaled Q8 remains outside the default serving build pending parity verification and speed integration.
+| Arithmetic | Prefill top-1 matches | Decode top-1 matches | Prefill mean KL | Decode mean KL |
+| --- | ---: | ---: | ---: | ---: |
+| Initial fast | 11,451 | 11,453 | 0.000356 | 0.000339 |
+| Fast with scaled Q8 | 11,454 | 11,464 | 0.000304 | 0.000270 |
+
+The remainder of this section describes the earlier evaluation of the `accurate` profile. The labels “held out” and “follow-up” below refer to that study. All 30 texts count as development data for scaled Q8.
 
 The standard build at [`77b46d1`](results/am4-77b46d1-accuracy.json), now available as `--prefill accurate`, met the top-1 and KL limits in both modes on all six sets. A [loss increase on four held-out texts](#checking-the-loss-increase) prompted a separate 12-text follow-up. The previous build (`aa3a5ea`) missed the [additional decode](#additional-inputs-and-checks) limit by one choice. The [speed measurements](performance.md#accuracy-and-speed-on-am4) show the cost of the new arithmetic.
 
@@ -121,7 +141,7 @@ The separate [404-position decode replay](performance.md#precision-checks-on-am4
 
 ### What changed in the standard build
 
-Small errors can enter the recurrent state or change which ten experts a later layer selects. We reduced rounding in the following parts of GPU prefill.
+Small errors can enter the recurrent state or change which ten experts a later layer selects. The first two changes below describe `--prefill accurate`. Both serving profiles use the attention and index changes.
 
 - The [large Q8_0 projections](../crates/moeon-hip/kernels/panels.h) in blocks 0 to 19 keep the rounding residuals of the weights and inputs when using packed panels. Panels require at least 320 input rows, 512 output channels and room for the packed operands. We also limit the main matrix accumulator to 256 products before adding the partial sum in FP32.
 - [Grouped MXFP4 experts](../crates/moeon-hip/kernels/expert_tiles.h) in those blocks preserve the residuals of the inputs and the intermediate activations. Two FP16 fragments per element fit in the existing FP32 workspace. The panel stripe holds half as many rows.
@@ -304,7 +324,7 @@ Use the [quick replay](../examples/precision/quick.rs) to catch changes to infer
 
 Set `MOEON_MODEL` and the same worker, cache and expert profile settings you use for the optimization. Set `MOEON_MTP` to the matching draft head to include proposal checks. A run without the head explicitly reports that it skipped proposals. Stop any other inference workload before loading the model.
 
-On the trusted revision, create a local reference once per profile. New fixtures record the active profile. The command refuses to overwrite an existing file.
+On the trusted revision, create a local reference once per profile. The command refuses to overwrite an existing file. From v0.1.0, `--prefill fast` records the fixture ID `fast-scaled-q8`. Older `fast` fixtures belong to the initial arithmetic and will fail the profile check. Keep those files for historical comparisons. The accurate and FP32 IDs are unchanged.
 
 ```sh
 mkdir -p results

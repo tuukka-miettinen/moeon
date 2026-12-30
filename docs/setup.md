@@ -1,37 +1,51 @@
 # Set up moeon on AM4
 
-The [quick start](../README.md#quick-start) assumes an idle RX 7900 XTX and a local copy of the model. Run the server, smoke test and standalone benchmarks one at a time.
+Extract the source archive or use a checkout of the version you want to test. Run the [quick start](../README.md#quick-start) from that directory with an idle RX 7900 XTX. Run the server, smoke test and standalone benchmarks one at a time.
 
 ## Requirements
 
 - Linux x86-64, a 24 GiB RX 7900 XTX (gfx1100) visible to HIP, and at least 50 GiB of available host RAM. The AM4 profile uses AVX2, FMA and F16C. The test machine has a Ryzen 7 5700X and 96 GiB of DDR4-3200.
 - Access to `/dev/kfd`, the GPU render node, AMD GPU temperature sensors and the Ryzen `k10temp` sensor.
-- Rust 1.90 or later with Cargo, HIP, and Clang and LLD with AMDGPU support. We tested ROCm 7.1 and Clang/LLD 21. If detection fails, set `MOEON_CLANG`, `MOEON_LLD` and `MOEON_HIP` to the compiler, linker and `libamdhip64` library paths.
-- Both GGUF shards of **NemoChonk Nano 95B A7B Preview Uncensored MXFP4_MOE** in one directory. Keep other weights elsewhere. Review the model license and keep weights and private prompts outside Git. [GSQ-RCO IQ3_S](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF) is planned.
+- Rust with Cargo, HIP, and Clang and LLD with AMDGPU support. The workspace declares Rust 1.90 as its minimum. The v0.1.0 checks used Rust 1.99.1, HIP 7.1 and Clang/LLD 21.1.8 on Ubuntu 26.04.1. If detection fails, set `MOEON_CLANG`, `MOEON_LLD` and `MOEON_HIP` to the compiler, linker and `libamdhip64` library paths.
+- Both GGUF shards of **NemoChonk Nano 95B A7B Preview Uncensored MXFP4_MOE**. The download takes about 50 GiB on disk, separate from the RAM requirement. Keep other GGUFs outside the shard directory.
+
+## Get the model
+
+Start in the source directory. The [AtomicChat model folder](https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF/tree/2d97c7fa3125be8cd9be881d815518bfcdbe8d71/NemoChonk-Nano-95B-A7B-Preview-Uncensored-MXFP4_MOE) contains both shards. Review the [upstream weight license](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md). The source preview contains no model files. Keep weights, expert profiles and private prompts outside Git.
+
+If you already have both files, set `MOEON_MODEL` to their directory and skip the download. Otherwise use this pinned revision.
+
+```sh
+export MOEON_MODEL="$HOME/models/nemochonk-mxfp4"
+mkdir -p "$MOEON_MODEL"
+repo=https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF
+rev=2d97c7fa3125be8cd9be881d815518bfcdbe8d71
+name=NemoChonk-Nano-95B-A7B-Preview-Uncensored-MXFP4_MOE
+for part in 00001 00002
+do
+    file="$name-$part-of-00002.gguf"
+    curl -fL --retry 3 -C - -o "$MOEON_MODEL/$file" "$repo/resolve/$rev/$name/$file"
+done
+```
+
+Verify [both SHA-256 checksums](nemochonk.sha256) before loading. Run this from the source directory and check that both lines end in `OK`.
+
+```sh
+manifest="$PWD/docs/nemochonk.sha256"
+(cd "$MOEON_MODEL" && sha256sum -c "$manifest")
+```
 
 ## Build and verify
 
 ```sh
-git clone https://github.com/tuukka-miettinen/moeon.git
-cd moeon
-export MOEON_MODEL=/path/to/nemochonk
 cargo build --release --locked
+target/release/moeon --version
 target/release/moeon devices --check
 target/release/moeon inspect nemochonk
 cargo run --release --locked --example smoke -- --long
 ```
 
 The smoke test checks generation, packed sessions, prefix restoration and retrieval beyond 2,048 tokens. For CPU tests after fetching the locked dependencies, run `MOEON_CPU_ONLY=1 cargo test --workspace --locked --offline`.
-
-## Optional multi-token prediction
-
-To use speculative decoding with the Q8_0 draft head, set this before launching the server. Keep `MOEON_MODEL` pointed at the original shards.
-
-```sh
-export MOEON_MTP=/path/to/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf
-```
-
-The separate GGUF needs the 41-block layout with the prediction layer at block 40. The loader checks its tokenizer and both shared vocabulary matrices. Allow about 1.68 GiB of extra VRAM plus one extra KV layer. The target model verifies proposals. Unset `MOEON_MTP` to use source lookup alone.
 
 ## Start the server
 
@@ -45,16 +59,26 @@ Keep the API on loopback because it has no authentication. After loading, try a 
 curl -fsS http://127.0.0.1:8080/health
 curl -fsS http://127.0.0.1:8080/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"nemochonk","messages":[{"role":"user","content":"What is 2+2?"}]}'
+  -d '{"model":"nemochonk","messages":[{"role":"user","content":"What is 2+2? Reply with only the number."}],"reasoning_effort":"none","temperature":0,"max_tokens":16}'
 ```
 
-Use `http://127.0.0.1:8080/v1` with model `nemochonk`. See [Pi and Hermes](agents.md) for client configuration and tool checks.
+Check for `"status":"ok"`, version `0.1.0` and `"precision_profile":"fast"` in the health response. The reply should contain `4` in `choices[0].message.content`. Use `http://127.0.0.1:8080/v1` with model `nemochonk`. See [Pi and Hermes](agents.md) for client configuration and tool checks.
 
 The default context limit is **65,536 tokens per conversation**, including the formatted prompt and reply. Set `--context` up to 1,048,576 to change it. The AM4 launcher's 16,384-token batch is the largest chunk processed at once. Longer prompts use several chunks. At a million tokens (1,048,576), the KV cache alone needs 10 GiB or 11.25 GiB with the draft head. Pages grow on demand and share VRAM with other conversations and experts. As the cache grows the server can release GPU expert slots, which can slow generation.
 
+### Optional multi-token prediction
+
+For speculative decoding, download the [Unsloth Q8_0 draft head](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF/blob/230bd63684ec5070de38c6feecec8ce2767de429/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf) outside the shard directory. Its SHA-256 is `634a6f417421b99bc16e02e1844e55b352406de3adbbd84e4df6fbb536ba69ce`. Set this before launching the server. Keep `MOEON_MODEL` pointed at the original shards.
+
+```sh
+export MOEON_MTP=/path/to/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf
+```
+
+The separate GGUF needs the 41-block layout with the prediction layer at block 40. The loader checks its tokenizer and both shared vocabulary matrices. Allow about 1.68 GiB of extra VRAM plus one extra KV layer. The target model verifies proposals. Unset `MOEON_MTP` to use source lookup alone.
+
 ### Image input
 
-Put the separate **NemoChonk Nano 95B A7B Preview BF16** Pixtral projector outside the two-shard model directory. Set `MOEON_MMPROJ` to its path or pass `--mmproj` to the server. The flag takes precedence. Without a projector the server remains text-only.
+Download the [AtomicChat BF16 Pixtral projector](https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF/blob/2d97c7fa3125be8cd9be881d815518bfcdbe8d71/mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf) outside the two-shard model directory. Its SHA-256 is `89b57b7d5c2a9b0085b7ea87cef42567d34dcf51c0918cce0d7f29bcd18fc4fd`. Set `MOEON_MMPROJ` to its path or pass `--mmproj` to the server. The flag takes precedence. Without a projector the server remains text-only.
 
 ```sh
 sh examples/am4-xtx.sh --mmproj /path/to/mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf
@@ -159,7 +183,7 @@ With prefix caching enabled, simultaneous text requests can share a new stretch 
 
 ### Choosing a prefill profile
 
-The server starts in `fast` mode by default. Choose `accurate` to keep the previous prompt arithmetic and reduce rounding error on long inputs.
+The default `fast` profile uses [scaled Q8](precision.md#scaled-q8-in-fast-prefill) in selected projections of layers 0–15 for tiled prompts with at least 320 rows. Choose `accurate` to keep more of the rounding residuals across the first 20 layers at a higher prefill cost.
 
 ```sh
 sh examples/am4-xtx.sh --prefill accurate
@@ -173,6 +197,6 @@ Both use the same quantized model, 16-bit KV cache and single-token decode kerne
 
 - **Low VRAM.** Try `MOEON_HOT=160 sh examples/am4-xtx.sh` to keep fewer experts on the GPU. Changing [placement](performance.md#am4-profile) can affect replies. You can also [profile your workload](performance.md#build-a-local-expert-profile).
 - **Cooling pauses.** The [AM4 profile](performance.md#cpu-pacing-with-the-standard-gpu-settings) pauses at 85 °C CPU and resumes below 84 °C once the GPU has cooled. A 90 °C CPU reading stops inference. Monitor temperatures independently.
-- **Long prompts.** The default GPU junction pacing target is 79 °C. To reproduce the [full-window tests](performance.md#am4-profile), use `MOEON_JUNCTION_C=84 sh examples/am4-xtx.sh` with the context and cache flags above. This setting controls software pauses. It leaves board power and fan settings alone. The engine allows extra cooling time during large batches and fan startup. Actual sensor readings can exceed the target.
+- **Long prompts.** The default GPU junction pacing target is 79 °C. The [full-window capacity check](handoff.md#million-token-sessions-images-and-concurrency) used 82 °C and the tuned 4K and 16K HTTP tests used 84 °C. The software target controls pauses. Actual sensor readings can exceed it. Keep independent monitoring, board power limits and fan controls in place.
 
 For performance work, follow the [tuning checklist](optimizations.md#between-optimizations) and [repeatable HTTP measurements](performance.md#repeatable-http-measurements).

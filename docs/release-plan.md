@@ -1,26 +1,26 @@
 # Moeon v0.1.0 launch plan
 
-**Proposed release** · A source-only [GitHub pre-release](https://docs.github.com/en/repositories/releasing-projects-on-github/managing-releases-in-a-repository) for Linux users running coding agents on AM4, DDR4 and one RX 7900 XTX. The first milestone is an independent user getting a correct tool call and a fast follow-up on their own machine.
+**Local candidate for a source-only [GitHub pre-release](https://docs.github.com/en/repositories/releasing-projects-on-github/managing-releases-in-a-repository).** The first milestone is an independent user getting a correct tool call and a fast follow-up on Linux, AM4, DDR4 and one RX 7900 XTX.
 
-On 30 December 2026 the [public repository](https://github.com/tuukka-miettinen/moeon) had `main` at `a683631` with no tags. The proposed starting point is `88b9664`, 45 commits ahead, with the engine from `4287a64` and version `0.0.1`. Recheck those references before cutting the release.
+The engine revision is `07cb3e871db065538a1a823d84ef0b96ff1893fe` on `release/v0.1.0`. It includes `f4c1219` for scaled Q8 and the 0.1.0 workspace version. The starting point was `88b9664`, 45 commits ahead of [public main](https://github.com/tuukka-miettinen/moeon) at `a683631` on 30 December 2026. Recheck the remote and tag list before publication.
 
-**Suggested schedule** · Use the first day for the candidate, installation guide and clean build. Reserve the second for hardware checks, a short demo and release review. Publish once the checks below pass. Keep new model families, additional GPU targets, binary packaging and sponsorship outside the first release.
+**Scope.** The accuracy correction is included in v0.1.0. Sustained 16K prefill under thermal pressure is a v0.1.1 performance task. Preserve hardware protections throughout. Leave new model families, additional GPU targets, binary packaging and sponsorship for later.
 
 ## 1. Freeze a candidate
 
-- [ ] Choose a reviewed commit and use a separate release branch and worktree. Record the full commit ID. Keep ongoing kernel experiments on the development branch. Review the entire outgoing history for private prompts, credentials, local paths, model files, personal expert profiles and build artifacts. Preserve [MIT](../LICENSE) and [Pyroclast attribution](../third_party/Pyroclast-LICENSE).
-- [ ] Keep `fast` as the default and document `--prefill accurate` alongside it. The [original fast profile](precision.md#results-on-30-texts) missed the four-text decode KL limit at 0.000508 against 0.0005. Flag the miss wherever quality is summarized. The experimental scaled Q8 correction [passed independent validation](results/am4-scaled-validation.json) in both modes. Include it only after verifying the integrated arithmetic against the evaluated build, checking both profiles and measuring the speed cost. Otherwise keep it for a later release.
-- [ ] Set the workspace version to `0.1.0`, update the workspace entries in `Cargo.lock` without unrelated upgrades and align the README, performance overview, CLI and `/health`. Keep historical results labeled by revision. Leave `publish = false` in place. Distribute source on GitHub and let users obtain their own weights.
+- [x] Isolate the source on the release branch. Review the outgoing history for private prompts, credentials, local paths, model files, personal expert profiles and build artifacts. Preserve [MIT](../LICENSE) and [Pyroclast attribution](../third_party/Pyroclast-LICENSE). Repeat this review on the final export.
+- [ ] Check the integrated `fast` arithmetic against the evaluated scaled Q8 build and test `--prefill accurate` against its existing fixture. The [initial fast profile](precision.md#results-on-30-texts) missed the four-text decode KL limit. [Scaled Q8](precision.md#scaled-q8-in-fast-prefill) passed independent validation. Measure its speed cost with the same inputs and settings.
+- [x] Set all seven packages to `0.1.0`. Keep external dependencies locked and `publish = false`. Use the source archive for distribution and let users obtain their own weights.
 
 ## 2. Make the first install reproducible
 
-- [ ] Put the supported configuration, download links, build, first visible reply and [Pi and Hermes setup](agents.md) near the top of the README. Give one short text-only path before the optional features. Document Linux x86-64, gfx1100 with 24 GiB VRAM, at least 50 GiB **available** host memory, sensor permissions and the tested Rust, HIP, Clang and LLD versions. Test the stated Rust 1.90 minimum or report the version actually verified.
-- [ ] Use the two required files below in one directory. Keep both optional files outside it. Give the exact model variant and model license links. Confirm local files against the pinned upstream checksums before publishing the installation instructions.
-- [ ] Start with the [AM4 launcher](../examples/am4-xtx.sh) on loopback. Explain that the server has no authentication. Show a short request with reasoning off and check for visible text, including with no draft head, projector or `MOEON_EXPERT_PROFILE`. Show the 65,536-position default and the separate [long-context configuration](setup.md#keeping-older-live-kv-pages-in-ram).
+- [x] Document the [supported configuration and tested tools](setup.md#requirements), [first text-only reply](../README.md#quick-start) and [Pi and Hermes setup](agents.md).
+- [x] Verify all four local files against pinned upstream SHA-256 values. Document the [model license and downloads](setup.md#get-the-model). Put the two required shards in their own directory.
+- [x] Run the [AM4 launcher](../examples/am4-xtx.sh) with the public defaults. On the candidate, `/health` returned version `0.1.0`, `fast`, 65,536 positions and vision disabled. The [first request](setup.md#start-the-server) returned `4` with reasoning off and no draft head, projector or expert profile.
 
 ### Download manifest for the installation guide
 
-The [AtomicChat model folder](https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF/tree/2d97c7fa3125be8cd9be881d815518bfcdbe8d71/NemoChonk-Nano-95B-A7B-Preview-Uncensored-MXFP4_MOE) contains the required shards. Optional files are the [Unsloth Q8_0 draft head](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF/blob/230bd63684ec5070de38c6feecec8ce2767de429/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf) and [AtomicChat BF16 projector](https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF/blob/2d97c7fa3125be8cd9be881d815518bfcdbe8d71/mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf). The hashes are from upstream file metadata. Local sizes match.
+The [AtomicChat model folder](https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF/tree/2d97c7fa3125be8cd9be881d815518bfcdbe8d71/NemoChonk-Nano-95B-A7B-Preview-Uncensored-MXFP4_MOE) contains the required shards. Optional files are the [Unsloth Q8_0 draft head](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF/blob/230bd63684ec5070de38c6feecec8ce2767de429/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf) and [AtomicChat BF16 projector](https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF/blob/2d97c7fa3125be8cd9be881d815518bfcdbe8d71/mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf). Local sizes and SHA-256 values matched the upstream metadata.
 
 | File in the order above | Bytes | SHA-256 |
 |---|---:|---|
@@ -44,11 +44,19 @@ Use a fresh export of the candidate with a separate build directory. Follow only
 
 **Hold the release** for a broken clean install, incorrect tool output, cache corruption, unexplained numerical regression, unsafe thermal behavior or memory exhaustion on the documented path. Fix or narrow an unverified optional feature claim. The 5,000 prefill and 160 decode tok/s targets remain development goals. Report measured wall rates first.
 
-For example, the [16K runs at `4287a64`](handoff.md#what-the-latest-build-does) reached 5,220 prefill tok/s from a cool start and 4,357 after sustained use. Both used uncached prompts. Publish both conditions and the raw anonymized timings for the chosen revision. Those 128-token generations contained only reasoning, so use the tool workflow for the public demo.
+The [16K runs at `4287a64`](handoff.md#before-scaled-q8-at-4287a64) reached 5,220 prefill tok/s from a cool start and 4,357 after sustained use. These are historical results from before scaled Q8. The 128-token generations contained only reasoning. Use the [two-client demo](../tools/demo.py) to measure visible answers and cache reuse.
 
 ## 4. Publish and learn
 
-- [ ] Prepare concise release notes, a hardware report template and one short demo. Show one agent asking for a tool while a second processes a long input, followed by a cached edit. Display time to first visible text, reused tokens and correct output. Never use private prompts or credentials.
-- [ ] Draft the announcement around **running two coding agents on a Ryzen 5700X, DDR4 and one 7900 XTX**. Keep the scope to the verified NemoChonk quantization. Compare other engines only on matched current versions, model files, hardware, request lengths and cooling conditions. Skip unsupported rankings.
+- [x] Prepare [release notes](../CHANGELOG.md), a [hardware report template](../.github/ISSUE_TEMPLATE/hardware-report.md) and a [short demo](../tools/demo.py). Use synthetic tool results and expose time to first visible text, reused tokens and output checks.
+- [x] Draft the announcement below. Avoid cross-engine rankings without matched model files, current versions, hardware, request lengths and cooling conditions.
 - [ ] After publication is authorized, push only reviewed history, tag the tested commit `v0.1.0` and create the GitHub release draft. Check the tagged source archive, links and notices. Mark it as a preview, publish, and verify an anonymous download. If a serious issue appears, mark the release affected and ship a fixed patch tag without moving the original.
 - [ ] Invite testers in the AMD and local inference communities. Ask for CPU, GPU, RAM, distro, ROCm, exact revision, model variant, launch settings and sanitized timings. In week one, aim for three independent installs and one repeat Pi or Hermes user. Prioritize recurring installation and correctness problems for `v0.1.1`.
+
+### Draft announcement
+
+**Running two coding agents on a Ryzen 7 5700X, DDR4 and one Radeon RX 7900 XTX**
+
+Moeon v0.1.0 is a Linux source preview for Pi and Hermes. The GPU and CPU share one local NemoChonk Nano 95B A7B Preview Uncensored MXFP4_MOE model. Try a tool call during a long prompt with `python3 tools/demo.py`, then check how many tokens the server reuses after an edit.
+
+The [setup guide](setup.md) lists the exact model files, memory needs and tested toolchain. We’d like to hear how the first install, tool call and cached follow-up feel on another AM4 system. Share the [hardware report](../.github/ISSUE_TEMPLATE/hardware-report.md) with synthetic timings. Keep prompts, weights and private code local.

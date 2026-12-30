@@ -40,6 +40,8 @@ The initial 49.72 GiB Uncensored MXFP4_MOE checkpoint is larger than the 24 GiB 
 
 The main arithmetic paths are WMMA matrix tiles for groups of similar inputs and wave32 vector kernels for small batches. Both run on gfx1100. CPU assistance uses AVX2, FMA and F16C for selected cold routes. It is optional. Different accumulation orders can change a generation, so test seeded samples and exact tool arguments as well as throughput. For explicitly seeded non-greedy requests the worker keeps expert computation on the GPU and restricts prefix reuse accordingly.
 
+The engine selects its [prefill profile](setup.md#choosing-a-prefill-profile) once at startup. In `fast`, selected large projections in the first 16 layers multiply exact Q8 levels by two activation fragments before applying each group scale in FP32. In `accurate`, large Q8 panels and grouped expert tiles retain additional residuals through the first 20 layers. Both use the same single-token decode kernels. The [precision checks](precision.md#scaled-q8-in-fast-prefill) measure how the prompt state affects later predictions.
+
 Two settings address different types of reuse. `--cache-mib` sets the device budget for completed prefixes. `MOEON_HOST_CACHE_MIB` can add space in RAM for older conversation checkpoints. Neither controls the number of resident expert weights. Use `--hot` for that.
 
 Each cache tracks the longest shorter checkpoint that matches every token up to that point. When choosing an entry to evict, it weighs the number of positions that would need recomputation along with recency and hit count. For example, four answers to the same 16K prompt can each fall back to that prompt. Evicting a different conversation's only checkpoint may cost its entire history.

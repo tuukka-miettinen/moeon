@@ -1,6 +1,6 @@
 # Connecting coding agents
 
-Start `moeon serve nemochonk --port 8080` on a free GPU. The first launch maps both checkpoint files and populates pinned host memory. Wait for a successful `curl --fail http://127.0.0.1:8080/health`. Leave `--host` on loopback. For an agent on a different machine use `ssh -N -L 8080:127.0.0.1:8080 user@server`. This server has no API authentication, TLS or tenant isolation.
+Follow [setup](setup.md), then start `sh examples/am4-xtx.sh --port 8080` on an idle GPU. The first launch maps both checkpoint files and populates pinned host memory. Wait for a successful `curl --fail http://127.0.0.1:8080/health`. Leave `--host` on loopback. For an agent on a different machine use `ssh -N -L 8080:127.0.0.1:8080 user@server`. This server has no API authentication, TLS or tenant isolation.
 
 Read streaming events promptly. A stalled stream has a bounded queue. If 255 events are waiting and another delta arrives, moeon ends that request with an explicit error and keeps the remaining clients running. Check each event for an `error` field before parsing its choices. A length finish reason means the response reached its generation or context limit.
 
@@ -52,6 +52,12 @@ When `/health` reports `"vision": true`, add `supports_vision: true` under `mode
 For a repeatable API check without any client-side tool execution, run `python3 tools/agents.py --clients 2 --rows 32`. It submits an ordinary file result and an escaped JSON result, checks the tool name, arguments and final answer, and prints JSON timings. Each request uses a synthetic marker. Specify `--marker` to replay the same pair on a fresh process.
 
 ### Client and workflow checks
+
+Run `python3 tools/demo.py` from the source directory with an otherwise idle server. One client searches a 16,360-token synthetic build log. A second client asks for a file while that log is being processed, receives simulated contents and must return the expected value. The first client changes just the final question. The script checks the new answer and requires a cache hit near the end of the log. It never executes a tool.
+
+`read_file_ms` measures time to the streamed tool call. `tool_answer_first_text_ms` starts when the tool result goes back to the server. `tool_answer_before_log` reports whether the short exchange finished before the log reply. Check `edit_reused` and `edit_first_text_ms` for the follow-up. Every run uses a new log marker unless you set `--marker`.
+
+In one run at `07cb3e8` with the [text-only defaults](setup.md#start-the-server) and `--marker 371213`, the tool call arrived in 704 ms. After the simulated read, the first answer text took 373 ms and the short client finished before the long one. The log returned `945501` with first text at 5.02 s. The edit reused 16,128 tokens, evaluated 234 new tokens and returned `PASS-945501` with first text at 274 ms. This is a single demonstration including cooling.
 
 In a separate [vision check](results/am4-vision-spill.json), Pi used its read tool on a PNG and returned the exact label. Hermes used a different inline PNG in one Chat Completions call and returned its label. Both used isolated profiles on the same local server. We disabled tool search in the Hermes test profile to expose only one test function.
 
