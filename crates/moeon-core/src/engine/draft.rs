@@ -166,6 +166,7 @@ impl Engine {
             self.monitor.poll(d)?;
             let pass = Pass {
                 compensate: false,
+                gather_tiled: false,
                 tables,
                 d,
                 b,

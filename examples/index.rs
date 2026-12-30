@@ -134,6 +134,7 @@ fn main() -> Result<()> {
             ("index_pair_live", 12, 2),
             ("index_packed", 10, 6),
             ("index_packed_compact", 10, 6),
+            ("index_packed_live", 10, 6),
             ("index_choose", 0, 1),
             ("index_scan", 0, 1),
             ("index_banks", 0, 1),
@@ -196,6 +197,8 @@ fn main() -> Result<()> {
                         dev.run(
                             if key == "index_packed" {
                                 "index_pack"
+                            } else if key == "index_packed_live" {
+                                "index_pack_compact_live"
                             } else {
                                 "index_pack_compact"
                             },
@@ -209,12 +212,17 @@ fn main() -> Result<()> {
                                     packed_keys.addr(),
                                     0,
                                     current.addr(),
+                                    index_offset,
                                 ],
                                 &[0, count as u32, len as u32],
                             ),
                         )?;
                         dev.run(
-                            key,
+                            if key == "index_packed_live" {
+                                "index_packed_compact"
+                            } else {
+                                key
+                            },
                             [grid as u32, count.div_ceil(tile) as u32, 1],
                             128,
                             Launch::args(

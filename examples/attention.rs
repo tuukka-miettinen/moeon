@@ -139,6 +139,8 @@ fn main() -> Result<()> {
         (4, 127),
         (1, 30720),
         (17, 2031),
+        (17, 2048),
+        (258, 29892),
         (193, 64),
         (315, 0),
         (512, 1853),
@@ -164,13 +166,25 @@ fn main() -> Result<()> {
         let mut p = vec![];
         let mut matrix = Vec::new();
         let mut scores = Vec::new();
-        for kind in ["direct", "split", "matrix", "packed"] {
-            if moeon_hip::FP32 && matches!(kind, "matrix" | "packed") {
+        for kind in ["direct", "split", "matrix", "packed", "gathered"] {
+            let tiled = matches!(kind, "matrix" | "packed" | "gathered");
+            let gather = kind == "gathered";
+            if (moeon_hip::FP32 && tiled)
+                || (gather && (history < 2048 || !(17..=320).contains(&count)))
+            {
                 continue;
             }
             monitor.poll(&dev)?;
+            let storage = gather
+                .then(|| dev.allocate(count * 2048 * 512 * moeon_hip::KV_BYTES))
+                .transpose()?;
+            let packed_kv = storage.as_ref().map_or(0, |b| b.addr());
             let run_n = |key, x: usize, y: usize, args: &[u64], n: &[u32]| unsafe {
-                let threads = if key == "mqa_sum4" { 128 } else { 256 };
+                let threads = if matches!(key, "mqa_sum4" | "mqa_sum4_gathered") {
+                    128
+                } else {
+                    256
+                };
                 dev.run(key, [x as u32, y as u32, 1], threads, Launch::args(args, n))
             };
             let run = |key, x: usize, y: usize, args: &[u64]| run_n(key, x, y, args, &[0]);
@@ -182,14 +196,21 @@ fn main() -> Result<()> {
             let d = dest.addr();
             let score = || -> Result<()> {
                 let window = (history + count).min(2048);
-                if kind == "packed" {
+                if gather {
+                    run("attend_gather", 2048 / 8, count, &[s, r, a, packed_kv])?;
+                }
+                if kind == "packed" || gather {
                     // The packed queries temporarily borrow the output.
                     run("pack_queries", count, 1, &[q, d])?;
                     run_n(
-                        "mqa_packed",
+                        if gather {
+                            "mqa_packed_gathered"
+                        } else {
+                            "mqa_packed"
+                        },
                         window.div_ceil(128),
                         count.div_ceil(8),
-                        &[s, r, d, z, a, residuals.addr()],
+                        &[s, r, d, z, a, residuals.addr(), packed_kv],
                         &[0, count as u32],
                     )
                 } else {
@@ -201,7 +222,7 @@ fn main() -> Result<()> {
                     )
                 }
             };
-            if matches!(kind, "matrix" | "packed") {
+            if tiled {
                 // Include padding in the comparison. A partial tile must
                 // write the same values and leave the next tile untouched.
                 let mut raw = vec![0u32; count * 16 * 2048];
@@ -212,7 +233,7 @@ fn main() -> Result<()> {
                 if kind == "matrix" {
                     scores = raw;
                 } else {
-                    ensure!(raw == scores, "packed attention scores changed");
+                    ensure!(raw == scores, "{kind} attention scores changed");
                 }
             }
             let launch = || -> Result<()> {
@@ -230,12 +251,14 @@ fn main() -> Result<()> {
                     _ => {
                         score()?;
                         run("mqa_prob", 16, count, &[s, r, z])?;
-                        let sum = if kind == "packed" {
+                        let sum = if gather {
+                            "mqa_sum4_gathered"
+                        } else if kind == "packed" {
                             "mqa_sum4"
                         } else {
                             "mqa_sum"
                         };
-                        run(sum, count, 1, &[s, r, z, d, a, residuals.addr()])?;
+                        run(sum, count, 1, &[s, r, z, d, a, residuals.addr(), packed_kv])?;
                     }
                 }
                 Ok(())
@@ -251,13 +274,13 @@ fn main() -> Result<()> {
                 reference.copy_from_slice(&observed);
             } else if kind == "matrix" {
                 matrix = observed.iter().map(|v| v.to_bits()).collect();
-            } else if kind == "packed" {
+            } else if kind == "packed" || gather {
                 ensure!(
                     observed
                         .iter()
                         .map(|v| v.to_bits())
                         .eq(matrix.iter().copied()),
-                    "packed attention output changed"
+                    "{kind} attention output changed"
                 );
             }
             let mut sq = 0.;

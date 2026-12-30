@@ -488,7 +488,7 @@ KERNEL void index_pair_live(Args a){key_block<12,2,true>(a);}
 // and put the current FP32 keys in a separate buffer. Neither path
 // changes which values are used to compute any score.
 using IndexQuad=KvElement __attribute__((ext_vector_type(4)));
-template<bool Compact> DEVICE void pack_index(Args a){
+template<bool Compact,bool Indexed=false> DEVICE void pack_index(Args a){
     const u32 c=tid()%32,t=gx()*8+tid()/32;
     if(t<a.n[1]){
         const auto src=a.at(1)+t*512;
@@ -502,7 +502,7 @@ template<bool Compact> DEVICE void pack_index(Args a){
     }
     if(t<a.n[2]){
         auto seq=a.at<Sequence>(0)[0];
-        auto src=position(seq,a.n[0],t)+512;
+        auto src=index_source<Indexed>(seq,a.n[0],t,a.p[6]).key;
         if constexpr(Compact){
             if(t<seq.history){
                 IndexQuad v;
@@ -521,6 +521,7 @@ template<bool Compact> DEVICE void pack_index(Args a){
 }
 KERNEL void index_pack(Args a){pack_index<false>(a);}
 KERNEL void index_pack_compact(Args a){pack_index<true>(a);}
+KERNEL void index_pack_compact_live(Args a){pack_index<true,true>(a);}
 
 // Each group of eight lanes reuses three keys across ten queries.
 // a.n[0] includes any rows preceding this stripe in the same prompt.

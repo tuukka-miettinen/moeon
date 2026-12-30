@@ -66,6 +66,13 @@ fn replay(e: &mut Engine, spill: bool) -> Result<(Vec<u32>, Vec<u32>)> {
         add(&row)?;
     }
     drop(branch);
+    // A small edit from a cached checkpoint uses the tiled attention
+    // path while the original page table still points into RAM.
+    let mut branch = e.snapshot(&s)?;
+    let staged_before = e.kv_staged_bytes();
+    add(&e.forward(&mut [input(&mut branch, &ids[end..end + 17])])?[0])?;
+    ensure!(e.kv_staged_bytes() == staged_before);
+    drop(branch);
     let mut proposals = Vec::new();
     if e.has_draft() {
         proposals = e

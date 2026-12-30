@@ -8,12 +8,23 @@ struct Packed {
     keys: u64,
     // Nonzero when only the old keys are in the compact buffer.
     current: u64,
+    // Prefix of the otherwise free score arena occupied by cached keys.
+    key_words: usize,
 }
 
 const PART: usize = 32 * 256;
 const LONG: usize = 128 * 1024;
 const MAX_SPLIT: usize = 24;
 pub(super) const GATHER_WORDS: usize = 2048 * 512 * moeon_hip::KV_BYTES / 4;
+
+// An edit can touch far fewer bytes than a full layer of host pages.
+// Only gather when every spilled index is local and all selected vectors
+// fit alongside the packed attention probabilities in one stripe.
+pub(super) fn prefer_gather(n: usize, words: usize, pages: usize) -> bool {
+    let want = n * GATHER_WORDS;
+    let layer = pages * crate::state::PAGE_BYTES / 8;
+    pages > 0 && n > 16 && (n < 32 || want * 4 <= layer) && want + n * 16 * 2048 <= words
+}
 
 fn part_words(time: usize) -> usize {
     2 + time.div_ceil(PART) * 256
@@ -66,8 +77,11 @@ impl Pass<'_> {
         Ok(())
     }
 
-    fn packed_index(&self) -> Option<Packed> {
-        if !self.use_tiles || self.seq != 1 || self.count < 256 {
+    fn packed_index(&self, scores: u64, words: usize) -> Option<Packed> {
+        if !self.use_tiles
+            || self.seq != 1
+            || (self.count < 256 && (self.count <= 16 || self.time < LONG || moeon_hip::FP32))
+        {
             return None;
         }
         // x is dead after the index projections. The usual layout puts
@@ -78,6 +92,7 @@ impl Pass<'_> {
                 queries: x,
                 keys,
                 current: 0,
+                key_words: 0,
             });
         }
         // For long histories keep the cached FP16 keys in x and move
@@ -85,27 +100,41 @@ impl Pass<'_> {
         // overwrite an expert pair lent from the end of that workspace.
         const _: () = assert!(2048 + 512 + 128 <= D);
         let history = self.time - self.count;
-        if moeon_hip::FP32
-            || self.count > self.b.safe_y_rows()
-            || x + (2 * 128 * history) as u64 > self.scratch.mqa.q
-        {
+        if moeon_hip::FP32 || self.count > self.b.safe_y_rows() {
             return None;
         }
+        let needed = 64 * history; // 128 FP16 values per position
+        let (keys, key_words) = if x + (4 * needed) as u64 <= self.scratch.mqa.q {
+            (x, 0)
+        } else if needed + 10 * (self.time + part_words(self.time)) <= words {
+            // Short follow-ups leave space in the score arena even when
+            // x is much too small for a long history. Keep one full tile
+            // of ten queries and its selection workspace free.
+            (scores, needed)
+        } else {
+            return None;
+        };
         let queries = self.b.y.addr() + (4 * 2048 * self.count) as u64;
         Some(Packed {
             queries,
-            keys: x,
+            keys,
+            key_words,
             current: queries + (4 * 512 * self.count) as u64,
         })
     }
 
     pub(super) fn select_keys(&self, m: &Mqa, scores: u64, words: usize, fresh: u64) -> Result<()> {
         let mq = &self.scratch.mqa;
-        let packed = self.packed_index();
+        let packed = self.packed_index(scores, words);
+        let occupied = packed.as_ref().map_or(0, |p| p.key_words);
+        let scores = scores + (4 * occupied) as u64;
+        let words = words - occupied;
         if let Some(p) = &packed {
             self.run(
                 if p.current == 0 {
                     "index_pack"
+                } else if self.tables.index_offset != 0 {
+                    "index_pack_compact_live"
                 } else {
                     "index_pack_compact"
                 },
@@ -118,6 +147,7 @@ impl Pass<'_> {
                     p.keys,
                     fresh,
                     p.current,
+                    self.tables.index_offset,
                 ],
                 &[m.index, self.count, self.time],
             )?;
@@ -190,6 +220,9 @@ impl Pass<'_> {
                     &[m.index, grid, self.time, n],
                 )?;
             }
+            if self.count <= 2048 && n * visible >= 8 * 1024 * 1024 {
+                self.pace(true)?;
+            }
             let top = self.b.y.addr() + offset(2048);
             if self.use_tiles
                 && visible >= LONG
@@ -223,5 +256,38 @@ impl Pass<'_> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn full_window_edit_fits_the_shared_workspace() {
+        use super::super::scratch::Scratch;
+        if moeon_hip::FP32 {
+            return;
+        }
+        // The AM4 profile lends all but a 4K scratch arena to the
+        // expert cache between turns. Both temporary layouts must
+        // fit separately without touching those weights.
+        let context = 1 << 20;
+        let n = 258;
+        let arena = Scratch::new(0, Scratch::bytes(4096, context), n);
+        let words = arena.mqa.prefill_space(n).score_words;
+        assert!(64 * (context - n) + 10 * (context + part_words(context)) <= words);
+        assert!(prefer_gather(n, words, 2912));
+    }
+
+    #[test]
+    fn gather_accounts_for_scores_as_well_as_kv() {
+        let n = 257;
+        let words = n * (GATHER_WORDS + 16 * 2048);
+        assert!(prefer_gather(n, words, 2912));
+        assert!(!prefer_gather(n, words - 1, 2912));
+        assert!(!prefer_gather(n, words, 512));
+        assert!(!prefer_gather(16, words, 2912));
+        assert!(!prefer_gather(17, words, 0));
+        assert!(prefer_gather(17, words, 16));
     }
 }

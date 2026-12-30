@@ -106,7 +106,7 @@ KERNEL void mqa_logits(Args a){attention_scores<false,16>(a);}
 // share a single key and residual load. For sparse rows (> WINDOW) and tail
 // tiles, load 64-byte (32-half) chunks per step and walk the eight consecutive
 // queries on the same CU to preserve L1 locality across overlapping top-K keys.
-KERNEL WG256 void mqa_packed(Args a){
+template<bool Gathered> DEVICE void packed_attention(Args a){
     constexpr u32 Q=8u;
     const u32 count=a.n[1];
     const u32 t0=gy()*Q, lane=tid()&31u, u=lane%16u;
@@ -168,7 +168,9 @@ KERNEL WG256 void mqa_packed(Args a){
         u32 j=base+u;
         u32 i=j<n?j:base;
         if(history>WINDOW)i=a.at<u32>(4)[t*WINDOW+i];
-        const f16 GLOBAL* key=position(seq,a.n[0],i);
+        // The residual still uses the original position, including
+        // earlier tokens in the current prompt.
+        const f16 GLOBAL* key=Gathered?a.at<f16>(6)+(t*WINDOW+j)*512:position(seq,a.n[0],i);
         const f16 GLOBAL* res=a.at<f16>(5)+512*kv_slot(seq,i);
         acc8 acc={}, lower={};
         const auto qbase=a.at<h16>(2)+512*t+u;
@@ -194,6 +196,8 @@ KERNEL WG256 void mqa_packed(Args a){
         }
     }
 }
+KERNEL WG256 void mqa_packed(Args a){packed_attention<false>(a);}
+KERNEL WG256 void mqa_packed_gathered(Args a){packed_attention<true>(a);}
 
 KERNEL void mqa_prob(Args a){
     u32 t=gy(), h=gx();
@@ -253,7 +257,7 @@ template<int V> DEVICE void load_values(
 
 // V=4 covers 256 columns with four waves. The two-column kernel checks
 // the same products with a different lane and load layout.
-template<int V> DEVICE void attention_values(Args a){
+template<int V,bool Gathered=false> DEVICE void attention_values(Args a){
     SHARED u64 values[WINDOW],residual[WINDOW];
     u32 t=gx(),lane=tid()&31,u=lane%16;
     Row row=a.at<Row>(1)[t];
@@ -263,7 +267,8 @@ template<int V> DEVICE void attention_values(Args a){
     for(u32 j=tid();j<((n+15)&~15u);j+=512/V){
         u32 i=j<n?j:0;
         if(history>WINDOW)i=a.at<u32>(4)[t*WINDOW+i];
-        values[j]=reinterpret_cast<u64>(position(seq,a.n[0],i)+256);
+        auto src=Gathered?a.at<f16>(6)+(t*WINDOW+j)*512:position(seq,a.n[0],i);
+        values[j]=reinterpret_cast<u64>(src+256);
         residual[j]=reinterpret_cast<u64>(a.at<f16>(5)+512*kv_slot(seq,i)+256);
     }
     sync_lds();
@@ -293,3 +298,4 @@ template<int V> DEVICE void attention_values(Args a){
 }
 KERNEL WG256 void mqa_sum(Args a){attention_values<2>(a);}
 KERNEL WG128 void mqa_sum4(Args a){attention_values<4>(a);}
+KERNEL WG128 void mqa_sum4_gathered(Args a){attention_values<4,true>(a);}

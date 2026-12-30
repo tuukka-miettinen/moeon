@@ -1207,7 +1207,20 @@ impl Engine {
             }
             let d = &self.dev;
             let b = &self.buf;
-            let mut staging = if let Some(layer) = first.filter(|_| stage) {
+            let scratch = b.scratch(count);
+            let gather_tiled = tables.index_offset != 0
+                && batch.len() == 1
+                && time >= count + 2048
+                && self.use_tiles
+                && !moeon_hip::FP32
+                && count > 16
+                && index::prefer_gather(
+                    count,
+                    scratch.mqa.prefill_space(count).score_words,
+                    pinned.len(),
+                )
+                && pinned.iter().all(|&p| index_pages[p] != 0);
+            let mut staging = if let Some(layer) = first.filter(|_| stage && !gather_tiled) {
                 Some(spill::Streamed::new(d, &pages, &pinned, layer)?)
             } else {
                 None
@@ -1223,10 +1236,11 @@ impl Engine {
             }
             let mut pass = Pass {
                 compensate: false,
+                gather_tiled,
                 tables,
                 d,
                 b,
-                scratch: b.scratch(count),
+                scratch,
                 count,
                 seq: batch.len(),
                 time,
@@ -1573,6 +1587,7 @@ struct Pass<'a> {
     // Prepacking the GDP input or FFN output as one half would discard
     // the residual before the compensated projection could use it.
     compensate: bool,
+    gather_tiled: bool,
     tables: Tables,
     d: &'a Device,
     b: &'a Work,
@@ -1609,6 +1624,7 @@ impl Pass<'_> {
         unsafe {
             let threads = match key {
                 "mqa_sum4"
+                | "mqa_sum4_gathered"
                 | "index_packed"
                 | "index_packed_compact"
                 | "filter_norm"
@@ -2637,11 +2653,30 @@ impl Pass<'_> {
                 let top = b.y.addr() + offset(2048);
                 let dest = x + offset(4096);
                 let window = self.time.min(2048);
+                let gathered = if self.gather_tiled {
+                    debug_assert_eq!((n, window), (self.count, 2048));
+                    let dst = z + (4 * n * 16 * 2048) as u64;
+                    self.run(
+                        "attend_gather",
+                        2048 / 8,
+                        n,
+                        &[self.tables.seq, rows, top, dst],
+                        &[m.index],
+                    )?;
+                    dst
+                } else {
+                    0
+                };
                 // Each query and its residual temporarily occupy exactly
                 // one FP32 output row. The index has finished using x.
                 let (kernel, query, keys, gy) = if n * window >= 32 * 1024 {
                     self.run("pack_queries", n, 1, &[q, dest], &[])?;
-                    ("mqa_packed", dest, 128, n.div_ceil(8))
+                    let name = if self.gather_tiled {
+                        "mqa_packed_gathered"
+                    } else {
+                        "mqa_packed"
+                    };
+                    (name, dest, 128, n.div_ceil(8))
                 } else {
                     ("mqa_logits", q, 128, n)
                 };
@@ -2649,15 +2684,19 @@ impl Pass<'_> {
                     kernel,
                     window.div_ceil(keys),
                     gy,
-                    &[self.tables.seq, rows, query, z, top, residuals],
+                    &[self.tables.seq, rows, query, z, top, residuals, gathered],
                     &[m.index, n],
                 )?;
                 self.run("mqa_prob", 16, n, &[self.tables.seq, rows, z], &[])?;
                 self.run(
-                    "mqa_sum4",
+                    if self.gather_tiled {
+                        "mqa_sum4_gathered"
+                    } else {
+                        "mqa_sum4"
+                    },
                     n,
                     1,
-                    &[self.tables.seq, rows, z, dest, top, residuals],
+                    &[self.tables.seq, rows, z, dest, top, residuals, gathered],
                     &[m.index],
                 )?;
             }
