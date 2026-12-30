@@ -1,0 +1,184 @@
+{
+  "model": "NemoChonk MXFP4_MOE with Q8_0 MTP",
+  "host": "5700X and 7900 XTX",
+  "build": "9994977",
+  "history": 245760,
+  "batch": 16384,
+  "kv_spill_gib": 1,
+  "kv_window_blocks": 1,
+  "hot": 128,
+  "profile": "fast",
+  "gpu_experts": true,
+  "protocol": "Fixed synthetic Rust log. Reuse an unscreened checkpoint. Each trial includes a fork, the extension, one continuation from its middle, one from its end and three draft proposals. The diagnostic build enabled filtering at 65536 rather than 196608. Each measured extension is above both thresholds.",
+  "checks": "786432 finite FP32 scores and three proposals per trial, compared bit for bit with its first full-search pass.",
+  "samples": {
+    "128": [
+      {
+        "screened": false,
+        "wall_s": 0.298,
+        "pause_s": 0.0168,
+        "active_s": 0.2812
+      },
+      {
+        "screened": true,
+        "wall_s": 0.2335,
+        "pause_s": 0.0258,
+        "active_s": 0.2077
+      },
+      {
+        "screened": true,
+        "wall_s": 0.2347,
+        "pause_s": 0.0349,
+        "active_s": 0.1998
+      },
+      {
+        "screened": false,
+        "wall_s": 0.2392,
+        "pause_s": 0.034,
+        "active_s": 0.2052
+      }
+    ],
+    "258": [
+      {
+        "screened": false,
+        "wall_s": 0.3579,
+        "pause_s": 0.0384,
+        "active_s": 0.3195
+      },
+      {
+        "screened": true,
+        "wall_s": 0.3167,
+        "pause_s": 0.0393,
+        "active_s": 0.2774
+      },
+      {
+        "screened": true,
+        "wall_s": 0.3084,
+        "pause_s": 0.0445,
+        "active_s": 0.2639
+      },
+      {
+        "screened": false,
+        "wall_s": 0.336,
+        "pause_s": 0.0432,
+        "active_s": 0.2928
+      }
+    ],
+    "512": [
+      {
+        "screened": false,
+        "wall_s": 0.4985,
+        "pause_s": 0.0818,
+        "active_s": 0.4167
+      },
+      {
+        "screened": true,
+        "wall_s": 0.4265,
+        "pause_s": 0.0781,
+        "active_s": 0.3484
+      },
+      {
+        "screened": true,
+        "wall_s": 0.4103,
+        "pause_s": 0.068,
+        "active_s": 0.3423
+      },
+      {
+        "screened": false,
+        "wall_s": 0.468,
+        "pause_s": 0.0778,
+        "active_s": 0.3902
+      }
+    ],
+    "1025": [
+      {
+        "screened": false,
+        "wall_s": 0.7717,
+        "pause_s": 0.1497,
+        "active_s": 0.622
+      },
+      {
+        "screened": true,
+        "wall_s": 0.6078,
+        "pause_s": 0.0988,
+        "active_s": 0.509
+      },
+      {
+        "screened": true,
+        "wall_s": 0.6211,
+        "pause_s": 0.1157,
+        "active_s": 0.5054
+      },
+      {
+        "screened": false,
+        "wall_s": 0.7499,
+        "pause_s": 0.1289,
+        "active_s": 0.621
+      }
+    ],
+    "4096": [
+      {
+        "screened": false,
+        "wall_s": 2.3712,
+        "pause_s": 0.5035,
+        "active_s": 1.8677
+      },
+      {
+        "screened": true,
+        "wall_s": 1.7735,
+        "pause_s": 0.3961,
+        "active_s": 1.3774
+      },
+      {
+        "screened": true,
+        "wall_s": 1.7553,
+        "pause_s": 0.3886,
+        "active_s": 1.3668
+      },
+      {
+        "screened": false,
+        "wall_s": 2.3602,
+        "pause_s": 0.508,
+        "active_s": 1.8522
+      }
+    ],
+    "16384": [
+      {
+        "screened": false,
+        "wall_s": 9.4683,
+        "pause_s": 2.2277,
+        "active_s": 7.2407
+      },
+      {
+        "screened": true,
+        "wall_s": 6.4814,
+        "pause_s": 1.268,
+        "active_s": 5.2134
+      },
+      {
+        "screened": true,
+        "wall_s": 6.4523,
+        "pause_s": 1.2633,
+        "active_s": 5.1889
+      },
+      {
+        "screened": false,
+        "wall_s": 9.5709,
+        "pause_s": 2.3057,
+        "active_s": 7.2653
+      }
+    ]
+  },
+  "watch": {
+    "swap_growth_mib": 0,
+    "peak_cpu": 78.375,
+    "peak": {
+      "edge": 60.0,
+      "junction": 87.0,
+      "mem": 82.0
+    },
+    "peak_vram_mib": 23273,
+    "min_available_mib": 29271,
+    "peak_rpm": 1524
+  }
+}

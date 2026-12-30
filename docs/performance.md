@@ -128,6 +128,23 @@ The `jobs-32k` prompt uses the same server with a 65,536-token context, image su
 
 The six replies on each build had identical text across both builds. A second pair of runs with prior image traffic gave 68.0 and 142.9 tok/s at automatic depth. The replies again matched within and across the pair, but the two starting conditions produced different text. Compare builds with the same request history. The [public draft check](../tools/draft.py) warms the prefix first and reverses the order on alternate rounds to isolate generation.
 
+#### Adding tokens to a 245,760-token history
+
+The [long-context search](design.md) in `9994977` uses integer estimates to rule out keys that cannot enter the top 2,048. It recomputes candidate scores in FP32 and repeats the full search if it cannot prove the result. The estimate never determines which of two tied keys wins.
+
+The [paired measurements](results/am4-screen.json) used a checkpoint from a synthetic Rust log, 1 GiB of host KV, 128 hot experts per routed layer and GPU expert execution. For each extension the order was full search, filtered, filtered, full search. The means include the fork, a continuation from the middle, another from the end, three draft proposals and any cooling pauses. These are engine timings. They exclude HTTP and tokenization.
+
+| New tokens | Full search | Filtered | Wall time saved |
+|---:|---:|---:|---:|
+| 128 | 269 ms | 234 ms | 13% |
+| 258 | 347 ms | 313 ms | 10% |
+| 512 | 483 ms | 418 ms | 13% |
+| 1,025 | 761 ms | 614 ms | 19% |
+| 4,096 | 2.366 s | 1.764 s | 25% |
+| 16,384 | 9.520 s | 6.467 s | 32% |
+
+Each comparison matched all 786,432 FP32 logits and three proposals bit for bit. The diagnostic build allowed filtering from 65,536 positions. Every measured extension exceeded the production minimum of 196,608. Separately, [`interrupt --long`](../examples/interrupt.rs) warmed 196,608 positions under the production settings and appended 16,384 more. With 239 interruptions, all 63,438,848 FP32 scores and three proposals matched uninterrupted execution.
+
 #### Scoring cached keys during decode and verification
 
 The [cached index kernels](../crates/moeon-hip/kernels/index.h) at `4722d75` evaluate four keys together. When one session verifies several proposals, the same keys serve consecutive queries. Each query still sees only its own history. A batch of unrelated sessions uses separate page tables and query offsets.
