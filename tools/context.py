@@ -21,6 +21,12 @@ def fixture(marker, rows, pad, percent, *, prefix_rows=None):
     return [dict(role="user", content=prompt)], answer
 
 
+def edited_question(messages):
+    prompt = messages[0]["content"].rsplit("\n", 1)[0]
+    prompt += "\nOutput only the word PASS, a hyphen and the six-digit build approval code."
+    return [dict(role="user", content=prompt)]
+
+
 def check(args, length, marker):
     # With the current template each complete log row is 13 tokens.
     # Keep one or more pad tokens to separate the two trailing newlines.
@@ -34,9 +40,7 @@ def check(args, length, marker):
     msg, stats = complete(args.base, messages=messages, reasoning_effort="none", timeout=timeout)
     edit = None
     if args.edit:
-        prompt = messages[0]["content"].rsplit("\n", 1)[0]
-        prompt += "\nOutput only the word PASS, a hyphen and the six-digit build approval code."
-        revised, timing = complete(args.base, messages=[dict(role="user", content=prompt)],
+        revised, timing = complete(args.base, messages=edited_question(messages),
                                    reasoning_effort="none", timeout=timeout)
         edit = dict(timing=timing, correct=revised["content"].strip() == "PASS-" + answer
                     and timing["finish"] == "stop", reused=timing["cache_n"] > 0)
