@@ -8,6 +8,8 @@ Read streaming events promptly. A stalled stream has a bounded queue. If 255 eve
 
 If the server has [image input](setup.md#image-input) enabled, set `input` to `["text", "image"]` in the Pi model entry. Leave the text-only setting in place when `/health` reports `"vision": false`. Use the server's `max_ctx` for `contextWindow` if you raise `--context`. Reserve room for tool results and the reply.
 
+For a long session, keep the same server running and [budget enough cache for the history](setup.md#keeping-older-live-kv-pages-in-ram). With `MOEON_CACHE_MIB=16384`, a [synthetic edit](performance.md#full-window-retrieval-and-edits) reused 1,048,064 positions and returned its first visible text in 645 ms. The cold request took 9 min 32 s. This measured a short API edit with reasoning off. Pi also sends tool definitions, instructions and tool results. Changing the start of the prompt or compacting the conversation can require a long prefill. Watch `timings.cache_n` and `timings.prompt_n` to see how much work a turn actually reused.
+
 Merge the `providers.moeon` entry in [pi-models.json](../examples/pi-models.json) into your [Pi models configuration](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/models.md), normally `~/.pi/agent/models.json`. Preserve existing providers. Match the context limit to the server's `--context`. The string `local` satisfies clients that expect a key.
 
 For an isolated test with Pi 1.12.0, use a temporary agent directory from the repository root. This gives the model a single read tool and a harmless test file.

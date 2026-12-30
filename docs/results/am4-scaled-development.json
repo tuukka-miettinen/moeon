@@ -1,0 +1,189 @@
+{
+  "stage": "Development only. All six groups have already been examined. No result from the frozen twelve-text validation is included.",
+  "checkpoint": "NemoChonk-Nano-95B-A7B-Preview-Uncensored-MXFP4_MOE",
+  "correction": {
+    "profile": "fast",
+    "layers_zero_based": [
+      0,
+      15
+    ],
+    "minimum_panel_rows": 320,
+    "projections": "GDP and MQA output, routed expert shrink and expansion",
+    "arithmetic": "Convert Q8 levels to FP16 exactly. Round each activation to FP16 and round its remaining error separately to FP16. Accumulate both fragments against the same 32 levels in FP32, then apply the original scale with an FP32 fused multiply-add. Leave all other projections and the decode steps unchanged."
+  },
+  "reference": "CPU FP64 on the stored quantized weights, 384 positions per text",
+  "paired_loss": "Candidate minus current fast arithmetic, in nats per observed next token. SE uses whole documents.",
+  "labels": "Group names are historical. The groups named independent_check and replication_check are development data for this experiment.",
+  "prefill": {
+    "original": {
+      "documents": 4,
+      "positions": 1536,
+      "fast_top1": 1525,
+      "candidate_top1": 1528,
+      "fast_kl": 0.0003382519392328578,
+      "candidate_kl": 0.000287989239274057,
+      "delta_kl_se_by_document": 4.2891619881286e-05,
+      "delta_loss": -0.0017927178091637198,
+      "delta_loss_se_by_document": 0.0009372231161295877,
+      "loss_upper_two_se": 8.172842309545547e-05
+    },
+    "additional": {
+      "documents": 3,
+      "positions": 1152,
+      "fast_top1": 1142,
+      "candidate_top1": 1142,
+      "fast_kl": 0.00034513415762698805,
+      "candidate_kl": 0.0002669741061950873,
+      "delta_kl_se_by_document": 2.3527178319022624e-05,
+      "delta_loss": -0.00012170252005751926,
+      "delta_loss_se_by_document": 0.00036448965761329207,
+      "loss_upper_two_se": 0.0006072767951690648
+    },
+    "cross_check": {
+      "documents": 4,
+      "positions": 1536,
+      "fast_top1": 1521,
+      "candidate_top1": 1525,
+      "fast_kl": 0.000498350993659254,
+      "candidate_kl": 0.0003597013176884629,
+      "delta_kl_se_by_document": 2.800896214153528e-05,
+      "delta_loss": -0.001028066788261693,
+      "delta_loss_se_by_document": 0.0012327546502019899,
+      "loss_upper_two_se": 0.0014374425121422868
+    },
+    "secondary_check": {
+      "documents": 3,
+      "positions": 1152,
+      "fast_top1": 1144,
+      "candidate_top1": 1145,
+      "fast_kl": 0.00034476554485475823,
+      "candidate_kl": 0.0004020286881896681,
+      "delta_kl_se_by_document": 0.00011763038854678363,
+      "delta_loss": 0.0011513719909928791,
+      "delta_loss_se_by_document": 0.0007980775405617164,
+      "loss_upper_two_se": 0.0027475270721163117
+    },
+    "independent_check": {
+      "documents": 4,
+      "positions": 1536,
+      "fast_top1": 1525,
+      "candidate_top1": 1522,
+      "fast_kl": 0.00042432266236804884,
+      "candidate_kl": 0.0004689978326784975,
+      "delta_kl_se_by_document": 0.00018331954552524242,
+      "delta_loss": -0.002065560345928857,
+      "delta_loss_se_by_document": 0.002359923059242163,
+      "loss_upper_two_se": 0.0026542857725554694
+    },
+    "replication_check": {
+      "documents": 12,
+      "positions": 4608,
+      "fast_top1": 4594,
+      "candidate_top1": 4592,
+      "fast_kl": 0.00029712478867857314,
+      "candidate_kl": 0.00021971033093188923,
+      "delta_kl_se_by_document": 2.3601895279679903e-05,
+      "delta_loss": 3.980524746015519e-05,
+      "delta_loss_se_by_document": 0.0003744548463289721,
+      "loss_upper_two_se": 0.0007887149401180994
+    },
+    "overall": {
+      "documents": 30,
+      "positions": 11520,
+      "fast_top1": 11451,
+      "candidate_top1": 11454,
+      "fast_kl": 0.0003559632984209587,
+      "candidate_kl": 0.00030367619709670025,
+      "delta_kl_se_by_document": 2.8520648635741226e-05,
+      "delta_loss": -0.0005326236130363046,
+      "delta_loss_se_by_document": 0.00041302629035371523,
+      "loss_upper_two_se": 0.00029342896767112583
+    }
+  },
+  "decode": {
+    "original": {
+      "documents": 4,
+      "positions": 1536,
+      "fast_top1": 1528,
+      "candidate_top1": 1531,
+      "fast_kl": 0.00032493332479522556,
+      "candidate_kl": 0.0002274647319349604,
+      "delta_kl_se_by_document": 5.979703721479725e-05,
+      "delta_loss": 0.00163411149731107,
+      "delta_loss_se_by_document": 0.0009563281121648021,
+      "loss_upper_two_se": 0.0035467677216406744
+    },
+    "additional": {
+      "documents": 3,
+      "positions": 1152,
+      "fast_top1": 1141,
+      "candidate_top1": 1145,
+      "fast_kl": 0.00039025386418534234,
+      "candidate_kl": 0.00026121132080826235,
+      "delta_kl_se_by_document": 3.399607964093495e-05,
+      "delta_loss": -6.891999976588471e-06,
+      "delta_loss_se_by_document": 0.0013393282337153438,
+      "loss_upper_two_se": 0.0026717644674540994
+    },
+    "cross_check": {
+      "documents": 4,
+      "positions": 1536,
+      "fast_top1": 1522,
+      "candidate_top1": 1523,
+      "fast_kl": 0.0005076837150478316,
+      "candidate_kl": 0.00036101148564892505,
+      "delta_kl_se_by_document": 0.0001731874324214553,
+      "delta_loss": 0.0006825310374687557,
+      "delta_loss_se_by_document": 0.0010808031655913817,
+      "loss_upper_two_se": 0.002844137368651519
+    },
+    "secondary_check": {
+      "documents": 3,
+      "positions": 1152,
+      "fast_top1": 1144,
+      "candidate_top1": 1144,
+      "fast_kl": 0.000368461528704736,
+      "candidate_kl": 0.0003829825405374568,
+      "delta_kl_se_by_document": 0.00011632946598349158,
+      "delta_loss": -0.00044316937632802434,
+      "delta_loss_se_by_document": 0.0007051154162050693,
+      "loss_upper_two_se": 0.0009670614560821143
+    },
+    "independent_check": {
+      "documents": 4,
+      "positions": 1536,
+      "fast_top1": 1523,
+      "candidate_top1": 1525,
+      "fast_kl": 0.0003999028869176856,
+      "candidate_kl": 0.0003559861520529268,
+      "delta_kl_se_by_document": 3.761684463949538e-05,
+      "delta_loss": -0.0003252777489706939,
+      "delta_loss_se_by_document": 0.001635904195945751,
+      "loss_upper_two_se": 0.0029465306429208083
+    },
+    "replication_check": {
+      "documents": 12,
+      "positions": 4608,
+      "fast_top1": 4595,
+      "candidate_top1": 4596,
+      "fast_kl": 0.00024705848391192727,
+      "candidate_kl": 0.00019943817907504952,
+      "delta_kl_se_by_document": 2.3943695313341504e-05,
+      "delta_loss": -0.0007313069592538163,
+      "delta_loss_se_by_document": 0.00024061489672597526,
+      "loss_upper_two_se": -0.00025007716580186575
+    },
+    "overall": {
+      "documents": 30,
+      "positions": 11520,
+      "fast_top1": 11453,
+      "candidate_top1": 11464,
+      "fast_kl": 0.00033903092308854444,
+      "candidate_kl": 0.0002701229737161667,
+      "delta_kl_se_by_document": 2.734913475784721e-05,
+      "delta_loss": -7.201361655743686e-05,
+      "delta_loss_se_by_document": 0.0003361617231409855,
+      "loss_upper_two_se": 0.0006003098297245341
+    }
+  }
+}

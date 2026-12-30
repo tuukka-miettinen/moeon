@@ -1,0 +1,340 @@
+{
+  "machine": "Ryzen 7 5700X, 96 GiB DDR4 and RX 7900 XTX 24 GiB with a 283 W cap",
+  "launcher": "examples/am4-xtx.sh",
+  "model": "NemoChonk with Q8_0 MTP",
+  "cpu_c": 85,
+  "junction_c": 84,
+  "revision": "a77dc71",
+  "profile": "fast",
+  "server_command": "MOEON_JUNCTION_C=84 MOEON_CACHE_MIB=512 sh examples/am4-xtx.sh --context 65536",
+  "replay_command": "python3 tools/replay.py --cases 4k 16k --tokens 128 --rounds 3 --run 31014323 --clients 2 --pause 1 --require-cold",
+  "followup_command": "python3 tools/replay.py --cases 16k code clients --tokens 32 --rounds 1 --run 31014325 --clients 2 --pause 1",
+  "guard": {
+    "min_available_mib": 30139,
+    "swap_growth_mib": 0,
+    "peak_cpu": 75.0,
+    "peak_rpm": 1521,
+    "peak": {
+      "edge": 61.0,
+      "junction": 87.0,
+      "mem": 80.0
+    },
+    "error": null,
+    "frames": 2632,
+    "peak_vram_mib": 24538,
+    "elapsed_s": 67.446,
+    "status": 0
+  },
+  "medians": {
+    "4k": {
+      "combined_tps": 63.44162900139697,
+      "elapsed_s": 2.0176026690169238,
+      "thermal_pause_s": 0.37935938800000013,
+      "process_cpu_s": 6.465768787999998,
+      "expert_bytes": 15993077760,
+      "last_start_ms": 1118.8743580132723,
+      "first_ms": 1118.8743580132723,
+      "visible_ms": null,
+      "prefill_tps": 3739.5445766422145,
+      "decode_tps": 139.7935631468257,
+      "prefill_pause_ms": 263.092886,
+      "decode_pause_ms": 116.26650199999999,
+      "active_prefill_tps": 5044.782432660547,
+      "active_decode_tps": 164.48519067558476,
+      "cache_hits": 0
+    },
+    "16k": {
+      "combined_tps": 24.029674880762453,
+      "elapsed_s": 5.326747059007175,
+      "thermal_pause_s": 1.2303756530000003,
+      "process_cpu_s": 7.9144613020000065,
+      "expert_bytes": 21006581760,
+      "last_start_ms": 4495.88214897085,
+      "first_ms": 4495.88214897085,
+      "visible_ms": null,
+      "prefill_tps": 3653.232377182552,
+      "decode_tps": 144.13019951411258,
+      "prefill_pause_ms": 1096.86643,
+      "decode_pause_ms": 133.50922300000002,
+      "active_prefill_tps": 4838.290618545235,
+      "active_decode_tps": 167.20407834813946,
+      "cache_hits": 0
+    }
+  },
+  "cold": [
+    {
+      "case": "4k",
+      "run": 31014323,
+      "thermal_pause_s": 0.301342265,
+      "elapsed_s": 2.0309983890037984,
+      "requests": [
+        {
+          "client": 0,
+          "first_ms": 1118.8743580132723,
+          "visible_ms": null,
+          "total_ms": 2030.9983890037984,
+          "finish": "length",
+          "generated": 128,
+          "fresh": 4096,
+          "cached": 0,
+          "prefill_tps": 3739.5445766422145,
+          "decode_tps": 135.8504728716955,
+          "queue_ms": 0.03657,
+          "sha256": "6daa86c48bb5fa808015b3bf3dadd5a9a17fb3f8fcbc0c8b9d108f16be8923e5",
+          "request_sha256": "f34bbad1f0d016228eaed7d428822b2a1498ed4bf128beb502370e4621fe6ba3",
+          "answer_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "prefill_pause_ms": 245.86180399999998,
+          "active_prefill_tps": 4821.893998053396,
+          "decode_pause_ms": 55.480461,
+          "active_decode_tps": 144.42142606983504
+        }
+      ]
+    },
+    {
+      "case": "16k",
+      "run": 31014323,
+      "thermal_pause_s": 1.190520757,
+      "elapsed_s": 5.315940697037149,
+      "requests": [
+        {
+          "client": 0,
+          "first_ms": 4454.566904983949,
+          "visible_ms": null,
+          "total_ms": 5315.940697037149,
+          "finish": "length",
+          "generated": 128,
+          "fresh": 16360,
+          "cached": 0,
+          "prefill_tps": 3690.182292499264,
+          "decode_tps": 144.13019951411258,
+          "queue_ms": 0.077541,
+          "sha256": "de4e0f309c3e07116a0e622890c3264c76c8af335390c1a1a1cc15583a7c9a83",
+          "request_sha256": "ceeca04a77b550975af64ea1590896ec832028f20ab6eb093665b4af2db91f82",
+          "answer_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "prefill_pause_ms": 1068.923865,
+          "active_prefill_tps": 4862.591004141133,
+          "decode_pause_ms": 121.596892,
+          "active_decode_tps": 167.20407834813946
+        }
+      ]
+    },
+    {
+      "case": "4k",
+      "run": 31014324,
+      "thermal_pause_s": 0.37935938800000013,
+      "elapsed_s": 1.9518133210367523,
+      "requests": [
+        {
+          "client": 0,
+          "first_ms": 1087.4108650023118,
+          "visible_ms": null,
+          "total_ms": 1951.8133210367523,
+          "finish": "length",
+          "generated": 128,
+          "fresh": 4096,
+          "cached": 0,
+          "prefill_tps": 3820.244886930754,
+          "decode_tps": 144.66037148849463,
+          "queue_ms": 0.03446,
+          "sha256": "a0d9580f5169bc84cad80f1be880e2958763c4a25b4d9c16333babc070e80ec1",
+          "request_sha256": "13199705de539e310ee8f987ee007d8dbc9de6e77e011166ebc48bb1aa713045",
+          "answer_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "prefill_pause_ms": 263.092886,
+          "active_prefill_tps": 5062.479544217748,
+          "decode_pause_ms": 116.26650199999999,
+          "active_decode_tps": 166.74284210561623
+        }
+      ]
+    },
+    {
+      "case": "16k",
+      "run": 31014324,
+      "thermal_pause_s": 1.2805663639999998,
+      "elapsed_s": 5.438584711984731,
+      "requests": [
+        {
+          "client": 0,
+          "first_ms": 4556.493037031032,
+          "visible_ms": null,
+          "total_ms": 5438.584711984731,
+          "finish": "length",
+          "generated": 128,
+          "fresh": 16360,
+          "cached": 0,
+          "prefill_tps": 3617.9855892223877,
+          "decode_tps": 138.67313523775508,
+          "queue_ms": 0.058591000000000004,
+          "sha256": "70d997305be274d62d5fe492fd61bb1326914abcc38aa91e1c6f9bd590067056",
+          "request_sha256": "d482c382fd18765076653ee1a57c11f82963e1804a051d1999ba1dc64eb8ace5",
+          "answer_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "prefill_pause_ms": 1137.641167,
+          "active_prefill_tps": 4834.212353885695,
+          "decode_pause_ms": 142.925197,
+          "active_decode_tps": 164.31675039286517
+        }
+      ]
+    },
+    {
+      "case": "4k",
+      "run": 31014325,
+      "thermal_pause_s": 0.432789487,
+      "elapsed_s": 2.0176026690169238,
+      "requests": [
+        {
+          "client": 0,
+          "first_ms": 1126.0028480319306,
+          "visible_ms": null,
+          "total_ms": 2017.6026690169238,
+          "finish": "length",
+          "generated": 128,
+          "fresh": 4096,
+          "cached": 0,
+          "prefill_tps": 3695.61356744552,
+          "decode_tps": 139.7935631468257,
+          "queue_ms": 0.047081,
+          "sha256": "68bffcd0ef825ffff1af65b349dd38db3b10a770dc8002061de0495c523facc3",
+          "request_sha256": "52548680ee7a3daad9c9cb339c9e8207bbab3943b5ed1e5f9299bf779f1f72ee",
+          "answer_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "prefill_pause_ms": 296.413012,
+          "active_prefill_tps": 5044.782432660547,
+          "decode_pause_ms": 136.376475,
+          "active_decode_tps": 164.48519067558476
+        }
+      ]
+    },
+    {
+      "case": "16k",
+      "run": 31014325,
+      "thermal_pause_s": 1.2303756530000003,
+      "elapsed_s": 5.326747059007175,
+      "requests": [
+        {
+          "client": 0,
+          "first_ms": 4495.88214897085,
+          "visible_ms": null,
+          "total_ms": 5326.747059007175,
+          "finish": "length",
+          "generated": 128,
+          "fresh": 16360,
+          "cached": 0,
+          "prefill_tps": 3653.232377182552,
+          "decode_tps": 149.82222330922636,
+          "queue_ms": 0.053091,
+          "sha256": "f82ebf463525d69ae31b24164f881ff80e577f8008d2f98f5d4e91804ae989a5",
+          "request_sha256": "da8534ab89613e1b8fb79cb62ca1a7a5a475841c5925df7874703e0d920cdaa6",
+          "answer_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "prefill_pause_ms": 1096.86643,
+          "active_prefill_tps": 4838.290618545235,
+          "decode_pause_ms": 133.50922300000002,
+          "active_decode_tps": 177.83077912908243
+        }
+      ]
+    }
+  ],
+  "followup": [
+    {
+      "case": "16k",
+      "run": 31014325,
+      "thermal_pause_s": 0.00886811899999973,
+      "elapsed_s": 0.16965488099958748,
+      "requests": [
+        {
+          "client": 0,
+          "first_ms": 18.00796197494492,
+          "visible_ms": null,
+          "total_ms": 169.65488099958748,
+          "finish": "length",
+          "generated": 32,
+          "fresh": 0,
+          "cached": 16360,
+          "prefill_tps": null,
+          "decode_tps": 184.14703591941193,
+          "queue_ms": 0.03569,
+          "sha256": "f61939deb112c269793e035654d4c3a8a17222961af2deeed67bd20ed5c36f39",
+          "request_sha256": "0ab65c86881dc20753842551523c07869ce492f0d87091d138c4ae9ca5c463fc",
+          "answer_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "prefill_pause_ms": 0.0,
+          "active_prefill_tps": null,
+          "decode_pause_ms": 8.868119,
+          "active_decode_tps": 194.38708301094078
+        }
+      ]
+    },
+    {
+      "case": "code",
+      "run": 31014325,
+      "thermal_pause_s": 0.0,
+      "elapsed_s": 0.4469229679671116,
+      "requests": [
+        {
+          "client": 0,
+          "first_ms": 446.8264569877647,
+          "visible_ms": 446.8264569877647,
+          "total_ms": 446.9229679671116,
+          "finish": "length",
+          "generated": 1,
+          "fresh": 1058,
+          "cached": 0,
+          "prefill_tps": 2370.8453375212175,
+          "decode_tps": null,
+          "queue_ms": 0.04725,
+          "sha256": "a83dd0ccbffe39d071cc317ddf6e97f5c6b1c87af91919271f9fa140b0508c6c",
+          "request_sha256": "3e361d7c432c378e6f865856f6808cdb10850c8ae6a7a9fadaa444b217df82eb",
+          "answer_sha256": "a83dd0ccbffe39d071cc317ddf6e97f5c6b1c87af91919271f9fa140b0508c6c",
+          "prefill_pause_ms": 0.0,
+          "active_prefill_tps": 2370.8453375212175,
+          "decode_pause_ms": 0.0,
+          "active_decode_tps": null
+        }
+      ]
+    },
+    {
+      "case": "clients",
+      "run": 31014325,
+      "thermal_pause_s": 0.0,
+      "elapsed_s": 0.43359995901118964,
+      "requests": [
+        {
+          "client": 0,
+          "first_ms": 150.003191025462,
+          "visible_ms": 150.003191025462,
+          "total_ms": 433.52726800367236,
+          "finish": "length",
+          "generated": 32,
+          "fresh": 29,
+          "cached": 0,
+          "prefill_tps": 193.84153803180672,
+          "decode_tps": 109.37831745980503,
+          "queue_ms": 0.03209,
+          "sha256": "d756e28d24b265b43038a70a4611fe7e155e6a34092f434c07fd15732e4ba75f",
+          "request_sha256": "a5eba2b979fcb4013c0b54084e36bc4cef11c881ebf1222beb4e604df8ae27a1",
+          "answer_sha256": "d756e28d24b265b43038a70a4611fe7e155e6a34092f434c07fd15732e4ba75f",
+          "prefill_pause_ms": 0.0,
+          "active_prefill_tps": 193.84153803180672,
+          "decode_pause_ms": 0.0,
+          "active_decode_tps": 109.37831745980503
+        },
+        {
+          "client": 1,
+          "first_ms": 149.8285990091972,
+          "visible_ms": 149.8285990091972,
+          "total_ms": 409.7960719955154,
+          "finish": "length",
+          "generated": 32,
+          "fresh": 28,
+          "cached": 0,
+          "prefill_tps": 187.68724483919064,
+          "decode_tps": 119.79595271305952,
+          "queue_ms": 0.140931,
+          "sha256": "02963a573a8923f01ebf859b1df5abadf74cff8268038f4846feac8f018dac0e",
+          "request_sha256": "893681b0b24230e91fa25f20162b8634236e9d21a588d441e4e29d102b1f0576",
+          "answer_sha256": "02963a573a8923f01ebf859b1df5abadf74cff8268038f4846feac8f018dac0e",
+          "prefill_pause_ms": 0.0,
+          "active_prefill_tps": 187.68724483919064,
+          "decode_pause_ms": 0.0,
+          "active_decode_tps": 119.79595271305952
+        }
+      ]
+    }
+  ]
+}

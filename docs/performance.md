@@ -90,6 +90,8 @@ At `b1eb35c` the two prefill times were within 1% of each other. Streaming left 
 
 A separate capacity replay at `61d7255` stopped when the external guard measured 89 °C at the junction. The last reported progress was 1,032,192 prompt tokens. This run has no final rate. The retrieval and edit test on the same build completed with a peak of 88 °C.
 
+At `e3c082f` the [same capacity request](results/am4-capacity-82.json) completed with an 82 °C junction target, an 8 GiB spill budget and a 32-block GPU window. First token took 9 min 39 s. Prefill reached 1,812 tok/s and decode reached 64.0 tok/s. All 128 generated tokens went to reasoning again. Cooling took 216 s across the request, peak junction reached 87 °C, available RAM stayed above 21 GiB and swap usage did not grow. Both the build and the pacing target changed since the interrupted run.
+
 #### Four branches of one cached log
 
 The [branch check](../tools/branches.py) warmed a 65,536-token history and sent four extensions concurrently. Each client had to return a different letter followed by the same approval code. All sixteen replies across four builds matched. Every extension reused 65,280 or 65,536 positions. The [server settings](setup.md#keeping-older-live-kv-pages-in-ram) allowed 2 GiB of live KV in RAM and kept at least the last 4,096 positions in VRAM.
@@ -221,6 +223,21 @@ On the 1,048,320-token log at `61d7255`, four concurrent branches retrieved the 
 | Automatic | 79.2 | 51 | 76 | 101 |
 
 ### AM4 prefill and generation
+
+#### Fast prefill and decode over HTTP
+
+The [three-round replay at `a77dc71`](results/am4-http-phases.json) used a fresh server, the Q8_0 draft head, an 84 °C junction target and one second between requests. The six requests alternated between 4,096 and 16,360 tokens. Each had zero prompt cache hits and generated 128 reasoning tokens before reaching the limit. These measurements cover throughput. None produced visible text.
+
+| Prompt tokens | Phase | Wall tok/s | Active tok/s | Cooling, ms |
+|---:|---|---:|---:|---:|
+| 4,096 | Prefill | 3,740 | 5,045 | 263 |
+| 4,096 | Decode | 139.8 | 164.5 | 116 |
+| 16,360 | Prefill | 3,653 | 4,838 | 1,097 |
+| 16,360 | Decode | 144.1 | 167.2 | 134 |
+
+Each column gives the median of the individual requests. Active rates exclude [cooling in that phase](setup.md#keeping-older-live-kv-pages-in-ram). Wall rates include it. Queue time is separate. Median time from sending the request to receiving the first token was 1.12 s at 4K and 4.50 s at 16K. Repeating the final 16K prompt with a shorter generation limit restored all 16,360 positions and delivered the first reasoning token in 18 ms.
+
+For each solo request the two pause counters summed to the change in the server's cumulative pause time within 0.001 ms. A one-token completion and two simultaneous clients also exercised the counters. The [handoff](handoff.md) describes how to repeat the run and compare it with longer agent tasks.
 
 #### Fast prefill at fixed inputs
 

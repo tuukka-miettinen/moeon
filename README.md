@@ -36,6 +36,8 @@ Keep performance changes bit-exact **within each profile**. At fixed inputs, set
 
 Numerical corrections require at least **99% top-1 agreement** with FP64, mean KL at most **0.0005 nats** and a [paired loss check](docs/precision.md#loss-limit-for-numerical-corrections) for both prefill and decode. [See the results on 30 texts](docs/precision.md#results-on-30-texts).
 
+The [AM4 handoff](docs/handoff.md) includes the latest HTTP measurements, full-window checks and experiments to resume.
+
 ## License
 
 [MIT](LICENSE). Model weights have separate licenses.

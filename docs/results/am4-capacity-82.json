@@ -1,0 +1,177 @@
+{
+  "machine": "Ryzen 7 5700X, 96 GiB DDR4 and RX 7900 XTX 24 GiB with a 283 W cap",
+  "launcher": "examples/am4-xtx.sh",
+  "model": "NemoChonk with Q8_0 MTP",
+  "cpu_c": 85,
+  "replay_command": "python3 tools/replay.py --cases 1m --require-cold --tokens 128 --rounds 1 --run 31012109 --pause 4",
+  "junction_c": 82,
+  "server_command": "MOEON_JUNCTION_C=82 MOEON_CACHE_MIB=512 sh examples/am4-xtx.sh --context 1048576 --kv-spill 8 --kv-window 32",
+  "replay": [
+    {
+      "revision": "e3c082f",
+      "profile": "fast",
+      "context": 1048576,
+      "kv_spill_gib": 8,
+      "kv_window_blocks": 32,
+      "run": 31012109,
+      "response": {
+        "client": 0,
+        "first_ms": 578820.6602240098,
+        "visible_ms": null,
+        "total_ms": 581544.5917070028,
+        "finish": "length",
+        "generated": 128,
+        "fresh": 1048448,
+        "cached": 0,
+        "prefill_tps": 1811.5758628273277,
+        "decode_tps": 64.0313828395163,
+        "queue_ms": 0.04464,
+        "sha256": "cc45e7fcbafa4339041ae5ff93bf9d8be6ec38d4b249e5589ca8fc176d9cbf31",
+        "request_sha256": "80a644be05ec5bbaf502813a13ce57d719c2f8ffda1db0f3b3883d572dd41e4a",
+        "answer_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "pause_s": 216.168906795,
+      "elapsed_s": 581.5445917070028,
+      "traffic": {
+        "routed": 293606600,
+        "resident": 225252823,
+        "pairs_copied": 266251,
+        "cpu_jobs": 624802,
+        "promotions": 4982
+      },
+      "usage": {
+        "process_cpu_s": 546.870846933,
+        "expert_bytes": 889900302336,
+        "kv_spill_written_bytes": 8587837440,
+        "kv_staged_bytes": 249980518400,
+        "cpu_workers": 6,
+        "bulk_cpu_workers": 8,
+        "prefill_cpu_rows": 384,
+        "long_prefill_cpu_rows": 384,
+        "busy_cache": true,
+        "vram_experts": 3145,
+        "workspace_experts": 529,
+        "cpu_pacing": {
+          "target_c": 85.0,
+          "resume_below_c": 84.0,
+          "stop_c": 90.0
+        },
+        "kv_spill_gib": 8,
+        "kv_window": 32,
+        "kv_spill_bytes": 0,
+        "kv_index_bytes": 0
+      },
+      "sampled_max_kv_bytes": 8587837440,
+      "sampled_max_index_bytes": 1717567488,
+      "sampled_total_staged_bytes": 249980518400,
+      "chunks": [
+        {
+          "tokens": 16384,
+          "elapsed_s": 4.908,
+          "pause_s": 0.967,
+          "resident_experts": 4785,
+          "kv_host_mib": 0,
+          "kv_index_mib": 0,
+          "kv_staged_mib": 0
+        },
+        {
+          "tokens": 65536,
+          "elapsed_s": 19.629,
+          "pause_s": 4.754,
+          "resident_experts": 4610,
+          "kv_host_mib": 0,
+          "kv_index_mib": 0,
+          "kv_staged_mib": 0
+        },
+        {
+          "tokens": 131072,
+          "elapsed_s": 44.163,
+          "pause_s": 10.505,
+          "resident_experts": 4380,
+          "kv_host_mib": 0,
+          "kv_index_mib": 0,
+          "kv_staged_mib": 0
+        },
+        {
+          "tokens": 262144,
+          "elapsed_s": 94.642,
+          "pause_s": 22.78,
+          "resident_experts": 4190,
+          "kv_host_mib": 1260,
+          "kv_index_mib": 252,
+          "kv_staged_mib": 4480
+        },
+        {
+          "tokens": 393216,
+          "elapsed_s": 144.415,
+          "pause_s": 35.387,
+          "resident_experts": 4020,
+          "kv_host_mib": 2700,
+          "kv_index_mib": 540,
+          "kv_staged_mib": 19200
+        },
+        {
+          "tokens": 524288,
+          "elapsed_s": 199.095,
+          "pause_s": 50.044,
+          "resident_experts": 3820,
+          "kv_host_mib": 4140,
+          "kv_index_mib": 828,
+          "kv_staged_mib": 44160
+        },
+        {
+          "tokens": 655360,
+          "elapsed_s": 265.686,
+          "pause_s": 71.251,
+          "resident_experts": 3620,
+          "kv_host_mib": 5580,
+          "kv_index_mib": 1116,
+          "kv_staged_mib": 79360
+        },
+        {
+          "tokens": 786432,
+          "elapsed_s": 354.706,
+          "pause_s": 110.653,
+          "resident_experts": 3420,
+          "kv_host_mib": 7020,
+          "kv_index_mib": 1404,
+          "kv_staged_mib": 124800
+        },
+        {
+          "tokens": 917504,
+          "elapsed_s": 458.444,
+          "pause_s": 159.432,
+          "resident_experts": 3170,
+          "kv_host_mib": 8190,
+          "kv_index_mib": 1638,
+          "kv_staged_mib": 180160
+        },
+        {
+          "tokens": 1048448,
+          "elapsed_s": 579.008,
+          "pause_s": 215.435,
+          "resident_experts": 3145,
+          "kv_host_mib": 8190,
+          "kv_index_mib": 1638,
+          "kv_staged_mib": 238400
+        }
+      ],
+      "guard": {
+        "min_available_mib": 21541,
+        "swap_growth_mib": 0,
+        "peak_cpu": 77.0,
+        "peak_rpm": 1491,
+        "peak": {
+          "edge": 64.0,
+          "junction": 87.0,
+          "mem": 82.0
+        },
+        "error": null,
+        "frames": 24283,
+        "peak_vram_mib": 24515,
+        "elapsed_s": 620.691,
+        "status": 0
+      }
+    }
+  ]
+}
