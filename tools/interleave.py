@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure a streaming reply interrupted by a second, long coding prompt.
+"""Measure a streaming reply interrupted by a long prompt or a large image.
 
 The long prompt starts when the interactive stream has returned its first
 text. Record gaps between visible streaming events. No tool execution.
@@ -21,6 +21,12 @@ def stream(args, started, interactive):
     if interactive:
         messages = [dict(role="user", content=prompt("clients", args.marker, 1))]
         expected = None
+    elif args.image:
+        from vision import solid, task
+        # Vary the pixels so an earlier run normally cannot hit the projection cache.
+        blue = (args.marker % 48, args.marker // 48 % 48, 208 + args.marker // 2304 % 48)
+        messages = [dict(role="user", content=task(solid(blue, 1540, 1540)))]
+        expected = "blue"
     else:
         n = (args.length - 35) // 13
         messages, expected = fixture(args.marker, n, args.length - 34 - n * 13, 5)
@@ -48,7 +54,7 @@ def stream(args, started, interactive):
     stamps, pieces = [], []
     finish = timing = None
     done = False
-    with urllib.request.urlopen(req, timeout=600) as response:
+    with urllib.request.urlopen(req, timeout=14400 if args.length >= 262144 else 600) as response:
         for line in response:
             if not line.startswith(b"data:"):
                 continue
@@ -73,10 +79,13 @@ def stream(args, started, interactive):
         raise RuntimeError("incomplete response")
     ordered = sorted((b-a)*1000 for a, b in zip(stamps, stamps[1:]))
     text = "".join(pieces)
+    answer = text.strip()
+    if args.image and not interactive:
+        answer = answer.strip(" .!*").lower()
     return dict(first_ms=(stamps[0]-start)*1000, total_s=end-start, events=len(stamps),
                 max_gap_ms=max(ordered, default=None), p95_gap_ms=ordered[(len(ordered)*95-1)//100]
                 if ordered else None, sha256=hashlib.sha256(text.encode()).hexdigest(),
-                correct=text.strip() == expected if expected else bool(text.strip()),
+                correct=answer == expected if expected else bool(answer),
                 finish=finish, timing=timing)
 
 
@@ -84,13 +93,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", default="http://127.0.0.1:8080")
     parser.add_argument("--marker", type=int, default=secrets.randbelow(900000))
-    parser.add_argument("--length", type=int, default=8192)
+    background = parser.add_mutually_exclusive_group()
+    background.add_argument("--length", type=int, default=8192)
+    background.add_argument("--image", action="store_true", help="use a cold full-size PNG with --mmproj")
     parser.add_argument("--long-first", action="store_true", help="admit the long prompt first")
     parser.add_argument("--tokens", type=int, default=128)
     args = parser.parse_args()
     health = get(args.base, "/health")
     if health.get("engine") != "moeon" or health["slots"] < 2:
         parser.error("use a moeon endpoint with at least two slots")
+    if args.image:
+        if not health.get("vision"):
+            parser.error("--image requires a server with --mmproj")
+        # 3,079 embeddings, the image terminator and 17 prompt positions.
+        args.length = 3097
     if not (0 <= args.marker <= 999999 and 128 <= args.length <= health["max_ctx"]-32
             and 16 <= args.tokens <= 4096):
         parser.error("check marker, length and tokens")
@@ -107,13 +123,17 @@ def main():
         if args.long_first:
             a, b = b, a
     after = idle(args.base)
+    projections = after.get("image_projections", 0) - before.get("image_projections", 0)
     print(json.dumps(dict(marker=args.marker, long_first=args.long_first,
+                          image_projections=projections,
                           interleaved_steps=after.get("interleaved_steps", 0)
                           - before.get("interleaved_steps", 0), interactive=a, background=b,
                           pauses_s=after["thermal_pause_s"]-before["thermal_pause_s"],
                           passes=after["passes"]-before["passes"],
                           sensors=after["sensors"], peak_rpm=after["peak_fan_rpm"]), indent=2))
     t = b["timing"]
+    if args.image and projections != 1:
+        raise SystemExit("expected one new projection, use an idle server and a fresh marker")
     if not (a["correct"] and b["correct"] and t["cache_n"]+t["prompt_n"] == args.length):
         raise SystemExit("response check failed")
 

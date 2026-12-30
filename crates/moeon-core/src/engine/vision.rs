@@ -5,7 +5,7 @@
 //! (third_party/Pyroclast-LICENSE).
 mod image;
 mod weights;
-use super::Engine;
+use super::{BetweenLayers, Engine};
 use anyhow::{Context, Result, ensure};
 pub use image::{ImageFormat, Patches};
 use moeon_hip::{Buffer, Device, Fence, Launch, Stream};
@@ -56,14 +56,13 @@ struct Slot {
 
 /// Copy frame i+1 during frame i. On errors, drain both streams before
 /// releasing the staging allocations or the caller's activation buffers.
-struct Pipeline<'a> {
-    d: &'a Device,
+struct Pipeline {
     copy: Stream,
     slots: [Slot; 2],
 }
 
-impl<'a> Pipeline<'a> {
-    fn new(d: &'a Device, bytes: usize) -> Result<Self> {
+impl Pipeline {
+    fn new(d: &Device, bytes: usize) -> Result<Self> {
         let slot = || -> Result<Slot> {
             Ok(Slot {
                 gpu: d.allocate(bytes)?,
@@ -72,7 +71,6 @@ impl<'a> Pipeline<'a> {
             })
         };
         Ok(Self {
-            d,
             copy: d.extra_stream()?,
             slots: [slot()?, slot()?],
         })
@@ -90,9 +88,9 @@ impl<'a> Pipeline<'a> {
         }
         slot.ready.record(&self.copy)
     }
-    fn begin(&self, frames: &[Frame], i: usize) -> Result<Vec<u64>> {
+    fn begin(&self, d: &Device, frames: &[Frame], i: usize) -> Result<Vec<u64>> {
         let slot = &self.slots[i % 2];
-        slot.ready.wait_on(&self.d.stream)?;
+        slot.ready.wait_on(&d.stream)?;
         if let Some(next) = frames.get(i + 1) {
             self.fetch(i + 1, next)?;
         }
@@ -102,14 +100,21 @@ impl<'a> Pipeline<'a> {
             .map(|offset| slot.gpu.addr() + offset)
             .collect())
     }
-    fn finish(&self, i: usize) -> Result<()> {
-        self.slots[i % 2].used.record(&self.d.stream)
+    fn finish(&self, d: &Device, i: usize) -> Result<()> {
+        self.slots[i % 2].used.record(&d.stream)
     }
 }
 
-impl Drop for Pipeline<'_> {
+// Keep both staging slots allocated across interruptions. Before giving
+// the worker back to the scheduler, drain every command that borrows
+// the projector or writes the image workspace, including on errors.
+struct Segment<'a> {
+    d: &'a Device,
+    pipe: &'a Pipeline,
+}
+impl Drop for Segment<'_> {
     fn drop(&mut self) {
-        let _ = self.copy.sync();
+        let _ = self.pipe.copy.sync();
         let _ = self.d.sync();
     }
 }
@@ -173,7 +178,7 @@ impl Layout {
 
 struct Encoder<'a> {
     d: &'a Device,
-    mem: Layout,
+    mem: &'a Layout,
     rope: u64,
 }
 
@@ -227,7 +232,7 @@ impl Encoder<'_> {
         w: &[u64],
         monitor: &mut crate::thermal::Monitor,
     ) -> Result<()> {
-        let m = &self.mem;
+        let m = self.mem;
         self.norm(w[7], m.norm)?;
         self.pack(m.norm, m.n, D)?;
         for (i, dst) in [m.q, m.k, m.v].into_iter().enumerate() {
@@ -268,7 +273,7 @@ impl Encoder<'_> {
         self.linear(w[3], m.x, m.n, D, D, Op::Add)
     }
     fn feed_forward(&self, w: &[u64], monitor: &mut crate::thermal::Monitor) -> Result<()> {
-        let m = &self.mem;
+        let m = self.mem;
         self.norm(w[8], m.norm)?;
         // The three attention planes are dead. Borrow their joint space
         // for two FFN intermediates, each three times the encoding width.
@@ -291,7 +296,7 @@ impl Encoder<'_> {
         Ok(())
     }
     fn merge(&self, cols: usize, w: &[u64]) -> Result<()> {
-        let m = &self.mem;
+        let m = self.mem;
         let cells = m.n / 4;
         self.norm(w[0], m.norm)?;
         self.launch("vision_merge", [cells, 1, 1], &[m.norm, m.tmp], &[cols])?;
@@ -312,6 +317,16 @@ impl Engine {
     /// Return one 3072-float row per image token, including row breaks.
     /// No conversation state is changed by a projection.
     pub fn project_image(&mut self, image: &Patches) -> Result<Vec<f32>> {
+        self.project_image_with(image, None)
+    }
+
+    /// The hook may advance other conversations between completed image
+    /// layers. Image activations and weights have separate scratch buffers.
+    pub fn project_image_with(
+        &mut self,
+        image: &Patches,
+        mut hook: Option<&mut dyn BetweenLayers>,
+    ) -> Result<Vec<f32>> {
         let frame_bytes = self
             .projector
             .as_ref()
@@ -323,39 +338,62 @@ impl Engine {
             self.reserve(bytes + 2 * frame_bytes + (160 << 20))?,
             "insufficient VRAM for image"
         );
-        let p = self.projector.as_ref().unwrap();
-        let d = &self.dev;
-        let workspace = d.allocate(bytes)?;
-        let rope = d.upload(&rotations())?;
-        let encoder = Encoder {
-            d,
-            mem: Layout::new(n, workspace.addr()),
-            rope: rope.addr(),
-        };
-        let m = &encoder.mem;
+        let workspace = self.dev.allocate(bytes)?;
+        let rope = self.dev.upload(&rotations())?;
+        let m = Layout::new(n, workspace.addr());
         workspace.write((m.tmp - workspace.addr()) as usize, &image.pixels)?;
-        let pipe = Pipeline::new(d, frame_bytes)?;
-        pipe.fetch(0, &p.frames[0])?;
-        for i in 0..p.frames.len() {
-            let w = pipe.begin(&p.frames, i)?;
+        let pipe = Pipeline::new(&self.dev, frame_bytes)?;
+        let mut i = 0;
+        loop {
+            let d = &self.dev;
+            let p = self.projector.as_ref().unwrap();
+            let segment = Segment { d, pipe: &pipe };
+            let encoder = Encoder {
+                d,
+                mem: &m,
+                rope: rope.addr(),
+            };
             if i == 0 {
-                encoder.launch(
-                    "vision_patch",
-                    [D / 256, n / 4, 1],
-                    &[w[0], m.tmp, m.x],
-                    &[],
-                )?;
-                encoder.norm(w[1], m.x)?;
-            } else if i <= LAYERS {
-                encoder.attention(image.cols, &w, &mut self.monitor)?;
-                encoder.feed_forward(&w, &mut self.monitor)?;
-            } else {
-                encoder.merge(image.cols, &w)?;
+                pipe.fetch(0, &p.frames[0])?;
             }
-            pipe.finish(i)?;
-            self.monitor.pace(d, n >= 1024)?;
+            while i < p.frames.len() {
+                let w = pipe.begin(d, &p.frames, i)?;
+                if i == 0 {
+                    encoder.launch(
+                        "vision_patch",
+                        [D / 256, n / 4, 1],
+                        &[w[0], m.tmp, m.x],
+                        &[],
+                    )?;
+                    encoder.norm(w[1], m.x)?;
+                } else if i <= LAYERS {
+                    encoder.attention(image.cols, &w, &mut self.monitor)?;
+                    encoder.feed_forward(&w, &mut self.monitor)?;
+                } else {
+                    encoder.merge(image.cols, &w)?;
+                }
+                pipe.finish(d, i)?;
+                self.monitor.pace(d, n >= 1024)?;
+                i += 1;
+                if i < p.frames.len() && hook.as_mut().is_some_and(|h| h.ready()) {
+                    break;
+                }
+            }
+            d.stream.rest()?;
+            drop(segment);
+            if i == p.frames.len() {
+                break;
+            }
+            // A callback has mutable access to the engine. A replacement
+            // cannot use the suspended projector's buffers and events.
+            let instance = self.instance.clone();
+            hook.as_mut().unwrap().run(self)?;
+            ensure!(
+                std::rc::Rc::ptr_eq(&instance, &self.instance),
+                "cannot replace a suspended engine"
+            );
         }
-        d.stream.rest()?;
+        let p = self.projector.as_ref().unwrap();
         let mut result = vec![0f32; image.tokens() * OUT];
         let stride = image.cols * OUT;
         let len = image.rows * stride;

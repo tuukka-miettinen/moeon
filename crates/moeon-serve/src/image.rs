@@ -6,7 +6,7 @@ use base64::{
     engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
 };
 use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
-use moeon_core::engine::{Embedding, Engine, ImageFormat, Patches};
+use moeon_core::engine::{BetweenLayers, Embedding, Engine, ImageFormat, Patches};
 use serde_json::Value;
 use std::{
     collections::VecDeque,
@@ -129,12 +129,18 @@ pub(crate) struct Picture {
 }
 
 impl Picture {
-    fn project(&self, model: &mut Engine) -> Result<bool> {
+    fn project(&self, model: &mut Engine, hook: Option<&mut dyn BetweenLayers>) -> Result<bool> {
         if self.output.get().is_some() {
             return Ok(false);
         }
-        let mut pending = self.patches.lock().unwrap();
-        let rows = model.project_image(pending.as_ref().context("missing image patches")?)?;
+        // Only the GPU worker projects pictures. A nested request must
+        // never wait for the in-flight projection on that same worker.
+        let mut pending = self
+            .patches
+            .try_lock()
+            .map_err(|_| anyhow::anyhow!("image projection in progress"))?;
+        let rows =
+            model.project_image_with(pending.as_ref().context("missing image patches")?, hook)?;
         ensure!(
             rows.len() == self.tokens * WIDTH,
             "projector returned an invalid shape"
@@ -158,11 +164,19 @@ impl std::fmt::Debug for Placement {
     }
 }
 impl Placement {
-    pub fn prepare(&self, model: &mut Engine, cache_hit: usize) -> Result<bool> {
-        if self.start + self.picture.tokens <= cache_hit {
+    pub fn ready(&self, cache_hit: usize) -> bool {
+        self.start + self.picture.tokens <= cache_hit || self.picture.output.get().is_some()
+    }
+    pub fn prepare(
+        &self,
+        model: &mut Engine,
+        cache_hit: usize,
+        hook: Option<&mut dyn BetweenLayers>,
+    ) -> Result<bool> {
+        if self.ready(cache_hit) {
             return Ok(false);
         }
-        self.picture.project(model)
+        self.picture.project(model, hook)
     }
     pub fn slice(&self, from: usize, to: usize, base: usize) -> Result<Option<Embedding<'_>>> {
         let start = from.max(self.start);
@@ -316,6 +330,23 @@ mod tests {
                 .is_empty()
         );
     }
+    #[test]
+    fn pending_projection_needs_a_complete_prefix() {
+        let picture = Arc::new(Picture {
+            key: 1 << 31,
+            tokens: 5,
+            patches: Mutex::new(None),
+            output: OnceLock::new(),
+        });
+        let p = Placement { start: 7, picture };
+        let _held = p.picture.patches.lock().unwrap();
+        assert!(!p.ready(0));
+        assert!(!p.ready(11));
+        assert!(p.ready(12));
+        p.picture.output.set(vec![1.; 5 * WIDTH]).unwrap();
+        assert!(p.ready(0));
+    }
+
     #[test]
     fn partial_image_at_a_packed_batch_boundary() -> Result<()> {
         let rows = vec![1.; WIDTH * 5];

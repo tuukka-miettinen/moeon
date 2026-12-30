@@ -12,7 +12,7 @@ import sys
 import time
 import urllib.request
 
-from replay import idle
+from replay import idle, prompt
 
 PROMPTS = {
     "rust": "Write a Rust function for merging two sorted slices. "
@@ -28,11 +28,21 @@ PROMPTS = {
             "Each object has id starting at 500, kind set to order, and a label that includes its id. "
             "No explanation, no markdown.",
 }
+LONG_CASE = "jobs-32k"
+
+
+def task(case):
+    if case != LONG_CASE:
+        return PROMPTS[case]
+    # Keep the header and 1,240 complete rows from the standard 16K
+    # fixture. Duplicate the log with lookup disabled to isolate MTP.
+    block = "\n".join(prompt("16k", 31214111).splitlines()[:1241]) + "\n"
+    return block * 2 + "Write a robust job retriever using Python and include tests. Explain your design."
 
 
 def complete(base, case, depth, tokens):
     request = dict(model="nemochonk", temperature=0, seed=1, reasoning_effort="none",
-                   messages=[dict(role="user", content=PROMPTS[case])],
+                   messages=[dict(role="user", content=task(case))],
                    max_tokens=tokens, moeon_lookup=False)
     if depth != "auto":
         request["moeon_mtp_depth"] = int(depth)
@@ -61,6 +71,7 @@ def measure(args, case, depth, cycle):
     return dict(case=case, depth=depth, round=cycle + 1,
                 cached=timing["cache_n"], decode_tokens=size, decode_s=seconds,
                 decode_tps=size / seconds, cooling_s=b["thermal_pause_s"] - a["thermal_pause_s"],
+                kv_spill_bytes=b.get("kv_spill_bytes", 0), kv_index_bytes=b.get("kv_index_bytes", 0),
                 passes=b["passes"] - a["passes"], proposed=spec["mtp_proposed"],
                 accepted=spec["mtp_accepted"], choice_sha256=digest)
 
@@ -73,7 +84,8 @@ def main():
     parser.add_argument("--pause", type=float, default=2)
     parser.add_argument("--depths", nargs="+", choices=("0", "1", "2", "3", "4", "auto"),
                         default=["0", "2", "auto"])
-    parser.add_argument("--cases", nargs="+", choices=tuple(PROMPTS), default=list(PROMPTS))
+    parser.add_argument("--cases", nargs="+", choices=(*PROMPTS, LONG_CASE), default=list(PROMPTS),
+                        help="jobs-32k is opt-in and needs room for a 32,279-token prefix")
     args = parser.parse_args()
     if args.tokens < 2 or args.rounds < 1 or args.pause < 0 or not math.isfinite(args.pause):
         parser.error("use at least two tokens, one round and a finite nonnegative pause")

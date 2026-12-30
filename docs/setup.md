@@ -84,6 +84,8 @@ The response includes these positions in `usage.prompt_tokens` and reports them 
 
 Run `python3 tools/vision.py --full` on an idle server with at least two slots and prefix caching. It checks inline input validation, picture identity, repeated prompts, simultaneous requests and the largest image grid. With the optional MTP head it also compares a two-picture response at draft depths zero and three.
 
+With two or more slots the scheduler can advance short text prompts and ongoing replies between image encoder layers. A second cold picture waits for its turn. To measure the largest gap in a streaming response while the server encodes a full-size image, run `python3 tools/interleave.py --image --tokens 384`. Add `--long-first` to submit the image first. Each test expects one new projection, so use a fresh marker on a warm server. Set `MOEON_INTERLEAVE=0` to disable interleaving for both text and images.
+
 The preprocessing and model layout follow the [MIT-licensed Pyroclast reference](../third_party/Pyroclast-LICENSE).
 
 ### Keeping older live KV pages in RAM
@@ -103,6 +105,8 @@ A wide prefill can stage one attention layer at a time into two temporary GPU bu
 `/stats` reports the current shared allocation in `kv_spill_bytes`, the device index for those pages in `kv_index_bytes`, cumulative writes to RAM in `kv_spill_written_bytes` and cumulative layer copies back to VRAM in `kv_staged_bytes`. Snapshots can retain blocks after a request ends. Direct mapped reads, including selected rows gathered during generation, are excluded from the staging counter.
 
 To exercise the full window on a local server with the settings above, run `python3 tools/replay.py --cases 1m --require-cold --tokens 128 --rounds 1`. This opt-in case reserves the final 128 positions for the reply. It can take much longer than a 16K prompt.
+
+For a shorter check of drafting with live KV in RAM, enable MTP and start the server with `MOEON_CACHE_MIB=1024 sh examples/am4-xtx.sh --kv-spill 1 --kv-window 1`. Then run `python3 tools/draft.py --cases jobs-32k --depths 0 3 auto --rounds 2` against the idle server. It warms a 32,279-token prompt, disables source lookup and checks the full response and finish reason across draft depths. Each trial reports the number of cached tokens, live bytes in RAM, GPU index bytes and accepted proposals.
 
 To reuse the prefix after an edit, allow room for a full checkpoint. The AM4 launcher's default 512 MiB cache is too small for this case. With MTP, a full window contains 11.25 GiB of pages plus the index, recurrent state and metadata. The retention budget counts both live GPU and spilled pages. It does not allocate the entire budget at startup or increase the pinned RAM limit. Sharing a prefix between snapshots counts each shared allocation once.
 

@@ -412,9 +412,6 @@ impl Queue {
             Vec::new()
         };
         let (state, cache_hit, logits) = self.cache.start(model, p.cache_key(), job.gpu_only)?;
-        for image in &p.images {
-            self.image_projections += usize::from(image.prepare(model, cache_hit)?);
-        }
         self.hits += usize::from(cache_hit > 0);
         marks.retain(|(n, _)| *n > cache_hit);
         self.admissions += 1;
@@ -675,6 +672,12 @@ impl Queue {
     }
     fn next_short(&self) -> Option<usize> {
         self.pending.iter().position(|j| {
+            // The outer scheduler handles cold pictures. A nested window
+            // may revisit a projected picture but cannot borrow an in-flight
+            // projection of the same image.
+            if !j.prompt.images.iter().all(|p| p.ready(0)) {
+                return false;
+            }
             let ids = j.prompt.cache_key();
             ids.len() < LONG_INPUT || ids.len() - self.cache.matched(ids, j.gpu_only) < LONG_INPUT
         })
@@ -696,6 +699,74 @@ impl Queue {
             }
         }
         self.reap(model);
+    }
+    fn project_images(&mut self, model: &mut Engine, rx: &mut mpsc::Receiver<Job>) -> Result<()> {
+        if !self.active.iter().any(|lane| {
+            lane.first.is_none()
+                && lane
+                    .job
+                    .prompt
+                    .images
+                    .iter()
+                    .any(|p| !p.ready(lane.cache_hit))
+        }) {
+            return Ok(());
+        }
+        // Park image and long text prompts together. Existing decoders
+        // and short text requests can use the gaps between image layers.
+        let mut prompts = self
+            .active
+            .extract_if(.., |l| {
+                l.first.is_none()
+                    && (!l.job.prompt.images.is_empty()
+                        || l.input_len - l.state.len() >= LONG_INPUT)
+            })
+            .collect::<Vec<_>>();
+        let cooperate = self.cooperative && self.slots > 1;
+        self.held = prompts.iter().map(Lane::status).collect();
+        self.publish(model);
+        let mut window = Window::new(self, rx);
+        let mut result = Ok(());
+        'prompts: for lane in &mut prompts {
+            for image in &lane.job.prompt.images {
+                if lane.job.sink.is_closed() {
+                    lane.done = true;
+                    break;
+                }
+                let hook = cooperate.then_some(&mut window as &mut dyn BetweenLayers);
+                match image.prepare(model, lane.cache_hit, hook) {
+                    Ok(done) => window.queue.image_projections += usize::from(done),
+                    Err(e) if window.failed => {
+                        result = Err(e);
+                        break 'prompts;
+                    }
+                    Err(e) => {
+                        lane.job.error(&e.to_string());
+                        lane.done = true;
+                        break;
+                    }
+                }
+            }
+        }
+        self.held.clear();
+        self.active.extend(
+            prompts
+                .into_iter()
+                .filter(|l| !l.done && !l.job.sink.is_closed()),
+        );
+        result
+    }
+    fn advance_jobs(&mut self, model: &mut Engine, rx: &mut mpsc::Receiver<Job>) -> Result<()> {
+        self.project_images(model, rx)?;
+        self.publish(model);
+        if !self.active.is_empty() {
+            self.step(model, Some(rx))?;
+            self.reap(model);
+            if self.active.is_empty() {
+                self.publish(model);
+            }
+        }
+        Ok(())
     }
     fn step(&mut self, model: &mut Engine, rx: Option<&mut mpsc::Receiver<Job>>) -> Result<()> {
         if self.active.iter().any(|lane| lane.job.gpu_only) {
@@ -851,11 +922,7 @@ impl Queue {
             });
         }
         let (scores, saved) = if let Some(rx) = rx {
-            let mut window = Window {
-                queue: self,
-                rx,
-                since: Instant::now(),
-            };
+            let mut window = Window::new(self, rx);
             model.forward_with_embeddings(&mut batch, &cuts, Some(&mut window), &embeddings)?
         } else if !embeddings.is_empty() || cuts.iter().any(|&v| v > 0) {
             model.forward_with_embeddings(&mut batch, &cuts, None, &embeddings)?
@@ -949,32 +1016,38 @@ impl Queue {
             }
             self.poll(&mut rx);
             self.admit_jobs(model, false);
-            self.publish(model);
-            if !self.active.is_empty() {
-                if let Err(e) = self.step(model, Some(&mut rx)) {
-                    for l in &self.active {
-                        l.job.error(&e.to_string());
-                    }
-                    for j in &self.pending {
-                        j.error(&e.to_string());
-                    }
-                    return Err(e);
+            if let Err(e) = self.advance_jobs(model, &mut rx) {
+                for lane in &self.active {
+                    lane.job.error(&e.to_string());
                 }
-                self.reap(model);
-                if self.active.is_empty() {
-                    self.publish(model);
+                for job in &self.pending {
+                    job.error(&e.to_string());
                 }
+                return Err(e);
             }
         }
     }
 }
 
-// Long prefills can yield at completed layer boundaries. Other sessions
+// Text and image prefills can yield at layer boundaries. Other sessions
 // continue to own their original states and speculative decoders.
 struct Window<'a> {
     queue: &'a mut Queue,
     rx: &'a mut mpsc::Receiver<Job>,
     since: Instant,
+    // A nested scheduler error affects the worker, while a failed
+    // projection can be reported to just the requesting conversation.
+    failed: bool,
+}
+impl<'a> Window<'a> {
+    fn new(queue: &'a mut Queue, rx: &'a mut mpsc::Receiver<Job>) -> Self {
+        Self {
+            queue,
+            rx,
+            since: Instant::now(),
+            failed: false,
+        }
+    }
 }
 const LONG_INPUT: usize = 512;
 impl BetweenLayers for Window<'_> {
@@ -996,7 +1069,9 @@ impl BetweenLayers for Window<'_> {
                 break;
             }
             self.queue.publish(model);
-            self.queue.step(model, None)?;
+            self.queue
+                .step(model, None)
+                .inspect_err(|_| self.failed = true)?;
             self.queue.turns += 1;
             self.queue.reap(model);
             if start.elapsed() >= std::time::Duration::from_millis(90) {

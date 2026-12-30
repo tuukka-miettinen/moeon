@@ -122,8 +122,8 @@ impl Config {
     }
 }
 
-/// A scheduler can run a short, independent batch between two completed
-/// prefill layers. Called on the inference thread, never concurrently.
+/// A scheduler can run a short, independent batch between completed
+/// text or image layers. Called on the inference thread, never concurrently.
 pub trait BetweenLayers {
     fn ready(&mut self) -> bool;
     fn run(&mut self, engine: &mut Engine) -> Result<()>;
