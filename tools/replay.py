@@ -87,6 +87,20 @@ def cooling_rates(timing):
     return result
 
 
+def draft_metrics(timing):
+    """Separate draft acceptance from the time spent on each target pass."""
+    if "decode_passes" not in timing or "speculation" not in timing:
+        return {}
+    passes = timing["decode_passes"]
+    spec = timing["speculation"]
+    generated = timing["predicted_n"] - 1
+    if generated != passes + spec["accepted"] or not 0 <= passes <= generated:
+        raise RuntimeError("inconsistent decode and acceptance counts")
+    return dict(decode_passes=passes, speculation=spec,
+                tokens_per_pass=generated / passes if passes else None,
+                decode_pass_ms=timing["predicted_ms"] / passes if passes else None)
+
+
 def measure(args, case, run, index, gate):
     body = dict(
         model="nemochonk", temperature=0, seed=index + 1,
@@ -152,7 +166,7 @@ def measure(args, case, run, index, gate):
         decode_tps=per_second(count-1, timing["predicted_ms"]),
         queue_ms=timing.get("queue_ms"), sha256=digest.hexdigest(),
         request_sha256=hashlib.sha256(req.data).hexdigest(), answer_sha256=answer.hexdigest(),
-        **cooling_rates(timing),
+        **cooling_rates(timing), **draft_metrics(timing),
     )
 
 
@@ -163,6 +177,7 @@ def usage(before, after):
         a, b = before.get(key), after.get(key)
         result[key] = b - a if a is not None and b is not None and b >= a else None
     for key in ("cpu_workers", "bulk_cpu_workers", "prefill_cpu_rows", "long_prefill_cpu_rows",
+                "mtp", "mtp_vocab", "mtp_adaptive",
                 "busy_cache", "vram_experts", "workspace_experts", "cpu_pacing", "gpu_pacing",
                 "kv_spill_gib", "kv_window", "kv_spill_bytes", "kv_index_bytes"):
         result[key] = after.get(key)
@@ -212,6 +227,8 @@ def summarize(rows, cases):
         fields = ["first_ms", "visible_ms", "prefill_tps", "decode_tps"]
         if requests and all("prefill_pause_ms" in r for r in requests):
             fields += ["prefill_pause_ms", "decode_pause_ms", "active_prefill_tps", "active_decode_tps"]
+        if requests and all("tokens_per_pass" in r for r in requests):
+            fields += ["tokens_per_pass", "decode_pass_ms"]
         for k in fields:
             values = [r[k] for r in requests if r[k] is not None]
             group[k] = statistics.median(values) if values else None

@@ -7,8 +7,8 @@ import unittest
 from argparse import Namespace
 from unittest.mock import patch
 
-from replay import (CASES, DEFAULT_CASES, EXPECTED, cooling_rates, measure, prompt,
-                    run_series, summarize, sustained, usage)
+from replay import (CASES, DEFAULT_CASES, EXPECTED, cooling_rates, draft_metrics,
+                    measure, prompt, run_series, summarize, sustained, usage)
 
 
 class DigestTest(unittest.TestCase):
@@ -29,7 +29,9 @@ class DigestTest(unittest.TestCase):
             {"choices": [{"delta": {"content": "an"}}]},
             {"choices": [{"delta": {"content": "swer"}, "finish_reason": "stop"}],
              "timings": dict(prompt_n=44, cache_n=0, predicted_n=3, prompt_ms=20, predicted_ms=15,
-                             prompt_pause_ms=4, predicted_pause_ms=5)},
+                             prompt_pause_ms=4, predicted_pause_ms=5, decode_passes=1,
+                             speculation=dict(passes=1, proposed=1, accepted=1,
+                                              mtp_proposed=1, mtp_accepted=1))},
         ]
         lines = [b"data: " + json.dumps(event).encode() for event in events]
         urlopen.return_value = io.BytesIO(b"\n".join(lines + [b"data: [DONE]"]))
@@ -41,6 +43,25 @@ class DigestTest(unittest.TestCase):
         self.assertEqual((row["prefill_tps"], row["active_prefill_tps"]), (2200, 2750))
         self.assertAlmostEqual(row["decode_tps"], 2000 / 15)
         self.assertEqual(row["active_decode_tps"], 200)
+        self.assertEqual(row["tokens_per_pass"], 2)
+        self.assertEqual(row["decode_pass_ms"], 15)
+        self.assertEqual(row["speculation"]["mtp_accepted"], 1)
+
+    def test_pass_counts_include_source_and_neural_drafts(self):
+        spec = dict(passes=2, proposed=5, accepted=3, mtp_proposed=2, mtp_accepted=1)
+        timing = dict(predicted_n=8, predicted_ms=42, decode_passes=4, speculation=spec)
+        self.assertEqual(draft_metrics(timing), dict(decode_passes=4, speculation=spec,
+                                                     tokens_per_pass=1.75, decode_pass_ms=10.5))
+        with self.assertRaisesRegex(RuntimeError, "acceptance counts"):
+            draft_metrics(dict(timing, predicted_n=9))
+
+    def test_single_token_response_and_missing_draft_counters(self):
+        self.assertEqual(draft_metrics(dict(predicted_n=1)), {})
+        spec = dict(passes=0, proposed=0, accepted=0, mtp_proposed=0, mtp_accepted=0)
+        timing = dict(predicted_n=1, predicted_ms=0, decode_passes=0, speculation=spec)
+        row = draft_metrics(timing)
+        self.assertIsNone(row["tokens_per_pass"])
+        self.assertIsNone(row["decode_pass_ms"])
 
     def test_cooling_rates_for_old_servers_and_one_token_cache_hits(self):
         timing = dict(prompt_n=0, predicted_n=1, prompt_ms=1, predicted_ms=0)
@@ -100,7 +121,7 @@ class UsageTest(unittest.TestCase):
     def test_usage_counts_deltas_and_keeps_current_limits(self):
         old = dict(process_cpu_s=2.5, expert_bytes=200, vram_experts=42)
         new = dict(process_cpu_s=3.25, expert_bytes=800, vram_experts=38, busy_cache=True,
-                   cpu_workers=6, long_prefill_cpu_rows=384,
+                   cpu_workers=6, long_prefill_cpu_rows=384, mtp=True, mtp_vocab=65536, mtp_adaptive=True,
                    gpu_pacing=dict(junction_c=90, prefill_junction_c=86, stop_c=95))
         phase = usage(old, new)
         self.assertEqual(phase["process_cpu_s"], 0.75)
@@ -109,6 +130,9 @@ class UsageTest(unittest.TestCase):
         self.assertEqual(phase["cpu_workers"], 6)
         self.assertEqual(phase["long_prefill_cpu_rows"], 384)
         self.assertEqual(phase["gpu_pacing"], new["gpu_pacing"])
+        for key in ("mtp", "mtp_vocab", "mtp_adaptive"):
+            self.assertEqual(phase[key], new[key])
+            self.assertIsNone(usage({}, old)[key])
         self.assertIsNone(usage({}, old)["gpu_pacing"])
         self.assertIs(phase["busy_cache"], True)
 
@@ -129,6 +153,19 @@ class UsageTest(unittest.TestCase):
         self.assertEqual(sample["kv_staged_bytes"], 600)
         for key in ("kv_spill_gib", "kv_window", "kv_spill_bytes", "kv_index_bytes"):
             self.assertEqual(sample[key], after[key])
+
+    def test_pass_medians_skip_single_tokens_and_omit_legacy_runs(self):
+        requests = [dict(first_ms=10, visible_ms=10, prefill_tps=5000, decode_tps=None,
+                         cached=0, tokens_per_pass=t, decode_pass_ms=m)
+                    for t, m in [(2, 13), (None, None), (1, 11)]]
+        episode = dict(case="clients", run=1, combined_tps=100, elapsed_s=1,
+                       thermal_pause_s=0, last_start_ms=900, requests=requests,
+                       usage=dict(process_cpu_s=1, expert_bytes=10))
+        group = summarize([episode], ["clients"])["clients"]
+        self.assertEqual(group["tokens_per_pass"], 1.5)
+        self.assertEqual(group["decode_pass_ms"], 12)
+        del requests[0]["tokens_per_pass"]
+        self.assertNotIn("decode_pass_ms", summarize([episode], ["clients"])["clients"])
 
     def test_summary_requires_all_samples_for_each_usage_median(self):
         def row(i):

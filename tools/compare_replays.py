@@ -71,8 +71,10 @@ def main():
     print(f"Matched {count} requests and reply digests. Check logits separately with precision quick.")
     print(f"{'case':<10} {'median':<18} {'baseline':>12} {'candidate':>12} {'change':>9}")
     for case in a:
-        for key in ("first_ms", "prefill_tps", "decode_tps", "combined_tps", "thermal_pause_s"):
-            x, y = a[case][key], b[case][key]
+        for key in ("first_ms", "visible_ms", "prefill_tps", "active_prefill_tps", "decode_tps",
+                    "active_decode_tps", "tokens_per_pass", "decode_pass_ms", "combined_tps",
+                    "thermal_pause_s"):
+            x, y = a[case].get(key), b[case].get(key)
             if x is None or y is None:
                 continue
             delta = f"{y / x - 1:+.1%}" if x else "–"
