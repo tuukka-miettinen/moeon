@@ -135,7 +135,10 @@ To test four independent continuations of one cached conversation, use a fresh s
 MOEON_CACHE_MIB=4096 sh examples/am4-xtx.sh --context 131072 --kv-spill 2 --kv-window 1
 # From a second terminal
 python3 tools/branches.py --clients 4
+python3 tools/branches.py --clients 6 --histories 3 --history 16384 --length 20480
 ```
+
+The second check warms three different 16K logs. It assigns two clients to each log and verifies that every client returns its own letter and the code from the right log. With `--histories`, the first log uses `--marker` and each subsequent marker advances by one, wrapping at one million.
 
 Use the timing fields to distinguish the work saved when clients edit a shared history.
 
@@ -146,7 +149,7 @@ Use the timing fields to distinguish the work saved when clients edit a shared h
 | `timings.shared_n` | Positions within `prompt_n` evaluated once for several simultaneous clients. Each participating client reports these rows. |
 | `timings.cached_text_n` | Tokens from previously encoded text blocks. This saves tokenizer work and can overlap any of the other counts. |
 
-With prefix caching enabled, simultaneous text requests can share a new stretch of at least 192 tokens after an identical history. The last row stays private so each decoder receives its own prediction. An idle warm request waits for peers only when another request is already being prepared.
+With prefix caching enabled, simultaneous text requests can share a new stretch of at least 192 tokens after an identical history. Several groups can share different stretches in one batch, even when other clients are decoding. The last row stays private so each decoder receives its own prediction. A cached append long enough to share can wait briefly for peers. Exact hits and short edits skip that wait.
 
 ### Choosing a prefill profile
 

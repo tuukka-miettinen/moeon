@@ -9,7 +9,7 @@ use moeon_cache::{Boundary, Lookup, boundaries};
 use moeon_core::{
     engine::Scores,
     engine::{BetweenLayers, Engine, Input, MAX_PROPOSALS},
-    state::{PAGE, PAGE_BYTES_WITH_DRAFT, STATE_BYTES, State},
+    state::{MAX_SEQUENCES, PAGE, PAGE_BYTES_WITH_DRAFT, STATE_BYTES, State},
     token::CALL,
     token::{END_RESULT, END_TOOLS, INST, Tokenizer},
 };
@@ -376,6 +376,40 @@ fn shared_rows<'a>(
         }
     }
     end - pos
+}
+
+// Group only branches that can share a full stretch. A decoder, an
+// image or a different conversation still gets its own batch row.
+// leaders[i] is i for standalone requests and for the first copy of
+// each stretch. All dependent lanes keep their original queue slots.
+struct Branches {
+    leaders: [usize; MAX_SEQUENCES],
+    limits: [usize; MAX_SEQUENCES],
+}
+impl Branches {
+    fn new(budget: usize) -> Self {
+        Self {
+            leaders: std::array::from_fn(|i| i),
+            limits: [budget; MAX_SEQUENCES],
+        }
+    }
+
+    fn group(&mut self, requests: &[Option<Branch<'_>>]) {
+        for (i, &head) in requests.iter().enumerate() {
+            if head.is_none() || self.leaders[i] != i {
+                continue;
+            }
+            for (j, &peer) in requests.iter().enumerate().skip(i + 1) {
+                if self.leaders[j] == j && peer.is_some() {
+                    let rows = shared_rows([head, peer].into_iter(), self.limits[i]);
+                    if rows > 0 {
+                        self.leaders[j] = i;
+                        self.limits[i] = rows;
+                    }
+                }
+            }
+        }
+    }
 }
 
 struct Saved {
@@ -971,36 +1005,6 @@ impl Queue {
         rx: Option<&mut mpsc::Receiver<Job>>,
     ) -> Result<()> {
         let budget = model.config().batch;
-        if self.cache.enabled() {
-            let common = shared_rows(lanes.iter().map(Lane::branch), budget);
-            if common > 0 {
-                let (head, others) = lanes.split_at_mut(1);
-                let before = head[0].state.len();
-                self.forward_batch(model, head, rx, common)?;
-                let head = &mut head[0];
-                // An interior checkpoint may have shortened this pass.
-                let pos = head.state.len();
-                let rows = pos - before;
-                if model.reserve((96 << 20) + STATE_BYTES)? {
-                    head.shared += rows;
-                    for l in others {
-                        l.state = model.snapshot(&head.state)?;
-                        l.shared += rows;
-                        l.marks.retain(|&(n, _)| n > pos);
-                    }
-                }
-                return Ok(());
-            }
-        }
-        self.forward_batch(model, lanes, rx, budget)
-    }
-    fn forward_batch(
-        &mut self,
-        model: &mut Engine,
-        lanes: &mut [Lane],
-        rx: Option<&mut mpsc::Receiver<Job>>,
-        budget: usize,
-    ) -> Result<()> {
         let n = lanes.len();
         let mut batch = vec![];
         // First give every live decoder its next token. Divide the rest
@@ -1023,21 +1027,35 @@ impl Queue {
                     .then_with(|| a.job.prompt.cache_key().cmp(b.job.prompt.cache_key()))
             });
         }
+        // Choose leaders in the same order as the physical rows so
+        // socket arrival order cannot affect grouping.
+        let mut plan = Branches::new(budget);
+        if n - decodes >= 2 && self.cache.enabled() {
+            let mut candidates = [None; MAX_SEQUENCES];
+            for (slot, lane) in candidates.iter_mut().zip(lanes.iter()) {
+                *slot = lane.branch();
+            }
+            plan.group(&candidates[..n]);
+        }
+        let leader = |i: usize| plan.leaders[i] == i;
+        let packed_lanes = (0..n).filter(|&i| leader(i)).count();
         let per = if n == decodes {
             1
         } else {
-            (budget - decodes) / (n - decodes)
+            (budget - decodes) / (packed_lanes - decodes)
         };
         // A tight expert cache must not silently disable the prefix
         // before an edit. Reserve the checkpoint bank only when the
         // next batch actually crosses an interior boundary.
         let interior = lanes
             .iter()
-            .filter(|l| {
-                l.first.is_none()
-                    && l.marks
-                        .first()
-                        .is_some_and(|&(cut, _)| cut < l.input_len.min(l.state.len() + per))
+            .enumerate()
+            .filter(|(i, l)| {
+                leader(*i)
+                    && l.first.is_none()
+                    && l.marks.first().is_some_and(|&(cut, _)| {
+                        cut < l.input_len.min(l.state.len() + per.min(plan.limits[*i]))
+                    })
             })
             .count();
         let capture = interior > 0
@@ -1045,10 +1063,17 @@ impl Queue {
         let mut embeddings = Vec::new();
         let mut packed = 0;
         let mut cuts = Vec::with_capacity(n);
-        for l in lanes.iter_mut() {
+        for (i, l) in lanes.iter_mut().enumerate() {
+            if !leader(i) {
+                continue;
+            }
             let ids = &l.job.prompt.ids;
             let pos = l.state.len();
-            let limit = if l.first.is_some() { 1 } else { per };
+            let limit = if l.first.is_some() {
+                1
+            } else {
+                per.min(plan.limits[i])
+            };
             let mut end = ids.len().min(pos + limit);
             // The second checkpoint can be taken from the final state.
             let mut relative = 0;
@@ -1090,8 +1115,11 @@ impl Queue {
         let mut saved = saved.into_iter();
         let mut out = scores.into_iter();
         self.steps += 1;
-        self.max_packed = self.max_packed.max(n);
-        for lane in lanes.iter_mut() {
+        self.max_packed = self.max_packed.max(packed_lanes);
+        for (i, lane) in lanes.iter_mut().enumerate() {
+            if !leader(i) {
+                continue;
+            }
             let pos = lane.state.len();
             let ids = lane.job.prompt.cache_key();
             if let Some(Some(state)) = saved.next() {
@@ -1132,6 +1160,21 @@ impl Queue {
             {
                 lane.job.error(&e.to_string());
                 lane.done = true;
+            }
+        }
+        // An interior checkpoint or the per-request budget may have
+        // shortened a shared stretch. Copy only actual progress. With
+        // insufficient memory a dependent lane can catch up on its own.
+        if packed_lanes < n && model.reserve((96 << 20) + STATE_BYTES)? {
+            for j in 0..n {
+                let i = plan.leaders[j];
+                if i != j {
+                    let pos = lanes[i].state.len();
+                    lanes[j].state = model.snapshot(&lanes[i].state)?;
+                    lanes[j].marks.retain(|&(n, _)| n > pos);
+                    lanes[i].shared = pos - lanes[i].cache_hit;
+                    lanes[j].shared = pos - lanes[j].cache_hit;
+                }
             }
         }
         Ok(())
@@ -1372,6 +1415,37 @@ mod tests {
             shared_rows([Some(head), Some(peer), None].into_iter(), 512),
             0
         );
+    }
+
+    #[test]
+    fn unrelated_branches_and_a_decoder_can_share_a_batch() {
+        let ids = (0..1000).collect::<Vec<_>>();
+        let mut other = ids.clone();
+        other[88] += 1;
+        let mut tail = ids.clone();
+        tail[555] += 1;
+        let branch = |ids| {
+            Some(Branch {
+                ids,
+                marks: &[],
+                pos: 256,
+                priority: 0,
+                gpu_only: false,
+            })
+        };
+        let mut plan = Branches::new(720);
+        plan.group(&[
+            branch(&ids),
+            branch(&other),
+            None,
+            branch(&ids),
+            branch(&tail),
+            branch(&other),
+        ]);
+        assert_eq!(&plan.leaders[..6], &[0, 1, 2, 0, 0, 1]);
+        assert_eq!(plan.limits[0], 299);
+        assert_eq!(plan.limits[1], 720);
+        assert_eq!(plan.limits[2], 720);
     }
 
     #[test]

@@ -6,12 +6,39 @@ import unittest
 from argparse import Namespace
 from unittest.mock import patch
 
-from branches import branch
+from branches import branch, check as check_branches
 from draft import LONG_CASE, task
 from interleave import check_history, log_prompt, prime, stream
 
 
 class ConcurrentRequests(unittest.TestCase):
+    @patch("branches.idle", return_value=dict(passes=0, thermal_pause_s=0, kv_spill_bytes=0,
+                                             kv_index_bytes=0, kv_spill_written_bytes=0,
+                                             kv_staged_bytes=0))
+    @patch("branches.prime", side_effect=lambda a, reuse: {"marker": a.marker, "reuse": reuse})
+    @patch("branches.complete")
+    def test_interleaved_histories_verify_each_branch_against_its_own_code(self, complete, prime_log, _idle):
+        args = Namespace(base="unused", marker=999999, history=8192, length=8704,
+                         histories=2, clients=5, reuse_history=True)
+        codes = [log_prompt(marker, args.history)[1] for marker in (999999, 0)]
+        self.assertNotEqual(codes[0], codes[1])
+
+        def respond(_base, messages, **kw):
+            text = messages[0]["content"]
+            tag = text.split("uppercase letter ")[1][0]
+            i = (ord(tag) - ord("A")) % 2
+            self.assertIn(f"build approval code = {codes[i]}", text)
+            return dict(content=f"{tag}-{codes[i]}"), dict(finish="stop", prompt_n=771,
+                                                           cache_n=7936, shared_n=753)
+        complete.side_effect = respond
+        report = check_branches(args)
+        self.assertEqual(args.marker, 999999)
+        self.assertEqual(prime_log.call_count, 2)
+        self.assertEqual(report["history"], dict(marker=999999, reuse=True))
+        self.assertEqual(report["other_histories"], [dict(marker=0, reuse=True)])
+        self.assertEqual([r["history_id"] for r in report["replies"]], [0, 1, 0, 1, 0])
+        self.assertTrue(all(r["correct"] for r in report["replies"]))
+
     def test_long_log_extension_keeps_the_approval_code_in_place(self):
         warm, code = log_prompt(418023, 32768)
         long, expected = log_prompt(418023, 49152, 32768)
