@@ -89,15 +89,33 @@ At `b1eb35c` the two prefill times were within 1% of each other. Streaming left 
 
 #### Four branches of one cached log
 
-The [branch check](../tools/branches.py) warmed a 65,536-token history and sent four extensions concurrently. Each client had to return a different letter followed by the same approval code. All twelve replies across three builds matched. Every extension reused 65,280 or 65,536 positions. The [server settings](setup.md#keeping-older-live-kv-pages-in-ram) allowed 2 GiB of live KV in RAM and kept at least the last 4,096 positions in VRAM.
+The [branch check](../tools/branches.py) warmed a 65,536-token history and sent four extensions concurrently. Each client had to return a different letter followed by the same approval code. All sixteen replies across four builds matched. Every extension reused 65,280 or 65,536 positions. The [server settings](setup.md#keeping-older-live-kv-pages-in-ram) allowed 2 GiB of live KV in RAM and kept at least the last 4,096 positions in VRAM.
 
 | Revision | Additional KV written to RAM | KV staged into VRAM | Time for all four replies |
 | --- | ---: | ---: | ---: |
 | `b1eb35c` | 315 MiB | 2,960 MiB | 1.226 s |
 | `567ddb7` | 0 MiB | 1,160 MiB | 1.096 s |
 | `3191591` | 0 MiB | 1,160 MiB | 1.068 s |
+| `35ce735` | 0 MiB | 1,160 MiB | 0.643 s |
 
 These are [single runs](results/am4-full-window.json) after priming. At `567ddb7` a branch that still has the original GPU pages can reuse another branch's immutable RAM copy. When the scheduler packs branches together, each layer of a shared host page needs only one transfer. Direct mapped reads are excluded from the staging counter. Request arrival order can affect how much work is shared. At `3191591` the tokenizer reused 60,867 tokens from unchanged text in each branch. The two earlier builds retokenized the entire message after the edit.
+
+At `35ce735` each branch reused 65,280 cached positions. The server processed the first 499 of the 515 remaining positions once for the group. Each client then had 16 positions of its own. The `timings.shared_n` counter is included in `prompt_n`. Only `cache_n` comes from a previous request.
+
+#### Streaming a coding reply during a long append
+
+The [interleaving test](../tools/interleave.py) sent a 384-token coding request and extended a 131,072-token log by 16,384 tokens. The server reused 130,816 positions. It kept the newest eight 4,096-token blocks on the GPU and allowed 1 GiB of old KV in RAM. We tested both arrival orders once on each build. Both replies had identical SHA-256 digests across all four runs.
+
+| First request | Revision | First coding text | 95th percentile gap | Longest gap | Coding reply | Log reply |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Log | `a04e938` | 228 ms | 142 ms | 568 ms | 9.94 s | 9.01 s |
+| Log | `35ce735` | 242 ms | 101 ms | 186 ms | 7.48 s | 9.92 s |
+| Code | `a04e938` | 121 ms | 139 ms | 563 ms | 9.92 s | 9.00 s |
+| Code | `35ce735` | 121 ms | 112 ms | 210 ms | 7.39 s | 9.81 s |
+
+Letting the coding request run between batches of index queries reduced the longest pause between streamed text events by 63–67%. The log reply took 0.81–0.91 s longer. All times include cooling.
+
+In [five separate groups of simultaneous edits](results/am4-long-concurrency.json), all 22 answers per build passed. Sharing reduced completion time for the four-client groups from 1.85–1.86 to 1.51–1.55 s with 4,096 additional tokens, and from 0.98 to 0.63 s with 512. The pair with 8,192 new tokens took 2.67 and 2.50 s. In the eight-client group the first request started too early to share any rows. Completion took 1.49 and 1.51 s.
 
 #### Drafting with old KV pages in RAM
 
