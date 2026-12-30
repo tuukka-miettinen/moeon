@@ -84,6 +84,8 @@ The response includes these positions in `usage.prompt_tokens` and reports them 
 
 Run `python3 tools/vision.py --full` on an idle server with at least two slots and prefix caching. It checks inline input validation, picture identity, repeated prompts, simultaneous requests and the largest image grid. With the optional MTP head it also compares a two-picture response at draft depths zero and three.
 
+To check image input after a long [cached log](#keeping-older-live-kv-pages-in-ram), launch with the projector, MTP head and enough cache for the history. Run `python3 tools/vision.py --history 32768 --marker 418023` on a fresh server. The test puts a code near the beginning, appends red and blue pictures one at a time and requires both the correct color and the code in each answer. It repeats both prompts with the draft setting reversed and checks for exact reuse. If you already ran the 5% retrieval test below on an image-enabled server, use `--history 1048320 --marker 418023 --reuse-history` to check the same log.
+
 With two or more slots the scheduler can advance short text prompts and ongoing replies between image encoder layers. A second cold picture waits for its turn. To measure the largest gap in a streaming response while the server encodes a full-size image, run `python3 tools/interleave.py --image --tokens 384`. Add `--long-first` to submit the image first. Each test expects one new projection, so use a fresh marker on a warm server. Set `MOEON_INTERLEAVE=0` to disable interleaving for both text and images.
 
 The preprocessing and model layout follow the [MIT-licensed Pyroclast reference](../third_party/Pyroclast-LICENSE).

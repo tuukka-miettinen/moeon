@@ -8,13 +8,18 @@ or follows remote URLs.
 import argparse
 import base64
 import concurrent.futures
+import hashlib
 import json
+import secrets
 import struct
+import time
 import urllib.error
 import urllib.request
 import zlib
 
-from replay import idle
+from draft import check_drafting
+from interleave import check_history, log_prompt, prime
+from replay import get, idle
 
 
 def solid(rgb, width=224, height=224):
@@ -28,7 +33,7 @@ def solid(rgb, width=224, height=224):
     return "data:image/png;base64," + base64.b64encode(png).decode()
 
 
-def post(base, content, tokens=12, depth=None):
+def post(base, content, tokens=12, depth=None, *, timeout=600):
     data = dict(model="nemochonk", temperature=0, reasoning_effort="none",
                 messages=[dict(role="user", content=content)], max_tokens=tokens,
                 moeon_lookup=False)
@@ -36,7 +41,7 @@ def post(base, content, tokens=12, depth=None):
         data["moeon_mtp_depth"] = depth
     req = urllib.request.Request(base.rstrip("/") + "/v1/chat/completions",
                                  json.dumps(data).encode(), {"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=600) as response:
+    with urllib.request.urlopen(req, timeout=timeout) as response:
         return json.load(response)
 
 
@@ -115,12 +120,70 @@ def run(base, full=False):
     return times
 
 
+def with_history(args):
+    """Keep the text prefix fixed and alternate images and draft depths."""
+    before = idle(args.base)
+    if not (before.get("vision") and before["mtp"]):
+        raise RuntimeError("this check requires both --mmproj and an MTP head")
+    if not (1024 <= args.history <= get(args.base, "/health")["max_ctx"] - 128):
+        raise ValueError("use at least 1,024 tokens and leave 128 for the image, question and reply")
+    original = prime(args, reuse=args.reuse_history)
+    messages, code = log_prompt(args.marker, args.history)
+    log = messages[0]["content"].rsplit("\n", 1)[0] + "\n"
+    question = ("What color is the image? Answer with only its uppercase English color name, "
+                "a hyphen, and the six-digit build approval code.")
+    pictures = {"red": solid((255, 0, 0)), "blue": solid((0, 0, 255))}
+    choices, rows = {}, []
+    for color, depth in [("red", 0), ("blue", 3), ("red", 3), ("blue", 0)]:
+        content = [dict(type="text", text=log), image(pictures[color]), dict(type="text", text=question)]
+        start = time.monotonic()
+        reply = post(args.base, content, 32, depth, timeout=14400 if args.history >= 262144 else 600)
+        elapsed = time.monotonic() - start
+        choice = reply["choices"][0]
+        if choice["finish_reason"] != "stop" or choice["message"]["content"].strip() != f"{color.upper()}-{code}":
+            raise RuntimeError(f"incorrect image or code for {color} at depth {depth}")
+        details = reply["usage"]["prompt_tokens_details"]
+        if details["image_tokens"] != 72:
+            raise RuntimeError("expected 72 image positions")
+        t = reply["timings"]
+        check_history(args.history, t["cache_n"], through=args.history + 96)
+        check_drafting(str(depth), t["predicted_n"] - 1, t["decode_passes"], t["speculation"])
+        if color in choices and (t["prompt_n"] or choice != choices[color]):
+            raise RuntimeError(f"expected a complete prefix hit and identical choice on repeated {color}")
+        choices[color] = choice
+        digest = hashlib.sha256(json.dumps(choice, sort_keys=True).encode()).hexdigest()
+        rows.append(dict(color=color, depth=depth, wall_s=elapsed, correct=True,
+                         reply_sha256=digest, timing=t, usage=reply["usage"]))
+    after = idle(args.base)
+    projections = after["image_projections"] - before["image_projections"]
+    if projections > len(pictures):
+        raise RuntimeError("an image was projected more than once")
+    return dict(marker=args.marker, history=args.history, initial=original,
+                projections=projections, replies=rows)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", default="http://127.0.0.1:8080")
-    parser.add_argument("--full", action="store_true", help="also test all 3,079 image embeddings")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--full", action="store_true", help="also test all 3,079 image embeddings")
+    mode.add_argument("--history", type=int, help="instead test images and draft verification after a cached log")
+    parser.add_argument("--marker", type=int, help="six-digit log identifier for --history")
+    parser.add_argument("--reuse-history", action="store_true", help="require an existing log with the same marker")
     args = parser.parse_args()
-    print(json.dumps(run(args.base, args.full), indent=2))
+    if args.history is None:
+        if args.reuse_history or args.marker is not None:
+            parser.error("--marker and --reuse-history require --history")
+        result = run(args.base, args.full)
+    else:
+        if args.marker is None:
+            if args.reuse_history:
+                parser.error("--reuse-history requires the original --marker")
+            args.marker = secrets.randbelow(1000000)
+        if not 0 <= args.marker <= 999999:
+            parser.error("use a marker from 0 to 999999")
+        result = with_history(args)
+    print(json.dumps(result, indent=2))
 
 
 if __name__ == "__main__":
