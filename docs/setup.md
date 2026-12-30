@@ -116,6 +116,14 @@ MOEON_CACHE_MIB=16384 sh examples/am4-xtx.sh --context 1048576 --kv-spill 8 --kv
 python3 tools/context.py --lengths 1048320 --percent 5 --edit
 ```
 
+To test four independent continuations of one cached conversation, use a fresh server with at least four slots. The [branch check](../tools/branches.py) primes a 65,536-token log and submits four extensions at once. Each reply must reuse the history and return the original approval code with its own letter prefix. The report measures new writes to RAM and layer copies back to the GPU across all four requests.
+
+```sh
+MOEON_CACHE_MIB=4096 sh examples/am4-xtx.sh --context 131072 --kv-spill 2 --kv-window 1
+# From a second terminal
+python3 tools/branches.py --clients 4
+```
+
 ### Choosing a prefill profile
 
 The server starts in `fast` mode by default. Choose `accurate` to keep the previous prompt arithmetic and reduce rounding error on long inputs.

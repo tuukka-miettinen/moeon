@@ -37,10 +37,11 @@ def prime(args):
     return timing
 
 
-def check_history(history, cached):
+def check_history(history, cached, *, through=None):
     # The server retains a page boundary before the last 128 tokens.
     # The new log rows replace the old trailing padding and question.
-    if history and not (history - 128) // 256 * 256 <= cached <= history:
+    limit = history if through is None else through
+    if history and not (history - 128) // 256 * 256 <= cached <= limit:
         raise RuntimeError(f"expected a prefix near {history} tokens, got {cached}, check --cache-mib")
 
 

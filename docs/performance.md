@@ -77,6 +77,17 @@ The [capacity replay](../tools/replay.py) filled the last position with 1,048,44
 
 At `b1eb35c` the two prefill times were within 1% of each other. Streaming left room for 2,025 more GPU expert slots. Each row is a single run, and the middle run produced different reasoning from the other two. Two short, low-priority kernel compilations also overlapped its prefill. The decode rates therefore include variation from the generated sequence and expert routing. The [measurements](results/am4-full-window.json) include request and response hashes, intermediate memory use and pause times. No run increased swap usage.
 
+#### Four branches of one cached log
+
+The [branch check](../tools/branches.py) warmed a 65,536-token history and sent four extensions concurrently. Each client had to return a different letter followed by the same approval code. All eight replies across two builds matched. Every extension reused 65,280 or 65,536 positions. The [server settings](setup.md#keeping-older-live-kv-pages-in-ram) allowed 2 GiB of live KV in RAM and kept at least the last 4,096 positions in VRAM.
+
+| Revision | Additional KV written to RAM | KV staged into VRAM | Time for all four replies |
+| --- | ---: | ---: | ---: |
+| `b1eb35c` | 315 MiB | 2,960 MiB | 1.226 s |
+| `567ddb7` | 0 MiB | 1,160 MiB | 1.096 s |
+
+These are [single runs](results/am4-full-window.json) after priming. At `567ddb7` a branch that still has the original GPU pages can reuse another branch's immutable RAM copy. When the scheduler packs branches together, each layer of a shared host page needs only one transfer. Direct mapped reads are excluded from the staging counter. Request arrival order can affect how much work is shared.
+
 #### Drafting with old KV pages in RAM
 
 The `jobs-32k` prompt uses the same server with a 65,536-token context, image support loaded, a 1 GiB spill budget and a one-block GPU window. The diagnostic ran depths 0, 3 and automatic twice in that order. The first request had 32,279 new tokens. The next five reused the prompt. Each rate below is the mean of two decode rates for 128-token generations, excluding the first token.

@@ -1,0 +1,74 @@
+#!/usr/bin/env python3
+"""Extend one cached job log concurrently and check that each branch answers its own question.
+
+Use an idle server with prefix caching. No generated text or log content is saved.
+"""
+import argparse
+import concurrent.futures
+import json
+import secrets
+import threading
+import time
+
+from agents import complete
+from interleave import check_history, log_prompt, prime
+from replay import get, idle
+
+
+def branch(args, prefix, code, barrier, lane):
+    tag = chr(ord("A") + lane)
+    prompt = (prefix + f"\nOutput only the uppercase letter {tag}, a hyphen and "
+              "the six-digit build approval code.")
+    barrier.wait(30)
+    msg, timing = complete(args.base, messages=[dict(role="user", content=prompt)],
+                           reasoning_effort="none", max_tokens=32, seed=1,
+                           timeout=14400 if args.length >= 262144 else 600)
+    # A peer admitted slightly earlier can already have retained a
+    # checkpoint in the common extension before the new question.
+    check_history(args.history, timing["cache_n"], through=args.length)
+    correct = timing["finish"] == "stop" and msg["content"].strip() == f"{tag}-{code}"
+    return dict(branch=tag, correct=correct, **timing)
+
+
+def check(args):
+    history = prime(args)
+    messages, code = log_prompt(args.marker, args.length, args.history)
+    prefix = messages[0]["content"].rsplit("\n", 1)[0]
+    barrier = threading.Barrier(args.clients)
+    before = idle(args.base)
+    start = time.monotonic()
+    with concurrent.futures.ThreadPoolExecutor(args.clients) as pool:
+        jobs = [pool.submit(branch, args, prefix, code, barrier, lane)
+                for lane in range(args.clients)]
+        replies = [job.result() for job in jobs]
+    elapsed = time.monotonic() - start
+    after = idle(args.base)
+    counters = ("passes", "thermal_pause_s", "kv_spill_written_bytes", "kv_staged_bytes")
+    changes = {key: after[key] - before[key] for key in counters}
+    return dict(marker=args.marker, history=history, replies=replies, elapsed_s=elapsed,
+                kv_spill_bytes=after["kv_spill_bytes"], kv_index_bytes=after["kv_index_bytes"],
+                **changes)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--base", default="http://127.0.0.1:8080")
+    parser.add_argument("--marker", type=int, default=secrets.randbelow(900000))
+    parser.add_argument("--history", type=int, default=65536)
+    parser.add_argument("--length", type=int, default=65792,
+                        help="extended log length including the original question before replacement")
+    parser.add_argument("--clients", type=int, default=4, choices=range(2, 9))
+    args = parser.parse_args()
+    health = get(args.base, "/health")
+    if health.get("engine") != "moeon" or health["slots"] < args.clients:
+        parser.error("use a moeon endpoint with one slot per client")
+    if not (0 <= args.marker <= 999999 and 1024 <= args.history < args.length <= health["max_ctx"] - 64):
+        parser.error("check marker, history and length, leaving 64 tokens for the new question and answer")
+    report = check(args)
+    print(json.dumps(report, indent=2))
+    if not all(row["correct"] for row in report["replies"]):
+        raise SystemExit("one or more branches gave an incorrect or incomplete reply")
+
+
+if __name__ == "__main__":
+    main()

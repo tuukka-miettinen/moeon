@@ -1112,5 +1112,218 @@
         ]
       }
     ]
+  },
+  "branches": {
+    "server": "MOEON_CACHE_MIB=4096 sh examples/am4-xtx.sh --context 131072 --kv-spill 2 --kv-window 1",
+    "command": "python3 tools/branches.py --marker 418023 --clients 4",
+    "profile": "fast",
+    "experiments": [
+      {
+        "revision": "b1eb35c",
+        "guard": {
+          "min_available_mib": 27577,
+          "swap_growth_mib": 0,
+          "peak_cpu": 73.75,
+          "peak_rpm": 1539,
+          "peak": {
+            "edge": 60.0,
+            "junction": 86.0,
+            "mem": 76.0
+          },
+          "error": null,
+          "frames": 2320,
+          "peak_vram_mib": 24545,
+          "elapsed_s": 59.415,
+          "status": 0
+        },
+        "max_packed": 4,
+        "marker": 418023,
+        "history": {
+          "first_visible_ms": 19371.117100003175,
+          "turn_ms": 19448.254955001175,
+          "finish": "stop",
+          "prompt_n": 65536,
+          "cache_n": 0,
+          "predicted_n": 3,
+          "prompt_ms": 19365.493423,
+          "predicted_ms": 77.026074,
+          "queue_ms": 1.565998,
+          "cached_text_n": 0,
+          "decode_tps": 25.965233538970196
+        },
+        "replies": [
+          {
+            "branch": "A",
+            "correct": true,
+            "first_visible_ms": 1141.61376102129,
+            "turn_ms": 1222.5509919808246,
+            "finish": "stop",
+            "prompt_n": 259,
+            "cache_n": 65536,
+            "predicted_n": 5,
+            "prompt_ms": 698.745155,
+            "predicted_ms": 80.785989,
+            "queue_ms": 409.871585,
+            "cached_text_n": 0,
+            "decode_tps": 49.513536313827885
+          },
+          {
+            "branch": "B",
+            "correct": true,
+            "first_visible_ms": 441.13120599649847,
+            "turn_ms": 1206.846276007127,
+            "finish": "stop",
+            "prompt_n": 515,
+            "cache_n": 65280,
+            "predicted_n": 5,
+            "prompt_ms": 438.526295,
+            "predicted_ms": 765.5386669999999,
+            "queue_ms": 0.061251,
+            "cached_text_n": 0,
+            "decode_tps": 5.225078983502215
+          },
+          {
+            "branch": "C",
+            "correct": true,
+            "first_visible_ms": 1141.0379340522923,
+            "turn_ms": 1221.9713450176641,
+            "finish": "stop",
+            "prompt_n": 259,
+            "cache_n": 65536,
+            "predicted_n": 5,
+            "prompt_ms": 699.265051,
+            "predicted_ms": 80.572756,
+            "queue_ms": 436.700054,
+            "cached_text_n": 0,
+            "decode_tps": 49.64457216779329
+          },
+          {
+            "branch": "D",
+            "correct": true,
+            "first_visible_ms": 1142.674144008197,
+            "turn_ms": 1223.3384610153735,
+            "finish": "stop",
+            "prompt_n": 259,
+            "cache_n": 65536,
+            "predicted_n": 5,
+            "prompt_ms": 699.3299109999999,
+            "predicted_ms": 80.373904,
+            "queue_ms": 423.220924,
+            "cached_text_n": 0,
+            "decode_tps": 49.767397139250576
+          }
+        ],
+        "elapsed_s": 1.226008252997417,
+        "kv_spill_bytes": 1038090240,
+        "kv_index_bytes": 207618048,
+        "passes": 6,
+        "thermal_pause_s": 0.07288639400000019,
+        "kv_spill_written_bytes": 330301440,
+        "kv_staged_bytes": 3103784960
+      },
+      {
+        "revision": "567ddb7",
+        "guard": {
+          "min_available_mib": 27965,
+          "swap_growth_mib": 0,
+          "peak_cpu": 73.625,
+          "peak_rpm": 1526,
+          "peak": {
+            "edge": 60.0,
+            "junction": 86.0,
+            "mem": 74.0
+          },
+          "error": null,
+          "frames": 2283,
+          "peak_vram_mib": 24520,
+          "elapsed_s": 58.456,
+          "status": 0
+        },
+        "max_packed": 4,
+        "marker": 418023,
+        "history": {
+          "first_visible_ms": 18980.624883959536,
+          "turn_ms": 19059.410529967863,
+          "finish": "stop",
+          "prompt_n": 65536,
+          "cache_n": 0,
+          "predicted_n": 3,
+          "prompt_ms": 18975.291932,
+          "predicted_ms": 78.599514,
+          "queue_ms": 1.5652890000000002,
+          "cached_text_n": 0,
+          "decode_tps": 25.445449955326698
+        },
+        "replies": [
+          {
+            "branch": "A",
+            "correct": true,
+            "first_visible_ms": 1013.9535919879563,
+            "turn_ms": 1092.2188209951855,
+            "finish": "stop",
+            "prompt_n": 259,
+            "cache_n": 65536,
+            "predicted_n": 5,
+            "prompt_ms": 595.56257,
+            "predicted_ms": 78.134708,
+            "queue_ms": 391.63301,
+            "cached_text_n": 0,
+            "decode_tps": 51.193638555608345
+          },
+          {
+            "branch": "B",
+            "correct": true,
+            "first_visible_ms": 1013.689337996766,
+            "turn_ms": 1091.5216919966042,
+            "finish": "stop",
+            "prompt_n": 259,
+            "cache_n": 65536,
+            "predicted_n": 5,
+            "prompt_ms": 596.3429689999999,
+            "predicted_ms": 77.5225,
+            "queue_ms": 393.353591,
+            "cached_text_n": 0,
+            "decode_tps": 51.59792318359187
+          },
+          {
+            "branch": "C",
+            "correct": true,
+            "first_visible_ms": 416.3987479987554,
+            "turn_ms": 1075.7922100019641,
+            "finish": "stop",
+            "prompt_n": 515,
+            "cache_n": 65280,
+            "predicted_n": 5,
+            "prompt_ms": 413.71168800000004,
+            "predicted_ms": 659.24892,
+            "queue_ms": 0.0639,
+            "cached_text_n": 0,
+            "decode_tps": 6.067510887996601
+          },
+          {
+            "branch": "D",
+            "correct": true,
+            "first_visible_ms": 1014.8605519789271,
+            "turn_ms": 1093.1465110043064,
+            "finish": "stop",
+            "prompt_n": 259,
+            "cache_n": 65536,
+            "predicted_n": 5,
+            "prompt_ms": 596.129416,
+            "predicted_ms": 77.892005,
+            "queue_ms": 396.990433,
+            "cached_text_n": 0,
+            "decode_tps": 51.353152354981745
+          }
+        ],
+        "elapsed_s": 1.095958404999692,
+        "kv_spill_bytes": 707788800,
+        "kv_index_bytes": 141557760,
+        "passes": 6,
+        "thermal_pause_s": 0.08303983599999976,
+        "kv_spill_written_bytes": 0,
+        "kv_staged_bytes": 1216348160
+      }
+    ]
   }
 }

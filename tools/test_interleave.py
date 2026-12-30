@@ -6,6 +6,7 @@ import unittest
 from argparse import Namespace
 from unittest.mock import patch
 
+from branches import branch
 from draft import LONG_CASE, task
 from interleave import check_history, log_prompt, prime, stream
 
@@ -27,6 +28,25 @@ class ConcurrentRequests(unittest.TestCase):
         for cached in (0, 32256, 32769):
             with self.subTest(cached=cached), self.assertRaises(RuntimeError):
                 check_history(32768, cached)
+
+    @patch("branches.complete")
+    def test_sibling_answer_or_uncached_replay_cannot_pass(self, complete):
+        args = Namespace(base="http://example.invalid", history=65536, length=65792)
+        timing = dict(cache_n=65280, prompt_n=514, finish="stop")
+        barrier = threading.Barrier(1)
+
+        def result(text, **overrides):
+            complete.return_value = (dict(content=text), dict(timing, **overrides))
+            return branch(args, "prefix", "426871", barrier, 1)
+
+        self.assertTrue(result("B-426871")["correct"])
+        self.assertIn("uppercase letter B", complete.call_args.kwargs["messages"][0]["content"])
+        self.assertTrue(result("B-426871", cache_n=65792)["correct"])
+        self.assertFalse(result("A-426871")["correct"])
+        self.assertFalse(result("B-426871", finish="length")["correct"])
+        for cached in (0, 66048):
+            with self.subTest(cached=cached), self.assertRaises(RuntimeError):
+                result("B-426871", cache_n=cached)
 
     @patch("interleave.complete")
     def test_priming_needs_a_cold_prompt_and_correct_answer(self, complete):
