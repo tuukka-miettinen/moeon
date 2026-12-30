@@ -102,4 +102,4 @@ python3 -B -m unittest discover -s tools
 git diff --check
 ```
 
-The ignored test needs `MOEON_MODEL`. Repeat the affected GPU checks in addition to the tests above. This checkout also has untracked, machine-specific experiment notes under `target/am4-dec29/handoff/README.md`. They depend on local binaries and model files and can disappear on a clean build. The commands and data linked here are the portable starting point.
+The ignored test needs `MOEON_MODEL`. Repeat the affected GPU checks in addition to the tests above. For scaled Q8, include `cargo run --release --locked --example levels` and the [quick checks for both profiles](precision.md#quick-check-for-performance-changes). Keep machine-specific experiments, model files and local fixtures outside the source archive.

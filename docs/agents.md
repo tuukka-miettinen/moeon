@@ -57,7 +57,7 @@ Run `python3 tools/demo.py` from the source directory with an otherwise idle ser
 
 `read_file_ms` measures time to the streamed tool call. `tool_answer_first_text_ms` starts when the tool result goes back to the server. `tool_answer_before_log` reports whether the short exchange finished before the log reply. Check `edit_reused` and `edit_first_text_ms` for the follow-up. Every run uses a new log marker unless you set `--marker`.
 
-In one run at `07cb3e8` with the [text-only defaults](setup.md#start-the-server) and `--marker 371213`, the tool call arrived in 704 ms. After the simulated read, the first answer text took 373 ms and the short client finished before the long one. The log returned `945501` with first text at 5.02 s. The edit reused 16,128 tokens, evaluated 234 new tokens and returned `PASS-945501` with first text at 274 ms. This is a single demonstration including cooling.
+In [one run at `07cb3e8`](results/am4-v010-agents.json) with the [text-only defaults](setup.md#start-the-server) and `--marker 371213`, the tool call arrived in 704 ms. After the simulated read, the first answer text took 373 ms and the short client finished before the long one. The log returned `945501` with first text at 5.02 s. The edit reused 16,128 tokens, evaluated 234 new tokens and returned `PASS-945501` with first text at 274 ms. This is a single demonstration including cooling.
 
 In a separate [vision check](results/am4-vision-spill.json), Pi used its read tool on a PNG and returned the exact label. Hermes used a different inline PNG in one Chat Completions call and returned its label. Both used isolated profiles on the same local server. We disabled tool search in the Hermes test profile to expose only one test function.
 

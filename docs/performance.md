@@ -2,7 +2,45 @@
 
 The main question is how long a coding agent waits for the next usable answer. A raw matrix rate, a fixed-history replay and a generated tool call measure different things.
 
-For AM4 and a dedicated RX 7900 XTX, start with [the AM4 profile](#am4-profile). See [AM4 prefill and generation](#am4-prefill-and-generation) for recent timings and [accuracy and speed on AM4](#accuracy-and-speed-on-am4) for the precision baseline. Older entries preserve the settings used for each measurement.
+For AM4 and a dedicated RX 7900 XTX, start with [the AM4 profile](#am4-profile). The [v0.1.0 measurements](#v010-source-preview) use the corrected fast profile. Earlier entries preserve their original revisions and settings.
+
+## v0.1.0 source preview
+
+We measured `07cb3e8` with [scaled Q8](precision.md#scaled-q8-in-fast-prefill) on a Ryzen 7 5700X, 96 GiB DDR4-3200 and one RX 7900 XTX at 283 W. All runs used the two Uncensored MXFP4_MOE shards, `fast`, 65,536 positions, 16,384 rows per batch and a 512 MiB prefix cache. The [raw HTTP results](results/am4-v010-http.json) include request and response hashes, per-request timings, cooling and guard readings.
+
+Throughput is in tokens per second. Start °C is the junction temperature before the first request. Each test started a fresh server. Each prompt had zero cached tokens. An uncached prompt can run on a warm card. **Wall** includes cooling and **active** subtracts measured cooling. Decode excludes the first generated token. These 128-token generations used their budget on reasoning. The first token in this test gives no assurance of a visible answer. For real client latency, see the [tool call and cached edit](agents.md#client-and-workflow-checks).
+
+| Settings | Rounds | Start °C | Tokens | Prefill wall / active | Decode wall / active | Prefill cooling | First token |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Text only | 1–3 | 45 | 4,096 | 4,026 / 5,289 | 122.8 / 122.8 | 223 ms | 1.03 s |
+| Text only | 1–3 | 45 | 16,360 | 3,962 / 5,077 | 128.4 / 130.7 | 907 ms | 4.14 s |
+| Text + draft | 1–3 | 48 | 4,096 | 3,736 / 5,102 | 144.0 / 163.7 | 275 ms | 1.12 s |
+| Text + draft | 1–3 | 48 | 16,360 | 3,699 / 4,866 | 140.4 / 164.6 | 1,060 ms | 4.46 s |
+| Previous fast | 1–3 | 55 | 4,096 | 4,288 / 5,261 | 164.3 / 164.3 | 180 ms | 0.97 s |
+| Previous fast | 1–3 | 55 | 16,360 | 4,136 / 5,177 | 167.8 / 167.8 | 790 ms | 3.99 s |
+| v0.1.0 | 1–3 | 55 | 4,096 | 4,087 / 5,169 | 167.5 / 167.5 | 200 ms | 1.02 s |
+| v0.1.0 | 1–3 | 55 | 16,360 | 4,030 / 5,081 | 170.7 / 170.7 | 840 ms | 4.09 s |
+| Previous fast | 4–6 | 56 | 4,096 | 4,056 / 5,254 | 166.2 / 166.2 | 230 ms | 1.03 s |
+| Previous fast | 4–6 | 56 | 16,360 | 4,026 / 5,128 | 177.0 / 177.0 | 872 ms | 4.08 s |
+| v0.1.0 | 4–6 | 54 | 4,096 | 4,074 / 5,178 | 167.0 / 167.0 | 214 ms | 1.02 s |
+| v0.1.0 | 4–6 | 54 | 16,360 | 3,952 / 5,044 | 170.3 / 170.3 | 891 ms | 4.16 s |
+
+The first four rows use the public 79 °C target without a local expert profile. They use the v0.1.0 engine. The previous fast and v0.1.0 rows use the Q8_0 draft head, a [local expert histogram](#build-a-local-expert-profile) and an 84 °C target. Those settings are specific to this machine. A different expert placement can change both timing and outputs.
+
+We compared the previous fast build (`7c9140d`) and v0.1.0 on matching requests, running the previous build first for three rounds and reversing the order for the two six-round runs. Scaled Q8 reduced median active prefill throughput by **1.4–1.9%** across the four comparisons. It [passed the independent accuracy checks](precision.md#scaled-q8-in-fast-prefill). The original fast profile had missed the four-text decode KL limit. The corrected build reproduced the validated Q8 scores exactly. Compared with the initial fast build, 17 of 18 generated reasoning streams changed. The single-token kernels are unchanged, but changed prompt states affect the generated tokens and draft acceptance.
+
+Tuned v0.1.0 exceeded 5,000 active prefill tok/s and 160 wall decode tok/s at both lengths. Sustained wall prefill remained below 5,000 tok/s at **both** lengths on this warmed card. The [cooler runs at `4287a64`](handoff.md#before-scaled-q8-at-4287a64) used earlier arithmetic. We retained the power limit, pacing and external guards. Further sustained prefill work is planned for v0.1.1.
+
+In the [coding checks](results/am4-v010-agents.json), both six-turn sessions returned the expected calls and answers. Together they took 2.05 s with the text-only defaults, 2.10 s with the draft head at 79 °C and 1.82 s in the tuned configuration. On a separate eight-client burst, median combined throughput was 235.0 tok/s with the draft head at 79 °C and 269.6 tok/s in the tuned configuration. These rates include prompt processing and cooling. The clients generated 920 tokens altogether in each burst.
+
+The [mixed drafting check](../tools/draft_batch.py) on a fresh tuned server matched 28 of 28 replies and finish reasons across 2, 4 and 8 clients. The model also reproduced six exact file edits. In a separate overlap check, a short interactive reply started in 210 ms during a 32,768-token prompt. All of these checks used synthetic data. See [client setup and verification](agents.md#client-and-workflow-checks).
+
+To reproduce the request mix, launch the [AM4 server](setup.md#start-the-server) on an idle GPU. Use a fresh process for each command. For the six-round run, take the median of rounds 4–6 per length from `measurements`. The top-level `medians` cover all rounds.
+
+```sh
+python3 tools/replay.py --cases 4k 16k --tokens 128 --rounds 3 --run 31014323 --clients 2 --pause 1 --require-cold
+python3 tools/replay.py --cases 4k 16k --tokens 128 --rounds 6 --run 31014326 --clients 2 --pause 1 --require-cold
+```
 
 ## AM4 profile
 

@@ -9,7 +9,7 @@ The engine revision is `07cb3e871db065538a1a823d84ef0b96ff1893fe` on `release/v0
 ## 1. Freeze a candidate
 
 - [x] Isolate the source on the release branch. Review the outgoing history for private prompts, credentials, local paths, model files, personal expert profiles and build artifacts. Preserve [MIT](../LICENSE) and [Pyroclast attribution](../third_party/Pyroclast-LICENSE). Repeat this review on the final export.
-- [ ] Check the integrated `fast` arithmetic against the evaluated scaled Q8 build and test `--prefill accurate` against its existing fixture. The [initial fast profile](precision.md#results-on-30-texts) missed the four-text decode KL limit. [Scaled Q8](precision.md#scaled-q8-in-fast-prefill) passed independent validation. Measure its speed cost with the same inputs and settings.
+- [x] Verify the integrated `fast` build against [all 24 evaluated captures](results/am4-v010-parity.json) and `accurate` against its existing fixture. The [initial fast profile](precision.md#results-on-30-texts) missed the four-text decode KL limit. [Scaled Q8](precision.md#scaled-q8-in-fast-prefill) passed independent validation. The [paired HTTP measurements](performance.md#v010-source-preview) show the speed cost under the same settings.
 - [x] Set all seven packages to `0.1.0`. Keep external dependencies locked and `publish = false`. Use the source archive for distribution and let users obtain their own weights.
 
 ## 2. Make the first install reproducible

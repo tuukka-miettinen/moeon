@@ -19,4 +19,4 @@ First preview for running [Pi and Hermes](docs/agents.md) on Linux with AM4, DDR
 
 - Keep the unauthenticated server on loopback. GPU kernels target gfx1100. Other cards, models and quantizations have no release validation.
 - A cold long prompt can take minutes. A retained prefix makes a small edit much faster. Server restarts, eviction or changes near the beginning can require a full replay.
-- Cooling can reduce sustained 16K prefill throughput. Further tuning is planned for v0.1.1. Leave power and thermal safeguards in place.
+- [HTTP measurements](docs/performance.md#v010-source-preview) include both public defaults and a tuned configuration. Cooling reduced sustained prefill throughput at 4K and 16K. Further tuning is planned for v0.1.1. Leave power and thermal safeguards in place.
