@@ -3,7 +3,7 @@
   "moeon_executable_sha256": "0b358215c0c5645b42a3c705b18e18a22abfb565690ae1a2435f791b5e5936fb",
   "control": "7c9140d0a99996f89a123f45fe4ac652d4a0c195",
   "hardware": "Ryzen 7 5700X, 96 GiB DDR4-3200, dedicated RX 7900 XTX 24 GiB, 283 W, Linux, HIP 7.1, Rust 1.99.1",
-  "environment": "AM4 launcher defaults with fast prefill, context 65536, batch 16384, 174 hot experts, 512 MiB prefix cache, CPU target 85 C. Uncensored MXFP4_MOE. Each run used a fresh server.",
+  "environment": "Default Moeon profile, AM4 launcher, context 65536, batch 16384, 174 hot experts, 512 MiB prefix cache, CPU target 85 C. Uncensored MXFP4_MOE. Each run used a fresh server.",
   "metrics": "tools/replay.py. All prompts uncached. Wall rates include cooling. Active rates exclude recorded cooling. Each median uses the final three rounds, computed separately for each length and field. first_ms includes reasoning. A null visible_ms means no visible response in the generation budget. Process high and low water marks include any follow-up checks on that server. Server sensor samples and external guard samples have different cadences.",
   "runs": {
     "text_only": {

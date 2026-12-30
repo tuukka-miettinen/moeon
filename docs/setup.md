@@ -6,9 +6,9 @@ Extract the source archive or use a checkout of the version you want to test. Ru
 
 - Linux x86-64, a 24 GiB RX 7900 XTX (gfx1100) visible to HIP, and at least 50 GiB of available host RAM. The AM4 profile uses AVX2, FMA and F16C. The test machine has a Ryzen 7 5700X and 96 GiB of DDR4-3200.
 - Access to `/dev/kfd`, the GPU render node, AMD GPU temperature sensors and the Ryzen `k10temp` sensor.
-- Rust 1.90 or later with Cargo, HIP, and Clang and LLD with AMDGPU support. We built v0.1.0 from a fresh source export using both Rust 1.90.0 and 1.99.1 on Ubuntu 26.04.1 with HIP 7.1 and Clang/LLD 21.1.8. The performance measurements use Rust 1.99.1. If detection fails, set `MOEON_CLANG`, `MOEON_LLD` and `MOEON_HIP` to the compiler, linker and `libamdhip64` library paths.
+- Rust 1.90 or later with Cargo, HIP, and Clang and LLD with AMDGPU support. A fresh v0.1.0 source export built successfully with both Rust 1.90.0 and 1.99.1 on Ubuntu 26.04.1 with HIP 7.1 and Clang/LLD 21.1.8. The performance measurements use Rust 1.99.1. If detection fails, set `MOEON_CLANG`, `MOEON_LLD` and `MOEON_HIP` to the compiler, linker and `libamdhip64` library paths.
 - Both GGUF shards of **NemoChonk Nano 95B A7B Preview Uncensored MXFP4_MOE**. The download takes about 50 GiB on disk, separate from the RAM requirement. Keep other GGUFs outside the shard directory.
-- The download and HTTP examples use `curl` and `sha256sum`. The optional demo and test scripts use the Python standard library. We tested with Python 3.14.4. Use Python 3.10 or later for replay comparisons.
+- The download and HTTP examples use `curl` and `sha256sum`. The optional demo and test scripts use the Python standard library. The tests ran on Python 3.14.4. Use Python 3.10 or later for replay comparisons.
 
 ## Get the model
 
@@ -188,15 +188,15 @@ With prefix caching enabled, simultaneous text requests can share a new stretch 
 
 ### Choosing a prefill profile
 
-The default `fast` profile uses [scaled Q8](precision.md#scaled-q8-in-fast-prefill) in selected projections of layers 0–15 for tiled prompts with at least 320 rows. Choose `accurate` to keep more of the rounding residuals across the first 20 layers at a higher prefill cost.
+**Moeon** is the default (`--prefill fast`). It uses [scaled Q8](precision.md#scaled-q8-in-the-default-profile) in selected projections of layers 0–15 for tiled prompts with at least 320 rows. **Moeon (increased precision)** (`--prefill accurate`) preserves more rounding residuals across the first 20 layers. This slows prefill.
 
 ```sh
 sh examples/am4-xtx.sh --prefill accurate
 ```
 
-`serve` and `bench` accept `--prefill fast` and `--prefill accurate`. The flag overrides `MOEON_PREFILL`. For example, `MOEON_PREFILL=accurate sh examples/am4-xtx.sh bench --prompt 4096` measures the accurate path. Check `precision_profile` in `/health`, `/stats` or the benchmark report. Restart the server to change profiles. Cached prompts stay within one engine.
+Both `serve` and `bench` accept `--prefill`. The flag overrides `MOEON_PREFILL`. For example, `MOEON_PREFILL=accurate sh examples/am4-xtx.sh bench --prompt 4096` benchmarks Moeon (increased precision). The `precision_profile` field in `/health`, `/stats` and the benchmark report returns `fast` or `accurate`. Restart the server to change profiles. Cached prompts stay within one engine.
 
-Both use the same quantized model, 16-bit KV cache and single-token decode kernels. They can choose different tokens after processing a prompt. See the [accuracy checks](precision.md#accuracy-requirements) for how we measure this. The separate `fp32` verification build has fixed arithmetic. Omit the flag and unset `MOEON_PREFILL` when using it.
+Both use the same quantized model, 16-bit KV cache and single-token decode kernels. They can choose different tokens after processing a prompt. See the [accuracy checks](precision.md#accuracy-requirements) for the measurement method. The separate `fp32` verification build has fixed arithmetic. Omit the flag and unset `MOEON_PREFILL` when using it.
 
 ## Troubleshooting
 

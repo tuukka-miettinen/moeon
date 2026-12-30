@@ -716,7 +716,7 @@
     "kv_index_bytes_after_edit": 1717567488,
     "kv_staged_bytes_after_edit": 249980518400,
     "kv_staged_bytes_after_all_checks": 265247784960,
-    "tuning": "Fast prefill, AM4 launcher, Q8_0 MTP, local expert histogram, 16,384 rows per batch and 174 hot experts per routed layer at startup. The prefix cache and KV spill have separate budgets.",
+    "tuning": "Default Moeon profile, AM4 launcher, Q8_0 MTP, local expert histogram, 16,384 rows per batch and 174 hot experts per routed layer at startup. The prefix cache and KV spill have separate budgets.",
     "method": "One synthetic log with a six-digit code at 5 percent. Run tools/context.py with --edit, then tools/branches.py with four clients and --reuse-history, then tools/draft.py on one cached Rust prompt without source lookup. The server stays up for all three checks. First visible text is measured client-side. Draft throughput excludes the first generated token."
   }
 }

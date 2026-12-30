@@ -12,8 +12,8 @@ First preview for running [Pi and Hermes](docs/agents.md) on Linux with AM4, DDR
 
 ### Precision
 
-- Fast prefill now applies Q8 scales after the dot product in selected projections of layers 0–15. The initial fast profile missed one decode KL check. The correction passed both modes on [12 independent texts](docs/precision.md#scaled-q8-in-fast-prefill).
-- Choose `--prefill accurate` for the previous higher-precision prompt calculation. Keep separate replay fixtures for each profile. The corrected fast fixture ID is `fast-scaled-q8`.
+- The default Moeon profile now applies Q8 scales after the dot product in selected projections of layers 0–15. The original default profile missed one decode KL check. The correction passed both modes on [12 independent texts](docs/precision.md#scaled-q8-in-the-default-profile).
+- Select **Moeon (increased precision)** with `--prefill accurate` for the previous higher-precision prompt calculation. Keep separate replay fixtures for each profile. The new default fixture ID is `fast-scaled-q8`.
 
 ### Limits
 

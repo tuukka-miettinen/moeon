@@ -1,5 +1,5 @@
 {
-  "system": "AM4 with 96 GiB DDR4 and RX 7900 XTX, 283 W cap, 84 C junction pacing, fast prefill with Q8_0 MTP",
+  "system": "AM4 with 96 GiB DDR4 and RX 7900 XTX, 283 W cap, 84 C junction pacing, default Moeon profile with Q8_0 MTP",
   "start": "MOEON_CACHE_MIB=4096 sh examples/am4-xtx.sh --context 131072 --kv-spill 2 --kv-window 1",
   "test": "On a fresh server, run tools/branches.py with --history, --length, --clients, --histories and --marker from each row, in order without a restart. The two older runs logged cold misses and continued instead of failing.",
   "timing": "Wall time from releasing the branch clients through their last completed reply. Priming the distinct log histories is excluded.",

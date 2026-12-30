@@ -1,5 +1,5 @@
 {
-  "server": "Local AM4, 5700X and 7900 XTX, Q8_0 MTP, fast prompt profile, junction pacing 84 C",
+  "server": "Local AM4, 5700X and 7900 XTX, Q8_0 MTP, default Moeon profile, junction pacing 84 C",
   "setup": "Seed context.py at 5 percent with marker 418023 and repeat after editing the question. Run branches.py with --reuse-history for each listed client count, in order. Use length history+384 at 131072 and history+128 at 1048320. The later bursts can hit the earlier branches.",
   "draft": "tools/draft.py --history <history> --marker 418023 --cases rust --depths <reported order> --rounds 1 --tokens 128 --pause 0.5. Warm each coding prompt first. Source lookup off. SHA-256 covers the entire choice including finish reason.",
   "trials": [

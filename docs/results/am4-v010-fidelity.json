@@ -870,7 +870,7 @@
     "min_available_ram_mib": 30220
   },
   "metrics": "top1 counts FP64 winners also selected by the engine. KL is KL(FP64 || candidate) in nats. TV is total variation from zero to one. nll_change is candidate minus reference negative log-likelihood per observed label in nats. SHA-256 values describe the stored little-endian FP32 vectors or the CSV produced by precision compare --rows.",
-  "scope": "Same four development texts. See am4-scaled-validation.json and am4-v010-parity.json for the separate 12-text fast validation. No evidence of coding task quality is implied.",
+  "scope": "Same four development texts. See am4-scaled-validation.json and am4-v010-parity.json for the separate 12-text validation of the default Moeon profile. No evidence of coding task quality is implied.",
   "pairwise": {
     "description": "The same 1,536 positions in each pair. The token counts refer only to positions where the winners differ. KL change is the left divergence from FP64 minus the right divergence from FP64. Loss change is left NLL minus right NLL on the observed next token. Means over all positions in nats. Standard errors over positions ignore dependence within each document.",
     "prefill": [

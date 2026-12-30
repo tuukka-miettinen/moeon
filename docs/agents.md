@@ -8,7 +8,7 @@ Read streaming events promptly. A stalled stream has a bounded queue. If 255 eve
 
 If the server has [image input](setup.md#image-input) enabled, set `input` to `["text", "image"]` in the Pi model entry. Leave the text-only setting in place when `/health` reports `"vision": false`. Use the server's `max_ctx` for `contextWindow` if you raise `--context`. Reserve room for tool results and the reply.
 
-For a long session, keep the same server running and [budget enough cache for the history](setup.md#keeping-older-live-kv-pages-in-ram). With `MOEON_CACHE_MIB=16384`, a [v0.1.0 synthetic edit](performance.md#full-window-retrieval-and-edits) reused 1,048,064 positions and returned its first visible text in 615 ms. The cold request took 9 min 29 s. We measured one API edit with reasoning off, the optional draft head and 8 GiB for KV spill. Pi also sends tool definitions, instructions and tool results. Changing the start of the prompt or compacting the conversation can require a long prefill. Watch `timings.cache_n` and `timings.prompt_n` to see how much work a turn actually reused.
+For a long session, keep the same server running and [budget enough cache for the history](setup.md#keeping-older-live-kv-pages-in-ram). With `MOEON_CACHE_MIB=16384`, a [v0.1.0 synthetic edit](performance.md#full-window-retrieval-and-edits) reused 1,048,064 positions and returned its first visible text in 615 ms. The cold request took 9 min 29 s. This single API edit used reasoning off, the optional draft head and 8 GiB for KV spill. Pi also sends tool definitions, instructions and tool results. Changing the start of the prompt or compacting the conversation can require a long prefill. Watch `timings.cache_n` and `timings.prompt_n` to see how much work a turn actually reused.
 
 Merge the `providers.moeon` entry in [pi-models.json](../examples/pi-models.json) into your [Pi models configuration](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/models.md), normally `~/.pi/agent/models.json`. Preserve existing providers. Match the context limit to the server's `--context`. The string `local` satisfies clients that expect a key.
 
@@ -61,7 +61,7 @@ In [one run at `07cb3e8`](results/am4-v010-agents.json) with the [text-only defa
 
 In a [second run from the source archive](results/am4-v010-engines.json) at `b31f785`, the same demo returned both expected answers. The first text arrived in 5.49 s for the log and 282 ms for the edit, with the same 16,128 tokens reused. Both demonstrations include cooling.
 
-We checked the [v0.1.0 engine](results/am4-v010-agents.json) with isolated client profiles and local fixtures. Pi 1.12.0 read the test file and returned its phrase. Hermes Agent 1.1.1 had one registered function and the 65,536-token configuration above. Both Hermes profiles called the function exactly once with the expected ticket and returned the right phrase.
+The [v0.1.0 client tests](results/am4-v010-agents.json) used isolated client profiles and local fixtures. Pi 1.12.0 read the test file and returned its phrase. Hermes Agent 1.1.1 had one registered function and the 65,536-token configuration above. Both Hermes profiles called the function exactly once with the expected ticket and returned the right phrase.
 
 | Hermes profile | Tool access | API calls |
 |---|---|---:|
@@ -84,9 +84,9 @@ On v0.1.0, [both six-turn sessions](results/am4-v010-agents.json) passed in 2.05
 
 ### Earlier checks with two clients
 
-We repeated both isolated real-client checks with `MOEON_BLOCKING_SYNC=1` on the [standard MXFP4 setup](performance.md#standard-mode-on-the-radeon-rx-7900-xtx). Pi read the fixture and returned its phrase. Hermes chose the ticket function, sent the expected argument and used the result. These are end-to-end checks for each client with one tool.
+Both clients ran again in isolation with `MOEON_BLOCKING_SYNC=1` on the [standard MXFP4 setup](performance.md#standard-mode-on-the-radeon-rx-7900-xtx). Pi read the fixture and returned its phrase. Hermes chose the ticket function, sent the expected argument and used the result. These are end-to-end checks for each client with one tool.
 
-With the RX 7900 XTX launcher, `MOEON_TOOL_DRAFT=1` enables proposals for argument keys and past values in greedy tool calls. Set it to `0` to disable those proposals. We ran [the same real clients and 126 simulated turns](performance.md#checking-the-tool-scheduler-with-real-clients) on this build. The median for two simulated agents was 2.26 seconds.
+With the RX 7900 XTX launcher, `MOEON_TOOL_DRAFT=1` enables proposals for argument keys and past values in greedy tool calls. Set it to `0` to disable those proposals. The check covered [the same real clients and 126 simulated turns](performance.md#checking-the-tool-scheduler-with-real-clients) on this build. The median for two simulated agents was 2.26 seconds.
 
 The [separate two-agent simulation](results/agent-workflow.json) exercised 36 turns across three runs. Each run had two clients working at the same time and six turns per client. Both chose the correct tools, sent the right arguments and returned the expected final answers in every run.
 
@@ -96,7 +96,7 @@ The [separate two-agent simulation](results/agent-workflow.json) exercised 36 tu
 | 719064 | 3.20 s | 82.3% | 61 |
 | 719065 | 3.21 s | 82.3% | 61 |
 
-The median was **3.21 seconds**. The first run used a freshly loaded server. The remaining two reused the same process, with different markers so the initial reads started uncached. Between invocations we waited for the CPU reading to fall to 54 °C or lower. These gaps are outside the measured times. The recorded times include model work and loopback HTTP. Real tool execution would add time.
+The median was **3.21 seconds**. The first run used a freshly loaded server. The remaining two reused the same process, with different markers so the initial reads started uncached. Each subsequent run started once the CPU cooled to 54 °C or below. These gaps are outside the measured times. The recorded times include model work and loopback HTTP. Real tool execution would add time.
 
 ```sh
 for marker in 719063 719064 719065

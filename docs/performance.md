@@ -6,7 +6,7 @@ For AM4 and a dedicated RX 7900 XTX, start with [the AM4 profile](#am4-profile).
 
 ## v0.1.0 source preview
 
-We measured `07cb3e8` with [scaled Q8](precision.md#scaled-q8-in-fast-prefill) on a Ryzen 7 5700X, 96 GiB DDR4-3200 and one RX 7900 XTX at 283 W. All replays in the table used the two Uncensored MXFP4_MOE shards, 65,536 positions, 16,384 rows per batch and a 512 MiB prefix cache. Prefill used `fast` unless marked `accurate`. The [raw HTTP results](results/am4-v010-http.json) include request and response hashes, per-request timings, cooling and guard readings.
+Moeon `07cb3e8` ran on a Ryzen 7 5700X, 96 GiB DDR4-3200 and one RX 7900 XTX at 283 W. All replays in the table used the two Uncensored MXFP4_MOE shards, 65,536 positions, 16,384 rows per batch and a 512 MiB prefix cache. Moeon uses [scaled Q8](precision.md#scaled-q8-in-the-default-profile) by default. Rows marked “Previous default” predate this change. The [raw HTTP results](results/am4-v010-http.json) include request and response hashes, per-request timings, cooling and guard readings.
 
 Throughput is in tokens per second. Start °C is the junction temperature before the first request. Each test started a fresh server. Each prompt had zero cached tokens. An uncached prompt can run on a warm card. **Wall** includes cooling and **active** subtracts measured cooling. Decode excludes the first generated token. These 128-token generations used their budget on reasoning. The first token in this test gives no assurance of a visible answer. For real client latency, see the [tool call and cached edit](agents.md#client-and-workflow-checks).
 
@@ -16,26 +16,26 @@ Throughput is in tokens per second. Start °C is the junction temperature before
 | Text only | 1–3 | 45 | 16,360 | 3,962 / 5,077 | 128.4 / 130.7 | 907 ms | 4.14 s |
 | Text + draft | 1–3 | 48 | 4,096 | 3,736 / 5,102 | 144.0 / 163.7 | 275 ms | 1.12 s |
 | Text + draft | 1–3 | 48 | 16,360 | 3,699 / 4,866 | 140.4 / 164.6 | 1,060 ms | 4.46 s |
-| Previous fast | 1–3 | 55 | 4,096 | 4,288 / 5,261 | 164.3 / 164.3 | 180 ms | 0.97 s |
-| Previous fast | 1–3 | 55 | 16,360 | 4,136 / 5,177 | 167.8 / 167.8 | 790 ms | 3.99 s |
+| Previous default | 1–3 | 55 | 4,096 | 4,288 / 5,261 | 164.3 / 164.3 | 180 ms | 0.97 s |
+| Previous default | 1–3 | 55 | 16,360 | 4,136 / 5,177 | 167.8 / 167.8 | 790 ms | 3.99 s |
 | v0.1.0 | 1–3 | 55 | 4,096 | 4,087 / 5,169 | 167.5 / 167.5 | 200 ms | 1.02 s |
 | v0.1.0 | 1–3 | 55 | 16,360 | 4,030 / 5,081 | 170.7 / 170.7 | 840 ms | 4.09 s |
-| Previous fast | 4–6 | 56 | 4,096 | 4,056 / 5,254 | 166.2 / 166.2 | 230 ms | 1.03 s |
-| Previous fast | 4–6 | 56 | 16,360 | 4,026 / 5,128 | 177.0 / 177.0 | 872 ms | 4.08 s |
+| Previous default | 4–6 | 56 | 4,096 | 4,056 / 5,254 | 166.2 / 166.2 | 230 ms | 1.03 s |
+| Previous default | 4–6 | 56 | 16,360 | 4,026 / 5,128 | 177.0 / 177.0 | 872 ms | 4.08 s |
 | v0.1.0 | 4–6 | 54 | 4,096 | 4,074 / 5,178 | 167.0 / 167.0 | 214 ms | 1.02 s |
 | v0.1.0 | 4–6 | 54 | 16,360 | 3,952 / 5,044 | 170.3 / 170.3 | 891 ms | 4.16 s |
-| Rebuilt fast | 1–3 | 50 | 4,096 | 4,914 / 5,185 | 167.8 / 167.8 | 45 ms | 0.85 s |
-| Rebuilt fast | 1–3 | 50 | 16,360 | 4,655 / 5,159 | 170.9 / 170.9 | 343 ms | 3.55 s |
-| Rebuilt accurate | 1–3 | 53 | 4,096 | 2,810 / 3,608 | 164.8 / 164.8 | 305 ms | 1.48 s |
-| Rebuilt accurate | 1–3 | 53 | 16,360 | 2,750 / 3,515 | 168.5 / 168.5 | 1,295 ms | 5.98 s |
+| Rebuilt Moeon | 1–3 | 50 | 4,096 | 4,914 / 5,185 | 167.8 / 167.8 | 45 ms | 0.85 s |
+| Rebuilt Moeon | 1–3 | 50 | 16,360 | 4,655 / 5,159 | 170.9 / 170.9 | 343 ms | 3.55 s |
+| Rebuilt Moeon (increased precision) | 1–3 | 53 | 4,096 | 2,810 / 3,608 | 164.8 / 164.8 | 305 ms | 1.48 s |
+| Rebuilt Moeon (increased precision) | 1–3 | 53 | 16,360 | 2,750 / 3,515 | 168.5 / 168.5 | 1,295 ms | 5.98 s |
 
 The first four rows use the public 79 °C target without a local expert profile. They use the v0.1.0 engine. The remaining rows use the Q8_0 draft head, a [local expert histogram](#build-a-local-expert-profile) and an 84 °C target. Those settings are specific to this machine. A different expert placement can change both timing and outputs.
 
-We compared the previous fast build (`7c9140d`) and v0.1.0 on matching requests, running the previous build first for three rounds and reversing the order for the two six-round runs. Scaled Q8 reduced median active prefill throughput by **1.45–1.87%** across the four comparisons. It [passed the independent accuracy checks](precision.md#scaled-q8-in-fast-prefill). The original fast profile had missed the four-text decode KL limit. The corrected build reproduced the validated Q8 scores exactly. Compared with the initial fast build, 17 of 18 generated reasoning streams changed. The single-token kernels are unchanged, but changed prompt states affect the generated tokens and draft acceptance.
+The previous build (`7c9140d`) and v0.1.0 ran matching requests with the default profile. The previous build ran first in the three-round comparison. The order reversed for the two six-round runs. Scaled Q8 reduced median active prefill throughput by **1.45–1.87%** across the four comparisons. It [passed the independent accuracy checks](precision.md#scaled-q8-in-the-default-profile). The original default profile had missed the four-text decode KL limit. The corrected build reproduced the validated Q8 scores exactly. Compared with the previous build, 17 of 18 generated reasoning streams changed. The single-token kernels are unchanged, but changed prompt states affect the generated tokens and draft acceptance.
 
-We [rebuilt the candidate from a source archive](results/am4-v010-release.json) and repeated the same three rounds. In fast mode, the request and response hashes matched the original candidate on all six uncached prompts and four follow-ups. The GPU started 5 °C cooler and paused less. With `--prefill accurate`, active prefill was about 30–32% slower than the rebuilt fast profile. Both profiles passed the two-client coding workflow.
+A [fresh build from a source archive](results/am4-v010-release.json) repeated the same three rounds. With the default profile, the request and response hashes matched the original candidate on all six uncached prompts and four follow-ups. The GPU started 5 °C cooler and paused less. On that binary, active prefill throughput was about 30–32% lower with Moeon (increased precision) (`--prefill accurate`) than with the default profile. Both profiles passed the two-client coding workflow.
 
-Tuned v0.1.0 with fast prefill exceeded 5,000 active prefill tok/s and 160 wall decode tok/s at both lengths. Sustained wall prefill remained below 5,000 tok/s at **both** lengths on this warmed card. The [cooler runs at `4287a64`](handoff.md#before-scaled-q8-at-4287a64) used earlier arithmetic. We retained the power limit, pacing and external guards. Further sustained prefill work is planned for v0.1.1.
+Tuned v0.1.0 with the default profile exceeded 5,000 active prefill tok/s and 160 wall decode tok/s at both lengths. Sustained wall prefill remained below 5,000 tok/s at **both** lengths on this warmed card. The [cooler runs at `4287a64`](handoff.md#before-scaled-q8-at-4287a64) used earlier arithmetic. The power limit, pacing and external guards stayed in place. Further sustained prefill work is planned for v0.1.1.
 
 In the [coding checks](results/am4-v010-agents.json), both six-turn sessions returned the expected calls and answers. Together they took 2.05 s with the text-only defaults, 2.10 s with the draft head at 79 °C and 1.82 s in the tuned configuration. On a separate eight-client burst, median combined throughput was 235.0 tok/s with the draft head at 79 °C and 269.6 tok/s in the tuned configuration. These rates include prompt processing and cooling. The clients generated 920 tokens altogether in each burst.
 
@@ -52,13 +52,13 @@ python3 tools/replay.py --cases 4k 16k --tokens 128 --rounds 6 --run 31014326 --
 
 ## Engine comparison on AM4
 
-We ran Moeon v0.1.0 at `07cb3e8` with the same external benchmark clients as the [eight-slot Pyroclast 0.6.3 run](#pyroclast-063-on-am4) at `4342abb`. We also sent those requests to [llama.cpp b13762 on Vulkan](#llamacpp-on-vulkan). The [measurements](results/am4-v010-engines.json) include all three timed rounds, the 12 functional checks, the settings and hashes of the reconstructed request bodies. We checked that both clients constructed the same requests and reproduced the published Pyroclast medians from the archived logs. These are separate runs on the same host.
+Moeon v0.1.0 at `07cb3e8` and [llama.cpp b13762 on Vulkan](#llamacpp-on-vulkan) replayed the requests from the [eight-slot Pyroclast 0.6.3 run](#pyroclast-063-on-am4) at `4342abb`. The [measurements](results/am4-v010-engines.json) include all three timed rounds, the 12 functional checks, the settings and hashes of the reconstructed request bodies. Both versions of the benchmark client constructed identical requests. Recalculating the Pyroclast medians from the archived logs reproduced the published numbers. These are separate runs on the same host.
 
 The test host had a 5700X, 96 GiB DDR4-3200 and a 24 GiB RX 7900 XTX. Moeon and Pyroclast used the same two [MXFP4_MOE shards](nemochonk.sha256), Q8_0 draft head and local expert histogram. Both servers allowed 65,536 positions, 16,384 input tokens per batch and eight conversations. The card had a 283 W cap. Both setups targeted 84 °C junction and 85 °C CPU. Moeon used the AM4 launcher with 4,872 resident expert slots and a 512 MiB prefix cache. Pyroclast loaded 4,891 slots. Its external pacing could pause the process while GPU work continued. Moeon paced internally. All rates include cooling.
 
 ### What the client measured
 
-For each configuration we started a fresh server on loopback. The [benchmark clients at `a1c0bbe`](https://github.com/tuukka-miettinen/Pyroclast/tree/a1c0bbef2b1121d3a86ad467b807b3ed2e621c66/tools) used marker `34b2ea43` for code and concurrent requests and nonce `a68c1225` for chat. We repeated the same sequence on all three engines.
+Each configuration started with a fresh server on loopback. The [benchmark clients at `a1c0bbe`](https://github.com/tuukka-miettinen/Pyroclast/tree/a1c0bbef2b1121d3a86ad467b807b3ed2e621c66/tools) used marker `34b2ea43` for code and concurrent requests and nonce `a68c1225` for chat. All three engines ran the same sequence.
 
 1. Warm up on code, then time three requests for one token after 1,058 fresh input tokens (1,068 on llama.cpp). Discard the readiness check.
 2. Repeat a 44-token question, a 4,096-token prompt and a 16,360-token prompt in that order three times. The latter prompts have 289 and 1,165 synthetic records. Use greedy generation, low reasoning effort and a 512-token cap. Every timed prompt had zero cached tokens.
@@ -69,19 +69,19 @@ Wait four seconds between cases or bursts. Each value below is a median of three
 
 | Engine and start junction | Code prefill, tok/s | Short decode, tok/s | 4K first token / text (s) | 16K first token / text (s) | 8 clients, tok/s |
 |---|---:|---:|---:|---:|---:|
-| Moeon fast, 37 °C | 1,957 | 155.1 | 0.82 / 2.47 | 3.20 / 5.26 | 299.3 |
-| Moeon fast, 56 °C | 1,966 | 151.6 | 1.04 / 2.68 | 4.08 / 6.14 | 296.8 |
-| Moeon accurate, 46 °C | 1,832 | 154.6 | 1.20 / 2.83 | 5.80 / 8.38 | 290.9 |
+| Moeon, 37 °C | 1,957 | 155.1 | 0.82 / 2.47 | 3.20 / 5.26 | 299.3 |
+| Moeon, 56 °C | 1,966 | 151.6 | 1.04 / 2.68 | 4.08 / 6.14 | 296.8 |
+| Moeon (increased precision), 46 °C | 1,832 | 154.6 | 1.20 / 2.83 | 5.80 / 8.38 | 290.9 |
 | Pyroclast 0.6.3, 48 °C | 2,158 | 148.4 | 1.01 / 2.76 | 3.66 / 6.67 | 169.9 |
 | llama.cpp Vulkan, 48 °C | 643 | 45.8 | 4.23 / — | 16.80 / — | 54.6 |
 
-The two fast runs started at different junction temperatures before loading the model. The nine single-stream replies and 24 concurrent replies matched between runs, including their finish reasons. Median cooling during the 16K prompt rose from under 5 ms to 847 ms. Prefill fell from 5,154 to 4,033 tok/s while decode shifted from 155.8 to 155.2 tok/s. Pyroclast had one run at these settings. Treat these differences as observations on this machine. For the text-only defaults and the shorter 128-token replay, see [the source preview measurements](#v010-source-preview). For a comparison with fixed token histories, see [numerical accuracy](precision.md#engine-comparison-on-am4).
+The two runs of the default Moeon profile started at different junction temperatures before model loading. The nine single-stream replies and 24 concurrent replies matched between runs, including their finish reasons. Median cooling during the 16K prompt rose from under 5 ms to 847 ms. Prefill fell from 5,154 to 4,033 tok/s while decode shifted from 155.8 to 155.2 tok/s. Pyroclast had one run at these settings. Treat these differences as observations on this machine. For the text-only defaults and the shorter 128-token replay, see [the source preview measurements](#v010-source-preview). For a comparison with fixed token histories, see [numerical accuracy](precision.md#engine-comparison-on-am4).
 
 ### llama.cpp on Vulkan
 
-The [run settings and measurements](results/am4-v010-engines.json) include the complete server arguments and the executable and library hashes for `llama-server` b13762. We used the Vulkan backend with the same model, Q8_0 draft head, 65,536-token context and eight slots. We enabled Flash Attention, a unified KV cache and `draft-mtp`, set both thread counts to eight and disabled prompt reuse. Across the three 4K requests it accepted 707 of 1,701 draft tokens. At 16K it accepted 824 of 1,933.
+The [run settings and measurements](results/am4-v010-engines.json) include the complete server arguments and the executable and library hashes for `llama-server` b13762. The Vulkan run used the same model, Q8_0 draft head, 65,536-token context and eight slots. The server used Flash Attention, a unified KV cache and `draft-mtp` with eight threads for both prefill and decode. Prompt reuse was disabled. Across the three 4K requests the server accepted 707 of 1,701 draft tokens. At 16K it accepted 824 of 1,933.
 
-The cache size selected by `--moe-cache-fit` exceeded the Vulkan buffer limit. We set `--moe-cache-mib 8064 --n-cpu-moe 36 --load-mode none`, leaving the last two routed layers on the GPU. We tried handling 0%, 62% and 100% of cache misses on the CPU. The 0% trial gave the highest rate on both a code prefill and a short decode capped at 160 tokens. We used that setting for all three full rounds. The preliminary trials do not count toward the medians.
+The cache size selected by `--moe-cache-fit` exceeded the Vulkan buffer limit. The benchmark used `--moe-cache-mib 8064 --n-cpu-moe 36 --load-mode none`, leaving the last two routed layers on the GPU. Three preliminary trials assigned 0%, 62% and 100% of cache misses to the CPU. The 0% trial gave the highest rate on both a code prefill and a short decode capped at 160 tokens. All three full rounds used that setting. The preliminary trials do not count toward the medians.
 
 An external wrapper started pausing at 79 °C junction with active fans and 72 °C during fan startup. Median paused time over the full request was 0.19 s at 4K and 1.47 s at 16K. Some GPU work can continue during those pauses. The other engines used an 84 °C target and a local expert placement profile that llama.cpp did not use. These are results for specific configurations on one machine.
 
@@ -107,17 +107,17 @@ The AM4 launcher also enables [faster cache adaptation for six to eight clients]
 
 The [v0.1.0 image and KV checks](results/am4-v010-release.json) used a Q8_0 draft head and an 82 °C junction target. The image server identified both colors after a 32,768-token log and restored all 32,852 positions on each repeat. In the overlap test, the client submitted a large image after it saw the first text at 122 ms. The server ran 48 interleaved steps and the largest gap between text events was 173 ms. The two-image reply matched at draft depths zero and three, with 54 of 121 proposed tokens accepted.
 
-In a separate [resident versus RAM-backed comparison](../examples/spill.rs), all 3,932,160 FP32 scores and three proposals matched. We also [interrupted a 16,384-token append](../examples/interrupt.rs) after a 196,608-token history to run a short stream. All 63,438,848 scores and three proposals matched their uninterrupted references across 239 interruptions.
+In a separate [resident versus RAM-backed comparison](../examples/spill.rs), all 3,932,160 FP32 scores and three proposals matched. Another test [interrupted a 16,384-token append](../examples/interrupt.rs) after a 196,608-token history to run a short stream. All 63,438,848 scores and three proposals matched their uninterrupted references across 239 interruptions.
 
 #### Earlier AM4 measurements
 
-The [AM4 image checks](results/am4-vision-spill.json) use the BF16 projector, fast prefill, a 65,536-position context, Q8_0 MTP and a one-block live KV window with a 1 GiB spill budget. Each image timing is one server-side observation. Queue time is separate. The first 224 × 224 image took 350 ms to the first token. A different image of the same size took 285 ms. Repeating the original prompt reused all 89 positions and took 0.17 ms. A 1,700 × 1,700 input, scaled to the maximum grid, took 5.17 s including text prefill. The encoder streams weights into two temporary buffers and can keep the worker busy during a large image.
+The [AM4 image checks](results/am4-vision-spill.json) use the BF16 projector, the default prefill profile, a 65,536-position context, Q8_0 MTP and a one-block live KV window with a 1 GiB spill budget. Each image timing is one server-side observation. Queue time is separate. The first 224 × 224 image took 350 ms to the first token. A different image of the same size took 285 ms. Repeating the original prompt reused all 89 positions and took 0.17 ms. A 1,700 × 1,700 input, scaled to the maximum grid, took 5.17 s including text prefill. The encoder streams weights into two temporary buffers and can keep the worker busy during a large image.
 
 The [vision test](../tools/vision.py) compared a two-image coding reply at MTP depths zero and three. The replies matched, with 54 out of 121 proposed tokens accepted. In another request, two pictures separated by job logs appeared in the correct order in the answer after 32,839 prompt positions. The server had moved 315 MiB of KV into RAM and staged 400 MiB back for wide prefills. A cached replay with drafting produced the same 35 tokens. A separate [resident versus streamed check](../examples/spill.rs) matched 2,097,152 FP32 scores and three proposals, including a rejected suffix across a page boundary.
 
 On four **cached** coding prompts with source lookup disabled, [draft.py](../tools/draft.py) checked depths zero through four and automatic depth. All six responses per prompt had the same content and finish reason. Automatic depth accepted 292 out of 405 proposals. Pooled throughput after the first token was 190.0 tok/s with automatic depth and 113.1 tok/s at depth zero. These short histories exercise different workloads from the fresh 4K and 16K HTTP replays.
 
-With source lookup enabled, [eight more cached prompts](results/am4-draft-check.json) tested two experimental draft policies against the default. We rotated the order for three rounds per prompt. For each prompt, all nine replies had the same content and finish reason. Each run generated 255 tokens after the first token. The timings include cooling.
+With source lookup enabled, [eight more cached prompts](results/am4-draft-check.json) tested two experimental draft policies against the default. The order rotated over three rounds per prompt. For each prompt, all nine replies had the same content and finish reason. Each run generated 255 tokens after the first token. The timings include cooling.
 
 | Automatic policy | Target passes for 6,120 tokens | MTP accepted / proposed | Pooled decode |
 | --- | ---: | ---: | ---: |
@@ -125,7 +125,7 @@ With source lookup enabled, [eight more cached prompts](results/am4-draft-check.
 | Keep the first guess and require 80% to try a second | 2,866 | 2,705 / 4,170 | 162.7 tok/s |
 | Same thresholds, drop a first guess below 35% | 2,883 | 2,688 / 3,950 | 161.7 tok/s |
 
-The second policy beat the current one on three of eight tasks. The third won on five. We kept the current policy. These figures describe cached coding requests with different histories. The fixed 4K and 16K measurements use different prompts.
+The second policy beat the current one on three of eight tasks. The third won on five. Moeon retained the existing policy. These figures describe cached coding requests with different histories. The fixed 4K and 16K measurements use different prompts.
 
 #### Interactive text during image processing
 
@@ -149,13 +149,13 @@ The [image encoder](../crates/moeon-hip/kernels/vision.h) now packs high and low
 
 The [projection check](../examples/vision.rs) compared all 40,808,448 FP32 values across eleven input sizes. Every bit matched. It also checked two images while a second conversation advanced after each of 31 encoder stages. To compare a later change, set `MOEON_MODEL` and `MOEON_MMPROJ`, run `cargo run --release --example vision -- --save DIR` before the change with a new directory and use `--check DIR` afterwards.
 
-We also started each server from scratch for the [32K draft check](setup.md#keeping-older-live-kv-pages-in-ram). After warming the prompt, we tried depth zero, depth three and automatic, then repeated them in reverse order. Both builds returned identical choices, finish reasons and proposal counts. At `8580c11` automatic drafting accepted 142 of 164 proposals and ran at 150.4 tok/s pooled, compared with 121.5 at depth three and 94.3 with drafting off. After mixed image and text traffic, the draft settings still agreed within each run, but the reply differed between runs. The two interleaved runs processed different numbers of text steps during projection. Match the starting state and batch schedule when checking a kernel change.
+Each server started from scratch for the [32K draft check](setup.md#keeping-older-live-kv-pages-in-ram). After the prompt warmup, each server ran depth zero, depth three and automatic depth, then repeated the sequence in reverse. Both builds returned identical choices, finish reasons and proposal counts. At `8580c11` automatic drafting accepted 142 of 164 proposals and ran at 150.4 tok/s pooled, compared with 121.5 at depth three and 94.3 with drafting off. After mixed image and text traffic, the draft settings still agreed within each run, but the reply differed between runs. The two interleaved runs processed different numbers of text steps during projection. Match the starting state and batch schedule when checking a kernel change.
 
 ### Full-window retrieval and edits
 
 A million-token limit tells you what fits. To test a follow-up turn, [context.py](../tools/context.py) puts a six-digit code 5% of the way into a synthetic job log. It asks for the code, changes only the last instruction and asks for the same code prefixed with `PASS-`. Reasoning is off. Both answers have to match exactly and stop normally.
 
-The [earlier AM4 runs](results/am4-full-window.json) and the [v0.1.0 check](results/am4-v010-release.json) used fast prefill, the Q8_0 draft head and the [long-context launcher settings](setup.md#keeping-older-live-kv-pages-in-ram). We allowed up to 8 GiB of live KV in RAM, kept at least the last 131,072 positions on the GPU and set `MOEON_CACHE_MIB=16384`. The latter limits how much history can be retained across requests. The default 512 MiB cannot retain a full window.
+The [earlier AM4 runs](results/am4-full-window.json) and the [v0.1.0 check](results/am4-v010-release.json) used the default prefill profile, the Q8_0 draft head and the [long-context launcher settings](setup.md#keeping-older-live-kv-pages-in-ram). Both configurations allowed up to 8 GiB of live KV in RAM, kept at least the last 131,072 positions on the GPU and set `MOEON_CACHE_MIB=16384`. The latter limits how much history can be retained across requests. The default 512 MiB cannot retain a full window.
 
 | Revision | Input tokens | First text, cold | Cold prefill, tok/s | Positions reused | New positions | First text after edit | Answers correct |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
@@ -168,9 +168,9 @@ The [earlier AM4 runs](results/am4-full-window.json) and the [v0.1.0 check](resu
 
 Each row covers one cold request and one edit. At `b1eb35c` the edit gathered selected KV rows directly from RAM. This avoided staging 7,280 MiB of complete layer data on that turn. The staging counter excludes the selected reads over PCIe. By `61d7255` the server could [exclude low-scoring keys](#adding-tokens-to-a-245760-token-history) during prefill. The three earlier million-token runs peaked at 8,190 MiB of live KV in RAM and 1,638 MiB of GPU index data. They spent 490, 482 and 167 seconds respectively pacing for temperature across both requests. Available system memory stayed above 19 GiB and swap usage did not increase.
 
-On v0.1.0 we used the [same test sequence](handoff.md#million-token-sessions-images-and-concurrency) with an 82 °C junction target, a local expert profile and the 283 W cap. Prefill and the edit included 192 seconds of cooling. RAM held 8,190 MiB of KV with 1,638 MiB of index data on the GPU. The server reduced GPU-resident expert slots from 4,872 to 2,880. Over the entire check the external monitor recorded an 88 °C junction peak and at least 21,235 MiB of available host RAM.
+Moeon v0.1.0 ran the [same test sequence](handoff.md#million-token-sessions-images-and-concurrency) with an 82 °C junction target, a local expert profile and the 283 W cap. Prefill and the edit included 192 seconds of cooling. RAM held 8,190 MiB of KV with 1,638 MiB of index data on the GPU. The server reduced GPU-resident expert slots from 4,872 to 2,880. Over the entire check the external monitor recorded an 88 °C junction peak and at least 21,235 MiB of available host RAM.
 
-Four branches on this cached history returned the correct codes in 3.73 s total. We then warmed a Rust prompt of 1,048,323 tokens and generated 128 tokens per draft setting with source lookup disabled. Reply and finish reason matched across all three settings. After the first token, throughput was 50.1 tok/s with drafting off, 73.1 at depth three and 84.9 at automatic depth. Automatic depth accepted 75 of 102 proposals. Each setting ran once.
+Four branches on this cached history returned the correct codes in 3.73 s total. The next test warmed a Rust prompt of 1,048,323 tokens and generated 128 tokens per draft setting with source lookup disabled. Reply and finish reason matched across all three settings. After the first token, throughput was 50.1 tok/s with drafting off, 73.1 at depth three and 84.9 at automatic depth. Automatic depth accepted 75 of 102 proposals. Each setting ran once.
 
 The edit saved a long prefill because almost the whole prompt matched. Changing the system message or tool definitions near the beginning can lose that reuse. Retrieving one code in a repetitive log does not measure comprehension of a million tokens of source code.
 
@@ -205,7 +205,7 @@ At `35ce735` each branch reused 65,280 cached positions. The server processed th
 
 #### Streaming a coding reply during a long append
 
-The [interleaving test](../tools/interleave.py) sent a 384-token coding request and extended a 131,072-token log by 16,384 tokens. The server reused 130,816 positions. It kept the newest eight 4,096-token blocks on the GPU and allowed 1 GiB of old KV in RAM. We tested both arrival orders once on each build. Both replies had identical SHA-256 digests across all four runs.
+The [interleaving test](../tools/interleave.py) sent a 384-token coding request and extended a 131,072-token log by 16,384 tokens. The server reused 130,816 positions. It kept the newest eight 4,096-token blocks on the GPU and allowed 1 GiB of old KV in RAM. Each build ran both arrival orders once. Both replies had identical SHA-256 digests across all four runs.
 
 | First request | Revision | First coding text | 95th percentile gap | Longest gap | Coding reply | Log reply |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
@@ -301,7 +301,7 @@ The [cached index kernels](../crates/moeon-hip/kernels/index.h) at `4722d75` eva
 
 These are median device times for one scoring kernel on shuffled GPU pages. Selection, attention, the rest of the model and HTTP add more time. The [90 synthetic comparisons](results/am4-cached-index.json) covered both ordinary pages and a mix with compact index copies. Every FP32 score matched before timing. The [index example](../examples/index.rs) also checks mixed sessions, ties and the switch to sparse attention. Both prompt profiles reproduced their respective quick baselines, including 30 draft proposals each.
 
-In a [warm HTTP comparison](results/am4-long-draft.json) we replaced the question at the end of a 131,072-token log with the Rust task from [draft.py](../tools/draft.py). Both servers had 990 MiB of KV pages in RAM and 198 MiB of compact indices in VRAM. All 12 replies had the same choice and finish reason. Rates in tokens per second cover the 127 tokens after the first. Each cell represents one run.
+The [warm HTTP comparison](results/am4-long-draft.json) replaced the question at the end of a 131,072-token log with the Rust task from [draft.py](../tools/draft.py). Both servers had 990 MiB of KV pages in RAM and 198 MiB of compact indices in VRAM. All 12 replies had the same choice and finish reason. Rates in tokens per second cover the 127 tokens after the first. Each cell represents one run.
 
 | Server | Off | Depth 1 | Depth 2 | Depth 3 | Depth 4 | Automatic |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -310,7 +310,7 @@ In a [warm HTTP comparison](results/am4-long-draft.json) we replaced the questio
 
 Automatic drafting accepted 82 of 105 proposals in 45 passes on each build. Depth four saved three more passes but needed 167 proposals. Source lookup was off. The newer build also changed the timing of concurrent admissions. Each server first answered all 14 branch questions correctly in bursts of four, two and eight requests. Repeated branches could reuse earlier answers' prompt checkpoints.
 
-On the 1,048,320-token log at `61d7255`, four concurrent branches retrieved the correct code in 3.89 seconds total. We then warmed the Rust prompt and repeated the same [draft check](results/am4-long-draft.json). All three 128-token responses matched, including the finish reason. Automatic depth was fastest in this one sequence. It verified 37 fewer proposals than depth three while needing four more target passes.
+On the 1,048,320-token log at `61d7255`, four concurrent branches retrieved the correct code in 3.89 seconds total. The same [draft check](results/am4-long-draft.json) ran again after the Rust prompt warmup. All three 128-token responses matched, including the finish reason. Automatic depth was fastest in this one sequence. It verified 37 fewer proposals than depth three while needing four more target passes.
 
 | Draft depth | Decode, tok/s | Target passes | Accepted | Proposed |
 | --- | ---: | ---: | ---: | ---: |
@@ -320,7 +320,9 @@ On the 1,048,320-token log at `61d7255`, four concurrent branches retrieved the 
 
 ### AM4 prefill and generation
 
-#### Fast prefill and decode over HTTP
+<a id="fast-prefill-and-decode-over-http"></a>
+
+#### HTTP prefill and decode with Moeon
 
 The [three-round replay at `a77dc71`](results/am4-http-phases.json) used a fresh server, the Q8_0 draft head, an 84 °C junction target and one second between requests. The six requests alternated between 4,096 and 16,360 tokens. Each had zero prompt cache hits and generated 128 reasoning tokens before reaching the limit. These measurements cover throughput. None produced visible text.
 
@@ -335,7 +337,9 @@ Each column gives the median of the individual requests. Active rates exclude [c
 
 For each solo request the two pause counters summed to the change in the server's cumulative pause time within 0.001 ms. A one-token completion and two simultaneous clients also exercised the counters. The [handoff](handoff.md) describes how to repeat the run and compare it with longer agent tasks.
 
-#### Fast prefill at fixed inputs
+<a id="fast-prefill-at-fixed-inputs"></a>
+
+#### Moeon prefill with fixed inputs
 
 The [paired prefill runs](results/am4-prefill-pairs.json) isolate two changes in `a04e938`. The large Q8 projections now reuse activation fragments across a 64-column step. In long recurrent batches, the GPU applies the output gate just before normalization, after the serial state updates. These two changes preserve the order of the floating-point operations for each output.
 
@@ -346,11 +350,13 @@ The [paired prefill runs](results/am4-prefill-pairs.json) isolate two changes in
 
 These are median forward-pass rates on the AM4 profile at an 84 °C junction target. Wall time includes cooling. Active time subtracts the engine's cooling pauses. Each process cycled through the control four times and each of the three variants three times, restoring the initial expert placement between runs. The longer input repeats the fixed 4K fixture. All 13 passes at each length agreed on the final logit digest, resident rows, transfers, promotions and CPU assignments. Neither change alone improved median active throughput at 4K. The combination improved it by 1.5% at 4K and 2.6% at 16K. These runs exclude tokenization and HTTP overhead.
 
-#### Accurate prefill over HTTP
+<a id="accurate-prefill-over-http"></a>
 
-The timings below for `4da23cd` use the arithmetic now selected by `--prefill accurate`. The current default is [fast prefill](setup.md#choosing-a-prefill-profile).
+#### HTTP prefill with increased precision
 
-We measured [`4da23cd`](results/am4-4da23cd-prefill.json) on the Ryzen 7 5700X and 283 W RX 7900 XTX using the AM4 profile above. A single client sent uncached prompts to a fresh local server over three rounds. The table shows medians including cooling. Generation starts after the first token. All 14 response digests, including warm-ups, matched the archived `531b1fb` run.
+The timings for `4da23cd` use the arithmetic available today in [Moeon (increased precision)](setup.md#choosing-a-prefill-profile) with `--prefill accurate`.
+
+Build [`4da23cd`](results/am4-4da23cd-prefill.json) ran on the Ryzen 7 5700X and 283 W RX 7900 XTX using the AM4 profile above. A single client sent uncached prompts to a fresh local server over three rounds. The table shows medians including cooling. Generation starts after the first token. All 14 response digests, including warm-ups, matched the archived `531b1fb` run.
 
 | Prompt tokens | Prefill, tok/s | First token, ms | Generation, tok/s |
 | ---: | ---: | ---: | ---: |
@@ -373,17 +379,17 @@ A separate fixed-input test varied which [FP16 rounding residuals](precision.md#
 | Round both | 4,150 | 3,048 | 11,444 | 74 | 0.0003608 |
 | Ordinary panels and experts | 4,919 | 3,598 | 11,451 | 68 | 0.0003560 |
 
-The [individual runs and per-set results](results/am4-4da23cd-prefill.json) use a single diagnostic build based on `700e435` with the new pacing. We interleaved four controls and three runs per variant, restoring the initial expert placement for each 4,096-token replay. Active time excludes explicit cooling pauses. These back-to-back replays can change expert routes when the scores differ.
+The [individual runs and per-set results](results/am4-4da23cd-prefill.json) use a single diagnostic build based on `700e435` with the new pacing. The test interleaved four controls with three runs per variant and restored the initial expert placement for each 4,096-token replay. Active time excludes explicit cooling pauses. These back-to-back replays can change expert routes when the scores differ.
 
-We scored the last 384 positions on each of the [30 reference texts](precision.md#results-on-30-texts) separately from timing. The standard path in the diagnostic build reproduced all 3,019,898,880 archived FP32 scores. Every experimental variant changed greedy choices. Rounding just the activations also raised mean KL on the cross-check set to 0.0005413 nats, above the 0.0005 limit. These tests measure numerical fidelity to the quantized weights. They cannot establish the quality of generated answers.
+A separate accuracy check scored the last 384 positions of each of the [30 reference texts](precision.md#results-on-30-texts). The standard path in the diagnostic build reproduced all 3,019,898,880 archived FP32 scores. Every experimental variant changed greedy choices. Rounding just the activations also raised mean KL on the cross-check set to 0.0005413 nats, above the 0.0005 limit. These tests measure numerical fidelity to the quantized weights. They cannot establish the quality of generated answers.
 
 On the [four texts also scored with Pyroclast 0.6.3](precision.md#four-fixed-texts-on-am4), standard moeon and Pyroclast agreed directly on 1,528 of 1,536 top choices. Against FP64, standard moeon matched 1,535, Pyroclast matched 1,527 and the ordinary panels and experts variant matched 1,525. The last variant changes how moeon handles rounding. Pyroclast also differs in attention, routing and other operations.
 
 ### Pyroclast 0.6.3 on AM4
 
-We built [upstream Pyroclast at `4342abb`](https://github.com/AlienTekOrigin/Pyroclast/tree/4342abbb6a2b88ce3113271adae40358f38be56d) without source changes for the RX 7900 XTX. It identifies itself as 0.6.3. We used the same Ryzen 7 5700X, 96 GiB DDR4-3200, 283 W cap, Uncensored MXFP4_MOE weights, Q8_0 draft and local expert histogram as the [standard moeon run](#http-and-agent-results-on-aa827b9).
+The comparison used [upstream Pyroclast at `4342abb`](https://github.com/AlienTekOrigin/Pyroclast/tree/4342abbb6a2b88ce3113271adae40358f38be56d) built for the RX 7900 XTX without source changes. It identifies itself as 0.6.3. The test used the same Ryzen 7 5700X, 96 GiB DDR4-3200, 283 W cap, Uncensored MXFP4_MOE weights, Q8_0 draft and local expert histogram as the [standard moeon run](#http-and-agent-results-on-aa827b9).
 
-These are medians from [three rounds per configuration](results/am4-pyroclast-063.json). All four columns use one configuration each. The first three configurations allowed 65,536 tokens of context. We measured one stream at a time except for the eight-client bursts. Each configuration started with a fresh server. The client waited four seconds after each request or burst. The [clients](#comparing-the-previous-engine) sent identical prompts with zero cached tokens in the sequential speed tests. Generated text and output lengths differed. Generation counts tokens after the first token. The combined rate includes the prompts and all 1,024 output tokens.
+These are medians from [three rounds per configuration](results/am4-pyroclast-063.json). All four columns use one configuration each. The first three configurations allowed 65,536 tokens of context. Only the eight-client bursts ran more than one stream at a time. Each configuration started with a fresh server. The client waited four seconds after each request or burst. The [clients](#comparing-the-previous-engine) sent identical prompts with zero cached tokens in the sequential speed tests. Generated text and output lengths differed. Generation counts tokens after the first token. The combined rate includes the prompts and all 1,024 output tokens.
 
 | Median | moeon `aa827b9` | Pyroclast, 8 slots | Pyroclast, 1 slot | Pyroclast, previous settings |
 | --- | ---: | ---: | ---: | ---: |
@@ -399,7 +405,7 @@ These are medians from [three rounds per configuration](results/am4-pyroclast-06
 
 The first two columns are the closest match. Both had eight slots, a 16,384-token batch limit, an 84 °C junction target and an 85 °C CPU target. The AM4 launcher configured 4,872 permanent expert slots. Pyroclast loaded 4,891 with eight chat slots and 4,957 with one. The final column used 524,288 tokens of context, eight chat slots, 4,885 resident experts and the supported subset of the [older AM4 fork's settings](#comparing-the-previous-engine). The exact flags are in the results file. The fork's earlier 157.4 tok/s at 4K came from a different build, so this comparison cannot isolate a version change.
 
-moeon paces work inside the engine, with extra headroom on long prompts. The external wrapper paused the unmodified Pyroclast process while already queued GPU work could continue. The first one-slot attempt hit the 89 °C junction cutoff during the first 16K prefill. We excluded that attempt and started cooling at 79 °C through the first token and 82 °C afterward for the last two columns. All times include cooling. Those changes make the one-slot and previous-settings results unsuitable for isolating the cost of a slot or the effect of a specific tuning flag.
+Moeon paces work inside the engine, with extra headroom on long prompts. The external wrapper paused the unmodified Pyroclast process while already queued GPU work could continue. The first one-slot attempt hit the 89 °C junction cutoff during the first 16K prefill. The table excludes that attempt. For the last two columns, the wrapper started cooling at 79 °C through the first token and at 82 °C afterward. All times include cooling. Those changes make the one-slot and previous-settings results unsuitable for isolating the cost of a slot or the effect of a specific tuning flag.
 
 Across all nine individual replies, moeon generated 138.9 tok/s after the first token of each reply. Pyroclast generated 133.9, 136.5 and 136.7 tok/s in the table’s order. Both eight-slot Pyroclast runs and the moeon run passed all 12 correctness checks. The one-slot test only measured speed. The completed Pyroclast runs peaked at 85, 87 and 88 °C junction with no increase in swap use.
 
@@ -409,15 +415,15 @@ The [standard build at `77b46d1`](results/am4-77b46d1-accuracy.json) met the [to
 
 The [corrections](precision.md#what-changed-in-the-standard-build) change scores and can change generated text. The first step improved GPU activations and retained rounding residuals for early Q8_0 projections. The final step shortened the Q8_0 partial sums, retained more precision in grouped MXFP4 experts and attention, and used current FP32 keys for the sparse attention index. The engine keeps a 16-bit KV cache.
 
-We ran the public [precision tool](precision.md#replaying-a-text) with a fresh engine for each of 61 captures. All 6,145,703,936 FP32 scores matched the prototype we selected before scoring the held-out texts. Tests of 321- and 4,097-token inputs matched another 33,554,432 FP32 scores across both modes. For the separate long-context comparison, the GPU guard stopped a mixed run at 89 °C with a 76 °C junction target. Rerunning from scratch at a 66 °C target, mixed CPU/GPU and GPU-only repeats on the final build reproduced all 29,884,416 FP32 logits, 300 draft proposals and the recorded expert traffic.
+The public [precision tool](precision.md#replaying-a-text) ran with a fresh engine for each of 61 captures. All 6,145,703,936 FP32 scores matched the prototype selected before scoring the held-out texts. Tests of 321- and 4,097-token inputs matched another 33,554,432 FP32 scores across both modes. For the separate long-context comparison, the GPU guard stopped a mixed run at 89 °C with a 76 °C junction target. Rerunning from scratch at a 66 °C target, mixed CPU/GPU and GPU-only repeats on the final build reproduced all 29,884,416 FP32 logits, 300 draft proposals and the recorded expert traffic.
 
 A [quick replay](precision.md#quick-check-for-performance-changes) matched 12,845,056 FP32 logits, three greedy choices and 30 draft proposals in 39.09 seconds including loading and cleanup. The same check rejected a baseline saved before the final numerical correction.
 
-We also ran the [workspace checks](../examples/workspace.rs) with batch limits of 4,096 and 16,384. Across both, temporary expert storage preserved 60,030,976 FP32 scores and 592 draft proposals. The [long smoke test](../examples/smoke.rs) retrieved the requested value after 2,425 input tokens and restored all 16 split positions bit for bit. Batch shape still matters. Running a prompt alone versus packed or split changed individual scores by up to 0.00022125 or 0.00012112, respectively. The [cached HTTP comparison](../tools/compare.py) matched all 24 replies with and without speculation.
+The [workspace checks](../examples/workspace.rs) ran with batch limits of 4,096 and 16,384. Across both, temporary expert storage preserved 60,030,976 FP32 scores and 592 draft proposals. The [long smoke test](../examples/smoke.rs) retrieved the requested value after 2,425 input tokens and restored all 16 split positions bit for bit. Batch shape still matters. Running a prompt alone versus packed or split changed individual scores by up to 0.00022125 or 0.00012112, respectively. The [cached HTTP comparison](../tools/compare.py) matched all 24 replies with and without speculation.
 
 #### Identical input replay
 
-The [replay results](results/am4-77b46d1-replay.json) include three runs of each build, rotating their order across rounds. Each consumes the same 4,096 prompt tokens, then replays 193 fixed steps with 521 target rows and 404 committed tokens. We kept the AM4 workers, Q8_0 MTP, `--hot 174`, 16K batch limit, 512 MiB reserve, default 79 °C junction target and 85 °C CPU target fixed. The drafter runs at each step. The replay fixes the target inputs and how many tokens to keep, so changes in answer length cannot explain the timing differences. Wall times include cooling. Active times exclude engine pauses.
+The [replay results](results/am4-77b46d1-replay.json) include three runs of each build, rotating their order across rounds. Each consumes the same 4,096 prompt tokens, then replays 193 fixed steps with 521 target rows and 404 committed tokens. All runs used the same AM4 workers, Q8_0 MTP, `--hot 174`, 16K batch limit, 512 MiB reserve, default 79 °C junction target and 85 °C CPU target. The drafter runs at each step. The replay fixes the target inputs and how many tokens to keep, so changes in answer length cannot explain the timing differences. Wall times include cooling. Active times exclude engine pauses.
 
 | Median | Earlier `aa3a5ea` | First correction `5e43d3d` | Final `77b46d1` | Final vs earlier |
 | --- | ---: | ---: | ---: | ---: |
@@ -431,11 +437,11 @@ The [replay results](results/am4-77b46d1-replay.json) include three runs of each
 
 The active prefill change from the first correction to the final one was −30.1%. The corresponding change in active generation was −0.1%. These differences cover three runs per build on one machine.
 
-The active decode ranges overlapped. On `aa3a5ea` we measured 150.23–151.25 tok/s, and on `77b46d1` we measured 150.06–150.54 tok/s. With cooling included the ranges were 149.03–150.53 and 133.17–141.01 tok/s. Retain the cooling time when estimating how long a user waits.
+The active decode ranges overlapped. `aa3a5ea` reached 150.23–151.25 tok/s and `77b46d1` reached 150.06–150.54 tok/s. With cooling included the ranges were 149.03–150.53 and 133.17–141.01 tok/s. Retain the cooling time when estimating how long a user waits.
 
 #### Where prefill time went
 
-We also collected [diagnostic timings](results/am4-77b46d1-replay.json) on the same 4,096 tokens at a 78 °C GPU target. With `MOEON_TRACE=1` the intervals ending in `panel_split` accounted for 811.1 ms of GPU stream time. An interval includes work since the previous timestamp. Some of that work is packing or waiting.
+The [diagnostic timings](results/am4-77b46d1-replay.json) cover the same 4,096 tokens at a 78 °C GPU target. With `MOEON_TRACE=1` the intervals ending in `panel_split` accounted for 811.1 ms of GPU stream time. An interval includes work since the previous timestamp. Some of that work is packing or waiting.
 
 A separate run with `MOEON_PROFILE_MIN=320` synchronized after individual launches. The compensated products (`panel_split`) took 763.5 ms. Packing inputs (`panel_split_x`) took 26.7 ms and packing weights (`panel_split_w`) took 18.5 ms. The two compensated expert kernels `staged_split_up` and `column_split` took 88.1 and 83.9 ms. These are single measurements with extra synchronization. Use them to prioritize experiments, then measure the complete prompt again with both timers off.
 
@@ -453,7 +459,7 @@ The larger tile increased active prefill throughput. With cooling included, pref
 
 #### Live HTTP results
 
-We ran the full [201-request suite](results/am4-77b46d1.json) on both builds with the [AM4 settings](#am4-profile), an 85 °C CPU target and an explicit **70 °C GPU junction target**. The first attempt on `77b46d1` at 84 °C returned no timings or text on the first 16K request. The supervisor observed 88 °C and did not trip. The cause was not recorded. At 78 °C the supervisor stopped the second 16K request at 89 °C. Both incomplete attempts are excluded. We kept the engine and supervisor limits unchanged and lowered the GPU target only for these tests.
+Both builds ran the full [201-request suite](results/am4-77b46d1.json) with the [AM4 settings](#am4-profile), an 85 °C CPU target and an explicit **70 °C GPU junction target**. The first attempt on `77b46d1` at 84 °C returned no timings or text on the first 16K request. The supervisor observed 88 °C and did not trip. The cause was not recorded. At 78 °C the supervisor stopped the second 16K request at 89 °C. Both incomplete attempts are excluded. The lower GPU target applied only to these tests. The engine and supervisor limits stayed unchanged.
 
 The [older 84 °C results](#standard-profile-verification-on-am4) use less cooling. The engine starts cooling large prompts three degrees below the configured junction target, or earlier when the fans are idle. Use the paired measurements below to judge the change. The two builds spent 48.19 and 52.62 seconds cooling across their respective suites. The medians include cooling. Pooled generation divides all tokens after the first token of each of the nine single replies by the corresponding total decode time. Eight clients ran in three bursts with four seconds between them.
 
@@ -477,28 +483,28 @@ The reply digests matched `dcca809` in 20 of 26 sequential requests and 14 of 24
 
 All 12 sanity checks, 126 workflow turns, 18 exact rewrites and the Pi and Hermes tool calls passed. Median workflow times with one, two and four clients were 1.72, 3.04 and 4.80 seconds. For `77b46d1` the supervisor recorded peaks of 88 °C GPU junction and 67.1 °C CPU, with 0 MiB of swap growth.
 
-In a separate [HTTP replay](#repeatable-http-measurements), we started the same `77b46d1` server twice with the 70 °C GPU target. Two rounds per start, a 128-token limit and a four-second pause produced 24 uncached requests per run. All request and reply digests, token counts and finish reasons matched. Median 4K generation still varied from 100.1 to 96.2 tok/s. Repeat small timing gains before drawing conclusions.
+A separate [HTTP replay](#repeatable-http-measurements) used two fresh starts of the same `77b46d1` server with the 70 °C GPU target. Two rounds per start, a 128-token limit and a four-second pause produced 24 uncached requests per run. All request and reply digests, token counts and finish reasons matched. Median 4K generation still varied from 100.1 to 96.2 tok/s. Repeat small timing gains before drawing conclusions.
 
 ### Precision checks on AM4
 
 The following measurements and the [original four-text comparison](precision.md#four-fixed-texts-on-am4) predate the correction above. They distinguish agreement with llama.cpp and Pyroclast from agreement with the independent CPU calculation. The [accuracy testing guide](precision.md#replaying-a-text) explains how to record and compare the scores.
 
-To check agreement with the upstream build above, we fed both engines the same 4,499 token IDs from a record summary and a recorded continuation. Each engine processed 4,095 tokens together and then one token at a time. We saved all 262,144 scores after each step, starting at a context length of 4,096. We bypassed chat formatting, sampling and speculation. Forcing the same history prevents one disagreement from changing the inputs at later positions.
+For the comparison with the upstream build above, both engines received the same 4,499 token IDs from a record summary and a recorded continuation. Each engine processed 4,095 tokens together and then one token at a time. The replay saved all 262,144 scores after each step, starting at a context length of 4,096. It bypassed chat formatting, sampling and speculation. Forcing the same history prevents one disagreement from changing the inputs at later positions.
 
 The highest-scoring tokens agreed at 400 of 404 positions (99.0%). At all four disagreements the same two tokens traded first and second place. This measures agreement on one sequence. To decide which scores are closer to the model computation, compare both with an independent implementation using the same decoded weights and higher-precision arithmetic. For a performance change within moeon, the [precision rule](../README.md#accuracy-first) requires an exact match against the unchanged build.
 
-For a second comparison we replayed the same IDs in llama.cpp `b13762` on the eight-core AVX2 CPU backend with Flash Attention enabled and weight repacking disabled. We changed only the requested key and value cache types. Both runs used the same quantized GGUF weights. The mixed CPU/GPU moeon replay used 4,648 resident slots (`--hot 166`). The saved scores from `6909c4a` match the earlier moeon replay bit for bit.
+A second comparison replayed the same IDs in llama.cpp `b13762` on the eight-core AVX2 CPU backend with Flash Attention enabled and weight repacking disabled. Only the requested key and value cache types changed. Both runs used the same quantized GGUF weights. The mixed CPU/GPU moeon replay used 4,648 resident slots (`--hot 166`). The saved scores from `6909c4a` match the earlier moeon replay bit for bit.
 
 | Replay | Same choice as llama.cpp, FP16 cache | Same choice as llama.cpp, FP32 cache | Mean probability distance, FP16 / FP32 |
 | --- | ---: | ---: | ---: |
 | moeon | 401/404 (99.26%) | 399/404 (98.76%) | 1.284% / 1.428% |
 | Pyroclast 0.6.3, original capture | 401/404 (99.26%) | 400/404 (99.01%) | 1.501% / 1.550% |
 
-For context, 99% agreement on this replay allows up to four different choices per column. The two llama.cpp runs differed on six positions. Pyroclast picked a different token at one position when we repeated the same launch settings. Probability distance is the mean total variation distance between next-token distributions, calculated over the entire vocabulary at each position. It measures how much probability mass moved, even when the winner stayed the same.
+For context, 99% agreement on this replay allows up to four different choices per column. The two llama.cpp runs differed on six positions. Pyroclast picked a different token at one position on a repeat run with the same launch settings. Probability distance is the mean total variation distance between next-token distributions, calculated over the entire vocabulary at each position. It measures how much probability mass moved, even when the winner stayed the same.
 
 A separate CPU evaluator decoded the GGUF weights and computed the first 16 predictions in FP64. Both moeon and Pyroclast agreed with all 16 winners. These short histories precede the 404 positions above and cannot settle their disagreements.
 
-We then ran the **entire 4,499-token history** through the FP64 evaluator. It computed the projections, recurrent state, attention, expert selection and KV cache in double precision. It retained the quantization in the supplied weights and converted the final scores to FP32 for storage. On 191 queries in block 22, more than one key tied at the sparse attention cutoff. Resolving those ties by position or by GPU lane order gave the same 404 winners.
+The FP64 evaluator then processed the **entire 4,499-token history**. It computed the projections, recurrent state, attention, expert selection and KV cache in double precision. It retained the quantization in the supplied weights and converted the final scores to FP32 for storage. On 191 queries in block 22, more than one key tied at the sparse attention cutoff. Resolving those ties by position or by GPU lane order gave the same 404 winners.
 
 | Output compared with FP64 | Same first choice | Mean KL in nats | Change in next-token loss, nats/token |
 | --- | ---: | ---: | ---: |
@@ -518,7 +524,7 @@ The [FP32 verification build](precision.md#using-the-fp32-profile) came closer t
 
 #### Fixed 4K replay
 
-We alternated three runs of each profile, starting with FP32. We processed 4,096 prompt tokens, then replayed 193 verification steps with 521 target rows and 404 committed tokens. The prompts and retained tokens were fixed. Model loading and warmup are excluded. The [individual measurements](results/am4-fp32.json) include cooling, active time and resident slot counts.
+The benchmark alternated profiles for three runs each, starting with FP32. Each run processed 4,096 prompt tokens, then replayed 193 verification steps with 521 target rows and 404 committed tokens. The prompts and retained tokens were fixed. Model loading and warmup are excluded. The [individual measurements](results/am4-fp32.json) include cooling, active time and resident slot counts.
 
 | Median | Standard | FP32 |
 | --- | ---: | ---: |
@@ -535,7 +541,7 @@ At `--hot 174` both builds started with 4,872 permanent expert slots. Reserving 
 
 #### Local HTTP comparison
 
-We also ran [the public replay](../tools/replay.py) against a fresh server for each build with `--hot 166`. These are medians of just two rounds with uncached prompts, four seconds between cases and up to 128 output tokens per reply. Generation rates exclude the first token. The eight-client rate includes the full bursts.
+The [public replay](../tools/replay.py) ran against a fresh server for each build with `--hot 166`. These are medians of just two rounds with uncached prompts, four seconds between cases and up to 128 output tokens per reply. Generation rates exclude the first token. The eight-client rate includes the full bursts.
 
 | Median | Standard | FP32 |
 | --- | ---: | ---: |
@@ -554,7 +560,7 @@ In a separate [cached prompt check](../tools/compare.py), all 24 choices within 
 
 ### Standard profile verification on AM4
 
-We repeated the [201-request suite](results/am4-dcca809.json) on the standard build at `dcca809`. The settings matched [the earlier run on `e487731`](results/am4-e487731.json), including `--hot 174`, 84 °C GPU junction and 85 °C CPU targets. The reply digests matched for all 26 sequential requests and all 24 concurrent streams, compared by round and client. The expert traffic counters also matched for every sequential request and each of the three bursts. Both runs had 4,550 permanent expert slots after these 50 requests and 4,615 after the full suite.
+The standard build at `dcca809` ran the [201-request suite](results/am4-dcca809.json) again. The settings matched [the earlier run on `e487731`](results/am4-e487731.json), including `--hot 174`, 84 °C GPU junction and 85 °C CPU targets. The reply digests matched for all 26 sequential requests and all 24 concurrent streams, compared by round and client. The expert traffic counters also matched for every sequential request and each of the three bursts. Both runs had 4,550 permanent expert slots after these 50 requests and 4,615 after the full suite.
 
 | Median over three rounds | Short | 4K | 16K |
 | --- | ---: | ---: | ---: |
@@ -566,7 +572,7 @@ Across all nine single replies, generation after the first token averaged 149.9 
 
 #### Continuous load with eight clients
 
-On a fresh server we repeated the [timed eight-client replay](#repeatable-http-measurements) with no gaps between bursts and a 128-token cap per request. The [ten-minute run](results/am4-dcca809-sustained.json) completed 984 uncached requests in 123 bursts and returned 122,104 tokens in 601.73 seconds, **202.9 tok/s combined**. This includes prompt processing, cooling, client overhead and completion of the final burst. The prompts differ from the three-round suite above.
+The [timed eight-client replay](#repeatable-http-measurements) ran repeatedly against a fresh server with no gaps between bursts and a 128-token cap per request. The [ten-minute run](results/am4-dcca809-sustained.json) completed 984 uncached requests in 123 bursts and returned 122,104 tokens in 601.73 seconds, **202.9 tok/s combined**. This includes prompt processing, cooling, client overhead and completion of the final burst. The prompts differ from the three-round suite above.
 
 Cooling accounted for 148.87 seconds (24.7%). Excluding those pauses gives 269.6 tok/s. The supervisor observed peaks of 87 °C GPU junction, 81.8 °C CPU and 1,585 GPU fan RPM with 0 MiB of swap growth. The engine recorded a CPU peak of 81.8 °C, below its 85 °C threshold. Its [cooling pauses](../crates/moeon-core/src/thermal.rs) were triggered by GPU readings. Each interval below ends at the completed burst closest to the minute boundary. Temperatures in the table come from samples about 0.1 seconds apart.
 
@@ -583,7 +589,7 @@ Cooling accounted for 148.87 seconds (24.7%). Excluding those pauses gives 269.6
 | 9 | 9,008 | 164.3 | 21.06 | 81.6 | 85 |
 | 10 | 9,824 | 153.7 | 26.41 | 80.5 | 85 |
 
-The first 85 bursts used the same prompts as the [earlier ten-minute run](#ten-minutes-with-eight-clients-on-1a92b98). Matching by run ID and client, 562 of 680 streams had the same content digest, length and finish reason. The number of permanent expert slots differed after every burst. The two runs also used different engine revisions and CPU temperature thresholds, so we cannot isolate the effect of any one change.
+The first 85 bursts used the same prompts as the [earlier ten-minute run](#ten-minutes-with-eight-clients-on-1a92b98). Matching by run ID and client, 562 of 680 streams had the same content digest, length and finish reason. The number of permanent expert slots differed after every burst. The two runs also used different engine revisions and CPU temperature thresholds, so the comparison cannot isolate the effect of any one change.
 
 ### Single-stream decode kernel optimizations on AM4
 
@@ -619,7 +625,7 @@ On `e487731` / `dd25cbb`, all fixed-input logits matched the unchanged `ebed6b8`
 
 #### Three-round HTTP and agent results on `e487731` / `dd25cbb`
 
-We ran the full [201-request AM4 HTTP suite](results/am4-e487731.json) under the same launcher settings (`--hot 174`, 16,384-token batch limit, Q8_0 MTP, 84 °C GPU junction target, 85/84 °C CPU pacing). Medians below cover three rounds and include cooling.
+The full [201-request AM4 HTTP suite](results/am4-e487731.json) ran under the same launcher settings (`--hot 174`, 16,384-token batch limit, Q8_0 MTP, 84 °C GPU junction target, 85/84 °C CPU pacing). Medians below cover three rounds and include cooling.
 
 | Median | moeon `aa827b9` | Pyroclast 0.6.3 (8 slots) | Pyroclast 0.6.3 (1 slot) | moeon `e487731` / `dd25cbb` |
 | --- | ---: | ---: | ---: | ---: |
@@ -638,7 +644,7 @@ Across all nine individual replies, pooled generation rose from 138.9 to **150.4
 
 #### Live output comparison
 
-The [earlier run on `aa827b9`](results/am4-aa827b9.json) and the [run on `e487731`](results/am4-e487731.json) used the same launcher settings. We compared the recorded SHA-256 digests by prompt and round, and by client within each burst.
+The [earlier run on `aa827b9`](results/am4-aa827b9.json) and the [run on `e487731`](results/am4-e487731.json) used the same launcher settings. The comparison grouped the recorded SHA-256 digests by prompt and round, and by client within each burst.
 
 | Requests | Identical reply digests |
 | --- | ---: |
@@ -720,24 +726,24 @@ The X570 test machine reported 16.0 GT/s per lane and 16 lanes after each phase 
 
 In the first run with the 16,360-token prompt and 64 forced steps above, CPU assistance stopped at 4K. The AM4 launcher selected six and eight workers. Prefill transferred 7,977 pairs (24.83 GiB) and took 3.65 s including 66 ms of cooling. One, two and eight clients retained the same 4,740 permanent slots and 538 temporary slots. This test exercises a partial page at the end of the prompt and a new page after 24 steps. A separate 4,096-token replay restricted to CPU IDs `0-3,8-11` selected four workers for both pools and also completed all three client counts.
 
-We also checked `/stats` with a warmup and four standalone eight-client bursts. The counter matched the transfer sum from all five phases (206.23 GiB). The bursts reached a median 297.2 tok/s. All 32 streamed outputs matched the [earlier eight-worker run](#eight-http-clients-with-and-without-a-loan) at 295.1 tok/s. Neither run included long prompts.
+A separate check of `/stats` used a warmup and four standalone eight-client bursts. The counter matched the transfer sum from all five phases (206.23 GiB). The bursts reached a median 297.2 tok/s. All 32 streamed outputs matched the [earlier eight-worker run](#eight-http-clients-with-and-without-a-loan) at 295.1 tok/s. Neither run included long prompts.
 
 ### Choosing the number of workers
 
-We replayed [two eight-stream bursts](#lending-draft-memory-to-the-target) with 4,550 permanent and 1,050 temporary slots during decode. Each burst used 42 prompt tokens and 112 forced tokens per stream. Two eight-worker controls bracketed the six-worker test. The totals cover one pair of bursts, averaging the controls. Both configurations copied 27,265 expert pairs. All 1,792 compact score rows matched.
+The replay of [two eight-stream bursts](#lending-draft-memory-to-the-target) used 4,550 permanent and 1,050 temporary slots during decode. Each burst used 42 prompt tokens and 112 forced tokens per stream. Two eight-worker controls bracketed the six-worker test. The totals cover one pair of bursts, averaging the controls. Both configurations copied 27,265 expert pairs. All 1,792 compact score rows matched.
 
 | Fixed pool size | Throughput including prefill | Process CPU time during decode | Cooling |
 | ---: | ---: | ---: | ---: |
 | 8 | 301.5 tok/s | 29.86 s | 32.4 ms |
 | 6 | 303.3 tok/s | 24.11 s | 4.5 ms |
 
-With one stream we replayed [404 forced tokens](#timing-the-same-404-token-continuation) twice at each worker count, starting with 4,648 permanent slots. Generation at 4K averaged 138.0 tok/s with eight workers and 138.1 with six. Active 4K prefill took 946 and 991 ms respectively. This is why the extra helpers participate in large groups. The single-chunk 16K prompt ran entirely on the GPU in that build. All prompt logits and verification fields matched at both lengths.
+The single-stream test replayed [404 forced tokens](#timing-the-same-404-token-continuation) twice at each worker count, starting with 4,648 permanent slots. Generation at 4K averaged 138.0 tok/s with eight workers and 138.1 with six. Active 4K prefill took 946 and 991 ms respectively. This is why the extra helpers participate in large groups. The single-chunk 16K prompt ran entirely on the GPU in that build. All prompt logits and verification fields matched at both lengths.
 
 ### Loading expert banks on AM4
 
 The loader on `87bbc50` packs disjoint ranges of each sparse expert bank while the engine thread pins the next bank. It leaves one worker for the engine and uses at most four helpers. Each helper finishes before the loader releases the source tensors. Quiet mode, unpacked weights and configurations with zero or one CPU worker keep the serial path.
 
-We started a fresh server for each release build on the 5700X and 7900 XTX using the AM4 launcher, Q8_0 draft and the same expert profile. The parallel build ran first. We polled `/health` every 100 ms and left the OS page cache in place. These are single starts with cached model data. Disk speed can change the result on a cold machine.
+Each release build started a fresh server on the 5700X and 7900 XTX using the AM4 launcher, Q8_0 draft and the same expert profile. The parallel build ran first. The startup test polled `/health` every 100 ms with the OS page cache intact. These are single starts with cached model data. Disk speed can change the result on a cold machine.
 
 | Release build | Load 40 blocks | Launch to healthy | Peak CPU | Peak GPU junction |
 | --- | ---: | ---: | ---: | ---: |
@@ -752,14 +758,14 @@ In a separate [404-token replay](#timing-the-same-404-token-continuation) with 4
 
 The [packed Q8 kernels](../crates/moeon-hip/kernels/packed.h) share a weight packet across 12 tokens. One wave computes three adjacent GDP outputs (24 or 72 in all) or four MQA outputs (128 or 256 in all). The lane mapping, FP32 accumulation order and output stride stay the same. In a sweep from 96 to 16,360 tokens the 24-output projection took 19% longer at 320 tokens and 19% less time at 1,024. The [dispatcher](../crates/moeon-core/src/engine.rs) keeps the previous kernels below 1,024 rows.
 
-We timed both paths in one instrumented build on the AM4 host with NemoChonk MXFP4_MOE and the Q8_0 draft loaded. Each pass started from the same expert profile with 4,648 permanent slots, a 16,384-row batch limit, six to eight CPU workers and a budget of 384 CPU rows per routed layer. We confirmed fan rotation with a paced warmup before starting each timer. Wall times include cooling during the prompt.
+Both timings come from one instrumented build on the AM4 host with NemoChonk MXFP4_MOE and the Q8_0 draft loaded. Each pass started from the same expert profile with 4,648 permanent slots, a 16,384-row batch limit, six to eight CPU workers and a budget of 384 CPU rows per routed layer. A paced warmup confirmed fan rotation before each timed pass. Wall times include cooling during the prompt.
 
 | Prompt tokens | Previous runs (ms) | 12-token runs (ms) | Mean time saved |
 | ---: | ---: | ---: | ---: |
 | 4,096 | 858.1, 862.7 | 852.0, 852.4 | 8.2 ms |
 | 16,360 | 3,385.5, 3,390.2 | 3,363.4, 3,369.7 | 21.3 ms |
 
-We ran the previous kernels first and last at 4K and reversed the order at 16K. All 262,144 final scores matched bit for bit at each length. Expert copies and CPU rows also matched. Peak GPU junction was 82 °C and peak CPU temperature was 65.1 °C. Swap usage stayed flat. The [tiles example](../examples/tiles.rs) checks every output against the scalar reference at 1,024, 1,032 and 1,033 tokens, including the unused tail of the last tile.
+The previous kernels ran first and last at 4K. The order reversed at 16K. All 262,144 final scores matched bit for bit at each length. Expert copies and CPU rows also matched. Peak GPU junction was 82 °C and peak CPU temperature was 65.1 °C. Swap usage stayed flat. The [tiles example](../examples/tiles.rs) checks every output against the scalar reference at 1,024, 1,032 and 1,033 tokens, including the unused tail of the last tile.
 
 ### Sharing residual reads during prefill
 
@@ -768,7 +774,7 @@ When a batch has at least 2,048 rows and uses the feed-forward panels, two [stre
 * The router and attention normalize different combinations of the same three residual streams. `read_pair` reads each value once and keeps two independent FP32 sums. The router uses the attention output buffer until its shrink projection finishes.
 * `write_ffn_panel` updates all three streams in FP32 and normalizes the new values while they are still in registers. It stores half-precision fragments directly in the layout consumed by the feed-forward projection, including the zero padding needed for a partial tile.
 
-We compared these kernels against the separate passes on `e1be41b` with profiling off, using the [same AM4 settings and warmup](#narrow-q8-projections-during-prefill). Each result averages two runs. We ran the shared reads first and last at 4K, then reversed the order at 16K.
+The benchmark compared these kernels against the separate passes on `e1be41b` with profiling off, using the [same AM4 settings and warmup](#narrow-q8-projections-during-prefill). Each result averages two runs. Shared reads ran first and last at 4K. The order reversed at 16K.
 
 | Prompt tokens | Separate (ms) | Shared (ms) | Separate excluding cooling (ms) | Shared excluding cooling (ms) |
 | ---: | ---: | ---: | ---: | ---: |
@@ -785,7 +791,7 @@ Reading the next layer's inputs while writing the current layer's results took 3
 
 When two adjacent 64-row groups use the same expert within one stripe, the [up projection](../crates/moeon-hip/kernels/expert_tiles.h) can decode each MXFP4 packet once for 128 rows. Each workgroup handles half the output features of both groups. The two output panels keep their usual layout. Unpaired groups use up to four 16-row tiles, including a three-tile path for 33–48 rows. This kernel runs on the column-packed path. The short decode kernels, cache placement and scratch size stay the same.
 
-We switched between the previous up kernel from `a82cab0` and the paired kernel in one build with profiling off, using the [same AM4 setup](#narrow-q8-projections-during-prefill). We ran the previous kernel first and last at 4K and reversed the order at 16K. Each cell averages two prompt passes.
+A single build switched between the previous up kernel from `a82cab0` and the paired kernel with profiling off on the [same AM4 setup](#narrow-q8-projections-during-prefill). The previous kernel ran first and last at 4K. The order reversed at 16K. Each cell averages two prompt passes.
 
 | Prompt tokens | Previous (ms) | Paired (ms) | Previous excluding cooling (ms) | Paired excluding cooling (ms) |
 | ---: | ---: | ---: | ---: | ---: |
@@ -796,7 +802,7 @@ All 262,144 final scores matched bit for bit at each length. At 4K each pass cop
 
 The [column-packed down projection](../crates/moeon-hip/kernels/columns.h) can also share weights across the same groups. Four waves normally cover 128 outputs for up to 64 input rows. When processing two full groups, each workgroup takes 64 outputs for all 128 rows. Both read the original intermediate layout.
 
-We compared the down kernel from `99c1a1b` with the paired version. Both used the same up kernel and the same stripe checks. The timed down kernels matched the compiled instructions in their respective release builds. Each cell averages two unprofiled runs, with the paired kernel first and last at 4K and the previous kernel first and last at 16K.
+This test compared the down kernel from `99c1a1b` with the paired version. Both used the same up kernel and the same stripe checks. The timed down kernels matched the compiled instructions in their respective release builds. Each cell averages two unprofiled runs, with the paired kernel first and last at 4K and the previous kernel first and last at 16K.
 
 | Prompt tokens | Previous (ms) | Paired (ms) | Previous excluding cooling (ms) | Paired excluding cooling (ms) |
 | ---: | ---: | ---: | ---: | ---: |
@@ -811,7 +817,7 @@ The [attention kernels](../crates/moeon-hip/kernels/mqa_tiles.h) convert each qu
 
 The [dispatcher](../crates/moeon-core/src/engine.rs) keeps the original path when the stripe length times the maximum attention window is below 32,768. With no earlier history, packing and scoring 128 queries took 18.6 µs against 14.9 µs originally. At 192 queries it took 24.9 µs against 32.6 µs. With 2,048 earlier positions even a 17-query stripe benefited, taking 17.6 µs against 24.2 µs.
 
-We timed both paths in one build with profiling off on the [same AM4 setup](#narrow-q8-projections-during-prefill). The original path ran first and last at 4K. The packed path ran first and last at 16K. No cooling pauses occurred inside the timed passes.
+Both paths ran in one build with profiling off on the [same AM4 setup](#narrow-q8-projections-during-prefill). The original path ran first and last at 4K. The packed path ran first and last at 16K. No cooling pauses occurred inside the timed passes.
 
 | Prompt tokens | Original runs (ms) | Packed runs (ms) | Mean time saved |
 | ---: | ---: | ---: | ---: |
@@ -820,15 +826,15 @@ We timed both paths in one build with profiling off on the [same AM4 setup](#nar
 
 All 262,144 final scores per pass matched bit for bit, including against the saved runs from before the expert changes. Transfer and CPU row counts stayed the same. Peak temperatures were 83 °C at the GPU junction and 65.9 °C on the CPU, with no swap growth. The [attention check](../examples/attention.rs) compared all scores before softmax, including final tile padding, and every output against the previous matrix path across eight shapes. Separate mixed CPU/GPU and GPU-only release runs matched all 29,884,416 reference logits, 300 draft proposals and recorded expert traffic.
 
-In a separate experiment, a tile covering 64 input rows and 32 outputs sped up some isolated Q8 matrix projections. In the complete 16K pass, none of five variants improved active prefill time. We kept the existing tile sizes.
+In a separate experiment, a tile covering 64 input rows and 32 outputs sped up some isolated Q8 matrix projections. In the complete 16K pass, none of five variants improved active prefill time. The tile sizes stayed the same.
 
 ### Scoring eight experts per wave
 
 For at least 256 prompt tokens, the [router](../crates/moeon-hip/kernels/routing.h) uses one wave to score eight experts across twelve tokens. Each lane loads two groups of four weights and three groups of four inputs per hidden column. Four consecutive iterations share the loop overhead. The FP32 accumulation order, wave reduction and tie breaking stay the same.
 
-In a profiled 16K pass, routing took 124.3 ms against 147.3 ms for the previous four-expert, sixteen-token wave. Reducing the workgroup from eight waves to four gave a similar 124.5 ms. We kept eight waves. In the same run we also tried splitting off the final partial window in the recurrent calculation and specializing checkpoint handling. This saved only 2.5 ms across all the recurrent layers and left total compute time within the spread of the controls. We kept the original recurrent kernel.
+In a profiled 16K pass, routing took 124.3 ms against 147.3 ms for the previous four-expert, sixteen-token wave. Reducing the workgroup from eight waves to four gave a similar 124.5 ms. The workgroup stayed at eight waves. The same run tested a recurrent kernel that handled the final partial window separately and specialized checkpoint handling. This saved only 2.5 ms across all the recurrent layers and left total compute time within the spread of the controls. Moeon kept the original recurrent kernel.
 
-We then measured the router change alone with profiling off on the [same AM4 setup](#narrow-q8-projections-during-prefill). The new router ran first and last at 4K. The previous router ran first and last at 16K. Each cell averages two runs.
+A separate test measured the router change alone with profiling off on the [same AM4 setup](#narrow-q8-projections-during-prefill). The new router ran first and last at 4K. The previous router ran first and last at 16K. Each cell averages two runs.
 
 | Prompt tokens | Previous (ms) | New (ms) | Previous excluding cooling (ms) | New excluding cooling (ms) |
 | ---: | ---: | ---: | ---: | ---: |
@@ -841,20 +847,20 @@ The [router example](../examples/router.rs) compared all 13,144,064 scores again
 
 ### Two short-batch experiments on AM4
 
-We kept the existing decode kernels and cache policy after two tests on the same 404-token continuation. Each run restored the local expert profile and replayed the same 193 verification groups. Rates below exclude cooling and prompt processing.
+Two tests on the same 404-token continuation left the decode kernels and cache policy unchanged. Each run restored the local expert profile and replayed the same 193 verification groups. Rates below exclude cooling and prompt processing.
 
 * Changing the number of outputs and loads per wave in the shared Q8 feed-forward projections increased mean target time from 13.549 to 13.614 ms over three runs each. All saved score fields matched.
-* While the GPU scored the vocabulary, we copied up to five high-scoring experts that the CPU had just used into the GPU cache. CPU work fell from 12,847 to 12,146 rows, but copies rose from 5,767 to 6,372 pairs. The trial reached 141.0 tok/s against 140.7 and 140.8 for the surrounding controls. Raising the cap to eight used 6,785 copies for 141.0 tok/s. All 521 winning text tokens matched at both caps. The extra PCIe traffic bought little speed.
+* While the GPU scored the vocabulary, the engine copied up to five high-scoring experts from the most recent CPU work into the GPU cache. CPU work fell from 12,847 to 12,146 rows, but copies rose from 5,767 to 6,372 pairs. The trial reached 141.0 tok/s against 140.7 and 140.8 for the surrounding controls. Raising the cap to eight used 6,785 copies for 141.0 tok/s. All 521 winning text tokens matched at both caps. The extra PCIe traffic bought little speed.
 
 ### Weighting cache slots by layer misses
 
-We tried giving more permanent cache slots to layers with many misses. For each layer we multiplied the expert profile counts by the fraction of routes outside that layer's top 169 experts, then ranked all experts together. This kept the initial budget at 4,732 pairs. On seven fixed continuations with one, two or eight streams, target time per step fell by 1.9% on average. For the 4K prompt, transfers during generation fell from 5,706 to 5,337 pairs. The target saved 40 ms on those 193 steps, but prefill took 28 ms longer.
+One experiment gave more permanent cache slots to layers with many misses. For each layer, the allocator multiplied the expert profile counts by the fraction of routes outside that layer's top 169 experts, then ranked all experts together. This kept the initial budget at 4,732 pairs. On seven fixed continuations with one, two or eight streams, target time per step fell by 1.9% on average. For the 4K prompt, transfers during generation fell from 5,706 to 5,337 pairs. The target saved 40 ms on those 193 steps, but prefill took 28 ms longer.
 
-Changing the placement also changes which experts run on the CPU. The top text token differed at 27 of 4,550 scored positions. Adding one eighth of each layer's total count to its uncached count before weighting reduced the mean speedup to about 1% and still changed 25 choices. We kept the original allocation.
+Changing the placement also changes which experts run on the CPU. The top text token differed at 27 of 4,550 scored positions. Adding one eighth of each layer's total count to its uncached count before weighting reduced the mean speedup to about 1% and still changed 25 choices. Moeon retained the original allocation.
 
 ### Rejected AM4 experiments
 
-We removed three optional settings under the [precision rule](../README.md#accuracy-first). The AM4 launcher keeps its original settings. The linked measurements document the trials and are excluded from the current performance figures.
+Moeon dropped three optional settings under the [precision rule](../README.md#accuracy-first). The AM4 launcher keeps its original settings. The linked measurements document the trials and are excluded from the current performance figures.
 
 | Trial | Target choices changed in 3,015 fixed positions | What ruled it out |
 | --- | ---: | --- |
@@ -866,7 +872,7 @@ Changing verification groups or expert placement can move computation between CP
 
 ### First AM4 profile comparison
 
-The AM4 launcher selected six workers for small jobs and eight for groups of 24 or more on the Ryzen 7 5700X. The [previous run](#eight-http-clients-with-and-without-a-loan) used eight workers throughout. We also changed [attention selection](#keeping-attention-scores-in-registers) between runs. Both used the same batch, expert budget, draft head, local expert profile and 84 °C junction target. The medians include cooling.
+The AM4 launcher selected six workers for small jobs and eight for groups of 24 or more on the Ryzen 7 5700X. The [previous run](#eight-http-clients-with-and-without-a-loan) used eight workers throughout. The [attention selection](#keeping-attention-scores-in-registers) algorithm also changed between runs. Both used the same batch, expert budget, draft head, local expert profile and 84 °C junction target. The medians include cooling.
 
 | Three rounds over HTTP | Eight fixed workers at `7ec0783` | AM4 profile |
 | --- | ---: | ---: |
@@ -882,7 +888,7 @@ All six solo responses and 24 concurrent responses matched. The first burst took
 
 ## HTTP and agent results on aa827b9
 
-The [AM4 results](results/am4-aa827b9.json) cover 201 requests on the 5700X and 7900 XTX. We repeated the [previous HTTP suite](#http-and-agent-results-on-1a92b98) with the same model, expert profile, Q8_0 draft, joint confidence thresholds, 16,384-token batch limit, `--hot 174` and 84 °C GPU junction target. The CPU now pauses at 85 °C and resumes below 84 °C. A separate supervisor stops the test at 88 °C CPU or 89 °C on any GPU sensor.
+The [AM4 results](results/am4-aa827b9.json) cover 201 requests on the 5700X and 7900 XTX. This run repeated the [previous HTTP suite](#http-and-agent-results-on-1a92b98) with the same model, expert profile, Q8_0 draft, joint confidence thresholds, 16,384-token batch limit, `--hot 174` and 84 °C GPU junction target. The CPU now pauses at 85 °C and resumes below 84 °C. A separate supervisor stops the test at 88 °C CPU or 89 °C on any GPU sensor.
 
 The table gives medians over three rounds including cooling. [Earlier Pyroclast runs](#comparing-the-previous-engine) used different settings and generated different text.
 
@@ -904,7 +910,7 @@ All 12 correctness checks, 126 workflow turns, 18 exact rewrites and live Pi and
 
 ## Short cooling checks on ac3b408
 
-The [AM4 profile](#am4-profile) now pauses at 85 °C CPU and resumes below 84 °C. We repeated the start of the [earlier ten-minute workload](#ten-minutes-with-eight-clients-on-1a92b98) on two fresh servers with the same model, draft, expert profile and 84 °C GPU junction target. The [measurements](results/am4-ac3b408.json) include prompts, cooling and completion of the final eight-client burst. Both runs restored zero cached tokens and had zero swap growth.
+The [AM4 profile](#am4-profile) now pauses at 85 °C CPU and resumes below 84 °C. Two fresh servers repeated the start of the [earlier ten-minute workload](#ten-minutes-with-eight-clients-on-1a92b98) with the same model, draft, expert profile and 84 °C GPU junction target. The [measurements](results/am4-ac3b408.json) include prompts, cooling and completion of the final eight-client burst. Both runs restored zero cached tokens and had zero swap growth.
 
 | Time limit | Requests | Output tokens | Wall time | Combined tok/s | Cooling | Peak CPU | Peak GPU junction |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -913,13 +919,13 @@ The [AM4 profile](#am4-profile) now pauses at 85 °C CPU and resumes below 84 °
 
 All responses matched the corresponding hashes, token counts and finish reasons from `1a92b98`. The two runs began serving at 53.4 °C and 59.4 °C CPU respectively. Neither reached the CPU pause threshold. The CPU was still warming at the end of the longer run, so these checks do not establish ten-minute throughput.
 
-We also sampled the motherboard's NCT6798 fan controller throughout the three-minute test. Comparing the first and last 30 seconds, median CPU Tctl rose from 69.6 to 76.9 °C. The [temperature input selected by the fan controller](https://docs.kernel.org/hwmon/nct6775.html) rose from 58.0 to 65.5 °C. Median fan speeds changed from 623 to 620 RPM on channel 1, 618 to 758 on channel 2 and 867 to 951 on channel 3. Linux did not label the physical headers. All three channels reported rotation throughout. The test left the fan curves unchanged.
+The three-minute test also recorded readings from the motherboard's NCT6798 fan controller throughout the run. Comparing the first and last 30 seconds, median CPU Tctl rose from 69.6 to 76.9 °C. The [temperature input selected by the fan controller](https://docs.kernel.org/hwmon/nct6775.html) rose from 58.0 to 65.5 °C. Median fan speeds changed from 623 to 620 RPM on channel 1, 618 to 758 on channel 2 and 867 to 951 on channel 3. Linux did not label the physical headers. All three channels reported rotation throughout. The test left the fan curves unchanged.
 
 To reproduce either run, use a fresh server and the [timed replay](#repeatable-http-measurements) with `--duration-s 120` or `--duration-s 180` and run ID `70639210`.
 
 ## HTTP and agent results on 1a92b98
 
-The [AM4 run with a 75 °C CPU target](results/am4-1a92b98.json) repeated the [previous HTTP suite](#http-and-agent-results-on-8906ec9) on the same host. We kept the model, draft, expert histogram, 16,384-token batch limit, `--hot 174`, 84 °C junction target, fan curve and power cap. We set the CPU resume threshold to 73 °C and the engine stop to 85 °C. An external supervisor covered the entire test, including model loading and shutdown. Its cutoffs were 78 °C CPU and 89 °C on any GPU sensor.
+The [AM4 run with a 75 °C CPU target](results/am4-1a92b98.json) repeated the [previous HTTP suite](#http-and-agent-results-on-8906ec9) on the same host. Both runs used the same model, draft, expert histogram, 16,384-token batch limit, `--hot 174`, 84 °C junction target, fan curve and power cap. The CPU resume threshold was 73 °C and the engine stop was 85 °C. An external supervisor covered the entire test, including model loading and shutdown. Its cutoffs were 78 °C CPU and 89 °C on any GPU sensor.
 
 The table gives medians over three rounds with cooling included. The [historical Pyroclast results](#comparing-the-previous-engine) used different settings and generated different text.
 
@@ -941,9 +947,9 @@ All 12 correctness checks, 126 workflow turns, 18 exact rewrites and live Pi and
 
 ### Ten minutes with eight clients on 1a92b98
 
-On a fresh server we ran the [timed HTTP replay](#repeatable-http-measurements) with eight clients, a 128-token cap and no idle time between bursts. This used different prompts from the three-round test. Each burst used a new marker and restored zero cached tokens. This run used the original 75 °C pause and 73 °C resume thresholds.
+The [timed HTTP replay](#repeatable-http-measurements) ran on a fresh server with eight clients, a 128-token cap and no idle time between bursts. This used different prompts from the three-round test. Each burst used a new marker and restored zero cached tokens. This run used the original 75 °C pause and 73 °C resume thresholds.
 
-The [full measurement](results/am4-1a92b98-sustained.json) covered 680 requests in 85 bursts. We counted 84,128 generated tokens in 607.14 seconds, including the final burst, for **138.6 tok/s combined**. Cooling took 296.43 s (48.8% of elapsed time). The counter combines CPU and GPU pauses. Subtracting these pauses gives 270.8 tok/s, a diagnostic rate that excludes time the clients spent waiting.
+The [full measurement](results/am4-1a92b98-sustained.json) covered 680 requests in 85 bursts. The server generated 84,128 tokens in 607.14 seconds, including the final burst, for **138.6 tok/s combined**. Cooling took 296.43 s (48.8% of elapsed time). The counter combines CPU and GPU pauses. Subtracting these pauses gives 270.8 tok/s, a diagnostic rate that excludes time the clients spent waiting.
 
 Each interval ends at the completed burst closest to the minute boundary. Throughput includes initial prompts, cooling and time between requests.
 
@@ -960,11 +966,11 @@ Each interval ends at the completed burst closest to the minute boundary. Throug
 | 9 | 6,752 | 101.9 | 41.06 | 75.0 | 746 |
 | 10 | 6,856 | 106.7 | 38.83 | 75.0 | 746 |
 
-The supervisor saw a peak CPU temperature of 75 °C, a peak GPU junction temperature of 86 °C and zero swap growth. The GPU fan ran at a median 746 RPM and peaked at 1,547 RPM. We measured fan speed only. No sound level or CPU fan tachometer reading was available.
+The supervisor saw a peak CPU temperature of 75 °C, a peak GPU junction temperature of 86 °C and zero swap growth. The GPU fan ran at a median 746 RPM and peaked at 1,547 RPM. Sound levels and CPU fan tachometer readings were unavailable.
 
 ### Narrowing the CPU cooling gap
 
-After the timed run we raised the resume threshold from 73 to 74 °C, keeping the pause at 75 °C. Both versions of the [temperature monitor](../crates/moeon-core/src/thermal.rs) evaluated the same 5,895 recorded samples using the short-batch thresholds. They agreed on every decision to start a pause. At 3,143 samples the CPU was at least 73 °C and below 74 °C, and the GPU met its resume conditions. In those samples the new setting would allow a paused engine to resume earlier. The readings include times when the engine was already running, and resuming changes subsequent temperatures. This replay checks the thresholds only. Sustained throughput with the narrower gap remains unmeasured.
+After the timed run, the resume threshold rose from 73 to 74 °C. The pause threshold stayed at 75 °C. Both versions of the [temperature monitor](../crates/moeon-core/src/thermal.rs) evaluated the same 5,895 recorded samples using the short-batch thresholds. They agreed on every decision to start a pause. At 3,143 samples the CPU was at least 73 °C and below 74 °C, and the GPU met its resume conditions. In those samples the new setting would allow a paused engine to resume earlier. The readings include times when the engine was already running, and resuming changes subsequent temperatures. This replay checks the thresholds only. Sustained throughput with the narrower gap remains unmeasured.
 
 ## HTTP and agent results on 8906ec9
 
@@ -1006,13 +1012,13 @@ The new run reached the 69.5 °C CPU pacing threshold during both bursts. The ea
 
 After the replay, `python3 tools/compare.py --rounds 2 --tokens 128` checked six cached prompts with and without speculation. All 24 responses matched their case's reference after removing generated tool call IDs. This included a seeded sample, a tool call and a stop string.
 
-On a fresh server we repeated the public replay with `MOEON_CPU_WORKERS=4` for both small and bulk jobs. All 24 responses still matched. CPU time across the ten measurements fell from 79.29 to 59.59 s. The two eight-client bursts still reached 69.5 °C on the CPU and spent 5.00 s cooling. Together they delivered 160.1 tok/s including cooling and 262.6 tok/s excluding it. The AM4 launcher keeps its six and eight worker limits. A lower worker count saved CPU time on this host but did not solve the cooling delays.
+A repeat of the public replay ran on a fresh server with `MOEON_CPU_WORKERS=4` for both small and bulk jobs. All 24 responses still matched. CPU time across the ten measurements fell from 79.29 to 59.59 s. The two eight-client bursts still reached 69.5 °C on the CPU and spent 5.00 s cooling. Together they delivered 160.1 tok/s including cooling and 262.6 tok/s excluding it. The AM4 launcher keeps its six and eight worker limits. A lower worker count saved CPU time on this host but did not solve the cooling delays.
 
 ## Four waves for column-packed experts
 
 The AVX2 workers and Radeon read the same [column layout](#sharing-sparse-expert-weights-between-the-cpu-and-gpu) for the MXFP4 down projection. In a prompt, the [GPU kernel](../crates/moeon-hip/kernels/columns.h) now uses four waves for 128 outputs at a time. Previously eight waves covered 256 outputs. Six workgroups still produce all 768 outputs for each token. Alternating between two tiles in shared memory lets each group transpose the next weights with a single barrier per 32 input channels. A group of 33–48 tokens uses three 16-token tiles, saving the fourth tile's matrix operations. The order of the products is unchanged.
 
-We compared both kernels in one instrumented engine with the AM4 workers, `--hot 166` and an 82 °C junction target. For each prompt we tested the original, the new kernel and a variant that reads the exponents early, then repeated in reverse order. We restored the same expert histogram before each trial. The means include two runs per variant. Active prefill excludes the engine's cooling pauses. The down projection column counts only time in the grouped GPU kernel.
+The comparison used one instrumented engine with the AM4 workers, `--hot 166` and an 82 °C junction target. Each prompt ran through the original kernel, the new kernel and a variant that reads the exponents early, then through all three in reverse order. Each trial started with the same expert histogram. The means include two runs per variant. Active prefill excludes the engine's cooling pauses. The down projection column counts only time in the grouped GPU kernel.
 
 | Prompt | Kernel | Down projection | Active prefill | Wall time | Process CPU time |
 | ---: | --- | ---: | ---: | ---: | ---: |
@@ -1023,29 +1029,29 @@ We compared both kernels in one instrumented engine with the AM4 workers, `--hot
 | 16,360 | Four waves | 400.8 ms | 3,314.5 ms | 3,544.5 ms | 3.89 s |
 | 16,360 | Four waves, early exponents | 401.6 ms | 3,321.1 ms | 3,556.0 ms | 3.89 s |
 
-We kept the simpler four-wave implementation. Active prefill fell 2.0% at 4K and 1.0% at 16K. Cooling varied between runs and accounted for about 34 ms of the 51 ms wall-time difference at 4K. Reading the exponents early had the best 4K wall time but took longer during active work at both sizes.
+Moeon kept the simpler four-wave implementation. Active prefill fell 2.0% at 4K and 1.0% at 16K. Cooling varied between runs and accounted for about 34 ms of the 51 ms wall-time difference at 4K. Reading the exponents early had the best 4K wall time but took longer during active work at both sizes.
 
 All 262,144 logits matched bit for bit within each prompt size. Every 4K pass copied 3,723 expert pairs and used 10,063 CPU expert rows. At 16K the counts were 4,733 and 9,574. The MXFP4 weights on the CPU, their transfer format and the short decode kernels are unchanged.
 
 The compiled `column_prefill` instructions in the release binary matched the timed kernel byte for byte. On gfx1100 the compiler used 194 vector registers per thread, up from 149, with no reported spills. The [real-weight comparison](../crates/moeon-core/examples/columns.rs) against the original row layout now covers every group size from 1 to 64. All 2,080 output rows matched bit for bit. Run it with `cargo run -p moeon-core --release --locked --example columns` after setting `MOEON_MODEL`.
 
-We repeated the [checkpoint comparisons](#reading-short-cpu-expert-results-directly) with the release build. All 13,107,200 GPU-only logits and 16,777,216 mixed CPU/GPU logits matched the previous references exactly. All 300 draft IDs and the mixed prefill traffic counts matched too.
+The release build passed the [checkpoint comparisons](#reading-short-cpu-expert-results-directly) again. All 13,107,200 GPU-only logits and 16,777,216 mixed CPU/GPU logits matched the previous references exactly. All 300 draft IDs and the mixed prefill traffic counts matched too.
 
 ## Reading short CPU expert results directly
 
 For a batch of up to eight tokens with CPU experts, [the engine](../crates/moeon-core/src/engine/host.rs) sends the GPU one address per expert rank alongside the existing descriptors. Each address points to a result in GPU scratch space or a mapped CPU buffer. Short batches have no tile groups, so the addresses fit in the space reserved for those groups. The [GPU reduction](../crates/moeon-hip/kernels/streams.h) reads each result in the original rank order after the CPU workers finish. This saves one copy kernel per layer with CPU work. Longer batches still copy the packed CPU vectors into GPU scratch space first.
 
-On the 5700X and 7900 XTX we replayed [404 forced tokens](#timing-the-same-404-token-continuation) after a 4K prompt at `--hot 166`. Two trials of each path gave 13.69 → 13.59 ms per target step and 139.4 → 140.3 tok/s including the draft. Loading the vectors before starting the sums gave similar results. The prompt logits and all 34,386 greedy score fields matched in all six trials.
+On the 5700X and 7900 XTX, the test replayed [404 forced tokens](#timing-the-same-404-token-continuation) after a 4K prompt at `--hot 166`. Two trials of each path gave 13.69 → 13.59 ms per target step and 139.4 → 140.3 tok/s including the draft. Loading the vectors before starting the sums gave similar results. The prompt logits and all 34,386 greedy score fields matched in all six trials.
 
 The [eight-client workload](#keeping-avx2-sums-in-registers) delivered 309.0 → 311.9 tok/s including prompt processing and cooling. The total pauses were 188 and 117 ms respectively. Excluding them, the rates were 314.1 and 315.1 tok/s. All recorded scores matched across four bursts per path. Each path used 50,774 expert transfers and 69,396 CPU expert rows.
 
-For each batch size `n` from one to eight we tested every CPU job count from zero to `10 × n`. The [test](../crates/moeon-core/examples/combine.rs) shuffled the CPU destinations, left their GPU slots filled with NaNs and compared the direct reduction with the original copy and reduction. All 1,594,368 output values matched bit for bit across 368 cases. Run it on a supported GPU with `cargo run -p moeon-core --release --locked --example combine`. It needs no model weights.
+For each batch size `n` from one to eight, the [test](../crates/moeon-core/examples/combine.rs) covered every CPU job count from zero to `10 × n`. It shuffled the CPU destinations, left their GPU slots filled with NaNs and compared the direct reduction with the original copy and reduction. All 1,594,368 output values matched bit for bit across 368 cases. Run it on a supported GPU with `cargo run -p moeon-core --release --locked --example combine`. It needs no model weights.
 
 The real-weight test included resumed checkpoints, packed sequences and prompts up to 16,384 tokens. With mixed placement, all 16,777,216 logits, 168 draft IDs and the CPU job and transfer counts matched `d0273fe`. The independent GPU-only replay matched the saved reference across 13,107,200 logits and 132 draft IDs.
 
 ## Keeping AVX2 sums in registers
 
-The [AM4 expert loop](../crates/moeon-router/src/host.rs) accumulates even and odd MXFP4 blocks separately. In the previous single-input loop, the compiler placed both running sums on the stack and used a variable index on every block. Processing four blocks together lets the compiler keep both sums in vector registers on the 5700X. When two to four inputs share the same weights we use two blocks per iteration. The reduction order and AVX2, FMA and F16C requirements are unchanged. This applies to the up projection and the row-based down projection. Sparse down projections still skip inactive columns.
+The [AM4 expert loop](../crates/moeon-router/src/host.rs) accumulates even and odd MXFP4 blocks separately. In the previous single-input loop, the compiler placed both running sums on the stack and used a variable index on every block. Processing four blocks together lets the compiler keep both sums in vector registers on the 5700X. When two to four inputs share the same weights, the loop uses two blocks per iteration. The reduction order and AVX2, FMA and F16C requirements are unchanged. This applies to the up projection and the row-based down projection. Sparse down projections still skip inactive columns.
 
 Run the [CPU benchmark](../crates/moeon-router/examples/host.rs) with the number of workers to test. The first command uses the original dense workload. The second packs the down projections by column and gives about 16% of the up rows positive activations. It reports time per expert without estimating bandwidth from skipped weights. Both runs compare the output bits for separate and grouped pairs.
 
@@ -1054,7 +1060,7 @@ MOEON_SPARSE_EXPERTS=0 cargo run -p moeon-router --release --locked --example ho
 MOEON_SPARSE_EXPERTS=1 cargo run -p moeon-router --release --locked --example host -- 6
 ```
 
-We linked the same benchmark to the old and new router libraries with the release profile's ThinLTO and four code generation units. With six workers on the 5700X, these are medians of five runs per version in alternating order. The sparse fixture activated 31,792 of 196,608 rows. Times are microseconds per token per expert.
+The same benchmark linked against each router library with the release profile's ThinLTO and four code generation units. With six workers on the 5700X, these are medians of five runs per version in alternating order. The sparse fixture activated 31,792 of 196,608 rows. Times are microseconds per token per expert.
 
 | Jobs per submission | Dense before | Dense after | Sparse before | Sparse after |
 | --- | ---: | ---: | ---: | ---: |
@@ -1066,7 +1072,7 @@ We linked the same benchmark to the old and new router libraries with the releas
 
 Build settings matter here. A diagnostic linked without ThinLTO emitted a different loop and lost most of the single-input gain. With ThinLTO, the benchmark and server produced matching instruction sequences for all six row functions after normalizing addresses. This held for both versions.
 
-In the full AM4 engine, the effect on throughput was small. We alternated the two loops with the same weights and a fresh expert profile before each trial. The [404-token continuation](#timing-the-same-404-token-continuation) ran three times per loop with `--hot 166`. For eight clients we used `--hot 174` and two trials per loop, each with two bursts of 42 prompt tokens and 112 forced continuations per lane. All recorded scores matched bit for bit within each workload.
+In the full AM4 engine, the effect on throughput was small. Trials alternated between the two loops. Each started with the same weights and a fresh expert profile. The [404-token continuation](#timing-the-same-404-token-continuation) ran three times per loop with `--hot 166`. The eight-client workload used `--hot 174` and two trials per loop, each with two bursts of 42 prompt tokens and 112 forced continuations per lane. All recorded scores matched bit for bit within each workload.
 
 | Workload | Process CPU ms per generated token, before → after | Wall tok/s, before → after |
 | --- | ---: | ---: |
@@ -1075,7 +1081,7 @@ In the full AM4 engine, the effect on throughput was small. We alternated the tw
 
 CPU time covers generation across all process threads. Eight-client throughput includes prompt processing and cooling. The eight-client trials paused for a total of 116 ms before and 172 ms after the change. Excluding those pauses the rates were 313.6 and 314.1 tok/s. The clearer gain was lower CPU use on a single stream.
 
-We also restricted the 5700X to four cores and their siblings (`0-3,8-11`) and repeated the eight-client workload. The AM4 profile selected four workers. With the usual 56% CPU share for short busy batches, the two runs averaged 270.5 tok/s including cooling and 304.4 tok/s excluding it. Single runs at 42%, 48%, 54% and 58% reached 290.6, 299.1, 305.1 and 301.6 tok/s excluding cooling. At 42% the engine transferred 31,470 pairs across the two bursts, up from 25,387. The alternative shares changed two to five winning text tokens out of 1,792. We kept the 56% default. A restricted 5700X still has its original memory system and caches.
+A repeat of the eight-client workload restricted the 5700X to four cores and their siblings (`0-3,8-11`). The AM4 profile selected four workers. With the usual 56% CPU share for short busy batches, the two runs averaged 270.5 tok/s including cooling and 304.4 tok/s excluding it. Single runs at 42%, 48%, 54% and 58% reached 290.6, 299.1, 305.1 and 301.6 tok/s excluding cooling. At 42% the engine transferred 31,470 pairs across the two bursts, up from 25,387. The alternative shares changed two to five winning text tokens out of 1,792. The default stayed at 56%. A restricted 5700X still has its original memory system and caches.
 
 ## Batching small transfers during generation
 
@@ -1083,7 +1089,7 @@ The [target and draft](../crates/moeon-core/src/engine/tables.rs) each upload th
 
 The GPU writes greedy results and draft predictions directly to the same 4,224-byte host mapping at different times. The inference thread waits for the compute stream before reading the completed rows. Sampling paths that need the full vocabulary still receive all 262,144 logits.
 
-We replayed the [same 404 tokens](#timing-the-same-404-token-continuation) after a 4,096-token prompt on the 5700X and 7900 XTX. We restored the local expert profile and cooled the machine between runs. The AM4 pool used six workers for small groups and eight for larger groups with `--hot 166` and a 16,384-row batch limit. Each variant ran twice in opposite orders. No run paused for cooling during generation.
+The test replayed the [same 404 tokens](#timing-the-same-404-token-continuation) after a 4,096-token prompt on the 5700X and 7900 XTX. Each run started after a cooldown and a reset of the local expert profile. The AM4 pool used six workers for small groups and eight for larger groups with `--hot 166` and a 16,384-row batch limit. Each variant ran twice in opposite orders. No run paused for cooling during generation.
 
 | Transfer method | Target ms/step | Draft ms/step | Generated tok/s |
 | --- | ---: | ---: | ---: |
@@ -1102,7 +1108,7 @@ With `MOEON_BUSY_CACHE=1`, [the cache](../crates/moeon-core/src/residency.rs) gi
 
 During packed prefill of at least 64 rows, the policy quarters the existing scores, then adds a term proportional to each expert's share of the new tokens. It multiplies that fraction by 256 and caps the result at 64. The previous multiplier and cap were 32 and 16. During decode of up to eight rows, scores halve every 16 passes instead of every 32. The CPU share and total number of expert slots stay the same.
 
-We timed two successive bursts using different sections of repository source files, a local profile and a fixed continuation for each client. The GPU held 4,550 permanent experts and [borrowed](#lending-draft-memory-to-the-target) 713 more during prefill and 1,050 during decode. Two controls bracketed the other policies. We restored the initial cache before each pair of bursts. Throughput includes prefill and cooling. The CPU and transfer columns count the full request per generated token, including prefill.
+The benchmark timed two successive bursts using different sections of repository source files, a local profile and a fixed continuation for each client. The GPU held 4,550 permanent experts and [borrowed](#lending-draft-memory-to-the-target) 713 more during prefill and 1,050 during decode. Two controls bracketed the other policies. Each pair of bursts started from the same cache state. Throughput includes prefill and cooling. The CPU and transfer columns count the full request per generated token, including prefill.
 
 | Clients | Prompt + generated tokens per client | Cache setting | Combined tok/s | CPU ms per token | Pairs copied per token |
 | ---: | ---: | --- | ---: | ---: | ---: |
@@ -1113,7 +1119,7 @@ We timed two successive bursts using different sections of repository source fil
 
 The six-client test ran each setting twice and the eight-client test ran the new setting once. Most of the gain came in the first burst. The second six-client burst took about the same time and transferred 1.7% more pairs. Moving work between the CPU and GPU changed the winning text token at 6 of 1,536 positions in the six-client replay and 5 of 1,792 with eight clients. All repeated runs with the same placement matched.
 
-We repeated the [public HTTP replay](#repeatable-http-measurements) on two fresh servers. Across both eight-client bursts, combined throughput rose from 268.1 to 272.4 tok/s. Neither server paused for cooling in those bursts. CPU time per generated token fell 2.5% and transferred pairs fell 3.1%. The last stream started in 321 ms on average before and 323 ms after the change. Response hashes matched for 15 of 16 concurrent replies and 7 of 8 solo replies. Set `MOEON_BUSY_CACHE=0` to keep the previous scoring policy in the AM4 launcher.
+The [public HTTP replay](#repeatable-http-measurements) ran again on two fresh servers. Across both eight-client bursts, combined throughput rose from 268.1 to 272.4 tok/s. Neither server paused for cooling in those bursts. CPU time per generated token fell 2.5% and transferred pairs fell 3.1%. The last stream started in 321 ms on average before and 323 ms after the change. Response hashes matched for 15 of 16 concurrent replies and 7 of 8 solo replies. Set `MOEON_BUSY_CACHE=0` to keep the previous scoring policy in the AM4 launcher.
 
 ## CPU experts above 4K
 
@@ -1125,7 +1131,7 @@ Set `MOEON_LONG_PREFILL_CPU_ROWS` between 0 and 512. The limit requires CPU work
 MOEON_LONG_PREFILL_CPU_ROWS=0 sh examples/am4-xtx.sh --port 8080
 ```
 
-We used prefixes of the same 16,360-token input and restored the local expert profile before each trial. The RX 7900 XTX held 4,648 permanent expert pairs (`--hot 166`) with an 82 °C junction target. The four-core tests restricted the 5700X to CPU IDs `0-3,8-11`. Each row shows the means of two GPU-only trials and two trials with a 384-row limit, including cooling. Each pair of GPU-only runs bracketed the mixed runs.
+Each trial started with the local expert profile restored and used a prefix of the same 16,360-token input. The RX 7900 XTX held 4,648 permanent expert pairs (`--hot 166`) with an 82 °C junction target. The four-core tests restricted the 5700X to CPU IDs `0-3,8-11`. Each row shows the means of two GPU-only trials and two trials with a 384-row limit, including cooling. Each pair of GPU-only runs bracketed the mixed runs.
 
 | Available cores | Input tokens | GPU-only wall time | With CPU assistance | Expert transfers before → after |
 | ---: | ---: | ---: | ---: | ---: |
@@ -1135,13 +1141,13 @@ We used prefixes of the same 16,360-token input and restored the local expert pr
 | 4 | 16,360 | 3,736 ms | 3,562 ms | 7,950 → 5,426 |
 | 8 | 16,360 | 3,701 ms | 3,554 ms | 7,950 → 5,426 |
 
-With eight cores, the CPU ran 10,188 expert rows and saved 7.86 GiB of weight transfers. Time excluding cooling fell from 3,578 to 3,371 ms. Single trials at 448 and 512 rows took 3,354 and 3,359 ms excluding cooling. We kept the 384-row limit used at 4K. In the four-core runs all 262,144 logits matched on repetition of the same placement at each length. At 8,192 tokens, changing placement changed the top prediction.
+With eight cores, the CPU ran 10,188 expert rows and saved 7.86 GiB of weight transfers. Time excluding cooling fell from 3,578 to 3,371 ms. Single trials at 448 and 512 rows took 3,354 and 3,359 ms excluding cooling. Moeon kept the 384-row limit used at 4K. In the four-core runs all 262,144 logits matched on repetition of the same placement at each length. At 8,192 tokens, changing placement changed the top prediction.
 
-To check transfer correctness separately, we also copied every input row to the host without changing CPU placement. Across 11 cases with up to 16,384 tokens, packed conversations, restored checkpoints and continued generation, the two copy methods matched all 16,777,216 logits, 168 draft IDs and the CPU job and expert transfer counts. In a second suite with the long-prompt limit set to zero, all 17,301,504 logits, 168 draft IDs and job and transfer counts matched `aee5018`.
+A separate transfer check copied every input row to the host without changing CPU placement. Across 11 cases with up to 16,384 tokens, packed conversations, restored checkpoints and continued generation, the two copy methods matched all 16,777,216 logits, 168 draft IDs and the CPU job and expert transfer counts. In a second suite with the long-prompt limit set to zero, all 17,301,504 logits, 168 draft IDs and job and transfer counts matched `aee5018`.
 
 ### HTTP and agent results on 5e27dd6
 
-We repeated the [previous HTTP suite](#http-and-agent-results-on-5c3044b) with [selective input transfers](#copying-only-the-activations-needed-on-the-cpu) and CPU help above 4K. The [three-round results](results/am4-long.json) used the same prompts, four-second intervals and 84 °C junction target. The junction and CPU started at 55 °C and 54.6 °C. All medians include cooling. The [earlier Pyroclast figures](#comparing-the-previous-engine) were measured separately with different server settings and replies.
+This run repeated the [previous HTTP suite](#http-and-agent-results-on-5c3044b) with [selective input transfers](#copying-only-the-activations-needed-on-the-cpu) and CPU help above 4K. The [three-round results](results/am4-long.json) used the same prompts, four-second intervals and 84 °C junction target. The junction and CPU started at 55 °C and 54.6 °C. All medians include cooling. The [earlier Pyroclast figures](#comparing-the-previous-engine) were measured separately with different server settings and replies.
 
 | Measurement | `5c3044b` | `5e27dd6` | Earlier Pyroclast |
 | --- | ---: | ---: | ---: |
@@ -1163,7 +1169,7 @@ All 12 correctness checks, 126 workflow turns, 18 exact rewrites and live Pi and
 
 Each input token has 768 FP32 activations for a routed layer. Copying all 4,096 tokens across 28 layers costs 336 MiB, even when only a few tokens need CPU experts. Starting at 1,024 rows, the [host planner](../crates/moeon-core/src/engine/host.rs) can read the routing decisions while the GPU projects those activations. It sorts and deduplicates the selected token indices, then the [copy kernel](../crates/moeon-hip/kernels/vector.h) writes each row to its original position in the host buffer. The CPU waits for the copy before reading it.
 
-On the [same 4K replay](#keeping-the-gpu-busy-during-cpu-prefill) there were 10,301 CPU jobs. Even if every job needed a different input, the transfer would be at most 30.2 MiB. All six trials used the same 3,779 expert transfers and matched every one of the 262,144 logits. We tested the three schedules in order, then in reverse. The means include different amounts of cooling, so the active times help isolate the effect of the change.
+On the [same 4K replay](#keeping-the-gpu-busy-during-cpu-prefill) there were 10,301 CPU jobs. Even if every job needed a different input, the transfer would be at most 30.2 MiB. All six trials used the same 3,779 expert transfers and matched every one of the 262,144 logits. The three schedules ran in order, then in reverse. The means include different amounts of cooling, so the active times help isolate the effect of the change.
 
 | Schedule | Wall time | Active time |
 | --- | ---: | ---: |
@@ -1171,13 +1177,13 @@ On the [same 4K replay](#keeping-the-gpu-busy-during-cpu-prefill) there were 10,
 | Copy selected rows | 938.4 ms | 863.5 ms |
 | Start planning during projection and copy selected rows | 941.7 ms | 852.6 ms |
 
-We kept the third schedule. Against `5c3044b`, the [packed input and checkpoint comparison](#keeping-the-gpu-busy-during-cpu-prefill) matched all 17,301,504 logits, 168 draft IDs and all CPU job and expert transfer counts.
+Moeon kept the third schedule. Against `5c3044b`, the [packed input and checkpoint comparison](#keeping-the-gpu-busy-during-cpu-prefill) matched all 17,301,504 logits, 168 draft IDs and all CPU job and expert transfer counts.
 
 ## Keeping the GPU busy during CPU prefill
 
 In [mixed prefill](../crates/moeon-core/src/engine.rs) the CPU reads a separate copy of the input and writes its results into mapped host memory. The GPU can run its expert groups while the CPU is still working. Previously the GPU worker waited for the CPU immediately after submitting attention and the shared feed-forward layer. It now queues the GPU expert groups too, waits for the CPU before merging the host rows, then combines all ranks in their original order.
 
-We replayed the same 4,096 tokens on the Ryzen 7 5700X, restricting the process to both SMT threads of four, six or eight cores. This tests different core budgets on a single processor. Each run used `MOEON_CPU_WORKERS=am4`, `MOEON_PREFILL_CPU_ROWS=384`, `--batch 16384`, `--hot 166`, the local expert profile and an 82 °C junction target. We restored the initial expert cache before each repeat, then let the CPU cool to 55 °C or less. Two controls bracketed two trials of the new schedule. The table shows means. Active time excludes cooling, and CPU seconds sum all threads.
+The benchmark replayed the same 4,096 tokens on the Ryzen 7 5700X, restricting the process to both SMT threads of four, six or eight cores. This tests different core budgets on a single processor. Each run used `MOEON_CPU_WORKERS=am4`, `MOEON_PREFILL_CPU_ROWS=384`, `--batch 16384`, `--hot 166`, the local expert profile and an 82 °C junction target. Before each repeat, the benchmark restored the initial expert cache and let the CPU cool to 55 °C or less. Two controls bracketed two trials of the new schedule. The table shows means. Active time excludes cooling, and CPU seconds sum all threads.
 
 | Available cores | Previous wall | New wall | Previous active | New active | Previous CPU | New CPU |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -1185,9 +1191,9 @@ We replayed the same 4,096 tokens on the Ryzen 7 5700X, restricting the process 
 | 6 | 1,073 ms | 945 ms | 1,001 ms | 878 ms | 3.03 s | 3.07 s |
 | 8 | 1,071 ms | 909 ms | 953 ms | 875 ms | 3.67 s | 3.63 s |
 
-All twelve passes used 10,301 CPU rows and 3,779 transferred pairs. All 262,144 logits matched at each core budget. In separate trials, capping CPU work at 288 rows per layer on four cores took 890 ms active, and raising the limit to 512 on eight cores took 866 ms. Both changed expert placement and some scores. We kept the 384-row default. A single 16,360-token batch already uses GPU experts throughout.
+All twelve passes used 10,301 CPU rows and 3,779 transferred pairs. All 262,144 logits matched at each core budget. In separate trials, capping CPU work at 288 rows per layer on four cores took 890 ms active, and raising the limit to 512 on eight cores took 866 ms. Both changed expert placement and some scores. The default stayed at 384 rows. A single 16,360-token batch already uses GPU experts throughout.
 
-The host starts this overlap at 1,024 rows. Below that point the cost of starting and joining a separate thread eats into the time saved. We took prefixes of the same input on all eight cores, with two trials between two controls per length. Every logit matched at each length.
+The host starts this overlap at 1,024 rows. Below that point the cost of starting and joining a separate thread eats into the time saved. The eight-core test used prefixes of the same input, with two trials between two controls per length. Every logit matched at each length.
 
 | Rows | Previous active | Overlapped active | Previous CPU | Overlapped CPU |
 | ---: | ---: | ---: | ---: | ---: |
@@ -1196,11 +1202,11 @@ The host starts this overlap at 1,024 rows. Below that point the cost of startin
 | 1,058 | 481.7 ms | 470.7 ms | 2.67 s | 2.68 s |
 | 2,048 | 609.1 ms | 582.6 ms | 3.17 s | 3.16 s |
 
-We also compared the release build with `a3be64c` using 143 permanent slots per routed layer on average to leave room for multiple checkpoints. The 11 cases included 1,024, 2,048, 2,049, 4,095, 4,096 and 4,097 rows, packed conversations and continuations from both the original and restored states. The CPU job and transfer counts matched. All 17,301,504 logits and 168 draft IDs were identical.
+A separate check compared the release build with `a3be64c` using 143 permanent slots per routed layer on average to leave room for multiple checkpoints. The 11 cases included 1,024, 2,048, 2,049, 4,095, 4,096 and 4,097 rows, packed conversations and continuations from both the original and restored states. The CPU job and transfer counts matched. All 17,301,504 logits and 168 draft IDs were identical.
 
 ### HTTP and agent results on 5c3044b
 
-We repeated [the full AM4 run](#http-and-agent-results-on-28a77f7) with [overlapped prefill](results/am4-overlap.json) and the same model, prompts, launch settings and four-second gaps. All 26 sequential output hashes and 24 concurrent hashes matched. The GPU junction and CPU started at 54 °C and 45.6 °C, compared with 55 °C and 52.4 °C previously. The following three-round medians include cooling. The [historical Pyroclast figures](#comparing-the-previous-engine) come from two saved runs with different server settings and replies.
+A repeat of [the full AM4 run](#http-and-agent-results-on-28a77f7) used [overlapped prefill](results/am4-overlap.json) with the same model, prompts, launch settings and four-second gaps. All 26 sequential output hashes and 24 concurrent hashes matched. The GPU junction and CPU started at 54 °C and 45.6 °C, compared with 55 °C and 52.4 °C previously. The following three-round medians include cooling. The [historical Pyroclast figures](#comparing-the-previous-engine) come from two saved runs with different server settings and replies.
 
 | Measurement | Previous AM4 | Overlapped AM4 | Earlier Pyroclast |
 | --- | ---: | ---: | ---: |
@@ -1238,7 +1244,7 @@ The [workflow](../tools/workflow.py) completed 126 of 126 turns. Each client had
 
 ## Keeping attention scores in registers
 
-The [sparse index selector](../crates/moeon-hip/kernels/index.h) finds the 2,048 highest scores by comparing one byte at a time. For up to 65,536 keys, a 1,024-thread workgroup can keep the scores in registers through all four passes. Each of the original 256 lanes splits its positions into four consecutive pieces. The final scan counts both higher scores and ties in the original order. Longer rows use the streaming selector. For more than 64 queries, we keep the streaming path through 8,192 keys and above 32,768.
+The [sparse index selector](../crates/moeon-hip/kernels/index.h) finds the 2,048 highest scores by comparing one byte at a time. For up to 65,536 keys, a 1,024-thread workgroup can keep the scores in registers through all four passes. Each of the original 256 lanes splits its positions into four consecutive pieces. The final scan counts both higher scores and ties in the original order. Longer rows use the streaming selector. For more than 64 queries, Moeon keeps the streaming path through 8,192 keys and above 32,768.
 
 The [index test](../examples/index.rs) matched all 31 cases, including 65,536 equal scores and a row one key beyond the largest cached size. Times below include the launch and synchronization amortized across five calls for small batches and a single call for 507 queries.
 
@@ -1258,11 +1264,11 @@ The MTP block has two 816 MiB arrays of MXFP4 weights. Neither is needed to upda
 
 The first neural proposal after a loan waits for both streams, clears the temporary slot maps and uploads the original weights from the open draft GGUF. Keep that file unchanged while the server runs. The [workspace check](../examples/workspace.rs) includes two loans, a return on demand, a return when the cache is disabled, and continued generation. With GPU experts, all 28,049,408 logits at the 4K batch limit and 31,981,568 at 16K matched the control. All 296 proposed IDs matched in each test. The first four-step proposal for eight lanes took 72 and 73 ms respectively, including restoration. A cold file cache can add disk time.
 
-In a fixed replay, eight streams each consumed a 42-token prefix and 112 further tokens. A second burst used a different offset into the same documents. Before each pair of bursts we restored the expert profile and reserved the same space for state, leaving 4,550 permanent slots. The two control pairs together ran at 273.2 tok/s. Lending the draft only during decode gave 294.3 tok/s. Keeping those slots through short prompts gave 298.8 tok/s, with mean transfers per burst falling from 15,990 to 13,632 expert pairs. All rates include prompt processing and thermal pauses. With eight CPU workers, two of 1,792 top token choices changed in the last comparison. Mixed placement can change FP32 rounding.
+In a fixed replay, eight streams each consumed a 42-token prefix and 112 further tokens. A second burst used a different offset into the same documents. Each pair of bursts started with the expert profile restored and the same space reserved for state, leaving 4,550 permanent slots. The two control pairs together ran at 273.2 tok/s. Lending the draft only during decode gave 294.3 tok/s. Keeping those slots through short prompts gave 298.8 tok/s, with mean transfers per burst falling from 15,990 to 13,632 expert pairs. All rates include prompt processing and thermal pauses. With eight CPU workers, two of 1,792 top token choices changed in the last comparison. Mixed placement can change FP32 rounding.
 
 ### Eight HTTP clients with and without a loan
 
-We started each server with the [16K settings](#http-comparison-after-recurrent-filtering), ran a short warmup and then four bursts of eight clients. Each client generated 128 tokens. The loan ran first. Both runs ended with 4,535 permanent slots.
+Each server started with the [16K settings](#http-comparison-after-recurrent-filtering) and handled a short warmup followed by four bursts of eight clients. Each client generated 128 tokens. The loan ran first. Both runs ended with 4,535 permanent slots.
 
 | Measurement | Before lending (`f73b8cd`) | With lending |
 | --- | ---: | ---: |
@@ -1276,7 +1282,7 @@ We started each server with the [16K settings](#http-comparison-after-recurrent-
 
 Twenty-five of 32 responses matched. The GPU junction and CPU started at 51 and 54.9 °C for the control and 56 and 48.1 °C with lending. Peaks were 84 and 69.0 °C, and 83 and 68.6 °C respectively. Swap use stayed flat.
 
-Workload order matters. In a separate run we first alternated three 4K and three 16K prompts. The respective medians were 4,203 and 4,496 tok/s for prefill, 0.999 and 3.666 s to the first token and 142.2 and 134.8 tok/s for generation. All six responses matched the [earlier run](#http-comparison-after-recurrent-filtering). The subsequent eight-client bursts ran at 250.3, 250.3 and 268.9 tok/s with 285, 621 and 313 ms of cooling. Fifteen of 24 concurrent responses matched. The [historical Pyroclast result](#comparing-the-previous-engine) was 282.7 tok/s on this host with different launch settings.
+Workload order matters. A separate run began by alternating three 4K and three 16K prompts. The respective medians were 4,203 and 4,496 tok/s for prefill, 0.999 and 3.666 s to the first token and 142.2 and 134.8 tok/s for generation. All six responses matched the [earlier run](#http-comparison-after-recurrent-filtering). The subsequent eight-client bursts ran at 250.3, 250.3 and 268.9 tok/s with 285, 621 and 313 ms of cooling. Fifteen of 24 concurrent responses matched. The [historical Pyroclast result](#comparing-the-previous-engine) was 282.7 tok/s on this host with different launch settings.
 
 ## Adjusting work per wave for short batches
 
@@ -1284,11 +1290,11 @@ The [six GDP projections](../crates/moeon-hip/kernels/short_gdp.h) now assign on
 
 The gains were smaller with the CPU and GPU working together. On the [404-token replay](#timing-the-same-404-token-continuation) the two controls took 13.840 and 13.842 ms per target step. Changing only GDP gave 13.805 and 13.839 ms. Changing both took 13.723 ms. The full prompt scores and all 34,386 verification fields matched. These tests used 4,648 permanent slots after a reset before each replay.
 
-We also replayed eight fixed streams, each with a 42-token prefix followed by 128 forced tokens. With 4,550 permanent and 538 borrowed slots, the controls ran at 262.1 and 262.0 tok/s including prefill. The two changes together gave 263.2 tok/s. All compact scores matched, with the same 17,162 expert transfers and 21,669 CPU rows during generation. See the HTTP measurements separately for generated responses.
+A separate replay used eight fixed streams, each with a 42-token prefix followed by 128 forced tokens. With 4,550 permanent and 538 borrowed slots, the controls ran at 262.1 and 262.0 tok/s including prefill. The two changes together gave 263.2 tok/s. All compact scores matched, with the same 17,162 expert transfers and 21,669 CPU rows during generation. See the HTTP measurements separately for generated responses.
 
 ## HTTP comparison after recurrent filtering
 
-The `c6e8404` server used `MOEON_BATCH=16384`, `MOEON_HOT=174`, `MOEON_JUNCTION_C=84`, a 65,536-token context and the tuned AVX2 settings on the same RX 7900 XTX. We alternated three uncached requests at each size and then ran three bursts of eight clients generating 128 tokens each. The medians include cooling.
+The `c6e8404` server used `MOEON_BATCH=16384`, `MOEON_HOT=174`, `MOEON_JUNCTION_C=84`, a 65,536-token context and the tuned AVX2 settings on the same RX 7900 XTX. The benchmark alternated prompt sizes for three uncached requests each, then ran three bursts of eight clients generating 128 tokens each. The medians include cooling.
 
 | Measure | Earlier moeon control | [Packed index](#http-comparison-through-the-packed-index) | After filtering | Historical Pyroclast 0.6.21 |
 | --- | ---: | ---: | ---: | ---: |
@@ -1332,13 +1338,13 @@ The first 16,360-row pass in the [GPU-only comparison](#matched-memory-and-score
 
 Starting at 2,048 rows, the feed-forward up projection writes the 16-column FP16 fragments that the down projection reads. It still rounds the squared activation to FP32 before converting to FP16. This removes a full FP32 write and reread of the intermediate matrix. The two projections can process different numbers of rows per dispatch because both end stripes on 48-row tile boundaries. The [panels example](../examples/panels.rs) compares these fragments, including zero padding, against a separate activation and packing pass.
 
-We alternated tiled projection variants on the same loaded model with 160 permanent experts per layer on average. All variants returned the same full logit vector at 4,096 and 16,360 rows. Using a 3 × 4 wave tile for both dense and shared feed-forward projections reduced the stream time attributed to large panel operations from 314.7 to 303.9 ms at 4K and from 1,125.5 to 1,104.0 ms at 16K. Active time for the whole prompt changed from 1,068.1 to 1,066.5 ms and from 3,817.4 to 3,801.6 ms respectively. These small differences are single observations within the sweep.
+The test alternated between tiled projection variants on the same loaded model with 160 permanent experts per layer on average. All variants returned the same full logit vector at 4,096 and 16,360 rows. Using a 3 × 4 wave tile for both dense and shared feed-forward projections reduced the stream time attributed to large panel operations from 314.7 to 303.9 ms at 4K and from 1,125.5 to 1,104.0 ms at 16K. Active time for the whole prompt changed from 1,068.1 to 1,066.5 ms and from 3,817.4 to 3,801.6 ms respectively. These small differences are single observations within the sweep.
 
 ## Sleeping through long prefill dependencies
 
 The CPU and a ROCm helper thread could both stay busy while a long GPU queue drained. Blocking events alone left the helper waiting on dependencies between the compute and transfer streams. With CPU temperature monitoring active and at least 1,024 rows, the worker now polls three kinds of events, sleeping for 50 to 300 µs between queries. It waits for routing results, for weights to arrive and for a staging slot to become safe to overwrite. Both streams can still make progress while it sleeps. All temperature limits and checks stay in place.
 
-We ran four passes at each size on one warm process with GPU experts, 160 permanent slots per layer on average, the local profile, blocking waits and CPU pacing. The new waits ran first and last. The previous waits ran in between. CPU seconds sum all threads, active seconds exclude explicit cooling, and wall time includes it. All 262,144 logits matched at each size.
+One warm process ran four passes at each size with GPU experts, 160 permanent slots per layer on average, the local profile, blocking waits and CPU pacing. The new waits ran first and last. The previous waits ran in between. CPU seconds sum all threads, active seconds exclude explicit cooling, and wall time includes it. All 262,144 logits matched at each size.
 
 | Rows | Wait | CPU seconds | Active seconds | Wall seconds |
 | ---: | --- | ---: | ---: | ---: |
@@ -1369,11 +1375,11 @@ The same space later holds attention scores, feed-forward activations or expert 
 
 With the Q8_0 draft, sparse GPU experts, the same local expert profile, a 65,536-token context, a 16,384-row batch and 135 permanent experts per layer on average, free VRAM after loading increased from 1.84 to 3.66 GiB. Peak VRAM in a paired GPU-only test dropped from 23,707 to 21,847 MiB. The runs used the original engine at `df6a9d3` and the compact layout, both with stream tracing. A single 16,360-token pass took 3.856 and 3.912 seconds respectively. The clear gain here is **1,860 MiB of memory**.
 
-We compared all 262,144 logits at 50 positions and all 132 draft IDs bit for bit. All matched. Inputs included 4,095, 4,096, 4,097, 6,145, 8,193, 16,360 and 16,384 rows, plus two packed batches of five conversations. The check included continuations from both the final state and interior checkpoints. The [workspace example](../examples/workspace.rs) also checks interrupted execution, resizing and temporary expert placement. With `MOEON_BATCH=16384`, enabling the temporary slots preserved 31,981,568 logits and 296 proposals. At 4K the same check preserved 28,049,408 logits and 296 proposals.
+All 262,144 logits at 50 positions and all 132 draft IDs matched bit for bit. Inputs included 4,095, 4,096, 4,097, 6,145, 8,193, 16,360 and 16,384 rows, plus two packed batches of five conversations. The check included continuations from both the final state and interior checkpoints. The [workspace example](../examples/workspace.rs) also checks interrupted execution, resizing and temporary expert placement. With `MOEON_BATCH=16384`, enabling the temporary slots preserved 31,981,568 logits and 296 proposals. At 4K the same check preserved 28,049,408 logits and 296 proposals.
 
 ### First HTTP screen at 174 experts
 
-We alternated fresh 4K and 16K requests for three rounds after a warmup, then ran three bursts of eight clients generating 128 tokens each. The two servers used the [tuned settings](#http-and-agent-results-on-3f54b1e) with different batch and expert limits. The second started warmer. These medians include cooling.
+After a warmup, the benchmark alternated fresh 4K and 16K requests for three rounds, then ran three bursts of eight clients generating 128 tokens each. The two servers used the [tuned settings](#http-and-agent-results-on-3f54b1e) with different batch and expert limits. The second started warmer. These medians include cooling.
 
 | Engine and batch / hot | Start junction / CPU | 4K prefill · first token · decode | 16K prefill · first token · decode | Eight clients |
 | --- | ---: | ---: | ---: | ---: |
@@ -1390,7 +1396,7 @@ Repeating the 16,384 / 174 screen with this budget left 4,520 permanent and 538 
 
 ## Single-batch budget for 16K prompts on 6ea5baf
 
-We compared three launch budgets with the saved `6ea5baf` release binary. Each column is one fresh quick screen (one warmup, one 4,096-token prompt and one 16,360-token prompt) with the tuned launcher defaults, a Q8_0 MTP head, adaptive drafting, eight workers, 62% CPU share, 384 prefill CPU rows, a 512 MiB cache and a 65,536-token context. The rows are single observations, not three-round medians, and no eight-client burst was run for the two reduced-expert configurations. Starting GPU junction / CPU temperatures were 42 / 39.25 °C, 43 / 38.875 °C and 35 / 35.375 °C respectively.
+All three launch budgets used the saved `6ea5baf` release binary. Each column is one fresh quick screen (one warmup, one 4,096-token prompt and one 16,360-token prompt) with the tuned launcher defaults, a Q8_0 MTP head, adaptive drafting, eight workers, 62% CPU share, 384 prefill CPU rows, a 512 MiB cache and a 65,536-token context. Each row reports a single observation. The two configurations with fewer experts skipped the eight-client burst. Starting GPU junction / CPU temperatures were 42 / 39.25 °C, 43 / 38.875 °C and 35 / 35.375 °C respectively.
 
 | `--batch` / `--hot` | Free VRAM at load | 4K prefill tok/s | 4K TTFT s | 4K decode tok/s | 16K prefill tok/s | 16K TTFT s | 16K decode tok/s | Request cooling s | Peak junction / CPU °C |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -1402,7 +1408,7 @@ Raising `--batch` from 4,096 to 16,384 at the same `--hot 135` cut free VRAM by 
 
 ## HTTP and agent results on 6ea5baf
 
-We ran the [same three rounds](#http-and-agent-results-on-3f54b1e) on `6ea5baf` with [two tiers of temporary expert storage](#keeping-experts-across-tool-replies). The [first run](results/workspace-mxfp4.json) followed a series of GPU checks. At the start of model loading, GPU junction was 47 °C and the CPU was 47.9 °C. For comparison, the previous build started at 37 °C and 36.5 °C. The [repeat after six minutes of idle time](results/workspace-mxfp4-idle.json) started at 45 °C and 40.25 °C. We kept the same cooling thresholds and four-second gaps between cases.
+The [same three rounds](#http-and-agent-results-on-3f54b1e) ran on `6ea5baf` with [two tiers of temporary expert storage](#keeping-experts-across-tool-replies). The [first run](results/workspace-mxfp4.json) followed a series of GPU checks. At the start of model loading, GPU junction was 47 °C and the CPU was 47.9 °C. For comparison, the previous build started at 37 °C and 36.5 °C. The [repeat after six minutes of idle time](results/workspace-mxfp4-idle.json) started at 45 °C and 40.25 °C. All runs used the same cooling thresholds and four-second gaps between cases.
 
 The table gives median time to first token and median generation speed, including cooling. Each timed prompt started with zero cached tokens. The first token can be a reasoning token. The code test generated a single token. Each burst served eight clients with 128 output tokens per client, including prompt processing in the combined rate.
 
@@ -1435,7 +1441,7 @@ MOEON_JUNCTION_C=84 MOEON_HOT=176 MOEON_BATCH=4096 MOEON_CACHE_MIB=512 \
   sh examples/xtx-avx2.sh --port 8080
 ```
 
-We used the [same external clients and prompt markers](#comparing-the-previous-engine) as the [previous automatic placement runs](results/auto-placement.json). The server stayed loaded. Cases and bursts were separated by four seconds. Each column gives the median of three measurements after warmup. No timed prompt reused cached tokens. First token includes reasoning, queue time and HTTP overhead. Generation excludes the first token. All times include cooling inside the request.
+This benchmark used the [same external clients and prompt markers](#comparing-the-previous-engine) as the [previous automatic placement runs](results/auto-placement.json). The server stayed loaded. Cases and bursts were separated by four seconds. Each column gives the median of three measurements after warmup. No timed prompt reused cached tokens. First token includes reasoning, queue time and HTTP overhead. Generation excludes the first token. All times include cooling inside the request.
 
 | Fresh tokens | First token | First visible answer | Whole request | Generation |
 | ---: | ---: | ---: | ---: | ---: |
@@ -1448,7 +1454,7 @@ The 16K prompt used four chunks, with 502, 512 and 512 tokens generated in the t
 
 The [historical Pyroclast runs](#comparing-the-previous-engine) reached 157.4 tok/s at 4K, 155.5 tok/s at 16K and 282.7 tok/s across eight clients. Their first tokens took 0.963 s and 3.327 s on the long prompts. The server configurations and generated continuations differ. Even against the previous moeon run, six of 26 sequential text hashes and eight of 24 concurrent hashes changed. Use fixed inputs and continuations to isolate kernel performance.
 
-All 12 instruction, retrieval and tool checks passed. We then replayed [six-turn workflows](agents.md#client-and-workflow-checks) with 32 fixture rows and markers 619010 through 619018, rotating two, one and four agents three times. All 126 turns passed. Median elapsed times were 1.29 s for one agent, 2.09 s for two and 2.92 s for four. The [rewrite test](#rewriting-a-file-through-a-tool) returned the exact file in all 18 requests across raw, numbered and nested inputs. Pooled decode rates were 224.6 tok/s with lookup off and 338.2 tok/s with lookup on. Both modes retained MTP.
+All 12 instruction, retrieval and tool checks passed. The next test replayed [six-turn workflows](agents.md#client-and-workflow-checks) with 32 fixture rows and markers 619010 through 619018, rotating two, one and four agents three times. All 126 turns passed. Median elapsed times were 1.29 s for one agent, 2.09 s for two and 2.92 s for four. The [rewrite test](#rewriting-a-file-through-a-tool) returned the exact file in all 18 requests across raw, numbered and nested inputs. Pooled decode rates were 224.6 tok/s with lookup off and 338.2 tok/s with lookup on. Both modes retained MTP.
 
 Pi read the isolated file and returned its phrase. Hermes called the single registered ticket tool with the expected argument and returned the tool's phrase. The external monitor covered the whole run through shutdown. GPU junction peaked at 84 °C, the CPU reached 66 °C and swap usage did not grow.
 
@@ -1512,7 +1518,7 @@ The nine individual chat responses matched their quiet-mode counterparts exactly
 
 The eight-stream bursts produced **143.17 tokens/s combined** at the median, counting prompt processing and 128 generated tokens for each client. The last stream started in 526 ms. All 12 instruction, retrieval and tool checks passed. All 24 concurrent text hashes matched the quiet run.
 
-The hottest GPU reading was 84 °C at the junction, and the GPU fan peaked at 1,213 RPM. Swap usage stayed flat. The full suite completed and the server recorded all 50 requests before we started a separate workflow. During that extra test a development supervisor stopped the server at its 72 °C CPU limit. The interrupted workflow is excluded from all figures above. An immediate reload also reached the same CPU limit while loading the final blocks, before serving a request. The supervisor runs outside moeon. Its CPU limit and the GPU limits are independent.
+The hottest GPU reading was 84 °C at the junction, and the GPU fan peaked at 1,213 RPM. Swap usage stayed flat. The full suite completed and the server recorded all 50 requests before a separate workflow began. During that extra test a development supervisor stopped the server at its 72 °C CPU limit. The interrupted workflow is excluded from all figures above. An immediate reload also reached the same CPU limit while loading the final blocks, before serving a request. The supervisor runs outside moeon. Its CPU limit and the GPU limits are independent.
 
 ## Quiet MXFP4 with adaptive drafting
 
@@ -1556,7 +1562,7 @@ Eight simultaneous streams reached **85.5 tokens/s combined** including prompt p
 
 ### Comparing the previous engine
 
-The external [chat](https://github.com/tuukka-miettinen/Pyroclast/blob/linux-avx2/tools/bench.py), [code](https://github.com/tuukka-miettinen/Pyroclast/blob/linux-avx2/tools/bench_prefill.py) and [concurrent](https://github.com/tuukka-miettinen/Pyroclast/blob/linux-avx2/tools/bench_agents.py) clients supplied the test bodies and scoring functions. We used loopback HTTP, four seconds between cases or bursts, greedy generation and the same record counts as the [saved Pyroclast 0.6.21 runs](https://github.com/tuukka-miettinen/Pyroclast/tree/linux-avx2/docs/bench-results/mainframe-ddr4-3200-20261226/upstream-0621). The chat prompts allowed 512 tokens with low reasoning effort. The sanity checks used a 256-token cap and disabled reasoning. The nonces and per-request counts are in the data file. For a self-contained alternative use [the public replay](#repeatable-http-measurements), which uses its own prompts.
+The external [chat](https://github.com/tuukka-miettinen/Pyroclast/blob/linux-avx2/tools/bench.py), [code](https://github.com/tuukka-miettinen/Pyroclast/blob/linux-avx2/tools/bench_prefill.py) and [concurrent](https://github.com/tuukka-miettinen/Pyroclast/blob/linux-avx2/tools/bench_agents.py) clients supplied the test bodies and scoring functions. The benchmark used loopback HTTP, four seconds between cases or bursts, greedy generation and the same record counts as the [saved Pyroclast 0.6.21 runs](https://github.com/tuukka-miettinen/Pyroclast/tree/linux-avx2/docs/bench-results/mainframe-ddr4-3200-20261226/upstream-0621). The chat prompts allowed 512 tokens with low reasoning effort. The sanity checks used a 256-token cap and disabled reasoning. The nonces and per-request counts are in the data file. For a self-contained alternative use [the public replay](#repeatable-http-measurements), which uses its own prompts.
 
 The older engine on this computer was faster. Its two recorded runs had a pooled median of 963 ms at 4k, 3.33 seconds at 16k and 282.7 tokens/s across eight clients. Single-stream generation at 4k was 157.4 tokens/s. It had a different memory layout and context configuration, with GPU junction peaks of 87–88 °C. Both engines passed the same 12 checks. The concatenated streamed text matched exactly for 11 and 14 of 24 concurrent responses against the two saved runs. Those runs agreed with each other for 15 of 24 responses. Exact text agreement and passing a task are separate measurements.
 
@@ -1566,7 +1572,7 @@ The following sections record individual changes in development order. Runs with
 
 These are single observations on one RX 7900 XTX with a 283 W limit, a Ryzen 7 5700X, 96 GiB DDR4-3200 and ROCm 7.1. The model was the two-shard Uncensored MXFP4_MOE checkpoint, with 144 of 512 experts per routed layer cached on the GPU. The server used 32,768 positions, eight slots and a release build targeting Zen 3. No draft model was active. Model loading is excluded.
 
-We ran the same external [chat benchmark client](https://github.com/tuukka-miettinen/Pyroclast/blob/linux-avx2/tools/bench.py) against both builds over loopback. The code check requests a single token after 1,058 fresh tokens. The longer cases use greedy sampling, low reasoning effort and a 512-token generation cap. The 4k and 16k cases use 289 and 1,165 filler records. Each measured request had zero prefix hits. The server's prefill clock starts at admission. Client time to first token (TTFT) also includes HTTP, tokenization and queue time.
+The same external [chat benchmark client](https://github.com/tuukka-miettinen/Pyroclast/blob/linux-avx2/tools/bench.py) tested both builds over loopback. The code check requests a single token after 1,058 fresh tokens. The longer cases use greedy sampling, low reasoning effort and a 512-token generation cap. The 4k and 16k cases use 289 and 1,165 filler records. Each measured request had zero prefix hits. The server's prefill clock starts at admission. Client time to first token (TTFT) also includes HTTP, tokenization and queue time.
 
 | Fresh tokens | Initial TTFT | Tuned TTFT | Initial → tuned prompt tok/s | Initial → tuned generated tok/s |
 | ---: | ---: | ---: | ---: | ---: |
@@ -1673,7 +1679,7 @@ In a diagnostic replay, one 48-token stream reached 48–49 tok/s with the neura
 
 Extra draft tokens also need expert weights. The eight-stream run copied about 1.0–1.1 GB of missing weights per target pass without MTP. With depth one it copied 1.6 GB. Switching off MTP for busy batches saves some verification work and keeps the separate source lookup path available. The [request options](agents.md) let you override the default.
 
-This revision raised the prompt batch limit to 8,192 rows. [Larger batches](#prompt-batch-size) are now available. The engine now places expert jobs directly into their output slots with a counting pass and samples temperature between expensive operations on large batches. Try 2048 first. Larger workspaces take VRAM away from hot experts and did little for our 16K prompt.
+This revision raised the prompt batch limit to 8,192 rows. [Larger batches](#prompt-batch-size) are now available. The engine now places expert jobs directly into their output slots with a counting pass and samples temperature between expensive operations on large batches. Try 2048 first. Larger workspaces take VRAM away from hot experts and did little for the 16K prompt.
 
 ## Packing the Q8 projections
 
@@ -1748,7 +1754,7 @@ This client uses Python's standard library. The synthetic prompts match the *len
 
 Each measurement includes a `usage` object with the worker limits, CPU row budgets and expert slot counts at the end of the run. The client subtracts idle server readings before and after the entire request or burst to report process CPU seconds and expert bytes transferred. These totals include prompt processing and generation across all lanes. CPU time also includes server work such as tokenization and HTTP handling. Run against an otherwise idle server. A missing or decreasing counter produces `null` for that measurement and its case median.
 
-We checked these counters on the AM4 host with `python3 tools/replay.py --rounds 2 --tokens 128 --clients 8 --run 70639210 --pause 4 --require-cold`. The two rounds covered ten measurements and 24 responses. In every interval `expert_bytes` matched `traffic.pairs_copied` times 3,342,336, a total of 233.1 GiB. The two eight-client bursts used a median 19.41 CPU seconds across server threads over 3.82 seconds of wall time.
+The AM4 counter check used `python3 tools/replay.py --rounds 2 --tokens 128 --clients 8 --run 70639210 --pause 4 --require-cold`. The two rounds covered ten measurements and 24 responses. In every interval `expert_bytes` matched `traffic.pairs_copied` times 3,342,336, a total of 233.1 GiB. The two eight-client bursts used a median 19.41 CPU seconds across server threads over 3.82 seconds of wall time.
 
 | Case | Input tokens | Work |
 | --- | ---: | --- |
@@ -1981,7 +1987,7 @@ python3 tools/context.py --lengths 32768 --marker 809315 --edit
 
 With a draft model and 146 slots per layer on average, the capacity check first requested 1 MiB and gave up at most five slots in total. After two more requests for space it reached 140 slots per layer, then restored all 146. A second cycle went down to 131. For requests of 512 and 1,280 MiB the driver reported 514 and 1,282 MiB reclaimed. The earlier whole-round implementation reclaimed 540 and 1,404 MiB. Every next-token score matched the original for the same 245-token prefix and 1,024-token continuation, both with fewer experts and after restoring the full capacity.
 
-We also replayed eight fixed source files in one process with a 16,384-row limit, 174 initial slots per layer, the tuned CPU settings and the same expert histogram before each trial. After a series of requests for up to 1,050 MiB of extra space, partial rounds kept 4,550 permanent slots against 4,520 for whole rounds. Both could borrow 538 more during decode. With 128 input and 128 continuation tokens per file, the two partial-round runs delivered 258.9 and 258.2 tok/s including prefill. The two whole-round runs in between delivered 257.0 and 257.8 tok/s. The change saved 131 pair transfers and 182 CPU jobs during decode. All 1,024 top text IDs matched despite differences in scores.
+A separate test replayed eight fixed source files in one process with a 16,384-row limit, 174 initial slots per layer, the tuned CPU settings and the same expert histogram before each trial. After a series of requests for up to 1,050 MiB of extra space, partial rounds kept 4,550 permanent slots against 4,520 for whole rounds. Both could borrow 538 more during decode. With 128 input and 128 continuation tokens per file, the two partial-round runs delivered 258.9 and 258.2 tok/s including prefill. The two whole-round runs in between delivered 257.0 and 257.8 tok/s. The change saved 131 pair transfers and 182 CPU jobs during decode. All 1,024 top text IDs matched despite differences in scores.
 
 This is mainly a capacity improvement. An earlier HTTP screen of partial releases against the [packed index build](#http-comparison-through-the-packed-index) gave 4,186 and 4,316 tok/s for 4K and 16K prefill, 140.3 and 133.5 tok/s for generation, and 245.7 tok/s across eight clients. One of the six prompt responses and eleven of the 24 concurrent responses changed with mixed CPU/GPU placement. The fixed replay did not reproduce the lower concurrent rate.
 
@@ -2160,7 +2166,7 @@ The medium-prompt test above already used adjacent jobs before this change. The 
 
 The cache used to value older 32k checkpoints so highly that inserting the generated tail of a small request could evict its own prompt. A retry then repeated the entire prefill. When choosing a victim, the cache now protects snapshots added or used during the latest admission ahead of older entries. Existing size limits still win if the prompt and answer cannot fit together.
 
-We ran `python3 tools/context.py --lengths 32768 --marker 809315 --edit` and followed it with `python3 tools/compare.py --rounds 2 --tokens 128` on a 512 MiB device cache. The test compares target-only decoding with speculation, including sampled text and tools. After the 32k edit, 14 of 24 measured requests restored their prompt in the earlier run and all 24 did after the change. All choices agreed in both runs. With the new policy, the 32k edit still reused 32,512 tokens. The first read and the edit took 30.34 and 1.02 seconds to first visible text. The prior build also achieved 24 hits in an immediate second comparison without the preceding long read. Cache history matters.
+The test ran `python3 tools/context.py --lengths 32768 --marker 809315 --edit` followed by `python3 tools/compare.py --rounds 2 --tokens 128` on a 512 MiB device cache. The test compares target-only decoding with speculation, including sampled text and tools. After the 32k edit, 14 of 24 measured requests restored their prompt in the earlier run and all 24 did after the change. All choices agreed in both runs. With the new policy, the 32k edit still reused 32,512 tokens. The first read and the edit took 30.34 and 1.02 seconds to first visible text. The prior build also achieved 24 hits in an immediate second comparison without the preceding long read. Cache history matters.
 
 A live Pi file read and a two-call Hermes tool request each returned the expected synthetic phrase after this sequence. The server also reserves one stream queue entry for a terminal event. A unit test fills a client's queue, checks that the overflow is explicit and verifies that a second client can continue streaming.
 
@@ -2204,11 +2210,11 @@ Both runs retrieved the right code and then returned the revised answer using 12
 | Default | 213.37 s | 609.5 | 0.95 s | 132.55 s |
 | `HSA_ENABLE_MWAITX=1` | 240.77 s | 540.2 | 0.93 s | 159.51 s |
 
-The second process used [ROCr's MWAITX setting](https://rocm.docs.amd.com/projects/ROCR-Runtime/en/docs-7.1.0/api-reference/environment_variables.html), which can hint that an AMD CPU should save power while waiting. The CPU reached 67.1 °C in both runs. Subtracting logged pauses from the two complete requests left 82.20 and 82.62 seconds. These are single observations and do not establish that the setting caused the difference. We left the runtime default unchanged.
+The second process used [ROCr's MWAITX setting](https://rocm.docs.amd.com/projects/ROCR-Runtime/en/docs-7.1.0/api-reference/environment_variables.html), which can hint that an AMD CPU should save power while waiting. The CPU reached 67.1 °C in both runs. Subtracting logged pauses from the two complete requests left 82.20 and 82.62 seconds. These are single observations and do not establish that the setting caused the difference. The runtime default stayed unchanged.
 
 ### Quiet prefill with HIP events
 
-On the same machine, polling a stream repeatedly kept a ROCm helper thread busy while large GPU jobs ran. Quiet prefill now records one [HIP event](https://rocm.docs.amd.com/projects/HIP/en/docs-7.1.0/reference/hip_runtime_api/modules/event_management.html) on the same stream and polls its status with the same backoff. Each stream has its own reusable event. We wait for it to complete before recording it again. Small expert copies still use the short stream wait.
+On the same machine, polling a stream repeatedly kept a ROCm helper thread busy while large GPU jobs ran. Quiet prefill now records one [HIP event](https://rocm.docs.amd.com/projects/HIP/en/docs-7.1.0/reference/hip_runtime_api/modules/event_management.html) on the same stream and polls its status with the same backoff. Each stream has its own reusable event. Moeon waits for the event to complete before recording it again. Small expert copies still use the short stream wait.
 
 To compare waits without weights, run the following on an idle GPU. Each row measures 128 launches of the same sparse index kernel with 256 queries and 65,536 keys. The example rotates the test order and includes ROCm helper threads in the process CPU time. Divide ticks by the system clock ticks per second.
 
@@ -2287,7 +2293,7 @@ Two rounds of `python3 tools/compare.py --rounds 2 --tokens 128` on this server 
 
 Quiet prefills of 512 to 2,048 rows now record an intermediate HIP event after at least 85% of the missing expert pairs have been copied in stream order. Only matrix panels whose complete weights precede that event are eligible. The GPU can run them while the last transfers finish. All vector tails and remaining panels still wait for the full transfer. This applies when overlap is enabled and at least 64 missing experts and eight early panels qualify.
 
-We alternated the original and new schedules in one process. Each run started with an empty conversation. We held CPU selection stable, kept the live weight cache warm, and compared the entire next-token score vector. The [42 passes](results/prefill-staging.json) used source files from revision `23fce2c`, a 4,096-row batch, 144 experts per layer, the local profile, four CPU workers at a 35% target and the Q8_0 draft. Two warmups at each length preceded three rounds in original, new, new, original order. Each score matched bit for bit at its length.
+One process alternated between the original and new schedules. Each run started with an empty conversation. The test held CPU selection stable, kept the live weight cache warm and compared the entire next-token score vector. The [42 passes](results/prefill-staging.json) used source files from revision `23fce2c`, a 4,096-row batch, 144 experts per layer, the local profile, four CPU workers at a 35% target and the Q8_0 draft. Two warmups at each length preceded three rounds in original, new, new, original order. Each score matched bit for bit at its length.
 
 | Fresh tokens | Median original | Median early start | Original excluding cooling | Early start excluding cooling |
 | --- | ---: | ---: | ---: | ---: |
@@ -2305,7 +2311,7 @@ compile time, including the two subnormal cases and the invalid byte.
 Nothing changes in weight storage, activation precision or FMA order.
 
 On the Ryzen 7 5700X, four workers processed 48 synthetic expert pairs
-with randomized nibbles per sample. We rotated the baseline, the lookup,
+with randomized nibbles per sample. The test rotated the baseline, the lookup,
 two unpack variants and three unroll factors over seven timed samples.
 Each variant matched the baseline's output bits on the untimed pass.
 The table reports the median of three run medians in µs per expert.
@@ -2317,7 +2323,7 @@ The table reports the median of three run medians in µs per expert.
 | 12 | 143.49 | 132.00 |
 | 24 | 146.54 | 132.52 |
 
-Other unroll factors varied by batch size. We kept the simple loop.
+Other unroll factors varied by batch size. Moeon kept the simple loop.
 These figures isolate CPU service time. GPU work and PCIe transfers
 can hide part of it in a real agent turn. Use
 `cargo run -p moeon-router --release --example host -- 4` to measure
@@ -2353,8 +2359,8 @@ about 25 µs per expert instead of 56 µs. A HIP transfer kernel converted
 the same host bytes back to ordinary GPU packets, avoiding a second host
 copy. The reconstructed packets matched the input byte for byte.
 
-That microbenchmark did not predict agent performance. We ran the same
-short replay with the ordinary and transposed layouts, twice each,
+That microbenchmark did not predict agent performance. The same short replay
+ran twice per layout (ordinary and transposed),
 including 1K, 4K and 16K inputs and eight concurrent clients. All 14
 individual response hashes agreed. Two of eight concurrent hashes differed
 between layouts. CPU accumulation order can affect those responses.
@@ -2414,9 +2420,9 @@ next steps after correcting a bad draft.
 
 ### Overlapping CPU dispatch with the shared path
 
-A temporary variant started the CPU expert workers while the engine submitted GPU attention and the shared feed-forward work. The original implementation already lets the CPU compute while the GPU runs scheduled kernels. We tried to start the CPU a little earlier and also experimented with extending its prefill work above 2,048 tokens.
+A temporary variant started the CPU expert workers while the engine submitted GPU attention and the shared feed-forward work. The original implementation already lets the CPU compute while the GPU runs scheduled kernels. The experiment tested both an earlier CPU start and extending CPU prefill work beyond 2,048 tokens.
 
-The 56 fresh passes used the [adaptive quiet setup](#quiet-mxfp4-with-adaptive-drafting), stable CPU placement and input from the workflow, draft and replay sources. Two warmups at each length preceded 12 interleaved measurements. We checked every value in the final score vector, comparing like CPU placements at each length. All repeated vectors matched exactly within those groups. The largest GPU junction sample was 71 °C. These are median milliseconds excluding measured cooling pauses.
+The 56 fresh passes used the [adaptive quiet setup](#quiet-mxfp4-with-adaptive-drafting), stable CPU placement and input from the workflow, draft and replay sources. Two warmups at each length preceded 12 interleaved measurements. The check compared every value in the final score vector across runs with the same CPU placement and input length. All repeated vectors matched exactly within those groups. The largest GPU junction sample was 71 °C. These are median milliseconds excluding measured cooling pauses.
 
 | Tokens | Current dispatch | Extended CPU range | Early CPU dispatch with extended range |
 | ---: | ---: | ---: | ---: |
@@ -2425,7 +2431,7 @@ The 56 fresh passes used the [adaptive quiet setup](#quiet-mxfp4-with-adaptive-d
 | 3,072 | 1,249 | 1,443 | 1,277 |
 | 4,096 | 1,623 | 1,817 | 1,650 |
 
-At 4,096 tokens the two experimental paths transferred 7,456 expert pairs compared with 8,294 for the original. Early dispatch hid most of the extra CPU work, but both variants took longer outside cooling pauses. Wall time with cooling fluctuated more, with medians of 3,006, 3,109 and 2,969 ms respectively. The small differences on the two shorter prompts did not justify adding a thread per dispatch. We kept the original implementation.
+At 4,096 tokens the two experimental paths transferred 7,456 expert pairs compared with 8,294 for the original. Early dispatch hid most of the extra CPU work, but both variants took longer outside cooling pauses. Wall time with cooling fluctuated more, with medians of 3,006, 3,109 and 2,969 ms respectively. The small differences on the two shorter prompts did not justify adding a thread per dispatch. Moeon kept the original implementation.
 
 ### Letting the CPU sleep without extra GPU rest periods
 
@@ -2447,7 +2453,7 @@ Both suites passed all 12 sanity tests. The blocking run started after 40 client
 
 ### Following expert weights through a 4K prompt
 
-Why does a larger expert cache yield a small change in generation speed? We traced the first 4,096-token record summary on three fresh processes. All three produced the same 404 tokens including reasoning, with 188 target passes after the prompt and 215 accepted speculative tokens. [Full measurements](results/expert-transfers.json) also include a one-token code check, a short explanation and a 16,360-token input. The short response changed between the two cache sizes. Both longer responses matched.
+Why does a larger expert cache yield a small change in generation speed? Traces from three fresh processes cover the first 4,096-token record summary. All three produced the same 404 tokens including reasoning, with 188 target passes after the prompt and 215 accepted speculative tokens. [Full measurements](results/expert-transfers.json) also include a one-token code check, a short explanation and a 16,360-token input. The short response changed between the two cache sizes. Both longer responses matched.
 
 The test used the [standard setup](#standard-mode-on-the-radeon-rx-7900-xtx) with blocking HIP waits and added CPU and GPU timing probes. A 1,058-token code warmup and a single timed code check preceded the chat warmup and the three single-stream requests. Four seconds separated requests. The profiler adds overhead. The 4K request in the first column took 6.38 seconds versus 6.07 seconds in the first standard round. The standard round also used two more code samples and different CPU wait flags. These one-round diagnostics show where time went. Use the uninstrumented benchmark for headline throughput.
 
@@ -2467,7 +2473,7 @@ The first run spent 4.71 seconds generating after the first token. The two GPU w
 
 Moving more work to the CPU reduced transfers again, but more CPU work became visible on the GPU timeline. Going from the second to the third setting saved almost 196 ms of transfer wait and added 126 ms to the CPU expert interval. Generation changed by less than one token/s. A larger cache or more CPU workers alone did little to close the gap to [the previous engine](#comparing-the-previous-engine).
 
-Across these runs the fraction of all routes that hit VRAM ranged from 81.85% to 85.97% during generation and 46.63% to 64.53% during prefill. The cache counter measures route hits. It differs from prefix reuse, which was zero on the measured prompts. All three processes exited normally, with no observed growth in swap use. A previous attempt to start profiling immediately after loading reached the development CPU guard during warmup. We let the CPU return to 54 °C or lower before each successful run.
+Across these runs the fraction of all routes that hit VRAM ranged from 81.85% to 85.97% during generation and 46.63% to 64.53% during prefill. The cache counter measures route hits. It differs from prefix reuse, which was zero on the measured prompts. All three processes exited normally, with no observed growth in swap use. A previous attempt to start profiling immediately after loading reached the development CPU guard during warmup. Each successful run started after the CPU cooled to 54 °C or lower.
 
 ### Timing each pass on the host and GPU
 
@@ -2499,7 +2505,7 @@ Tracing adds event overhead and suspends layer interleaving. Unset `MOEON_TRACE`
 
 A route table holds a few small records per token, while one cold expert pair needs 3.19 MiB of weights. The compute stream can read the table from mapped host memory in a single kernel. That removes a transfer event from the path to resident work. Weight copies stay on their own stream. The event that protects the cold weights is still required. Quiet mode already used the compute stream for descriptors.
 
-Two controlled studies used the [same test settings](results/expert-dispatch.json) and real weights. We tokenized a code review request for each of eight files, consumed a 192-token prefix, then replayed 80 fixed positions. One session used three input rows per verification. Eight sessions used one row each per pass. Every path ran at every position over four rotations after one warmup cycle. The table shows mean wall time per pass including any in-pass thermal waits.
+Two controlled studies used the [same test settings](results/expert-dispatch.json) and real weights. Each study tokenized a code review request for each of eight files, consumed a 192-token prefix, then replayed 80 fixed positions. One session used three input rows per verification. Eight sessions used one row each per pass. Every path ran at every position over four rotations after one warmup cycle. The table shows mean wall time per pass including any in-pass thermal waits.
 
 | Descriptor and transfer path | One session | Eight sessions |
 | --- | ---: | ---: |
@@ -2510,7 +2516,7 @@ Two controlled studies used the [same test settings](results/expert-dispatch.jso
 
 Compute descriptors with a GPU wait beat the DMA baseline at 64 of 80 solo positions and 66 of 80 concurrent positions. In a separate experiment the GPU launched resident work before host planning. In isolation this reduced the solo mean from 23.03 to 22.88 ms, and the eight-session mean from 54.39 to 54.22 ms. Pairing repeated expert IDs on the GPU gave 22.90 and 54.69 ms. The extra routing kernels showed little benefit and were removed.
 
-Every rotation matched all 66 greedy output fields per row bit for bit, including the winning text ID and score. This check covers the compact scores returned to greedy decoding. The first attempt hit a local 72 °C CPU cutoff. We reran with cooling breaks between steps outside the timers. Both complete experiments stayed at or below 69.13 °C CPU and 79 °C GPU junction.
+Every rotation matched all 66 greedy output fields per row bit for bit, including the winning text ID and score. This check covers the compact scores returned to greedy decoding. The first attempt hit a local 72 °C CPU cutoff. The repeat runs included untimed cooling breaks between steps. Both complete experiments stayed at or below 69.13 °C CPU and 79 °C GPU junction.
 
 After switching to compute descriptors, a [three-round HTTP replay](results/compute-descriptors.json) using blocking waits passed all 12 sanity tasks. All 26 sequential and 24 concurrent text and reasoning hashes matched the [standard run](#standard-mode-on-the-radeon-rx-7900-xtx). The medians were 90.24 tokens/s short, 83.04 at 4K and 79.70 at 16K. Eight clients shared 143.05 tokens/s. This run reached 84 °C at the GPU junction and 70.5 °C on the CPU, with no observed swap growth. Small differences between runs can include cooling effects and the change to blocking waits.
 
@@ -2574,7 +2580,7 @@ The [test fixture](../tools/edits.py) asks for one change from `PUT` to `PATCH` 
 | Release build | Lookup off, neural draft on | 328 | 0 / 0 | 7.27 s | 167.6 |
 | Release build | Lookup and neural draft on | 204 | 842 / 874 | 5.11 s | 238.4 |
 
-All 30 requests proposed exactly the expected file. The instrumented server let us change the rule per request and recorded expert counters. The release build restricts the length rule to tool arguments and keeps its normal proposal limits elsewhere. Compare rows within the same experiment. The release build used 38% fewer verification passes with lookup and took 30% less decode time. Neither release row needed thermal pauses during timed decoding.
+All 30 requests proposed exactly the expected file. The instrumented server accepted a separate rule for each request and recorded expert counters. The release build restricts the length rule to tool arguments and keeps its normal proposal limits elsewhere. Compare rows within the same experiment. The release build used 38% fewer verification passes with lookup and took 30% less decode time. Neither release row needed thermal pauses during timed decoding.
 
 The improvement depends on copying long spans. In [the same data](results/agent-edits.json), a separate test used five held-out text prompts, two rounds and three lookup rules. All three produced matching choices on every prompt. Their pooled rates were 149.0, 148.9 and 149.4 tokens/s. This is why the new length rule applies to arguments only. Use the [fresh 4K and 16K results](#standard-mode-on-the-radeon-rx-7900-xtx) for general chat performance.
 
@@ -2623,7 +2629,7 @@ A separate experiment used four AVX2 workers at 35% with stable CPU placement. I
 
 All 66 compact output fields matched the warmup at all 3,168 checked positions. Launching the remaining GPU expert jobs before starting CPU computation had inconsistent effects. The normal scheduling order stays in place. The combined projection cut the time per pass by 4.6% for one stream and 2.3% for eight. The GPU hotspot peaked at 77 °C during this test.
 
-With adaptive drafting, four AVX2 workers at 35%, blocking HIP waits and [CPU pacing](results/cpu-pacing.json), we repeated the [three-round streaming test](results/short-routing.json). The 4K prompt produced 404, 473 and 452 tokens. After the first token the measured rates were 99.7, 87.0 and 85.2 tokens/s. All 12 sanity checks passed.
+A repeat of the [three-round streaming test](results/short-routing.json) used adaptive drafting, four AVX2 workers at 35%, blocking HIP waits and [CPU pacing](results/cpu-pacing.json). The 4K prompt produced 404, 473 and 452 tokens. After the first token the measured rates were 99.7, 87.0 and 85.2 tokens/s. All 12 sanity checks passed.
 
 | Median over three rounds | Previous build with CPU pacing | Joint projection with CPU pacing |
 | --- | ---: | ---: |
@@ -2650,19 +2656,19 @@ The [earlier 0.6.21 benchmark](https://github.com/tuukka-miettinen/Pyroclast/tre
 | Approximate time per pass | 13.2 ms | 21.5 ms |
 | Expert slots at startup | 4,830 | 4,032 |
 
-The older server reported its tokens per pass rounded to two decimals. Dividing by its decode rate gives the approximate pass time. For moeon we counted 403 tokens after the first across 188 verification passes. The second launch of the earlier engine reported 157.5 tokens/s and 2.07 tokens per pass for this case. Slots at startup can differ from actual residency under context pressure.
+The older server reported its tokens per pass rounded to two decimals. Dividing by its decode rate gives the approximate pass time. Moeon generated 403 tokens after the first across 188 verification passes. The second launch of the earlier engine reported 157.5 tokens/s and 2.07 tokens per pass for this case. Slots at startup can differ from actual residency under context pressure.
 
 For this response the draft already earned a similar number of tokens per pass. The main difference is the cost of each pass. The [earlier moeon profile](#following-expert-weights-through-a-4k-prompt) identified visible waits for CPU computation and expert transfers. Other costs include GPU projections, attention, the recurrent state update and the draft itself. The profile does not establish how much each cost accounts for in the gap between engines.
 
 ### Testing a higher pacing temperature
 
-To isolate pacing, we [repeated the joint projection run](results/pacing-trial.json) with a temporary change to the software thresholds. We raised the small-batch GPU hotspot trigger from 79 °C to 81 °C and the large-batch trigger from 76 °C to 78 °C. Power, fan controls and the independent 89 °C GPU stop were unchanged. The CPU pacing threshold stayed at 69.5 °C.
+A [repeat of the joint projection run](results/pacing-trial.json) isolated pacing by temporarily changing the software thresholds. The test raised the small-batch GPU hotspot trigger from 79 °C to 81 °C and the large-batch trigger from 76 °C to 78 °C. Power, fan controls and the independent 89 °C GPU stop were unchanged. The CPU pacing threshold stayed at 69.5 °C.
 
-All 50 response digests matched and the 12 sanity tests passed. Median generation changed from 87.0 to 87.9 tokens/s after 4K and 82.3 to 85.8 after 16K. Short generation fell from 94.0 to 87.5 and combined throughput with eight requests fell from 142.6 to 136.4. The GPU hotspot peaked at 84 °C and the CPU at 69.5 °C. Swap use stayed flat. We kept the original thresholds because the higher setting did not consistently improve these workloads.
+All 50 response digests matched and the 12 sanity tests passed. Median generation changed from 87.0 to 87.9 tokens/s after 4K and 82.3 to 85.8 after 16K. Short generation fell from 94.0 to 87.5 and combined throughput with eight requests fell from 142.6 to 136.4. The GPU hotspot peaked at 84 °C and the CPU at 69.5 °C. Swap use stayed flat. Moeon kept the original thresholds because the higher setting did not consistently improve these workloads.
 
 ### Why the generation gap is larger than one kernel
 
-Here is a deliberately optimistic test on the RX 7900 XTX and Ryzen 7 5700X. With the same MXFP4 model, a batch capacity of 4,096 and 144 slots per routed layer, we saved a prefix, repeated a fixed continuation until every selected expert was resident, and timed the next passes. Each timing is the median of 20 interleaved target passes. A second implementation used a GPU lookup table for the frozen expert addresses. A third added a CPU wait for each routing result to that table. All three returned identical token IDs and compact scores in these checks.
+Here is a deliberately optimistic test on the RX 7900 XTX and Ryzen 7 5700X. With the same MXFP4 model, a batch capacity of 4,096 and 144 slots per routed layer, the benchmark saved a prefix, repeated a fixed continuation until every selected expert was resident, and timed the next passes. Each timing is the median of 20 interleaved target passes. A second implementation used a GPU lookup table for the frozen expert addresses. A third added a CPU wait for each routing result to that table. All three returned identical token IDs and compact scores in these checks.
 
 | Prefix | Rows per pass | Regular dispatch | GPU table | GPU table and CPU wait |
 | --- | ---: | ---: | ---: | ---: |
@@ -2675,7 +2681,7 @@ Here is a deliberately optimistic test on the RX 7900 XTX and Ryzen 7 5700X. Wit
 
 These times exclude drafting, snapshot creation and restoring the prefix. They cannot be converted into a serving rate by counting every input row as an accepted token. The earlier engine averaged about 13.2 ms across a **mixture** of pass sizes on the [matched 4K answer](#comparing-one-identical-4k-response), including its own draft work. Both engines use Rust and HIP. Avoiding cold transfers alone leaves substantial work in the projections, recurrent updates and expert kernels.
 
-A separate run tested predicting routes for the next layer using two extra gate evaluations. We counted each unique expert once per layer and pass across short batches of up to 16 rows. Of 147,926 actual misses, the prediction before attention found 68.7% and the prediction just after attention found 75.9%. Of the experts predicted missing, 59.6% and 76.3% respectively were needed. Requiring agreement raised precision to 84.5% but covered 62.5% of the misses. Sending every prediction over PCIe would spend bandwidth on unused weights.
+A separate run tested predicting routes for the next layer using two extra gate evaluations. The test counted each unique expert once per layer and pass across short batches of up to 16 rows. Of 147,926 actual misses, the prediction before attention found 68.7% and the prediction just after attention found 75.9%. Of the experts predicted missing, 59.6% and 76.3% respectively were needed. Requiring agreement raised precision to 84.5% but covered 62.5% of the misses. Sending every prediction over PCIe would spend bandwidth on unused weights.
 
 Uneven layer capacities also gave a small change. A placement fitted on 1,160 passes from a separate coding trace shifted the 4,032 slots to 3,992 permanent slots plus 40 more staging slots. On a held-out trace with 23,128 routed layer steps, the equal-size simulation exactly reproduced all recorded placement counts. The uneven layout then predicted 0.8% fewer expert copies for short batches. One live run returned the same 404-token answer at 95.0 tokens/s after 4K, versus 99.7 in the first round with equal banks. Excluding recorded thermal pauses, the whole request took 5.09 versus 5.26 seconds. All 12 sanity tests passed. Sequential digests agreed on all 18 overlapping cases and concurrent digests on 6 of 8. The comparison used one round versus the first repetition of a three-round run, with different cache histories. Equal capacities remain the default.
 
@@ -2683,7 +2689,7 @@ Uneven layer capacities also gave a small change. A placement fitted on 1,160 pa
 
 With a 512 to 4,096 token batch, start processing the first group of newly transferred experts once the transfer stream has sent at least 85% of the scheduled weights. The compute stream waits only for the corresponding GPU event. A second event still protects the remaining work. Quiet mode keeps its earlier host wait and 2,048-token ceiling. The [HybriMoE scheduling study](https://arxiv.org/html/2504.05897v1) also motivated testing an alternative that moves experts with more token assignments first.
 
-We timed a fresh forward pass including the final vocabulary scores, without the HTTP server. The coding prompt used the same prefix at each size. Each column gives the median of three interleaved runs after two warmups per size, including thermal pauses. The RX 7900 XTX used 144 resident slots per layer, a batch capacity of 4,096, and a preloaded expert histogram. The Ryzen 7 5700X used DDR4-3200, four workers, a 35% budget, stable placement, blocking waits and CPU pacing.
+The timings cover a fresh forward pass through the final vocabulary scores, without the HTTP server. The coding prompt used the same prefix at each size. Each column gives the median of three interleaved runs after two warmups per size, including thermal pauses. The RX 7900 XTX used 144 resident slots per layer, a batch capacity of 4,096, and a preloaded expert histogram. The Ryzen 7 5700X used DDR4-3200, four workers, a 35% budget, stable placement, blocking waits and CPU pacing.
 
 | Tokens | Wait for all | 85% in transfer order | 85% sorted | 60% sorted |
 | ---: | ---: | ---: | ---: | ---: |
@@ -2692,13 +2698,13 @@ We timed a fresh forward pass including the final vocabulary scores, without the
 | 2,048 | 1,120 ms | **1,056 ms** | 1,071 ms | 1,080 ms |
 | 4,096 | 1,805 ms | 1,790 ms | 1,788 ms | **1,772 ms** |
 
-At each input size all 14 passes returned bitwise-identical final-position scores. The ordinary 85% split saved 5.6% at 1,058 tokens and 5.7% at 2,048. At 4,096 the 0.8% change was smaller than run-to-run variation. We kept the original transfer order. The GPU hotspot peaked at 80 °C and the CPU at 64.9 °C with no swap growth. [All 56 measurements](results/prefill-overlap.json) include both elapsed time and time after subtracting cooling pauses.
+At each input size all 14 passes returned bitwise-identical final-position scores. The ordinary 85% split saved 5.6% at 1,058 tokens and 5.7% at 2,048. At 4,096 the 0.8% change was smaller than run-to-run variation. Moeon kept the original transfer order. The GPU hotspot peaked at 80 °C and the CPU at 64.9 °C with no swap growth. [All 56 measurements](results/prefill-overlap.json) include both elapsed time and time after subtracting cooling pauses.
 
 ### Sharing sparse expert weights between the CPU and GPU
 
 Set `MOEON_SPARSE_EXPERTS=1` before loading the model to try this path. It requires AVX2, FMA and F16C on the host. A GPU-only dispatch can use the layout too. The default remains row storage, and `MOEON_REFERENCE` at startup takes precedence. The GGUF stays unchanged.
 
-In the routed feed-forward block the first matrix expands a token to 4,096 features, and the second projects them back to 768. A squared ReLU produces many exact zeros. For a zero input, the corresponding column of the second matrix contributes nothing. Storing that column together lets us avoid reading it. This follows the same broad approach as [Pyroclast](https://github.com/AlienTekOrigin/Pyroclast), with independently implemented Rust and HIP kernels.
+In the routed feed-forward block the first matrix expands a token to 4,096 features, and the second projects them back to 768. A squared ReLU produces many exact zeros. For a zero input, the corresponding column of the second matrix contributes nothing. Storing each column contiguously lets the kernel skip that read. This follows the same broad approach as [Pyroclast](https://github.com/AlienTekOrigin/Pyroclast), with independently implemented Rust and HIP kernels.
 
 * The loader rearranges the second matrix into 128-output stripes. Each 32-feature block has 128 exponents followed by 32 cache lines of packed MXFP4. One host copy serves both AVX2 workers and PCIe transfers. There is no extra copy of all the down projections.
 * On the CPU, each activation mask identifies the columns to read. A worker prefetches the next live columns while it accumulates the current block. For batches through eight rows, CPU workers can take a repeated expert with two inputs as well as a single input. Stable CPU placement keeps its original assignment rule.
@@ -2760,7 +2766,7 @@ This reduced compute time by 7.5% and transferred 29% fewer expert pairs on the 
 
 ### When to put a missing expert on the CPU
 
-A [fixed continuation](#timing-the-same-404-token-continuation) lets us compare placement rules on the same input IDs. In the sparse configuration the GPU normally retains newly popular experts before the CPU picks up the remaining work. An experiment let the CPU claim its share first. It chose experts used by the fewest input rows, then the lowest score. Each method started with the same profile and the same post-prompt cache contents. These are means over 193 verification groups per method, excluding pauses and draft time.
+With a [fixed continuation](#timing-the-same-404-token-continuation), every placement rule sees the same input IDs. In the sparse configuration the GPU normally retains newly popular experts before the CPU picks up the remaining work. An experiment let the CPU claim its share first. It chose experts used by the fewest input rows, then the lowest score. Each method started with the same profile and the same post-prompt cache contents. These are means over 193 verification groups per method, excluding pauses and draft time.
 
 | Rule | Target time | CPU rows | Expert pairs copied |
 | --- | ---: | ---: | ---: |
@@ -2780,11 +2786,11 @@ Across all 193 groups, the CPU-first 50% rule averaged 16.79 ms in a second test
 
 ### Which parts of a decode step still cost time?
 
-In a second series of [fixed 4K replays](#timing-the-same-404-token-continuation) we separated the effect of draft length, kernel dispatch and expert placement. These experiments used the sparse setup with 159 expert slots per layer. Only the changes explicitly listed in the [optimization guide](optimizations.md) are available at startup.
+A second series of [fixed 4K replays](#timing-the-same-404-token-continuation) separated the effects of draft length, kernel dispatch and expert placement. These experiments used the sparse setup with 159 expert slots per layer. Only the changes explicitly listed in the [optimization guide](optimizations.md) are available at startup.
 
-**Drafting.** We measured six guesses at each of 1,295 prefixes from the 4K continuation and four short coding, review and structured-output tasks. Median time per proposed token increased from 0.41 to 0.45, 0.57, 0.82 and 1.29 ms as the vocabulary grew from 16,384 through 32,768, 65,536, 131,072 and 262,144. A larger vocabulary can produce a better guess, but every rejected guess also costs a target row. A simulation using the measured verification costs by width and extrapolating widths outside two through five rows favored 65,536 candidates. Searching alternative confidence thresholds on these same examples suggested only about 1% upside. Use actual API timings to compare configurations.
+**Drafting.** The benchmark timed six guesses at each of 1,295 prefixes from the 4K continuation and four short coding, review and structured-output tasks. Median time per proposed token increased from 0.41 to 0.45, 0.57, 0.82 and 1.29 ms as the vocabulary grew from 16,384 through 32,768, 65,536, 131,072 and 262,144. A larger vocabulary can produce a better guess, but every rejected guess also costs a target row. A simulation using the measured verification costs by width and extrapolating widths outside two through five rows favored 65,536 candidates. Searching alternative confidence thresholds on these same examples suggested only about 1% upside. Use actual API timings to compare configurations.
 
-**Kernel order.** A GPU-side expert table let the device start resident work independently of CPU placement. The ordinary schedule took 17.42 ms of target time. Four alternatives took 17.50–17.59 ms. A separate test combined successive writes and reads of the residual streams, taking 16.71–16.76 ms versus 16.68 ms with independent kernels under the CPU-first policy. Both experiments matched all 34,386 compact fields for every alternative. We dropped both changes.
+**Kernel order.** A GPU-side expert table let the device start resident work independently of CPU placement. The ordinary schedule took 17.42 ms of target time. Four alternatives took 17.50–17.59 ms. A separate test combined successive writes and reads of the residual streams, taking 16.71–16.76 ms versus 16.68 ms with independent kernels under the CPU-first policy. Both experiments matched all 34,386 compact fields for every alternative. The engine kept its existing kernel order.
 
 **Spare VRAM.** Once prompt processing finishes, most of its temporary space sits idle. A prototype held extra experts there for up to eight decode rows, evicting them before larger batches. Each row below covers two complete replays in opposite orders, excluding pauses. Only the final row changes the CPU assignment rule.
 
@@ -2807,7 +2813,7 @@ NemoChonk's gated delta update keeps 128 numbers per state row. Each of the 16 l
 
 Run `cargo run --release --locked --example recurrence` to compare the scalar-time loop, the earlier full-wave two-step method and both half-wave variants. All 17 shapes matched bit for bit in the output, final state and optional intermediate snapshot. At 4,096 positions the full-wave two-step kernel took 3.81 ms and the half-wave four-step kernel took 2.18 ms. The optimized kernels used 100 and 182 vector registers per thread, with no private scratch in the gfx1100 build. Larger windows spilled registers in a separate test.
 
-For the model comparison we used the same two-step algorithm with one full wave per row as the control, compiled from the shared kernel template. Both used the sparse setup with 159 expert slots per layer, eight workers at 62%, a 4,096-token batch limit, MTP loaded and the same expert histogram. The input was code from the repository's workflow, drafting and HTTP benchmark scripts. We restored the same expert assignments and scores before each pass. The table shows median prompt processing time over four runs per method, alternating order in pairs after one warmup per length.
+The control in the model comparison used the same two-step algorithm with one full wave per row, compiled from the shared kernel template. Both used the sparse setup with 159 expert slots per layer, eight workers at 62%, a 4,096-token batch limit, MTP loaded and the same expert histogram. The input was code from the repository's workflow, drafting and HTTP benchmark scripts. Each pass started with the same expert assignments and scores. The table shows median prompt processing time over four runs per method, alternating order in pairs after one warmup per length.
 
 | Prompt tokens | Full wave | Half wave | Full wave excluding pauses | Half wave excluding pauses |
 | ---: | ---: | ---: | ---: | ---: |
@@ -2833,7 +2839,7 @@ Run `cargo run --release --locked --example split_attention`. This checks partia
 | 3 | 16,380 | 95.9 µs | 39.8 µs |
 | 16 | Eight different lengths | 241.5 µs | 77.8 µs |
 
-For the [fixed 4K continuation](#timing-the-same-404-token-continuation) we compared the original kernel, two heads, four heads and automatic grouping. Each method ran twice after warmup, reversing the order on the second sweep. With the sparse configuration, the average active time for drafting and target verification together fell from **19.00 to 18.70 ms per group** with automatic grouping. That is a 1.6% reduction across the model. All eight replays matched the 34,386 reference fields and reproduced the draft proposals. Including cooling, the original and selected kernels averaged 19.74 and 19.68 ms per group. The replay peaked at 80 °C GPU and 69.5 °C CPU.
+The [fixed 4K continuation](#timing-the-same-404-token-continuation) test compared the original kernel, two heads, four heads and automatic grouping. Each method ran twice after warmup, reversing the order on the second sweep. With the sparse configuration, the average active time for drafting and target verification together fell from **19.00 to 18.70 ms per group** with automatic grouping. That is a 1.6% reduction across the model. All eight replays matched the 34,386 reference fields and reproduced the draft proposals. Including cooling, the original and selected kernels averaged 19.74 and 19.68 ms per group. The replay peaked at 80 °C GPU and 69.5 °C CPU.
 
 ## Adjusting software cooling pauses
 
@@ -2853,11 +2859,11 @@ For the 441-token reply after 4K the total time fell from 5.47 s to 4.88 s. Paus
 
 All 26 response digests matched, including eight simultaneous streams, and all 12 sanity tests passed. Eight-client throughput went from 161.7 to 172.3 tokens/s combined. With the 84 °C setting the supervisor and server together observed a peak of 87 °C GPU junction, 60 °C edge, 74 °C memory and 69.5 °C CPU. The system kept its 283 W cap and automatic fan profile. Of 5.83 seconds paused during the trial, 4.96 came from large GPU batches and 0.84 from CPU pacing. This is a local tuning option. Retest the complete workload when changing the threshold.
 
-We also ran the [two-client workflow](agents.md#two-clients-using-normal-gpu-pacing) on that trial server. All 36 turns passed with 82.3% prefix reuse across three runs. Completion times were 5.17, 3.23 and 2.67 s, including 1.37, 0.37 and 0.02 s of cooling respectively. The CPU reached 69.625 °C during this extra test. The larger gain in single-stream generation did not carry over to the median two-client time.
+The trial server also handled the [two-client workflow](agents.md#two-clients-using-normal-gpu-pacing). All 36 turns passed with 82.3% prefix reuse across three runs. Completion times were 5.17, 3.23 and 2.67 s, including 1.37, 0.37 and 0.02 s of cooling respectively. The CPU reached 69.625 °C during this extra test. The larger gain in single-stream generation did not carry over to the median two-client time.
 
 ## Which layers benefit from more VRAM?
 
-We measured the [404-token replay](#timing-the-same-404-token-continuation) with eight AVX2 workers, the single-copy sparse layout, 159 permanent places per layer and temporary places for 16 more. Each replay restored the same cache and recurrent state after a 4,096-token prompt. We timed 193 groups in each sweep. The table includes drafting and verification, excluding the deliberate cooling breaks between groups. The CPU percentage applies only to missing experts during short batches. The CPU takes the experts with the fewest routed rows first, then the lowest recent frequency. A copied expert can process several rows.
+The [404-token replay](#timing-the-same-404-token-continuation) used eight AVX2 workers, the single-copy sparse layout, 159 permanent places per layer and temporary places for 16 more. Each replay restored the same cache and recurrent state after a 4,096-token prompt. Each sweep timed 193 groups. The table includes drafting and verification, excluding the deliberate cooling breaks between groups. The CPU percentage applies only to missing experts during short batches. The CPU takes the experts with the fewest routed rows first, then the lowest recent frequency. A copied expert can process several rows.
 
 | Share of missing experts on CPU | Pairs copied per group | CPU rows per group | Active time per group |
 | ---: | ---: | ---: | ---: |
@@ -2875,8 +2881,8 @@ At 50%, the first six routed layers accounted for 22.1 of the 44.4 average trans
 
 Two other experiments helped rule out changes.
 
-- On the 5700X, six to eight workers averaged 17.31–17.42 ms per group over 12 sweeps without the per-layer tracing. Pinning workers to individual physical cores or their SMT siblings made little difference. All 34,386 compact score fields matched every time. We kept normal OS scheduling.
-- [Speculative prefetch](https://arxiv.org/abs/2510.10302) into a staging buffer was slower. Predicting from either side of the previous attention block made only 48–59% of the transfers useful. Across eight schedules the best took 18.42 ms per group versus 17.92 ms with demand loading in the same experiment. This particular test ran without the 16 temporary slots. All score fields matched and we dropped the extra prediction pass.
+- On the 5700X, six to eight workers averaged 17.31–17.42 ms per group over 12 sweeps without the per-layer tracing. Pinning workers to individual physical cores or their SMT siblings made little difference. All 34,386 compact score fields matched every time. Moeon kept normal OS scheduling.
+- [Speculative prefetch](https://arxiv.org/abs/2510.10302) into a staging buffer was slower. Predicting from either side of the previous attention block made only 48–59% of the transfers useful. Across eight schedules the best took 18.42 ms per group versus 17.92 ms with demand loading in the same experiment. This particular test ran without the 16 temporary slots. All score fields matched. The extra prediction pass was slower, so the engine kept demand loading.
 
 The three experiments peaked at or below 83 °C GPU junction and 69.625 °C CPU. The supervisor recorded no increase in swap usage.
 
@@ -2908,7 +2914,7 @@ Allocation follows the routing histogram. For each layer the engine estimates ho
 
 For sparse offload, `MOEON_DECODE_CPU_SHARE=50` gives the CPU first choice of half the missing experts during batches of up to eight rows. It favors experts used by just one token and then those with a lower recent score. In standard mode the GPU queues its remaining expert work before the CPU calculates its part. This can hide more CPU time behind the weight transfers and the two GPU projections. This option needs CPU workers and `MOEON_SPARSE_EXPERTS=1`. A stable CPU schedule takes precedence. Large batches continue using `MOEON_CPU_SHARE`.
 
-In a paired experiment we redistributed 448 temporary slots on top of 159 permanent slots per layer. The [fixed 4K replay](#timing-the-same-404-token-continuation) used the same 50% CPU policy throughout. We ran each of the following splits twice after warmup and reversed their order for the second sweep. The uneven split was calculated from the scores available after prefill.
+A paired experiment redistributed 448 temporary slots on top of 159 permanent slots per layer. The [fixed 4K replay](#timing-the-same-404-token-continuation) used the same 50% CPU policy throughout. Each split ran twice after warmup, in reverse order on the second sweep. The uneven split was calculated from the scores available after prefill.
 
 | Placement | Weight pairs transferred per group | CPU expert rows | Draft and verification time | With engine pauses |
 | --- | ---: | ---: | ---: | ---: |
@@ -2919,14 +2925,14 @@ This reduced transfers by 7.0% and active time by 3.5%. The draft IDs and best t
 
 ### Keeping experts across tool replies
 
-We compared the previous 230 temporary slots with 341 in the same process, restoring the initial cache between runs. Both layouts used eight CPU workers, automatic placement, a local profile, a 4,096-row workspace and a Q8_0 MTP head. Rates below exclude prefill and cooling pauses.
+One process tested the previous 230 temporary slots against 341, restoring the initial cache between runs. Both layouts used eight CPU workers, automatic placement, a local profile, a 4,096-row workspace and a Q8_0 MTP head. Rates below exclude prefill and cooling pauses.
 
 | Fixed continuation | Previous layout | Two tiers | Weight pairs transferred |
 | --- | ---: | ---: | ---: |
 | 4K prompt, 404 tokens, `--hot 176` | 134.91 tok/s | 136.46 tok/s | 31.0 → 29.3 per step |
 | Eight files, 113 steps per file, `--hot 171` | 231.04 tok/s | 236.71 tok/s | 21,101 → 20,441 total |
 
-The [single-stream replay](#timing-the-same-404-token-continuation) used three runs per layout. Median time per step including drafting fell from 15.516 to 15.340 ms. We checked all 521 verification positions against a fresh reference from the previous layout. Both layouts used the recorded verification inputs, even when the current draft differed from the recording in 13 of 193 groups. The eight-file figures average two runs per layout in opposite order. We checked all 904 positions against the first run.
+The [single-stream replay](#timing-the-same-404-token-continuation) used three runs per layout. Median time per step including drafting fell from 15.516 to 15.340 ms. The replay checked all 521 verification positions against a fresh reference from the previous layout. Both layouts used the recorded verification inputs, even when the current draft differed from the recording in 13 of 193 groups. The eight-file figures average two runs per layout in opposite order. The first run served as the reference for all 904 positions.
 
 The winning text token stayed the same at every position. With mixed CPU and GPU execution, the largest absolute differences among retained scores were 0.151 for one stream and 0.00264 for eight. Moving a route between processors changes the accumulation order. Free generation can diverge.
 
@@ -2950,7 +2956,7 @@ The first live trial enabled the workspace and 50% short CPU share together. It 
 | 4,096 | 1.344 s | 126.9 tok/s |
 | 16,360 | 6.050 s | 112.7 tok/s |
 
-Eight simultaneous clients completed 1,024 tokens at 193.7 tokens/s combined, including 0.27 s of cooling. In a separate set of six bursts we compared the default settings, disabling both proposal types and forcing one neural draft per lane. With neural drafts, the engine needed 87–88 passes instead of 128, but the wider passes took more time each. Excluding cooling, the two runs with forced drafts yielded 174–179 tokens/s versus 200–225 tokens/s with the default. We left eight-lane neural drafts off by default.
+Eight simultaneous clients completed 1,024 tokens at 193.7 tokens/s combined, including 0.27 s of cooling. A separate six-burst test compared the defaults with two alternatives. One disabled both proposal types and the other forced one neural draft per lane. With neural drafts, the engine needed 87–88 passes instead of 128, but the wider passes took more time each. Excluding cooling, the two runs with forced drafts yielded 174–179 tokens/s versus 200–225 tokens/s with the default. Eight-lane neural drafts stayed off by default.
 
 The [two-client tool loop](agents.md#two-clients-using-normal-gpu-pacing) passed 36/36 turns with 82.3% prefix reuse. The three times were 4.21, 2.87 and 2.66 seconds. A real Pi session retrieved the expected phrase from a local file, and a real Hermes session called the local verification tool with the required argument and reported its answer on the second request. Across the benchmark and subsequent checks on the same server, GPU junction reached 86 °C, the CPU reached 69.75 °C and swap did not grow.
 
@@ -2958,7 +2964,7 @@ The [two-client tool loop](agents.md#two-clients-using-normal-gpu-pacing) passed
 
 With CPU pacing and blocking HIP events enabled, the engine can wait directly on the event protecting a temperature check. Previously it polled the event, sleeping 100 to 600 microseconds between queries. Those sleeps can outlast the remaining GPU work. Quiet mode and nonblocking events still use the polling path. No temperature check was removed.
 
-We compared fixed inputs and reset expert placement before each pass. Two timed repetitions ran in opposite orders after warmup. Every full vocabulary score matched at all three lengths. Times are means in milliseconds.
+Each pass used fixed inputs and started with the same expert placement. Two timed repetitions ran in opposite orders after warmup. Every full vocabulary score matched at all three lengths. Times are means in milliseconds.
 
 | Prompt tokens | Polling | Blocking | Polling excluding pauses | Blocking excluding pauses |
 | ---: | ---: | ---: | ---: | ---: |
@@ -2970,19 +2976,19 @@ The 4K row included 259 and 318 ms of cooling respectively. Across the sweep of 
 
 ### Experiments with background copies
 
-We replayed the same 193 verification groups from a 404-token response with 448 temporary expert slots. Assigning all misses to CPU when there were at most two and copying newly admitted weights concurrently changed active time per group from 16.89 to 16.77 ms including drafting. At thresholds of four or six, this rose to 17.21 and 17.77 ms. Skipping transfers for experts denied a cache slot also saved less than 1% in this test. All text winners agreed. We kept the original policy.
+The test replayed the same 193 verification groups from a 404-token response with 448 temporary expert slots. Assigning all misses to CPU when there were at most two and copying newly admitted weights concurrently changed active time per group from 16.89 to 16.77 ms including drafting. At thresholds of four or six, this rose to 17.21 and 17.77 ms. Skipping transfers for experts denied a cache slot also saved less than 1% in this test. All text winners agreed. Moeon kept the original policy.
 
 ### Reuse sparse columns on the 5700X
 
 A nonzero feature of an expert's second matrix occupies one 64-byte cache line across 128 output rows. The AVX2 kernel handles 32 rows at a time. Previously it walked all 128 blocks before revisiting the same lines for the next group of 32 rows. Now it walks 16 blocks at a time, prefetches six blocks ahead on the first group and builds the exact-zero masks with AVX2. Each output row retains its original summation order.
 
-We rotated 18 settings through the same 193 verification groups from the 4K continuation. Each setting saw each group once, after a warmup replay. All 34,386 recorded fields per replay matched. The chosen variant lowered the mean active time of a target pass from 15.346 to 15.211 ms, a 0.9% saving. The median paired saving was 82 microseconds. The mean CPU work per routed layer with host jobs fell from 283 to 276 microseconds. Changing the first projection's work granularity alone had little effect. The hotspot peaked at 81 °C and the CPU at 69.375 °C.
+The benchmark rotated 18 settings through the same 193 verification groups from the 4K continuation. Each setting saw each group once, after a warmup replay. All 34,386 recorded fields per replay matched. The chosen variant lowered the mean active time of a target pass from 15.346 to 15.211 ms, a 0.9% saving. The median paired saving was 82 microseconds. The mean CPU work per routed layer with host jobs fell from 283 to 276 microseconds. Changing the first projection's work granularity alone had little effect. The hotspot peaked at 81 °C and the CPU at 69.375 °C.
 
-We also tried capturing two repeated sequences of kernels with [HIP graphs](https://rocm.docs.amd.com/projects/HIP/en/docs-7.1.1/doxygen/html/hip__runtime__api_8h_source.html). We kept model inputs, expert transfers and CPU assignments fixed, and ran each setting twice in opposite orders after a warmup. Capturing the recurrent attention and shared FFN, the router or both took 17.39, 17.50 and 17.46 ms per group respectively, versus 16.84 ms for ordinary launches. This comparison includes draft time and excludes cooling pauses. All recorded fields matched. We dropped these small graphs. The result says little about capturing an entire pass.
+A separate experiment captured two repeated sequences of kernels with [HIP graphs](https://rocm.docs.amd.com/projects/HIP/en/docs-7.1.1/doxygen/html/hip__runtime__api_8h_source.html). Model inputs, expert transfers and CPU assignments stayed fixed. Each setting ran twice in opposite orders after a warmup. Capturing the recurrent attention and shared FFN, the router or both took 17.39, 17.50 and 17.46 ms per group respectively, versus 16.84 ms for ordinary launches. This comparison includes draft time and excludes cooling pauses. All recorded fields matched. Moeon kept ordinary launches. The result says little about capturing an entire pass.
 
 ### Sharing prefill across the 5700X and 7900 XTX
 
-The old policy mostly used the CPU for experts with just one or two tokens. Longer prompts send more than two tokens to most experts, so a lot of cold weights crossed PCIe. The new policy sorts misses by group size and then by recency score. It charges one transfer plus a length-dependent cost per row against the original transfer budget. It can assign up to twelve rows per cold expert to the CPU. AVX2 workers reuse each unpacked first projection across up to four input rows and keep the original summation order. Above 2,048 input tokens they start while the GPU is running attention. A fence protects the inputs and we join the workers before merging results.
+The old policy mostly used the CPU for experts with just one or two tokens. Longer prompts send more than two tokens to most experts, so a lot of cold weights crossed PCIe. The new policy sorts misses by group size and then by recency score. It charges one transfer plus a length-dependent cost per row against the original transfer budget. It can assign up to twelve rows per cold expert to the CPU. AVX2 workers reuse each unpacked first projection across up to four input rows and keep the original summation order. Above 2,048 input tokens they start while the GPU is running attention. A fence protects the inputs. The host joins the workers before merging results.
 
 `MOEON_PREFILL_CPU_ROWS` limits the total CPU rows per routed layer, from 0 (off) to 512. This trial covered 64 to 4,096 rows with host workers and sparse projections enabled. Subsequent work extended the policy to [shorter batches](#short-additions-to-tool-conversations) and [batches above 4K](#cpu-experts-above-4k). Stable placement and GPU-only requests bypass the new policy. The budget was tuned with eight workers. Start lower on a smaller host.
 
@@ -3029,7 +3035,7 @@ Both clients completed the [six-turn tool workflow](agents.md#two-clients-using-
 
 A sampled answer can use all 262,144 target scores. The earlier CPU path scanned every score more than once, sorted the candidates and accumulated their probability mass. The ranking now packs the score order and token ID into one 64-bit key. Groups of 32 comparisons produce bit masks. The compiler can vectorize the peak, mask and non-finite checks on AVX2. A narrow top-k search retries when it cannot supply enough candidates. Greedy selection keeps the original control-token and first-occurrence tie rules.
 
-For a sorted list, the largest unnormalized probability is one. An addition strictly smaller than half the spacing at one cannot increase a running float32 sum of at least one. At the proposed cutoff we verify that the next lower score meets that condition. Skipping those entries preserves the accumulated mass. Sequential subtraction can still leave a small residual. In that case the sampler retries with the full tail and the same random draw. No target logits or model weights are requantized.
+For a sorted list, the largest unnormalized probability is one. An addition strictly smaller than half the spacing at one cannot increase a running float32 sum of at least one. At the proposed cutoff, the sampler verifies that the next lower score meets that condition. Skipping those entries preserves the accumulated mass. Sequential subtraction can still leave a small residual. In that case the sampler retries with the full tail and the same random draw. No target logits or model weights are requantized.
 
 | Settings | Previous mean time | New mean time |
 | --- | ---: | ---: |
@@ -3038,11 +3044,11 @@ For a sorted list, the largest unnormalized probability is one. An addition stri
 | Temperature 1, unrestricted | 2,442 µs | 45 µs |
 | Temperature 1.3, top-p 0.95 | 6,442 µs | 179 µs |
 
-These timings cover token choice on 192 positions per setting. We captured the scores on synthetic coding prompts and rotated the method order on each position. The separate full-vocabulary finite check took about 18 µs instead of 116 µs. Temperature 2.0 with top-p 0.85 is a heavier case. A standalone CPU test reached its own 70 °C stop. We repeated it in three groups of 75 rows, peaking at 65.75 °C. All 2,145 comparisons across eleven settings produced the original token. The compact greedy path already reduces scores on the GPU and sees little benefit.
+These timings cover token choice on 192 positions per setting. The test captured the scores on synthetic coding prompts and rotated the method order on each position. The separate full-vocabulary finite check took about 18 µs instead of 116 µs. Temperature 2.0 with top-p 0.85 is a heavier case. A standalone CPU test reached its own 70 °C stop. A repeat in three groups of 75 rows peaked at 65.75 °C. All 2,145 comparisons across eleven settings produced the original token. The compact greedy path already reduces scores on the GPU and sees little benefit.
 
 ### Nonzero temperatures over HTTP
 
-We ran two short synthetic coding prompts twice at three temperatures, once per build. Both builds used explicit seeds so that only GPU experts were eligible. Each response reached the 96-token cap. The [paired timings](results/sampling.json) include the initial requests and warm repeats. The rate is the total number of tokens after the first token divided by their combined decode time. It includes thermal stalls.
+Two short synthetic coding prompts ran twice at each of three temperatures, once per build. Both builds used explicit seeds so that only GPU experts were eligible. Each response reached the 96-token cap. The [paired timings](results/sampling.json) include the initial requests and warm repeats. The rate is the total number of tokens after the first token divided by their combined decode time. It includes thermal stalls.
 
 | Temperature | Previous | Faster sampler and validation | Change |
 | ---: | ---: | ---: | ---: |
@@ -3056,7 +3062,7 @@ The greedy suite matched the previous build on all 26 sequential and 24 concurre
 
 ### Thread placement under eight simultaneous requests
 
-After the seeded tests, ten fresh bursts each produced 1,024 tokens from eight clients. We rotated five CPU placements and repeated them in reverse order. The unpinned runs gave 162 and 151 tok/s. Pinning one AVX2 worker to each physical core gave 194 and 169 tok/s. The difference shrank after subtracting cooling pauses, and the number of transfers varied with the prompt. After subtracting pauses the second unpinned run reached 232 tok/s versus 231 for the second pinned run. Reserving one core for the HIP submission thread and putting two workers together on another core gave 173 and 128 tok/s. We left affinity under OS control. Across all checks the GPU junction reached 87 °C, the CPU reached 70.375 °C and swap usage did not grow.
+After the seeded tests, ten fresh bursts each produced 1,024 tokens from eight clients. The benchmark rotated five CPU placements and repeated them in reverse order. The unpinned runs gave 162 and 151 tok/s. Pinning one AVX2 worker to each physical core gave 194 and 169 tok/s. The difference shrank after subtracting cooling pauses, and the number of transfers varied with the prompt. After subtracting pauses the second unpinned run reached 232 tok/s versus 231 for the second pinned run. Reserving one core for the HIP submission thread and putting two workers together on another core gave 173 and 128 tok/s. The OS still controls CPU affinity. Across all checks the GPU junction reached 87 °C, the CPU reached 70.375 °C and swap usage did not grow.
 
 ### Comparing seeded replies between builds
 
@@ -3072,7 +3078,7 @@ The [benchmark](../tools/sampling.py) sends two coding prompts at temperatures 0
 
 ### CPU share and PCIe traffic with eight sessions
 
-We replayed a different source file in each of eight lanes. Each round restored the same cache, processed the first 192 tokens in every file, and then consumed 98 fixed tokens per lane. The table counts only those 784 decode rows. The last column subtracts measured cooling pauses. This is a fixed-input experiment with no drafting.
+Each of eight lanes replayed a different source file. Each round restored the same cache, processed the first 192 tokens in every file, and then consumed 98 fixed tokens per lane. The table counts only those 784 decode rows. The last column subtracts measured cooling pauses. This is a fixed-input experiment with no drafting.
 
 | CPU share of missing experts | Full pairs transferred | Host rows | Wall tok/s | Active tok/s |
 | ---: | ---: | ---: | ---: | ---: |
@@ -3088,7 +3094,7 @@ The first 50% baseline and the repeat took 3.67 and 3.69 s of active time. Cooli
 
 ### Repeating the eight-session CPU comparison
 
-We extended the replay to 113 decode tokens per source file and ran the six settings in both orders. Each line shows the total per round for transfers and CPU rows. Rates pool 1,808 decoded tokens over the two runs. Cooling time is the average per round. The eight-worker host and GPU used the [prefill worker configuration](#streaming-with-the-prefill-workers).
+A longer replay used 113 decode tokens per source file and tested the six settings in both orders. Each line shows the total per round for transfers and CPU rows. Rates pool 1,808 decoded tokens over the two runs. Cooling time is the average per round. The eight-worker host and GPU used the [prefill worker configuration](#streaming-with-the-prefill-workers).
 
 | CPU share | Pairs copied | CPU rows | Wall tok/s | Active tok/s | Cooling per round |
 | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -3103,25 +3109,25 @@ The largest difference between 50% and 56% was cooling. The second 50% run pause
 
 ### CPU scheduling at small batch sizes
 
-In a separate experiment the host computed both projections of each expert before proceeding to the next one. We rotated ten schedules through 73 fixed steps of eight lanes. Every schedule processed each step once. Running all first projections in blocks of 64 rows, then splitting active columns over the workers, remained fastest at 38.53 ms per step. Handling each expert independently with both projections parallel took 38.72 to 38.74 ms. Giving each second projection to one worker took 39.08 to 40.37 ms. Every schedule matched the original 38,544 compact score fields. We kept the original CPU schedule.
+In a separate experiment the host computed both projections of each expert before proceeding to the next one. The experiment rotated ten schedules through 73 fixed steps of eight lanes. Every schedule processed each step once. Running all first projections in blocks of 64 rows, then splitting active columns over the workers, remained fastest at 38.53 ms per step. Handling each expert independently with both projections parallel took 38.72 to 38.74 ms. Giving each second projection to one worker took 39.08 to 40.37 ms. Every schedule matched the original 38,544 compact score fields. Moeon kept the original CPU schedule.
 
 ### Fewer submissions for host-to-device transfers
 
 A single MXFP4 expert pair occupies 3,342,336 bytes. On this system the dedicated copy engine moved one pair from pinned RAM in 130 µs. A trial HIP kernel assigned 4 to 816 thread blocks per pair and moved up to six pairs per launch. In a separate transfer-only benchmark the kernels reached 28.0 GB/s for 32 pairs compared with 26.5 GB/s for the ordinary copy stream. At one pair they took 147 to 148 µs.
 
-The kernel and model contend for GPU resources. In an eight-session replay with 64 fixed decode steps, the regular transfer stream delivered 205 active tokens/s in two runs. Seven kernel configurations delivered 151 to 164 active tokens/s. Each trial made exactly 14,662 transfers and returned the same 33,792 compact score fields. The GPU hotspot peaked at 80 °C and the CPU at 69.625 °C. We kept the copy stream.
+The kernel and model contend for GPU resources. In an eight-session replay with 64 fixed decode steps, the regular transfer stream delivered 205 active tokens/s in two runs. Seven kernel configurations delivered 151 to 164 active tokens/s. Each trial made exactly 14,662 transfers and returned the same 33,792 compact score fields. The GPU hotspot peaked at 80 °C and the CPU at 69.625 °C. Moeon kept the copy stream.
 
-We also tried [HIP 7.1 batch copies](https://rocm.docs.amd.com/projects/HIP/en/docs-7.1.1/reference/hip_runtime_api/modules/memory_management.html) on 1, 2, 4, 8, 16 and 32 disjoint pairs, verifying each destination byte. Sending a batch of 16 took 2.04 ms versus 2.22 ms, while 1 to 8 and 32 pairs were within 1% in elapsed time. The submission cost of two transfers rose from 2.9 to 4.8 µs. The isolated results did not justify adding a new runtime dependency.
+A separate test used [HIP 7.1 batch copies](https://rocm.docs.amd.com/projects/HIP/en/docs-7.1.1/reference/hip_runtime_api/modules/memory_management.html) on 1, 2, 4, 8, 16 and 32 disjoint pairs, verifying each destination byte. Sending a batch of 16 took 2.04 ms versus 2.22 ms, while 1 to 8 and 32 pairs were within 1% in elapsed time. The submission cost of two transfers rose from 2.9 to 4.8 µs. The isolated results did not justify adding a new runtime dependency.
 
 ### Overlapping CPU and GPU work on larger prompts
 
-The same ordering change was less useful on large inputs. We tested six schedules on 1,058, 2,048 and 4,096 tokens, including queueing cold GPU experts while the CPU was still working. All 39 passes matched the top token for their input. Full scores matched when CPU assignment stayed fixed. On the 4,096-token case, the existing schedule took 1,120 ms of active time. Queueing more GPU work in parallel took 1,128 ms. Starting the CPU after attention increased that to 1,182 ms. The large-prompt path still starts CPU work during attention.
+The same ordering change was less useful on large inputs. The comparison covered six schedules on 1,058, 2,048 and 4,096 tokens, including queueing cold GPU experts while the CPU was still working. All 39 passes matched the top token for their input. Full scores matched when CPU assignment stayed fixed. On the 4,096-token case, the existing schedule took 1,120 ms of active time. Queueing more GPU work in parallel took 1,128 ms. Starting the CPU after attention increased that to 1,182 ms. The large-prompt path still starts CPU work during attention.
 
-We also tried 14 different matrix kernels based on [AMD's RDNA GEMM discussion](https://rocm.blogs.amd.com/software-tools-optimization/rdna-fp16-gemm/README.html), using 256 or 512 threads, one or two shared buffers and 16 to 64 values per contraction step. Six shapes matched all output bits with FP32 accumulators. The existing dispatch won five shapes. The best new kernel on 4,096 by 3,072 by 4,608 reached 84.1 TFLOP/s including packing, compared with 82.7. We kept the existing dispatch.
+A separate test covered 14 matrix kernels based on [AMD's RDNA GEMM discussion](https://rocm.blogs.amd.com/software-tools-optimization/rdna-fp16-gemm/README.html), using 256 or 512 threads, one or two shared buffers and 16 to 64 values per contraction step. Six shapes matched all output bits with FP32 accumulators. The existing dispatch won five shapes. The best new kernel on 4,096 by 3,072 by 4,608 reached 84.1 TFLOP/s including packing, compared with 82.7. The dispatch stayed unchanged.
 
 ### Letting the CPU finish small groups of misses
 
-We replayed the same [404-token continuation](#timing-the-same-404-token-continuation) with the newer prefill workers and shared decode workspace. Each condition used 193 fixed verification groups with 521 input rows. When a layer missed only a few distinct experts we tried handling them all on the CPU. Above that threshold the CPU still took 50% of misses, rounded to the nearest whole expert. This changes which experts get promoted. Means exclude the neural draft and cooling time.
+The same [404-token continuation](#timing-the-same-404-token-continuation) ran with the newer prefill workers and shared decode workspace. Each condition used 193 fixed verification groups with 521 input rows. When a layer missed only a few distinct experts, the experimental policy assigned them all to the CPU. Above that threshold the CPU still took 50% of misses, rounded to the nearest whole expert. This changes which experts get promoted. Means exclude the neural draft and cooling time.
 
 | All-CPU cutoff | Target time | Pairs transferred | CPU rows |
 | ---: | ---: | ---: | ---: |
@@ -3135,7 +3141,7 @@ The baseline ran first and last. With a cutoff of three, the largest score diffe
 
 ### Short additions to tool conversations
 
-A cached tool turn can still add a few dozen tokens. We moved expert transfers for these additions ahead of attention and queued the GPU work before computing CPU rows. The prefill budget now covers 9 to 63 inputs too. On 24 to 63 inputs it assigns somewhat fewer rows to the CPU because the GPU uses vector kernels until the 64th token.
+A cached tool turn can still add a few dozen tokens. Moeon now transfers experts for these additions ahead of attention and queues the GPU work before computing CPU rows. The prefill budget now covers 9 to 63 inputs too. On 24 to 63 inputs it assigns somewhat fewer rows to the CPU because the GPU uses vector kernels until the 64th token.
 
 | New tokens | Prior ms | Selected ms |
 | ---: | ---: | ---: |
@@ -3191,7 +3197,7 @@ The 12 functional checks passed. In three pairs of simulated editing sessions al
 
 ### How far to draft for a tool call
 
-We gave one simulated agent a six-turn read, edit and test loop, then measured two simultaneous agents doing the same tasks with different tool schemas. Each configuration ran twice per client count, in forward and reverse order, with fresh task markers. All 204 turns returned the expected answers, tool names and arguments. These timings include cooling. They are sensitive to the order in which the prompt and expert caches warm up.
+The test started with one simulated agent running a six-turn read, edit and test loop. It then measured two simultaneous agents doing the same tasks with different tool schemas. Each configuration ran twice per client count, in forward and reverse order, with fresh task markers. All 204 turns returned the expected answers, tool names and arguments. These timings include cooling. They are sensitive to the order in which the prompt and expert caches warm up.
 
 | Q8_0 guesses allowed per pass | One agent | Two agents | Target passes for two |
 | --- | ---: | ---: | ---: |
@@ -3210,11 +3216,11 @@ Peak GPU hotspot was 86 °C, VRAM reached 76 °C and the CPU reached 69.5 °C. T
 
 ### Timing the handoff between streams
 
-We measured the same [404-token continuation](#timing-the-same-404-token-continuation) with eight combinations of HIP event flags. The CPU always waited for coherent route data. We changed how the host waits and whether GPU-only transfers between streams needed a system fence. See AMD's [HIP event API](https://rocm.docs.amd.com/projects/HIP/en/docs-7.1.1/reference/hip_runtime_api/modules/event_management.html) and [memory coherence guide](https://rocm.docs.amd.com/projects/HIP/en/docs-7.1.1/how-to/hip_runtime_api/memory_management/coherence_control.html). All 11 timed rounds matched the original 34,386 compact score fields. Mean active target times ranged from 14.80 to 14.95 ms per pass, with the original at 14.89 ms. We retained the original flags.
+The same [404-token continuation](#timing-the-same-404-token-continuation) ran with eight combinations of HIP event flags. The CPU always waited for coherent route data. The flags controlled how the host waited and whether GPU-only transfers between streams needed a system fence. See AMD's [HIP event API](https://rocm.docs.amd.com/projects/HIP/en/docs-7.1.1/reference/hip_runtime_api/modules/event_management.html) and [memory coherence guide](https://rocm.docs.amd.com/projects/HIP/en/docs-7.1.1/how-to/hip_runtime_api/memory_management/coherence_control.html). All 11 timed rounds matched the original 34,386 compact score fields. Mean active target times ranged from 14.80 to 14.95 ms per pass, with the original at 14.89 ms. Moeon retained the original flags.
 
 ### Integer activations on the CPU
 
-We tried scaling each 32-value expert input block into 8- or 16-bit integers and applying AVX2 integer multiply-adds to the unpacked MXFP4 levels. The original FP32 inputs stayed available for the other projections. A single core processing synthetic 64-row groups took 247 µs per 4,096 outputs. The fastest integer implementations took 219 µs at 8 bits and 225 µs at 16 bits. Relative L2 errors were about 0.0043 and 0.000017 respectively.
+An experimental kernel scaled each 32-value expert input block to 8- or 16-bit integers and applied AVX2 integer multiply-adds to the unpacked MXFP4 levels. The original FP32 inputs stayed available for the other projections. A single core processing synthetic 64-row groups took 247 µs per 4,096 outputs. The fastest integer implementations took 219 µs at 8 bits and 225 µs at 16 bits. Relative L2 errors were about 0.0043 and 0.000017 respectively.
 
 The same change on the eight-core replay moved the active target time from 14.91 ms to 14.86–14.95 ms per pass. The four 8-bit variants changed two to four of the 521 best text tokens and shifted individual scores by up to 0.94. Both 16-bit variants kept all 521 winners with maximum score changes of 0.0041 and 0.0585. The CPU kernels still use float inputs.
 
@@ -3226,7 +3232,7 @@ A single unambiguous tool name can lead straight into a guess for the first requ
 
 One agent can verify seven guesses alongside the pending input. With two to four active agents, the scheduler shortens each tool draft to keep a group of similar requests inside the eight-row path. Wider verification batches need the same workspace that holds [additional resident experts](#which-parts-of-a-decode-step-still-cost-time). At five or more active agents, the scheduler keeps the original behavior.
 
-An instrumented build ran the six-turn [editing workflow](../tools/workflow.py) on one RX 7900 XTX and a Ryzen 7 5700X. The table shows median wall time including cooling, with a different task marker for each run. We ran each 32-line configuration at least twice. The longer case used three runs per setting.
+An instrumented build ran the six-turn [editing workflow](../tools/workflow.py) on one RX 7900 XTX and a Ryzen 7 5700X. The table shows median wall time including cooling, with a different task marker for each run. Each 32-line configuration ran at least twice. The longer case used three runs per setting.
 
 | Concurrent agents | File lines | Original | Tool draft | Original passes | Tool draft passes |
 | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -3236,11 +3242,11 @@ An instrumented build ran the six-turn [editing workflow](../tools/workflow.py) 
 
 With two agents and 32 lines, wide verification dropped temporary expert slots six times per workflow, releasing a median of 309 occupied entries. Keeping verification within eight rows eliminated those releases. Tool results still need the workspace during prefill. The four-agent run improved even though it made more passes. The shorter passes did less work each.
 
-A single agent took a median of 1.18 s in the two runs with the new policy, compared with 1.25–1.47 s over three baseline runs. Cache warming matters here. With eight agents, a strict eight-row cap would leave no room to propose tokens when all eight are ready. It took more passes and varied from 5.05 to 5.92 seconds. We limited the change to four active sessions. All 870 turns across the 32-line and 256-line experiments returned the expected calls, arguments and final answers.
+A single agent took a median of 1.18 s in the two runs with the new policy, compared with 1.25–1.47 s over three baseline runs. Cache warming matters here. With eight agents, a strict eight-row cap would leave no room to propose tokens when all eight are ready. It took more passes and varied from 5.05 to 5.92 seconds. The change applies to at most four active sessions. All 870 turns across the 32-line and 256-line experiments returned the expected calls, arguments and final answers.
 
 ### Checking the tool scheduler with real clients
 
-[The validation run](results/tool-draft.json) on [5bac07f](https://github.com/tuukka-miettinen/moeon/commit/5bac07f) used the [same machine and settings](#one-launch-for-the-rx-7900-xtx-and-a-ryzen-with-avx2) with tool drafting enabled. We interleaved two, one and four new sessions three times using the public workflow client. All 126 turns passed.
+[The validation run](results/tool-draft.json) on [5bac07f](https://github.com/tuukka-miettinen/moeon/commit/5bac07f) used the [same machine and settings](#one-launch-for-the-rx-7900-xtx-and-a-ryzen-with-avx2) with tool drafting enabled. The public workflow client interleaved two, one and four new sessions three times. All 126 turns passed.
 
 | Agents | First run | Second | Third | Median | Prompt tokens reused |
 | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -3248,9 +3254,9 @@ A single agent took a median of 1.18 s in the two runs with the new policy, comp
 | 2 | 2.58 s | 2.26 s | 2.25 s | 2.26 s | 82.3% |
 | 4 | 3.13 s | 3.11 s | 3.10 s | 3.11 s | 82.3% |
 
-Real client checks used one tool each. Pi read a file and returned its verification phrase. Hermes Agent called the test function with the correct ticket and included its result in the next reply. Each ran separately with a clean client configuration. The timed workflows in the table used simulated tools and include loopback HTTP and cooling during inference. Between invocations we waited for the CPU reading to fall to 54 °C or lower.
+Real client checks used one tool each. Pi read a file and returned its verification phrase. Hermes Agent called the test function with the correct ticket and included its result in the next reply. Each ran separately with a clean client configuration. The timed workflows in the table used simulated tools and include loopback HTTP and cooling during inference. Between invocations, the CPU cooled to 54 °C or lower.
 
-The solo timings varied between launches, so we consider the improved results for two and four clients more reliable. To repeat, start a local server with the tuned launcher. Keep the model paths, local profile and temperature settings the same in both runs. Set `MOEON_TOOL_DRAFT=0` on a separate launch for the comparison.
+Solo timings varied between launches, so the gains with two and four clients appear more reliable. To repeat, start a local server with the tuned launcher. Keep the model paths, local profile and temperature settings the same in both runs. Set `MOEON_TOOL_DRAFT=0` on a separate launch for the comparison.
 
 ```sh
 marker=619010
@@ -3268,7 +3274,7 @@ Across this launch, including the sampling tests below, the GPU hotspot reached 
 
 ### When sampling changes the value of speculation
 
-On the same server we varied `moeon_mtp_depth` with `moeon_lookup=false` and `reasoning_effort="none"`. Each cell combines the review and Rust prompts from [the draft benchmark](../tools/draft.py), with one warmed request per prompt. Rates count generated tokens after the first and include cooling during generation. These are short exploratory tests.
+On the same server, the test varied `moeon_mtp_depth` with `moeon_lookup=false` and `reasoning_effort="none"`. Each cell combines the review and Rust prompts from [the draft benchmark](../tools/draft.py), with one warmed request per prompt. Rates count generated tokens after the first and include cooling during generation. These are short exploratory tests.
 
 | Temperature | Seed | Output cap | Off | One guess | Two guesses | Three guesses |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: |
@@ -3283,7 +3289,7 @@ All 18 explicitly seeded messages with guesses matched their corresponding direc
 
 ### Reducing the cost of the draft vocabulary
 
-For [the same five continuations](#shorter-draft-searches), we tried eight ways to make the Q8_0 head propose four tokens. Each of the 1,295 positions got the same target state, and the order rotated at every step. Timing includes the prediction layer and reading the guesses. It excludes preparing a list of unusual tokens and any measured thermal pauses. The matches count how often the first one, two or four guesses agreed with the recorded continuation.
+The test compared eight ways to make the Q8_0 head propose four tokens for [the same five continuations](#shorter-draft-searches). Each of the 1,295 positions got the same target state, and the order rotated at every step. Timing includes the prediction layer and reading the guesses. It excludes preparing a list of unusual tokens and any measured thermal pauses. The matches count how often the first one, two or four guesses agreed with the recorded continuation.
 
 | Draft search | Median ms per guess | First | First two | All four |
 | --- | ---: | ---: | ---: | ---: |
@@ -3298,13 +3304,13 @@ For [the same five continuations](#shorter-draft-searches), we tried eight ways 
 
 The history variant replaces the last 1,024 entries of the short list with distinct high IDs from the current conversation, filling any gaps with the usual tokens. A few recycled names made a difference. On the Rust task, ten of the 21 response tokens above the usual cutoff had already occurred. On the review task, seven of 30 had.
 
-We also tried using another match from the prompt after the neural draft. For the ordinary 65,536-row head, 11 of 18 such extensions matched at least once. Only 21 of 48 added positions agreed. The change saved six passes out of 552 in a replay, with extra work in those passes. We kept the existing priority for source lookup.
+Another trial extended the neural draft with another match from the prompt. For the ordinary 65,536-row head, 11 of 18 such extensions matched at least once. Only 21 of 48 added positions agreed. The change saved six passes out of 552 in a replay, with extra work in those passes. Moeon kept the existing priority for source lookup.
 
 In the four-bit experiment, a separate draft matrix uses the same scales and rounds signed Q8 codes to multiples of 18. The maximum temporary cost is 108 MiB at 65,536 rows. The target still scores every position with its original weights and all 262,144 tokens. A correct guess can save a pass. These timings alone cannot establish the speed of a full response.
 
 ### Checking the shorter draft on new tasks
 
-A separate server test used the same target checkpoint, a warm prompt cache and two rounds per setting. The first four tasks were the [Rust, Python, review and JSON prompts](../tools/draft.py), with 224 output tokens per response and source lookup disabled. Their second round reverses the order within each prompt to reduce the effect of a cold expert cache. The 4K case used the same record summarization prompt as the first historical 4K request. The last column used four other [coding tasks](../tools/replay.py) covering iterators, an LRU cache, a shell function and a UTF-8 byte limit. We warmed those tasks with a full generation and then requested 176 tokens. Source lookup was available on the record and additional coding tasks.
+A separate server test used the same target checkpoint, a warm prompt cache and two rounds per setting. The first four tasks were the [Rust, Python, review and JSON prompts](../tools/draft.py), with 224 output tokens per response and source lookup disabled. Their second round reverses the order within each prompt to reduce the effect of a cold expert cache. The 4K case used the same record summarization prompt as the first historical 4K request. The last column used four other [coding tasks](../tools/replay.py) covering iterators, an LRU cache, a shell function and a UTF-8 byte limit. The client warmed those tasks with a full generation and then requested 176 tokens. Source lookup was available on the record and additional coding tasks.
 
 | Draft search | Initial four, both rounds | Initial four, second round | Cached 4K | Other coding tasks |
 | --- | ---: | ---: | ---: | ---: |
@@ -3314,17 +3320,17 @@ A separate server test used the same target checkpoint, a warm prompt cache and 
 | 65,536 four-bit rows with history | 164.7 | 166.6 | 130.3 | 154.5 |
 | 32,768 four-bit rows with history | 166.5 | 166.9 | 125.7 | 153.6 |
 
-Each cell is total tokens after the first divided by total generation seconds, including cooling. All 74 timed messages matched the corresponding baseline, including each 438-token reply on the 4K task. Those 4K replies differ from the historical 404-token response. Comparing the trials on the same process, the largest draft changes helped repetitive output more than the other coding tasks. We kept the original draft head to leave the additional 108 MiB available for other uses. Peak GPU hotspot was 84 °C, the CPU reached 67.25 °C and swap usage did not increase.
+Each cell is total tokens after the first divided by total generation seconds, including cooling. All 74 timed messages matched the corresponding baseline, including each 438-token reply on the 4K task. Those 4K replies differ from the historical 404-token response. Comparing the trials on the same process, the largest draft changes helped repetitive output more than the other coding tasks. Keeping the original draft head left an additional 108 MiB available for other uses. Peak GPU hotspot was 84 °C, the CPU reached 67.25 °C and swap usage did not increase.
 
 ### Overlapping the CPU thread pool with GPU submission
 
-We repeated [the 404-token replay](#timing-the-same-404-token-continuation) with the CPU pool starting at different points between the routing fence and the last GPU launch for the shared feed-forward network. The original code queues both resident and cold GPU jobs before the CPU calculation. Starting the CPU earlier also means reaching the synchronization point before the GPU has had as much time to finish the previous layer.
+In [the 404-token replay](#timing-the-same-404-token-continuation), the CPU pool started at different points between the routing fence and the last GPU launch for the shared feed-forward network. The original code queues both resident and cold GPU jobs before the CPU calculation. Starting the CPU earlier also means reaching the synchronization point before the GPU has had as much time to finish the previous layer.
 
-The two original runs averaged 14.85 ms per target pass. Six placements with a concurrent CPU task took 14.75–15.13 ms. Moving just the transfer submission took 14.93–15.29 ms. We retained the original schedule. All eleven timed replays agreed on all 34,386 score fields. The GPU hotspot reached 81 °C and the CPU reached 68.9 °C.
+The two original runs averaged 14.85 ms per target pass. Six placements with a concurrent CPU task took 14.75–15.13 ms. Moving just the transfer submission took 14.93–15.29 ms. Moeon retained the original schedule. All eleven timed replays agreed on all 34,386 score fields. The GPU hotspot reached 81 °C and the CPU reached 68.9 °C.
 
 ### Fitting the 16K prompt into one batch
 
-We rendered the historical 16,360-token prompt and ran it with a 16,384-token workspace, 130 permanent experts per routed layer and stage tracing. Each row is the average of two timed runs in opposite order. We restored the same expert cache before each run. Cooling used a soft target of 82 °C on short calls and 79 °C on long ones. The first column includes measured cooling pauses. These are isolated prefill calls with all scores downloaded, excluding tokenization and HTTP.
+The benchmark rendered the historical 16,360-token prompt and ran it with a 16,384-token workspace, 130 permanent experts per routed layer and stage tracing. Each row is the average of two timed runs in opposite order. Each run started from the same restored expert cache. Cooling used a soft target of 82 °C on short calls and 79 °C on long ones. The first column includes measured cooling pauses. These are isolated prefill calls with all scores downloaded, excluding tokenization and HTTP.
 
 | Tokens per chunk | Wall time | Excluding pauses | Expert pairs copied | CPU assignments |
 | --- | ---: | ---: | ---: | ---: |
@@ -3339,14 +3345,14 @@ A second single-batch control measured 5.29 s including pauses. Dividing the tra
 
 ### Explicit global addresses and a two-row expert kernel
 
-A test build told the HIP compiler which pointers refer to global memory. We also assigned two rows of the expert up projection to each wave and let separate lanes apply the clamped activation. On a synthetic group of 22 jobs, the faster up projection took 49.6 µs against 62.3 µs for the original. The next test rotated the individual changes and their combinations over 13 replays of the same 193 verification groups. All 34,386 score fields matched on every replay.
+A test build told the HIP compiler which pointers refer to global memory. It also assigned two rows of the expert up projection to each wave and let separate lanes apply the clamped activation. On a synthetic group of 22 jobs, the faster up projection took 49.6 µs against 62.3 µs for the original. The next test rotated the individual changes and their combinations over 13 replays of the same 193 verification groups. All 34,386 score fields matched on every replay.
 
-The two control replays averaged 16.40 ms per step, including the neural draft and excluding cooling. Applying the alternate kernels throughout averaged 16.42 ms. Changing just the two expert projections took 16.39 ms. On the [16,360-token prompt](#fitting-the-16k-prompt-into-one-batch), switching all the kernels at once reduced active prefill time from 3.97 to 3.89 s. The two 4K controls averaged 1.28 s including pauses, against 1.30 s with the changes. Both prefill tests reproduced all output scores. We kept the original kernels.
+The two control replays averaged 16.40 ms per step, including the neural draft and excluding cooling. Applying the alternate kernels throughout averaged 16.42 ms. Changing just the two expert projections took 16.39 ms. On the [16,360-token prompt](#fitting-the-16k-prompt-into-one-batch), switching all the kernels at once reduced active prefill time from 3.97 to 3.89 s. The two 4K controls averaged 1.28 s including pauses, against 1.30 s with the changes. Both prefill tests reproduced all output scores. Moeon kept the original kernels.
 
 ### Selecting ten experts in one wave
 
-For a target batch of at most eight rows, each 32-lane wave selects the ten experts for a token. Each lane holds sixteen consecutive router scores. On ties, the lowest winning lane and then the lowest matching column give the smallest expert ID. The bias affects selection alone. We normalize the original sigmoid values in their original order.
+For a target batch of at most eight rows, each 32-lane wave selects the ten experts for a token. Each lane holds sixteen consecutive router scores. On ties, the lowest winning lane and then the lowest matching column give the smallest expert ID. The bias affects selection alone. The kernel normalizes the original sigmoid values in their original order.
 
-We checked twelve routed blocks at every batch size from one to eight and 192 additional synthetic rows including exact ties. The faster candidate reduced the median for the combined router, latent projection and host copy at three rows from 36.7 to 33.0 µs. Run `cargo run --release --example short_routing` with `MOEON_MODEL` set to compare routing kernels, including ties.
+The routing test checked twelve routed blocks at every batch size from one to eight and 192 additional synthetic rows including exact ties. The faster candidate reduced the median for the combined router, latent projection and host copy at three rows from 36.7 to 33.0 µs. Run `cargo run --release --example short_routing` with `MOEON_MODEL` set to compare routing kernels, including ties.
 
-We then rotated the two methods through the [404-token continuation](#timing-the-same-404-token-continuation) eight times. Each method handled the same 193 groups four times. Average target time went from 14.91 to 14.78 ms and time including the neural draft from 16.40 to 16.31 ms, excluding cooling. All 34,386 score fields matched on every pass through the continuation. Peak hotspot was 80 °C and the CPU reached 68.4 °C. These measurements isolate routing. They do not predict the duration of a complete tool call.
+The timing test then rotated the two methods through the [404-token continuation](#timing-the-same-404-token-continuation) eight times. Each method handled the same 193 groups four times. Average target time went from 14.91 to 14.78 ms and time including the neural draft from 16.40 to 16.31 ms, excluding cooling. All 34,386 score fields matched on every pass through the continuation. Peak hotspot was 80 °C and the CPU reached 68.4 °C. These measurements isolate routing. They do not predict the duration of a complete tool call.

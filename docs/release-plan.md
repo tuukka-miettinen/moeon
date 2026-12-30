@@ -9,7 +9,7 @@ The engine revision is `07cb3e871db065538a1a823d84ef0b96ff1893fe` on `release/v0
 ## 1. Freeze a candidate
 
 - [x] Isolate the source on the release branch. Review the outgoing history for private prompts, credentials, local paths, model files, personal expert profiles and build artifacts. Preserve [MIT](../LICENSE) and [Pyroclast attribution](../third_party/Pyroclast-LICENSE). Repeat this review on the final export.
-- [x] Verify the integrated `fast` build against [all 24 evaluated captures](results/am4-v010-parity.json) and `accurate` against its existing fixture. The [initial fast profile](precision.md#results-on-30-texts) missed the four-text decode KL limit. [Scaled Q8](precision.md#scaled-q8-in-fast-prefill) passed independent validation. The [paired HTTP measurements](performance.md#v010-source-preview) show the speed cost under the same settings.
+- [x] Verify the default Moeon profile against [all 24 evaluated captures](results/am4-v010-parity.json) and Moeon (increased precision) against its existing fixture. The [original default profile](precision.md#results-on-30-texts) missed the four-text decode KL limit. [Scaled Q8](precision.md#scaled-q8-in-the-default-profile) passed independent validation. The [paired HTTP measurements](performance.md#v010-source-preview) show the speed cost under the same settings.
 - [x] Set all seven packages to `0.1.0`. Keep external dependencies locked and `publish = false`. Use the source archive for distribution and let users obtain their own weights.
 
 ## 2. Make the first install reproducible
@@ -31,22 +31,22 @@ The [AtomicChat model folder](https://huggingface.co/AtomicChat/NemoChonk-Nano-9
 
 ## 3. Test the exact source users will receive
 
-We used the engine at `07cb3e8` and [repeated checks from a fresh archive of `0f7fe4e`](results/am4-v010-release.json) with independent build directories. Both contain the same application, kernel, example and Cargo inputs. Run GPU checks individually and leave thermal guards in place.
+The tests used the engine at `07cb3e8` and [a fresh archive of `0f7fe4e`](results/am4-v010-release.json) in separate build directories. Both contain the same application, kernel, example and Cargo inputs. Run GPU checks individually and leave thermal guards in place.
 
 | Check | Candidate evidence |
 |---|---|
 | Source and build | Rust 1.90.0 and 1.99.1 built the locked source with identical AMDGPU instruction bytes. Formatting, Clippy, workspace, precision, FP32, CPU-only, tokenizer and Python tests passed. The CLI and health endpoint reported 0.1.0. [Device, model and long smoke checks](setup.md#build-and-verify) passed on the text-only build, including retrieval at 2,425 tokens. |
-| Numerical behavior | [All 24 captures](results/am4-v010-parity.json) and 9,216 rows of per-position metrics matched the evaluated correction exactly. The [FP64 thresholds](precision.md#scaled-q8-in-fast-prefill) passed for prefill and decode. Both `fast` and `accurate` passed the two-client workflow. Each clean-build replay matched 12,845,056 FP32 logits, three greedy choices and 30 draft proposals against its own fixture. |
+| Numerical behavior | [All 24 captures](results/am4-v010-parity.json) and 9,216 rows of per-position metrics matched the evaluated correction exactly. The [FP64 thresholds](precision.md#scaled-q8-in-the-default-profile) passed for prefill and decode. Both Moeon profiles passed the two-client workflow. Each clean-build replay matched 12,845,056 FP32 logits, three greedy choices and 30 draft proposals against its own fixture. |
 | Coding agents | [Pi and Hermes](agents.md#client-and-workflow-checks) passed isolated tool calls. The [coding checks](results/am4-v010-agents.json) passed both six-turn sessions and all six exact file edits. The clients used synthetic fixtures. |
 | Concurrent work | All 28 replies and finish reasons in the [2, 4 and 8-client checks](results/am4-v010-agents.json) matched solo depth-zero replies. Run the exact-hit test on a fresh server. An earlier two-client trial after a long prompt missed the cache prerequisite. A 32,768-token prompt overlapped a short reply with first text in 210 ms. |
 | Vision | The [BF16 projector](results/am4-v010-release.json) passed picture identity, a maximum-size grid and concurrent text checks. Both image repeats after a 32K log restored 32,852 positions. |
 | KV and interleaving | [RAM-backed KV](../examples/spill.rs) matched 3,932,160 FP32 scores and three proposals against resident pages. [A long append](../examples/interrupt.rs) matched 63,438,848 FP32 scores and three proposals across 239 interruptions. |
 | Long context | [One 1,048,320-token retrieval](performance.md#full-window-retrieval-and-edits) took 9 min 29 s cold. The cached edit took 615 ms to first text. Both answers and all four concurrent branches were correct. Draft depths zero, three and automatic returned the same Rust reply. Peak junction was 88 °C with an 82 °C target. |
-| Performance and thermals | [Three-round and sustained six-round HTTP replays](performance.md#v010-source-preview) covered 48 uncached requests, then 12 more on an independent build across the two profiles. All six fast requests and four follow-ups matched the original candidate’s request and reply hashes. Decode exceeded 160 tok/s in the tuned configuration. Sustained wall prefill on a warm card missed 5,000 tok/s at both lengths. Keep the timing and cooling disclosures in the release. |
+| Performance and thermals | [Three-round and sustained six-round HTTP replays](performance.md#v010-source-preview) covered 48 uncached requests, then 12 more on an independent build across the two profiles. All six requests with the default profile and four follow-ups matched the original candidate’s request and reply hashes. Decode exceeded 160 tok/s in the tuned configuration. Sustained wall prefill on a warm card missed 5,000 tok/s at both lengths. Keep the timing and cooling disclosures in the release. |
 
 **Hold the release** for a broken clean install, incorrect tool output, cache corruption, unexplained numerical regression, unsafe thermal behavior or memory exhaustion on the documented path. Fix or narrow an unverified optional feature claim. The 5,000 prefill and 160 decode tok/s targets remain development goals. Report measured wall rates first.
 
-The 128-token replay generations contained reasoning only. Use the [two-client demo](../tools/demo.py) to measure visible answers and cache reuse. Use the [earlier measurements](handoff.md#before-scaled-q8-at-4287a64) only when comparing with the original fast profile.
+The 128-token replay generations contained reasoning only. Use the [two-client demo](../tools/demo.py) to measure visible answers and cache reuse. Use the [earlier measurements](handoff.md#before-scaled-q8-at-4287a64) only when comparing with the original default profile.
 
 ### Prepare a local source archive
 
@@ -86,4 +86,4 @@ Compare the unpacked files against the checkout and repeat the [build checks](se
 
 Moeon v0.1.0 is a Linux source preview for Pi and Hermes. The GPU and CPU share one local NemoChonk Nano 95B A7B Preview Uncensored MXFP4_MOE model. Try a tool call during a long prompt with `python3 tools/demo.py`, then check how many tokens the server reuses after an edit.
 
-The [setup guide](setup.md) lists the exact model files, memory needs and tested toolchain. We’d like to hear how the first install, tool call and cached follow-up feel on another AM4 system. Share the [hardware report](../.github/ISSUE_TEMPLATE/hardware-report.md) with synthetic timings. Keep prompts, weights and private code local.
+The [setup guide](setup.md) lists the exact model files, memory needs and tested toolchain. Use the [hardware report](../.github/ISSUE_TEMPLATE/hardware-report.md) to describe the installation and share synthetic timings for a first tool call and cached follow-up on another AM4 system. Keep prompts, weights and private code local.

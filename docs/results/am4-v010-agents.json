@@ -1,7 +1,7 @@
 {
   "source": "07cb3e871db065538a1a823d84ef0b96ff1893fe",
   "host": "AM4 Ryzen 7 5700X, 96 GiB DDR4 and RX 7900 XTX 24 GiB at 283 W. NemoChonk Uncensored MXFP4_MOE.",
-  "settings": "Fast prefill, AM4 launcher, batch 16384, 174 hot experts, 65536 context, 512 MiB prefix cache. See am4-v010-http.json for the three serving configurations.",
+  "settings": "Default Moeon profile, AM4 launcher, batch 16384, 174 hot experts, 65536 context, 512 MiB prefix cache. See am4-v010-http.json for the three serving configurations.",
   "workloads": "The demo uses a separate log marker. The repeat_16k check reuses the last 16K HTTP replay prompt. Draft batch checks use exact cached prompts without source lookup. The file edit modes control source lookup, with MTP enabled for both.",
   "validation": "All calls and tool inputs are synthetic. Workflow steps require an exact tool name and arguments, or the expected visible answer. Draft comparisons require identical replies and finish reasons to a solo depth-zero reply.",
   "cache_note": "A preliminary two-client run after an unrelated long prompt and file edits missed the cache-hit requirement with 521130528 bytes already retained. The successful mixed-depth runs below began on a fresh server and used the same 512 MiB budget.",

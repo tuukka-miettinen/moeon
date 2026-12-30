@@ -24,7 +24,7 @@
   "fast_repeat": {
     "single_replies_matching": 9,
     "burst_replies_matching": 24,
-    "scope": "Content including reasoning and finish reason between the two Moeon fast runs."
+    "scope": "Reply content, including reasoning, and finish reason across the two runs of the default Moeon profile."
   },
   "runs": {
     "fast": {

@@ -1,12 +1,12 @@
 # Checking inference accuracy
 
-We measure two different things. **Numerical accuracy** asks how closely the engine evaluates the weights stored in the model. **Compatibility** asks whether two implementations pick the same token. A close race between two tokens can change the winner even when the distributions are almost identical.
+**Numerical accuracy** asks how closely the engine evaluates the weights stored in the model. **Compatibility** asks whether two implementations pick the same token. A close race between two tokens can change the winner even when the distributions are almost identical.
 
 The [AM4 engine comparison](#engine-comparison-on-am4) uses the same two NemoChonk MXFP4_MOE GGUF shards for every engine. The independent CPU calculation expands the stored weights to FP64 in blocks and keeps the recurrent state, attention and expert routing in FP64. Increasing arithmetic precision cannot recover information lost when the checkpoint was quantized. The llama.cpp labels FP16 and FP32 describe its key and value cache.
 
 ## Accuracy requirements
 
-The [accuracy rule](../README.md#accuracy-first) applies independently to the [fast and accurate profiles](setup.md#choosing-a-prefill-profile). The separate FP32 build is for verification. Compare the same quantized weights, token histories and scored positions. Apply the NemoChonk MXFP4 limits before rounding, separately for decode and prefill on each fixed set. Validate other models and quantizations independently.
+The [accuracy rule](../README.md#accuracy-first) applies independently to [each Moeon prefill profile](setup.md#choosing-a-prefill-profile). The separate FP32 build is for verification. Compare the same quantized weights, token histories and scored positions. Apply the NemoChonk MXFP4 limits before rounding, separately for decode and prefill on each fixed set. Validate other models and quantizations independently.
 
 | Metric | Required | Goal |
 | --- | ---: | ---: |
@@ -19,11 +19,13 @@ For speed changes, [replay both builds](optimizations.md#between-optimizations) 
 
 For numerical corrections, require independent evidence of better accuracy. Measure the cost across context lengths and batch sizes. Never tune for specific prompts, tokens or expected answers. Publish the quantization, settings, sample sizes, uncertainty, regressions and missed thresholds alongside reproducible results.
 
-### Scaled Q8 in fast prefill
+<a id="scaled-q8-in-fast-prefill"></a>
 
-In v0.1.0, `fast` uses [scaled Q8](../crates/moeon-hip/kernels/levels.h) on GDP and MQA output and the projections into and out of the routed expert bottleneck. This applies to tiled batches of at least 320 rows in layers 0–15. Each signed Q8 level fits in FP16 exactly. The GPU splits the activation into an FP16 value and an FP16 residual, accumulates both products for 32 levels in FP32, then applies the stored scale with an FP32 fused multiply-add. The one-token decode kernels stay the same. Their starting state depends on the prompt, so their outputs can still change.
+### Scaled Q8 in the default profile
 
-We froze [12 independent texts](results/am4-scaled-validation-inputs.json) at `18d46c7` before scoring the correction. Each mode used 384 labeled positions per text, the same history for each engine and a fresh process for each text. The baseline was `223035d` fast. The [full evaluation](results/am4-scaled-validation.json) passed `compare --check-accuracy --independent` in both modes.
+By default, Moeon v0.1.0 uses [scaled Q8](../crates/moeon-hip/kernels/levels.h) on GDP and MQA output and the projections into and out of the routed expert bottleneck. This applies to tiled batches of at least 320 rows in layers 0–15. Each signed Q8 level fits in FP16 exactly. The GPU splits the activation into an FP16 value and an FP16 residual, accumulates both products for 32 levels in FP32, then applies the stored scale with an FP32 fused multiply-add. The one-token decode kernels stay the same. Their starting state depends on the prompt, so their outputs can still change.
+
+Commit `18d46c7` fixed the [12 independent texts](results/am4-scaled-validation-inputs.json) before scoring began. Each mode used 384 labeled positions per text, the same history for each engine and a fresh process for each text. The baseline used the default profile at `223035d`. The [full evaluation](results/am4-scaled-validation.json) passed `compare --check-accuracy --independent` in both modes.
 
 | Mode | Baseline top-1 | Scaled Q8 top-1 | Baseline KL | Scaled Q8 KL ± SE | Paired loss change ± SE | Loss upper bound |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -32,18 +34,18 @@ We froze [12 independent texts](results/am4-scaled-validation-inputs.json) at `1
 
 KL is in nats with standard errors by position. Loss is in nats per observed token with standard errors by document. Mean KL fell on 9 of 12 texts in each mode. The estimated prefill loss rose slightly, and both document means plus two standard errors stayed below +0.002. These checks measure numerical agreement with FP64 on the stored weights. They do not predict the success rate on a coding task.
 
-The release engine at `07cb3e8` reproduced the evaluated Q8 build exactly in a [full-vocabulary replay](results/am4-v010-parity.json). We checked all 2,415,919,104 FP32 logits across the two modes and reran the independent comparison against the same CPU references. The 9,216 rows of per-position metrics matched the original validation byte for byte. This verifies the integration on the frozen inputs. It does not add a new independent sample.
+The release engine at `07cb3e8` reproduced the evaluated Q8 build exactly in a [full-vocabulary replay](results/am4-v010-parity.json). The replay checked all 2,415,919,104 FP32 logits across the two modes and reran the independent comparison against the same CPU references. The 9,216 rows of per-position metrics matched the original validation byte for byte. This verifies the integration on the frozen inputs. It does not add a new independent sample.
 
 ### Results on 30 texts
 
-The [six development groups](results/am4-scaled-development.json) cover 11,520 positions per mode. The initial fast profile **missed the decode KL limit on the four-text cross-check** at 0.000508 against 0.0005. Scaled Q8 brought that group to 0.000361. Those texts differ from the original four in the [engine comparison](#engine-comparison-on-am4). All six groups passed the top-1, mean KL and mean loss limits. Some small groups exceeded the loss margin after adding two standard errors. That uncertainty motivated the independent test above.
+The [six development groups](results/am4-scaled-development.json) cover 11,520 positions per mode. The original default profile **missed the decode KL limit on the four-text cross-check** at 0.000508 against 0.0005. Scaled Q8 brought that group to 0.000361. Those texts differ from the original four in the [engine comparison](#engine-comparison-on-am4). All six groups passed the top-1, mean KL and mean loss limits. Some small groups exceeded the loss margin after adding two standard errors. That uncertainty motivated the independent test above.
 
 | Arithmetic | Prefill top-1 matches | Decode top-1 matches | Prefill mean KL | Decode mean KL |
 | --- | ---: | ---: | ---: | ---: |
-| Initial fast | 11,451 | 11,453 | 0.000356 | 0.000339 |
-| Fast with scaled Q8 | 11,454 | 11,464 | 0.000304 | 0.000270 |
+| Moeon before scaled Q8 | 11,451 | 11,453 | 0.000356 | 0.000339 |
+| Moeon with scaled Q8 | 11,454 | 11,464 | 0.000304 | 0.000270 |
 
-The remainder of this section describes the earlier evaluation of the `accurate` profile. The labels “held out” and “follow-up” below refer to that study. All 30 texts count as development data for scaled Q8.
+The remainder of this section describes the earlier evaluation of Moeon (increased precision). The labels “held out” and “follow-up” below refer to that study. All 30 texts count as development data for scaled Q8.
 
 The standard build at [`77b46d1`](results/am4-77b46d1-accuracy.json), now available as `--prefill accurate`, met the top-1 and KL limits in both modes on all six sets. A [loss increase on four held-out texts](#checking-the-loss-increase) prompted a separate 12-text follow-up. The previous build (`aa3a5ea`) missed the [additional decode](#additional-inputs-and-checks) limit by one choice. The [speed measurements](performance.md#accuracy-and-speed-on-am4) show the cost of the new arithmetic.
 
@@ -68,9 +70,9 @@ Mean KL compares the probabilities of all 262,144 possible next tokens at each p
 
 Loss change measures the new build minus `aa3a5ea` on the observed next tokens, in nats per token. A positive value means the new build assigned less probability on a log scale. The standard errors above treat positions as independent. Nearby positions share context, so the [results file](results/am4-77b46d1-accuracy.json) also reports uncertainty for blocks of adjacent positions and for whole documents, loss relative to FP64 and total variation.
 
-Each text contributes its last 384 positions with known next tokens. All calculations saw the same token histories, without sampling or speculation. Decode reads the prefix together, then consumes one input at a time. Prefill reads the entire text at once. We kept the AM4 workers, 16,384-token batch limit, expert profile, Q8_0 draft weights and 4,648 permanent expert slots (`--hot 166`) fixed. The [live service](performance.md#accuracy-and-speed-on-am4) uses a different placement and can speculate.
+Each text contributes its last 384 positions with known next tokens. All calculations saw the same token histories, without sampling or speculation. Decode reads the prefix together, then consumes one input at a time. Prefill reads the entire text at once. All runs kept the AM4 workers, 16,384-token batch limit, expert profile, Q8_0 draft weights and 4,648 permanent expert slots (`--hot 166`) fixed. The [live service](performance.md#accuracy-and-speed-on-am4) uses a different placement and can speculate.
 
-We kept the [original four texts](#inputs-and-execution) and [additional three](#additional-inputs-and-checks) separate. The cross-check guided development. The secondary set first tested an earlier correction. We froze four more texts and selected the arithmetic before scoring them. A further 12 texts test the loss increase described below. The files below come from `aa3a5ea` or, for the three library READMEs, the corresponding package archives pinned by that revision’s `Cargo.lock`. We used the [public CPU reference](#cpu-reference) for these files. Its mathematics is independent of the inference kernels and it shares the GGUF reader with the engine. We reused the earlier reference files on the two original sets and the separate replay. The moeon and llama.cpp tokenizers agreed on the complete files. Include one BOS token and keep one extra ID as the last label.
+The evaluation kept the [original four texts](#inputs-and-execution) and [additional three](#additional-inputs-and-checks) separate. The cross-check guided development. The secondary set first tested an earlier correction. The next test fixed four more texts and the choice of arithmetic before scoring began. A further 12 texts test the loss increase described below. The files below come from `aa3a5ea` or, for the three library READMEs, the corresponding package archives pinned by that revision’s `Cargo.lock`. The [public CPU reference](#cpu-reference) supplied scores for these files. Its mathematics is independent of the inference kernels and it shares the GGUF reader with the engine. The two original sets and the separate replay retained their earlier reference files. The moeon and llama.cpp tokenizers agreed on the complete files. Include one BOS token and keep one extra ID as the last label.
 
 | Set | Text | Inputs including BOS |
 | --- | --- | ---: |
@@ -98,15 +100,15 @@ We kept the [original four texts](#inputs-and-execution) and [additional three](
 | Follow-up | `docs/results/expert-transfers.json` | 4,608 |
 | Follow-up | `docs/results/am4-adaptive.json` | 4,608 |
 
-Mean KL fell by 67–98% across the twelve comparisons. The reduction persisted when we dropped any one document from each set. Mean KL fell in 58 of 60 individual document comparisons. It rose on `docs/optimizations.md` in decode (0.0003749 to 0.0004450) and `docs/results/am4-adaptive.json` in decode (0.0001197 to 0.0001274).
+Mean KL fell by 67–98% across the twelve comparisons. The reduction persisted after removing any one document from each set. Mean KL fell in 58 of 60 individual document comparisons. It rose on `docs/optimizations.md` in decode (0.0003749 to 0.0004450) and `docs/results/am4-adaptive.json` in decode (0.0001197 to 0.0001274).
 
 The original prefill set warrants caution. All four texts had small positive loss changes. The increase was 1.80 standard errors using 64-position blocks, 2.24 using 128-position blocks and 2.33 using four whole texts. There are only four document means here. A 95% t interval using those four observations spans -0.000631 to +0.004063 nats per token. On that set, loss relative to FP64 moved from −0.001369 ± 0.001026 to +0.000347 ± 0.000175 nats per token.
 
-Across the first 18 texts, before the follow-up, loss changed by +0.000039 ± 0.000479 nats per token in decode and +0.000320 ± 0.000443 in prefill. Here the standard errors describe variation between texts. This pooled summary can hide an increase within a set. We report the follow-up separately.
+Across the first 18 texts, before the follow-up, loss changed by +0.000039 ± 0.000479 nats per token in decode and +0.000320 ± 0.000443 in prefill. Here the standard errors describe variation between texts. This pooled summary can hide an increase within a set. The follow-up has its own results below.
 
 ### Loss limit for numerical corrections
 
-The project allows at most **+0.002 nats per observed token** for a deliberate numerical correction. This is an engineering choice. It caps the relative increase in perplexity at about 0.2% (`exp(0.002) − 1`). We still aim for zero increase. Use the same stored model weights and fixed token histories throughout. A [speed change](#quick-check-for-performance-changes) still requires bit-for-bit equality, even if a changed result would be inside this limit.
+The project allows at most **+0.002 nats per observed token** for a deliberate numerical correction. This is an engineering choice. It caps the relative increase in perplexity at about 0.2% (`exp(0.002) − 1`). The goal remains zero increase. Use the same stored model weights and fixed token histories throughout. A [speed change](#quick-check-for-performance-changes) still requires bit-for-bit equality, even if a changed result would be inside this limit.
 
 1. Before testing, fix the baseline, evaluation sets, a separate validation set, lengths, labels and settings. Select the candidate before scoring the validation texts. Keep those texts separate from development and do not keep sampling until a result passes.
 2. Compare candidate and baseline loss on each actual next token. A positive difference means worse prediction. For every set, in **each** of prefill and decode, require the mean paired difference across labels to be at most +0.002. Apply all limits before rounding. Keep the 99% FP64 top-1 and 0.0005 KL requirements, and require independent evidence that the numerical correction improves accuracy.
@@ -120,7 +122,7 @@ All four held-out texts showed higher next-token loss in both modes. Decode loss
 
 On those same texts, the old build also predicted the observed tokens better than the FP64 calculation. In decode the earlier build's loss was −0.001515 nats per token relative to FP64. The new build's was +0.000120. In prefill those figures were −0.001594 and +0.000107. Closer agreement with FP64 can thus mean higher loss on particular texts.
 
-We kept the arithmetic fixed and selected 12 more texts before calculating their scores. Each original input length has three new texts of the same kind. The follow-up tests whether the increase repeats. We flagged an increase if it reached two standard errors using any of three measurements, over positions, consecutive 64-position blocks within texts, or whole texts. The last column gives 95% t intervals on the document means with three or eleven degrees of freedom. These are pointwise intervals and the documents may share subject matter.
+The follow-up kept the arithmetic fixed and used 12 more texts selected before scoring. Each original input length has three new texts of the same kind. The follow-up tests whether the increase repeats. The check flagged increases of at least two standard errors for any of three units of analysis (individual positions, consecutive 64-position blocks within texts or whole texts). The last column gives 95% t intervals on the document means with three or eleven degrees of freedom. These are pointwise intervals and the documents may share subject matter.
 
 | Texts | Mode | Change in loss | SE by position | SE by block | SE by document | 95% interval by document |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
@@ -129,11 +131,11 @@ We kept the arithmetic fixed and selected 12 more texts before calculating their
 | Follow-up | Decode | +0.000054 | 0.000422 | 0.000523 | 0.000494 | −0.001034 to +0.001142 |
 | Follow-up | Prefill | +0.000195 | 0.000414 | 0.000385 | 0.000353 | −0.000581 to +0.000971 |
 
-We independently recomputed all 12,288 paired loss differences on these 16 texts using a separate implementation of the log normalizer. Each engine's loss difference from FP64 agreed to within 1.1e-14 nats per token.
+A second implementation of the log normalizer independently recomputed all 12,288 paired loss differences on these 16 texts. Each engine's loss difference from FP64 agreed to within 1.1e-14 nats per token.
 
 The loss increase did not reach the warning threshold in the follow-up. Both document intervals have upper endpoints below the increases measured on the four held-out texts. The four-text decode finding failed the original rule against any statistically supported increase. The follow-up cannot establish equal loss or better answers in general.
 
-**Retrospective check.** We chose the practical margin after measuring these builds. All twelve set and mode means fit +0.002. Using the four held-out texts alone, the document mean plus two SEs was +0.002461 in decode and +0.002842 in prefill, too uncertain to clear the validation check. On the separately frozen 12-text follow-up, the corresponding values were +0.001043 and +0.000900. Both fit the margin. These checks use the unrounded measurements. The table above retains the original 95% intervals.
+**Retrospective check.** The practical margin was set after these builds had been measured. All twelve set and mode means fit +0.002. Using the four held-out texts alone, the document mean plus two SEs was +0.002461 in decode and +0.002842 in prefill, too uncertain to clear the validation check. On the separately frozen 12-text follow-up, the corresponding values were +0.001043 and +0.000900. Both fit the margin. These checks use the unrounded measurements. The table above retains the original 95% intervals.
 
 ### The 4K diagnostic
 
@@ -143,7 +145,7 @@ The separate [404-position decode replay](performance.md#precision-checks-on-am4
 
 Small errors can enter the recurrent state or change which ten experts a later layer selects. The first two changes below describe `--prefill accurate`. Both serving profiles use the attention and index changes.
 
-- The [large Q8_0 projections](../crates/moeon-hip/kernels/panels.h) in blocks 0 to 19 keep the rounding residuals of the weights and inputs when using packed panels. Panels require at least 320 input rows, 512 output channels and room for the packed operands. We also limit the main matrix accumulator to 256 products before adding the partial sum in FP32.
+- The [large Q8_0 projections](../crates/moeon-hip/kernels/panels.h) in blocks 0 to 19 keep the rounding residuals of the weights and inputs when using packed panels. Panels require at least 320 input rows, 512 output channels and room for the packed operands. The kernel also limits the main matrix accumulator to 256 products before adding the partial sum in FP32.
 - [Grouped MXFP4 experts](../crates/moeon-hip/kernels/expert_tiles.h) in those blocks preserve the residuals of the inputs and the intermediate activations. Two FP16 fragments per element fit in the existing FP32 workspace. The panel stripe holds half as many rows.
 - [Tiled attention](../crates/moeon-hip/kernels/mqa_tiles.h) in all MQA layers retains the residuals of queries, probabilities and newly projected keys and values. The scaled probabilities keep small terms representable. Residuals for the current inputs occupy temporary space at the end of the score buffer. Earlier positions still use the stored 16-bit KV cache.
 - The [attention index](../crates/moeon-hip/kernels/index.h) ranks the current batch using freshly normalized FP32 keys during tiled attention. It reads older keys from the cache. This matters when scores near the 2,048-position cutoff are very close.
@@ -152,7 +154,7 @@ For the compensated products, an operand splits into a leading FP16 value and it
 
 The standard build also uses the verification build's corrected soft clamp and recurrent softplus. The soft clamp avoids subtracting two nearly equal values near zero. The softplus retains small positive decay terms when adding them to one would erase them.
 
-We also checked the individual operations against CPU calculations.
+The operation-level checks used CPU calculations as a reference.
 
 - The [Q8_0 test](../examples/tiles.rs) checked all packed fragments and padding for three projections. The relative L2 errors against FP64 were 0.0000008 for the query projection, 0.0000014 for the activated up projection and 0.0000008 for the down projection.
 - The [grouped expert test](../crates/moeon-core/examples/columns.rs) reduced relative L2 error from 0.0002593 to 0.00000161 over 71 sampled rows. All 71 improved. Across the two GPU layouts, all 1,941,504 output values matched bit for bit.
@@ -160,7 +162,7 @@ We also checked the individual operations against CPU calculations.
 
 ### Batch size and expert placement
 
-We repeated a subset of the checks using a smaller batch limit and then the [service placement](performance.md#am4-profile). Each run started with an empty conversation. Changing the batch limit changes the workspace available for temporary experts. Changing the requested number of permanent GPU experts can move work between CPU and GPU. Neither comparison is a speed-only change.
+A second round repeated a subset of the checks with a smaller batch limit and then the [service placement](performance.md#am4-profile). Each run started with an empty conversation. Changing the batch limit changes the workspace available for temporary experts. Changing the requested number of permanent GPU experts can move work between CPU and GPU. Neither comparison is a speed-only change.
 
 | Batch limit | Requested experts per layer | Test | FP64 matches | Mean KL ± SE | Files bitwise identical to main run | Different choices from main run |
 | ---: | ---: | --- | ---: | ---: | ---: | ---: |
@@ -182,14 +184,14 @@ Use [`compare --check-accuracy`](#comparing-captures) with the unchanged build a
 
 ## Engine comparison on AM4
 
-To compare v0.1.0 with other engines, we used the [original four texts and frozen token IDs](#inputs-and-execution). This set was used during development. The [12-text test of scaled Q8](#scaled-q8-in-fast-prefill) uses different documents and does not include other engines.
+The comparison between Moeon v0.1.0 and the other engines uses the [original four texts and frozen token IDs](#inputs-and-execution). This set was used during development. The [12-text test of scaled Q8](#scaled-q8-in-the-default-profile) uses different documents and does not include other engines.
 
-We scored the final 384 positions of each text twice. Prefill submitted all inputs together. Decode submitted the prefix together, then fed each remaining token from the text one at a time. Every engine saw the same history even after a disagreement. No engine sampled or drafted tokens.
+Each mode scored the final 384 positions of each text. Prefill submitted all inputs together. Decode submitted the prefix together, then fed each remaining token from the text one at a time. Every engine saw the same history even after a disagreement. No engine sampled or drafted tokens.
 
 | Engine | Prefill matches | Prefill KL ± SE | Decode matches | Decode KL ± SE |
 | --- | ---: | ---: | ---: | ---: |
-| Moeon fast | 1,528/1,536 | 0.000288 ± 0.000023 | 1,531/1,536 | 0.000227 ± 0.000020 |
-| Moeon accurate | 1,535/1,536 | 0.000008 ± 0.000001 | 1,536/1,536 | 0.000057 ± 0.000013 |
+| Moeon | 1,528/1,536 | 0.000288 ± 0.000023 | 1,531/1,536 | 0.000227 ± 0.000020 |
+| Moeon (increased precision) | 1,535/1,536 | 0.000008 ± 0.000001 | 1,536/1,536 | 0.000057 ± 0.000013 |
 | Pyroclast 0.6.3 | 1,527/1,536 | 0.000524 ± 0.000119 | 1,524/1,536 | 0.000448 ± 0.000055 |
 | llama.cpp Vulkan, FP16 KV | 1,505/1,536 | 0.001621 ± 0.000126 | 1,517/1,536 | 0.000970 ± 0.000078 |
 | llama.cpp CPU, FP16 KV | 1,519/1,536 | 0.001249 ± 0.000083 | 1,511/1,536 | 0.001249 ± 0.000090 |
@@ -197,17 +199,17 @@ We scored the final 384 positions of each text twice. Prefill submitted all inpu
 
 Matches count the positions where the most likely token agreed with the independent CPU calculation on the quantized weights. KL(FP64 ‖ engine) measures the difference across all 262,144 next-token probabilities, in nats. The ± values give descriptive standard errors over positions. Nearby predictions share context. A one-position change moves the reported agreement by 0.065 percentage points.
 
-Moeon fast and Pyroclast chose different tokens nine times in prefill and 13 times in decode. FP64 agreed with Moeon on five and ten of those positions, respectively. It agreed with Pyroclast on the other four and three. Moeon fast had lower mean KL on all four texts for prefill and three for decode. The paired change in loss on the observed next tokens was −0.000346 ± 0.001093 nats in prefill and +0.000459 ± 0.000983 in decode. Both differences are smaller than one standard error.
+Moeon and Pyroclast chose different tokens nine times in prefill and 13 times in decode. FP64 agreed with Moeon on five and ten of those positions, respectively. It agreed with Pyroclast on the other four and three. Moeon had lower mean KL on all four texts for prefill and three for decode. The paired change in loss on the observed next tokens was −0.000346 ± 0.001093 nats in prefill and +0.000459 ± 0.000983 in decode. Both differences are smaller than one standard error.
 
-Moeon fast and llama.cpp Vulkan differed on 31 prefill choices and 20 decode choices. FP64 agreed with Moeon on 27 and 17 of those disagreements. With FP16 KV on the CPU, llama.cpp matched FP64 more often in prefill and less often in decode than on Vulkan. The backend, expert placement and microbatch size all differed between these runs. Changing only the CPU cache format to FP32 did not improve overall agreement on this sample.
+Moeon and llama.cpp Vulkan differed on 31 prefill choices and 20 decode choices. FP64 agreed with Moeon on 27 and 17 of those disagreements. With FP16 KV on the CPU, llama.cpp matched FP64 more often in prefill and less often in decode than on Vulkan. The backend, expert placement and microbatch size all differed between these runs. Changing only the CPU cache format to FP32 did not improve overall agreement on this sample.
 
-For [these results](results/am4-v010-fidelity.json) we ran `precision capture` from `07cb3e8` in 16 fresh processes, with `--hot 166 --batch 16384`, a local expert profile and the Q8_0 head loaded. We also captured [llama.cpp b13762 on Vulkan](#comparing-with-llamacpp-on-vulkan) with the same library builds and expert placement as the timing run. We verified the hashes of the [archived FP64, Pyroclast and llama.cpp CPU scores](results/am4-precision.json) and rescored all six configurations with the same [comparator](#comparing-captures). The [HTTP speed comparison](performance.md#engine-comparison-on-am4) uses different requests and settings.
+The [full results](results/am4-v010-fidelity.json) include 16 fresh runs of `precision capture` from `07cb3e8` with `--hot 166 --batch 16384`, a local expert profile and the Q8_0 head loaded. The [llama.cpp b13762 Vulkan captures](#comparing-with-llamacpp-on-vulkan) used the same library builds and expert placement as the timing run. After hash verification of the [archived FP64, Pyroclast and llama.cpp CPU scores](results/am4-precision.json), the same [comparator](#comparing-captures) rescored all six configurations. The [HTTP speed comparison](performance.md#engine-comparison-on-am4) uses different requests and settings.
 
 ## Four fixed texts on AM4
 
-This section records the earlier comparison using `aec25bf`. See the [v0.1.0 results](#engine-comparison-on-am4) for the current fast and accurate profiles.
+This section records the earlier comparison using `aec25bf`. See the [v0.1.0 results](#engine-comparison-on-am4) for both current profiles.
 
-We recorded 384 predictions per document, each with a known next token. Every engine received exactly the same history at each position. The [per-document results](results/am4-precision.json) include the token sequence digests, test settings, and counts for each comparison. The earlier [404-position decode replay](performance.md#precision-checks-on-am4) is a separate test.
+The earlier comparison recorded 384 predictions per document, each with a known next token. Every engine received exactly the same history at each position. The [per-document results](results/am4-precision.json) include the token sequence digests, test settings, and counts for each comparison. The earlier [404-position decode replay](performance.md#precision-checks-on-am4) is a separate test.
 
 ### Compatibility with llama.cpp
 
@@ -251,22 +253,22 @@ Use the beginning of each file at commit `6909c4a` with a single BOS token. Both
 | `crates/moeon-core/src/gguf.rs` | 2,688 | 3,072 | 3,073 |
 | `docs/results/am4-pyroclast-063.json` | 3,712 | 4,096 | 4,097 |
 
-We used one Ryzen 7 5700X, 96 GiB DDR4-3200 and an RX 7900 XTX. We disabled speculation for all score comparisons.
+All score comparisons ran without speculation on a Ryzen 7 5700X with 96 GiB DDR4-3200 and an RX 7900 XTX.
 
 - **moeon** used the code in `aec25bf` with a fan warmup, AM4 CPU workers, 4,648 permanent expert slots (`--hot 166`), a 16,384-token batch limit and a local expert profile. The [HTTP throughput run](performance.md#live-output-comparison) used `--hot 174` and speculative generation.
 - **Pyroclast 0.6.3** used its `logits` command with eight slots, eight threads, 4,891 permanent experts, a 65,536-token context, a 16,384-token chunk and ordinary host pages. It issued a SharedSignalPool warning during shutdown. All eight captures had the expected length and finite scores.
 - **llama.cpp b13762** ran on the Haswell CPU backend with eight threads, Flash Attention, weight repacking disabled, context 8,192, batch 4,096 and microbatch 512. The logs confirmed the requested cache types. Prefill used a single submission, split internally into microbatches.
 - **FP64** used a separate GGUF reader and double-precision CPU math, with one OpenBLAS thread per worker. Only the saved vocabulary scores were rounded to FP32.
 
-On `docs/agents.md`, we repeated both moeon runs and also captured both modes with the public example, which omits the warmup. Each capture reproduced all 100,663,296 FP32 scores of its original mode bit for bit. Reducing the llama.cpp FP16 decode microbatch from 512 to 256 on this text also left every saved score unchanged.
+For `docs/agents.md`, the repeatability check covered both Moeon modes with the original warmup and again with the public example, which omits it. Each capture reproduced all 100,663,296 FP32 scores of its original mode bit for bit. Reducing the llama.cpp FP16 decode microbatch from 512 to 256 on this text also left every saved score unchanged.
 
-We also repeated the [FP64 reference](#cpu-reference) with a different rule for ties in the attention index. Only block 22 had ties at the cutoff. It tied on 637 of 1,024 eligible queries in the Rust input and 324 of 2,048 in the JSON input. Changing the tie rule left every FP64 first choice unchanged. The mean KL against FP64 for standard moeon moved from 0.000375138 to 0.000375258 in decode and from 0.000428183 to 0.000428041 in prefill.
+A second run of the [FP64 reference](#cpu-reference) used a different rule for ties in the attention index. Only block 22 had ties at the cutoff. It tied on 637 of 1,024 eligible queries in the Rust input and 324 of 2,048 in the JSON input. Changing the tie rule left every FP64 first choice unchanged. The mean KL against FP64 for standard moeon moved from 0.000375138 to 0.000375258 in decode and from 0.000428183 to 0.000428041 in prefill.
 
 ## Accuracy with the FP32 profile
 
 The standard column in this comparison uses the earlier arithmetic at `dcca809`. The [current standard build](#accuracy-requirements) includes the activation corrections and compensates for rounding in early projections.
 
-The [FP32 verification build](#using-the-fp32-profile) came closer to the independent FP64 calculation on all seven texts, measured by mean KL in each mode. We kept the four original texts separate from the three additional ones. The [full results](results/am4-fp32.json) include each document, the alternative attention tie rule and the paired measurements. See the [timing comparison](performance.md#fp32-timing-on-am4) for the cost of processing prompts and generating replies.
+The [FP32 verification build](#using-the-fp32-profile) came closer to the independent FP64 calculation on all seven texts, measured by mean KL in each mode. The evaluation kept the four original texts separate from the three additional ones. The [full results](results/am4-fp32.json) include each document, the alternative attention tie rule and the paired measurements. See the [timing comparison](performance.md#fp32-timing-on-am4) for the cost of processing prompts and generating replies.
 
 | Texts | Mode | Profile | Same first choice as FP64 | Mean KL in nats | Total variation | Loss change in nats/token |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
@@ -283,7 +285,7 @@ On the four original texts, mean KL fell by 94.1% in decode and 96.4% in prefill
 
 One position in the JSON file, at context length 3,984, accounted for 49.7% of the FP32 build's total KL in decode and 70.9% in prefill on the original texts. Both modes chose the FP64 winner there. Across positions, the largest score gap between the FP64 winner and the token selected in decode grew from 0.149 to 0.156 despite fewer misses.
 
-We dropped each document in turn and recomputed the reduction in mean KL on the remaining documents. The reduction ranged from 90.0% to 97.4% in decode and 93.7% to 99.4% in prefill on the original set. On the additional set it ranged from 95.9% to 99.3% in decode and 87.0% to 97.5% in prefill.
+A leave-one-out check dropped each document in turn and recomputed the reduction in mean KL on the remaining documents. The reduction ranged from 90.0% to 97.4% in decode and 93.7% to 99.4% in prefill on the original set. On the additional set it ranged from 95.9% to 99.3% in decode and 87.0% to 97.5% in prefill.
 
 These measurements show closer arithmetic on this checkpoint. The paired changes in loss on the observed text were within two standard errors of zero in all four comparisons. Generated answers can still diverge after a single different choice.
 
@@ -304,9 +306,9 @@ The [same limit on agreement](#compatibility-with-llamacpp) applies to the addit
 
 ### Additional inputs and checks
 
-We used the [same scoring protocol](#inputs-and-execution) on a synthetic English narrative (960 inputs), `README.md` (2,304) and `crates/moeon-core/src/engine.rs` (8,192). The repository files came from `6909c4a`. The English text is unpublished. We scored the final 384 inputs per text and kept one extra label. The llama.cpp batch limit for the 8,192-input prefill was 8,192. Its microbatch stayed at 512. The 8K decode prefix used two chunks.
+The [same scoring protocol](#inputs-and-execution) covered a synthetic English narrative (960 inputs), `README.md` (2,304) and `crates/moeon-core/src/engine.rs` (8,192). The repository files came from `6909c4a`. The English text is unpublished. Each text supplied 384 scored inputs at the end and one extra label. The llama.cpp batch limit for the 8,192-input prefill was 8,192. Its microbatch stayed at 512. The 8K decode prefix used two chunks.
 
-Both moeon builds started with 4,648 permanent expert slots. The FP32 build changes the space available for temporary experts. Its changes in precision and placement are measured together. We also compared its smaller GPU launches with the original FP32 prototype. All 805,306,368 scores on the four original texts and all 105,906,176 on the separate 404-position decode replay were bit-identical. On that replay the FP32 build matched all 404 FP64 winners. Its mean KL was 0.0000373 ± 0.0000077 nats, down from 0.0008255 ± 0.0000968 for standard. It matched 400 choices from llama.cpp with FP16 KV and 399 with FP32 KV.
+Both moeon builds started with 4,648 permanent expert slots. The FP32 build changes the space available for temporary experts. Its changes in precision and placement are measured together. A separate test compared its smaller GPU launches with the original FP32 prototype. All 805,306,368 scores on the four original texts and all 105,906,176 on the separate 404-position decode replay were bit-identical. On that replay the FP32 build matched all 404 FP64 winners. Its mean KL was 0.0000373 ± 0.0000077 nats, down from 0.0008255 ± 0.0000968 for standard. It matched 400 choices from llama.cpp with FP16 KV and 399 with FP32 KV.
 
 Running the public scoring tool again on `gguf.rs` decode and `docs/agents.md` prefill reproduced all 201,326,592 FP32 scores from the measurement build bit for bit. The release builds also passed exact workspace checks at both 4K and 16K. Each profile reproduced 60,030,976 scores and 592 draft proposals when borrowing temporary expert storage.
 
@@ -347,7 +349,7 @@ Use the [quick replay](../examples/precision/quick.rs) to catch changes to infer
 
 Set `MOEON_MODEL` and the same worker, cache and expert profile settings you use for the optimization. Set `MOEON_MTP` to the matching draft head to include proposal checks. A run without the head explicitly reports that it skipped proposals. Stop any other inference workload before loading the model.
 
-On the trusted revision, create a local reference once per profile. The command refuses to overwrite an existing file. From v0.1.0, `--prefill fast` records the fixture ID `fast-scaled-q8`. Older `fast` fixtures belong to the initial arithmetic and will fail the profile check. Keep those files for historical comparisons. The accurate and FP32 IDs are unchanged.
+On the trusted revision, create a local reference once per profile. The command refuses to overwrite an existing file. From v0.1.0, `--prefill fast` records the fixture ID `fast-scaled-q8`. Older `fast` fixtures belong to the initial arithmetic and will fail the profile check. Keep those files for historical comparisons. The fixture IDs for Moeon (increased precision) and FP32 are unchanged.
 
 ```sh
 mkdir -p results
@@ -421,7 +423,7 @@ The `reference` command implements a separate forward pass for the 40-block Nemo
 
 After 2,048 inputs, the attention index chooses 2,048 positions for each query. Several keys can score exactly zero when all four rectified dot products vanish. If that tie spans the cutoff, more than one selection satisfies the ranking. The reference reports how often this happens in each layer. To isolate the effect of this choice, repeat the reference run with `--index-ties lane` and a different output file. This breaks ties in the GPU selector's order, first by the zero-based position modulo 256 and then by position. All calculations stay in FP64. The main tables use the default `--index-ties position`.
 
-We checked this command against the standalone FP64 evaluator used for the original comparison. On the Python and Rust texts they agreed on all 768 first choices. Across 201,326,592 saved FP32 scores, 73 differed, by at most 4.77 × 10⁻⁷. The longer text exercises sparse attention beyond 2,048 tokens.
+A cross-check compared this command with the standalone FP64 evaluator used for the original comparison. On the Python and Rust texts they agreed on all 768 first choices. Across 201,326,592 saved FP32 scores, 73 differed, by at most 4.77 × 10⁻⁷. The longer text exercises sparse attention beyond 2,048 tokens.
 
 On Linux this command needs the LP64 version of OpenBLAS (`libopenblas.so.0`). It uses eight Rust workers and one BLAS thread per worker. The server and other precision commands do not load OpenBLAS. For a CPU-only build, set `MOEON_CPU_ONLY=1` when building the example and skip the GPU capture step. Use an idle machine with enough memory for the model and intermediate rows. Monitor CPU temperature and available memory. A long reference run can take several minutes.
 
@@ -462,11 +464,11 @@ done
 
 Check the log for the cache type, backend and Flash Attention setting. The optional last argument sets the microbatch size, which defaults to 512. Prefill takes up to 8,192 inputs in one submission. For a prefill longer than 4,096 inputs, the program increases the batch size to the input length and keeps the selected microbatch size. Decode feeds the unscored prefix in chunks of up to 4,096, followed by one input at a time. Use fresh output filenames when repeating a measurement.
 
-We checked this program on the Python input in both modes with both cache types. All four runs matched their original captures bit for bit, with 100,663,296 FP32 scores per run.
+The program ran on the Python input in both modes with both cache types. All four runs matched their original captures bit for bit, with 100,663,296 FP32 scores per run.
 
 ### Comparing with llama.cpp on Vulkan
 
-To repeat the Vulkan row above, work from a **separate copy** of [the CPU capture program](../examples/precision/llama-capture.c), the b13762 headers and the shared libraries from that build. The host stores expert weights for layers below 36, as in the [server run](performance.md#llamacpp-on-vulkan). A single sequence occupies one of eight slots. We keep the 4,096-token logical batch from the CPU comparison so every prefill fits in a single submission. The 2,048-token microbatch, expert cache, context and KV format match the Vulkan server. We omit the draft head and request the full vocabulary at every scored position.
+To repeat the Vulkan row above, work from a **separate copy** of [the CPU capture program](../examples/precision/llama-capture.c), the b13762 headers and the shared libraries from that build. The host stores expert weights for layers below 36, as in the [server run](performance.md#llamacpp-on-vulkan). A single sequence occupies one of eight slots. The 4,096-token logical batch from the CPU comparison lets every prefill fit in a single submission. The 2,048-token microbatch, expert cache, context and KV format match the Vulkan server. The captures omit the draft head and request the full vocabulary at every scored position.
 
 <details>
 <summary>Vulkan capture settings and invocation</summary>

@@ -454,7 +454,7 @@
     ]
   },
   "tile_study": {
-    "description": "Before the last corrections we changed the Q8 tile from 32 to 64 input rows per wave. Both tile shapes matched each other exactly on full-score tests with identical settings. The 80 C replay includes the original uncorrected revision to show the cost of the initial corrections. The 84 C measurements were taken separately.",
+    "description": "The Q8 tile grew from 32 to 64 input rows per wave before the last corrections. Both tile shapes matched each other exactly on full-score tests with identical settings. The 80 C replay includes the original uncorrected revision to show the cost of the initial corrections. The 84 C measurements were taken separately.",
     "small_revision": "2d62641",
     "large_revision": "5e43d3d",
     "gpu_80_c": {
