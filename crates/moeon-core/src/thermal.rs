@@ -81,7 +81,6 @@ pub struct Monitor {
     pub cpu: Option<Sensor>,
     cpu_pacing: CpuPacing,
     last_read: Instant,
-    pending_large: bool,
     pub paused: Duration,
     quiet: bool,
     junction_c: f32,
@@ -158,7 +157,6 @@ impl Monitor {
             resumed: Instant::now(),
             sensors,
             last_read: Instant::now(),
-            pending_large: false,
             paused: Duration::ZERO,
         };
         monitor.read()?;
@@ -277,21 +275,21 @@ impl Monitor {
             || (large && (moeon_hip::FP32 || self.should_pause(true, 0.)))
     }
 
-    fn park_prefill(&mut self, now: Instant) -> bool {
-        let park = self.pending_large || self.rpm == 0 || self.sample_due(true, now);
-        self.pending_large = !park;
-        park
+    fn must_drain_prefill(&self) -> bool {
+        self.quiet || moeon_hip::FP32 || self.rpm == 0
     }
 
     /// The host can enqueue a full layer before a sensor reading expires.
-    /// Wait at least every second large checkpoint so queued work can't
-    /// delay a cooling pause. Check the sample age again after the wait.
+    /// In normal active-fan prefill, pipeline a ping-pong fence so at most
+    /// one checkpoint stays queued without draining the GPU or hiding sysfs
+    /// reads behind an idle stream. Quiet, FP32 and zero-RPM ramp still park.
     pub fn pace(&mut self, d: &Device, large: bool) -> Result<()> {
         if large {
-            if !self.park_prefill(Instant::now()) {
-                return Ok(());
+            if self.must_drain_prefill() {
+                d.stream.park()?;
+            } else {
+                d.stream.pace_fence()?;
             }
-            d.stream.park()?;
         } else if self.quiet {
             d.sync()?;
         }
@@ -376,7 +374,6 @@ mod tests {
             ],
             cpu: None,
             last_read: Instant::now(),
-            pending_large: false,
             resumed: Instant::now(),
             fan: PathBuf::new(),
             rpm: 0,
@@ -389,28 +386,24 @@ mod tests {
     fn prefill_bounds_the_queue_between_sensor_reads() {
         let mut m = monitor(false, None);
         let now = m.last_read;
-        // A stopped fan or a quiet profile always requires a stream wait.
-        assert!(m.park_prefill(now));
-        assert!(m.park_prefill(now));
+        // A stopped fan or a quiet profile always requires a full stream drain.
+        assert!(m.must_drain_prefill());
         assert!(m.sample_due(false, now + Duration::from_millis(5)));
         m.rpm = 800;
         if !moeon_hip::FP32 {
-            assert!(!m.park_prefill(now));
-            assert!(m.park_prefill(now));
+            assert!(!m.must_drain_prefill());
             assert!(!m.sample_due(true, now + Duration::from_millis(4)));
         }
-        assert!(m.park_prefill(now + Duration::from_millis(5)));
         assert!(m.sample_due(true, now + Duration::from_millis(5)));
         assert!(!m.sample_due(false, now + Duration::from_millis(14)));
         assert!(m.sample_due(false, now + Duration::from_millis(15)));
         // A sample taken during decode can already exceed the prefill limit.
         m.sensors[0].current_c = m.junction_c - 3.;
-        assert!(m.park_prefill(now));
         assert!(m.sample_due(true, now));
         assert!(!m.sample_due(false, now));
         m = monitor(true, None);
         m.rpm = 800;
-        assert!(m.park_prefill(m.last_read));
+        assert!(m.must_drain_prefill());
         assert!(m.sample_due(false, m.last_read));
     }
 

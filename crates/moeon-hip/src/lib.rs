@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail, ensure};
 use bytemuck::Pod;
 use libloading::Library;
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::HashMap,
     env,
     ffi::{CStr, CString, c_char, c_int, c_void},
@@ -240,6 +240,9 @@ pub struct Device {
 }
 pub struct Stream {
     checkpoint: Fence,
+    paces: [Fence; 2],
+    pace_slot: Cell<usize>,
+    pace_armed: Cell<bool>,
     block_on_checkpoint: bool,
     rt: Rc<Runtime>,
     handle: Handle,
@@ -494,7 +497,9 @@ impl Device {
 impl Stream {
     fn new(rt: &Rc<Runtime>) -> Result<Self> {
         let blocking = blocking_wait();
-        let checkpoint = Fence::new(rt, 2 | u32::from(blocking))?;
+        let flags = 2 | u32::from(blocking);
+        let checkpoint = Fence::new(rt, flags)?;
+        let paces = [Fence::new(rt, flags)?, Fence::new(rt, flags)?];
         let mut handle = ptr::null_mut();
         rt.check(
             unsafe { (rt.hipStreamCreateWithFlags)(&mut handle, 1) },
@@ -502,6 +507,9 @@ impl Stream {
         )?;
         Ok(Self {
             checkpoint,
+            paces,
+            pace_slot: Cell::new(0),
+            pace_armed: Cell::new(false),
             block_on_checkpoint: blocking && env::var("MOEON_QUIET").as_deref() != Ok("1"),
             rt: rt.clone(),
             handle,
@@ -511,7 +519,9 @@ impl Stream {
         self.rt.check(
             unsafe { (self.rt.hipStreamSynchronize)(self.handle) },
             "finish stream",
-        )
+        )?;
+        self.pace_armed.set(false);
+        Ok(())
     }
     /// For short transfers the queue is often empty by the first check.
     pub fn rest(&self) -> Result<()> {
@@ -531,9 +541,31 @@ impl Stream {
     pub fn park(&self) -> Result<()> {
         self.checkpoint.record(self)?;
         if self.block_on_checkpoint {
-            return self.checkpoint.sync();
+            self.checkpoint.sync()?;
+        } else {
+            self.checkpoint.poll(100)?;
         }
-        self.checkpoint.poll(100)
+        self.pace_armed.set(false);
+        Ok(())
+    }
+
+    /// Bound queued work to at most one checkpoint interval without draining
+    /// the GPU pipeline. Waits on the previous checkpoint fence while newly
+    /// submitted work runs, then records the next fence at the stream tail.
+    pub fn pace_fence(&self) -> Result<()> {
+        let slot = self.pace_slot.get();
+        if self.pace_armed.get() {
+            let prev = &self.paces[slot ^ 1];
+            if self.block_on_checkpoint {
+                prev.sync()?;
+            } else {
+                prev.poll(100)?;
+            }
+        }
+        self.paces[slot].record(self)?;
+        self.pace_slot.set(slot ^ 1);
+        self.pace_armed.set(true);
+        Ok(())
     }
     /// # Safety
     /// Keep both allocations alive and free of races until sync().
