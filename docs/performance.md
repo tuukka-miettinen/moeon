@@ -67,7 +67,15 @@ Each row covers one cold request and one edit. At `b1eb35c` the edit gathered se
 
 The edit saved a long prefill because almost the whole prompt matched. Changing the system message or tool definitions near the beginning can lose that reuse. Retrieving one code in a repetitive log does not measure comprehension of a million tokens of source code.
 
-The separate [capacity replay](../tools/replay.py) at `223035d` filled the last position, with 1,048,448 cold prompt tokens and 128 generated tokens. It reached 860 tok/s prefill and 24.8 tok/s decode, including cooling. The reply used its entire allowance on reasoning and returned **no visible answer**. The first token at 20 min 20 s was a reasoning token.
+The [capacity replay](../tools/replay.py) filled the last position with 1,048,448 cold prompt tokens and 128 generated tokens. All three runs used the same request and returned **no visible answer**. The first token was a reasoning token, and reasoning consumed the entire reply allowance. Rates include cooling.
+
+| Revision | KV budget in RAM | First token | Prefill, tok/s | Decode, tok/s | Cooling, seconds | GPU expert slots at decode |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `223035d` | 8 GiB | 20 min 20 s | 860 | 24.8 | 443 | 3,715 |
+| `b1eb35c` | 8 GiB | 22 min 59 s | 760 | 51.5 | 566 | 3,145 |
+| `b1eb35c` | 0 | 22 min 51 s | 765 | 46.5 | 562 | 1,120 |
+
+At `b1eb35c` the two prefill times were within 1% of each other. Streaming left room for 2,025 more GPU expert slots. Each row is a single run, and the middle run produced different reasoning from the other two. Two short, low-priority kernel compilations also overlapped its prefill. The decode rates therefore include variation from the generated sequence and expert routing. The [measurements](results/am4-full-window.json) include request and response hashes, intermediate memory use and pause times. No run increased swap usage.
 
 #### Drafting with old KV pages in RAM
 
