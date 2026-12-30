@@ -17,7 +17,7 @@ const OUT: usize = crate::model::D;
 const HEADS: usize = 16;
 const HEAD: usize = D / HEADS;
 const LAYERS: usize = 30;
-const STRIPE: usize = 128;
+const STRIPE: usize = 256;
 const CHUNK: usize = 1024;
 
 pub(super) struct Projector {
@@ -139,7 +139,6 @@ struct Layout {
     k: u64,
     v: u64,
     score: u64,
-    prob: u64,
     bytes: usize,
 }
 
@@ -170,7 +169,6 @@ impl Layout {
             k: take(plane),
             v: take(plane),
             score: take(attention),
-            prob: take(attention),
             bytes,
         }
     }
@@ -244,6 +242,14 @@ impl Encoder<'_> {
                 &[m.n, m.padded, 2 * cols, usize::from(i == 2)],
             )?;
         }
+        // The softmax overwrites the score stripe with FP16 pairs.
+        // The largest permitted input has 4 x 55 x 55 patches.
+        let softmax = match m.padded.div_ceil(256) {
+            ..=8 => "vision_softmax8",
+            9..=16 => "vision_softmax16",
+            17..=32 => "vision_softmax32",
+            _ => "vision_softmax48",
+        };
         for start in (0..m.padded).step_by(STRIPE) {
             let rows = (m.padded - start).min(STRIPE);
             let dims = [m.n, m.padded, start, rows];
@@ -253,19 +259,14 @@ impl Encoder<'_> {
                 &[m.q, m.k, m.score],
                 &dims,
             )?;
-            self.launch(
-                "vision_softmax",
-                [rows, HEADS, 1],
-                &[m.score, m.prob],
-                &dims,
-            )?;
+            self.launch(softmax, [rows, HEADS, 1], &[m.score], &dims)?;
             self.launch(
                 "vision_pv",
-                [1, rows.div_ceil(64), HEADS],
-                &[m.prob, m.v, m.norm],
+                [2, rows.div_ceil(32), HEADS],
+                &[m.score, m.v, m.norm],
                 &dims,
             )?;
-            if start % (8 * STRIPE) == 7 * STRIPE {
+            if start % (4 * STRIPE) == 3 * STRIPE {
                 monitor.pace(self.d, true)?;
             }
         }
@@ -425,6 +426,11 @@ mod tests {
             assert!(m.packed + (step.next_multiple_of(32) * FF * 4) as u64 <= m.q);
             assert!(m.x + (n / 4 * OUT * 4) as u64 <= m.norm);
             assert!(m.bytes < 1 << 30);
+            assert!(m.padded <= 48 * 256);
+            assert_eq!(
+                m.bytes - m.score as usize,
+                4 * HEADS * m.padded * STRIPE.min(m.padded)
+            );
         }
     }
     #[test]

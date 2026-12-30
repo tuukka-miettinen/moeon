@@ -142,32 +142,35 @@ KERNEL WG256 void vision_heads(Args a){
 }
 
 template<bool Values> DEVICE void attention(Args a){
-    // Query stripes limit the score and probability buffers independently
-    // of image size. All queries see every patch, including later ones.
+    // Each stripe shares storage between scores and probabilities.
+    // All queries see every patch, including later ones.
     const int n=a.n[0], np=a.n[1], start=a.n[2], stripe=a.n[3];
     const int inner=Values?np:HD, cols=Values?HD:np;
     const int u=tid()&15, wave=wave_id(), head=gz();
-    const int row=gy()*64+(wave/4)*32, col=gx()*128+(wave%4)*32;
+    // PV has only 128 output columns. One 16x16 tile per wave
+    // provides four times as many independent waves for a stripe.
+    constexpr int Tiles=Values?1:2;
+    const int row=(gy()*2+wave/4)*Tiles*16, col=(gx()*4+wave%4)*Tiles*16;
     if(row>=stripe||col>=cols)return;
     const auto x=a.at<f16>(0)+2*(Values?head*stripe*np:(head*np+start)*HD);
     const auto w=a.at<f16>(1)+2*head*np*HD;
-    acc8 z[2][2]={};
+    acc8 z[Tiles][Tiles]={};
     for(int k=0;k<inner;k+=16){
-        h16 h[2],l[2];
+        h16 h[Tiles],l[Tiles];
         #pragma unroll
-        for(int j=0;j<2;j++){
+        for(int j=0;j<Tiles;j++){
             auto b=w+tile(col+16*j+u,k,inner);
             h[j]=*reinterpret_cast<const h16 GLOBAL*>(b);
             l[j]=*reinterpret_cast<const h16 GLOBAL*>(b+256);
         }
         #pragma unroll
-        for(int i=0;i<2;i++){
-            auto b=x+tile(row+i*16+u,k,inner);
+        for(int i=0;i<Tiles;i++){
+            auto b=x+(Values?2*tile(row+i*16+u,k,inner,1):tile(row+i*16+u,k,inner));
             h16 hi,lo;
             hi=*reinterpret_cast<const h16 GLOBAL*>(b);
-            lo=*reinterpret_cast<const h16 GLOBAL*>(b+256);
+            lo=*reinterpret_cast<const h16 GLOBAL*>(b+(Values?16:256));
             #pragma unroll
-            for(int j=0;j<2;j++){
+            for(int j=0;j<Tiles;j++){
                 auto s=product(hi,h[j],z[i][j]);
                 s=product(hi,l[j],s);
                 z[i][j]=product(lo,h[j],s);
@@ -175,9 +178,9 @@ template<bool Values> DEVICE void attention(Args a){
         }
     }
     #pragma unroll
-    for(int i=0;i<2;i++){
+    for(int i=0;i<Tiles;i++){
         #pragma unroll
-        for(int j=0;j<2;j++){
+        for(int j=0;j<Tiles;j++){
             #pragma unroll
             for(int m=0;m<8;m++){
                 const int t=row+i*16+m*2+((tid()>>4)&1),r=col+j*16+u;
@@ -185,7 +188,7 @@ template<bool Values> DEVICE void attention(Args a){
                 if constexpr(Values){
                     if(start+t<n)a.at(2)[(start+t)*D+head*HD+r]=v*(1.f/256.f);
                 }else{
-                    a.at(2)[(head*stripe+t)*np+r]=v*0.08838834764831844f;
+                    a.at(2)[head*stripe*np+tile(t,r,np,1)]=v*0.08838834764831844f;
                 }
             }
         }
@@ -201,22 +204,52 @@ DEVICE float max_wave(float v){
     v=__builtin_fmaxf(v,partner<2>(v));
     return __builtin_fmaxf(v,partner<1>(v));
 }
-KERNEL WG256 void vision_softmax(Args a){
+// A group owns a full row. Within every 16x16 tile, the same
+// 64 bytes hold 16 FP32 scores and then two adjacent groups of
+// 16 FP16 fragments. Keep the original lane order in both reductions.
+template<int Steps> DEVICE void normalize(Args a){
     const int t=gx(),head=gy(),n=a.n[0],np=a.n[1],stripe=a.n[3];
-    auto in=a.at(0)+(head*stripe+t)*np;
-    auto out=a.at<f16>(1)+head*stripe*np*2;
+    auto in=a.at(0)+head*stripe*np;
     SHARED float mx[8];
-    float high=-__builtin_inff();
-    for(int i=tid();i<n;i+=256)high=__builtin_fmaxf(high,in[i]);
+    float high=-__builtin_inff(),v[Steps];
+    #pragma unroll
+    for(int j=0;j<Steps;j++){
+        const int i=tid()+256*j;
+        v[j]=i<n?in[tile(t,i,np,1)]:-__builtin_inff();
+        high=__builtin_fmaxf(high,v[j]);
+    }
     high=max_wave(high);
     if(!(tid()&31))mx[wave_id()]=high;
     sync_lds();
     high=max_wave((tid()&31)<8?mx[tid()&31]:-__builtin_inff());
     float s=0.f;
-    for(int i=tid();i<n;i+=256)s+=fast_exp(in[i]-high);
+    #pragma unroll
+    for(int j=0;j<Steps;j++){
+        v[j]=fast_exp(v[j]-high);
+        s+=v[j];
+    }
     float f=256.f/sum_group(s);
-    for(int i=tid();i<np;i+=256)split(out+tile(t,i,np),i<n?f*fast_exp(in[i]-high):0.f);
+    // All reads must finish before adjacent lanes overwrite their row.
+    sync();
+    auto out=reinterpret_cast<f16 GLOBAL*>(in);
+    #pragma unroll
+    for(int j=0;j<Steps;j++){
+        const int i=tid()+256*j;
+        if(i<np){
+            // Match the rounded product in the original masked softmax.
+            float p=i<n?f*v[j]:0.f;
+            asm("" : "+v"(p));
+            auto dst=out+2*tile(t,i&~15,np,1)+(i&15);
+            f16 h=(f16)p;
+            dst[0]=h;
+            dst[16]=(f16)(p-(float)h);
+        }
+    }
 }
+KERNEL WG256 void vision_softmax8(Args a){normalize<8>(a);}
+KERNEL WG256 void vision_softmax16(Args a){normalize<16>(a);}
+KERNEL WG256 void vision_softmax32(Args a){normalize<32>(a);}
+KERNEL WG256 void vision_softmax48(Args a){normalize<48>(a);}
 
 KERNEL WG256 void vision_gate(Args a){
     const int i=gx()*256+tid();
