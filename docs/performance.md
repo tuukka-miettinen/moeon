@@ -128,6 +128,30 @@ The `jobs-32k` prompt uses the same server with a 65,536-token context, image su
 
 The six replies on each build had identical text across both builds. A second pair of runs with prior image traffic gave 68.0 and 142.9 tok/s at automatic depth. The replies again matched within and across the pair, but the two starting conditions produced different text. Compare builds with the same request history. The [public draft check](../tools/draft.py) warms the prefix first and reverses the order on alternate rounds to isolate generation.
 
+#### Scoring cached keys during decode and verification
+
+The [cached index kernels](../crates/moeon-hip/kernels/index.h) at `4722d75` evaluate four keys together. When one session verifies several proposals, the same keys serve consecutive queries. Each query still sees only its own history. A batch of unrelated sessions uses separate page tables and query offsets.
+
+| History including current input | Query rows | Previous scorer | New scorer |
+| ---: | ---: | ---: | ---: |
+| 4,096 | 1 | 7.4 µs | 6.0 µs |
+| 4,096 | 3 | 11.9 µs | 7.9 µs |
+| 16,384 | 1 | 16.7 µs | 10.6 µs |
+| 16,384 | 3 | 34.0 µs | 15.4 µs |
+| 1,048,575 | 1 | 747.2 µs | 333.3 µs |
+| 1,048,575 | 3 | 1,146.4 µs | 505.8 µs |
+
+These are median device times for one scoring kernel on shuffled GPU pages. Selection, attention, the rest of the model and HTTP add more time. The [90 synthetic comparisons](results/am4-cached-index.json) covered both ordinary pages and a mix with compact index copies. Every FP32 score matched before timing. The [index example](../examples/index.rs) also checks mixed sessions, ties and the switch to sparse attention. Both prompt profiles reproduced their respective quick baselines, including 30 draft proposals each.
+
+In a [warm HTTP comparison](results/am4-long-draft.json) we replaced the question at the end of a 131,072-token log with the Rust task from [draft.py](../tools/draft.py). Both servers had 990 MiB of KV pages in RAM and 198 MiB of compact indices in VRAM. All 12 replies had the same choice and finish reason. Rates in tokens per second cover the 127 tokens after the first. Each cell represents one run.
+
+| Server | Off | Depth 1 | Depth 2 | Depth 3 | Depth 4 | Automatic |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `35ce735` | 87.9 | 123.7 | 148.2 | 154.9 | 136.4 | 163.3 |
+| `85fcf07` | 88.6 | 126.7 | 153.3 | 158.4 | 139.8 | 168.6 |
+
+Automatic drafting accepted 82 of 105 proposals in 45 passes on each build. Depth four saved three more passes but needed 167 proposals. Source lookup was off. The newer build also changed the timing of concurrent admissions. Each server first answered all 14 branch questions correctly in bursts of four, two and eight requests. Repeated branches could reuse earlier answers' prompt checkpoints.
+
 ### AM4 prefill and generation
 
 #### Fast prefill at fixed inputs
