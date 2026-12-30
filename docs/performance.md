@@ -70,7 +70,11 @@ python3 tools/replay.py --cases 4k 16k --tokens 128 --rounds 6 --run 31014326 --
 
 Moeon v0.1.0 at `07cb3e8` and [llama.cpp b13762 on Vulkan](#llamacpp-on-vulkan) replayed the requests from the [eight-slot Pyroclast 0.6.3 run](#pyroclast-063-on-am4) at `4342abb`. The [measurements](results/am4-v010-engines.json) include all three timed rounds, the 12 functional checks, the settings and hashes of the reconstructed request bodies. Both versions of the benchmark client constructed identical requests. Recalculating the Pyroclast medians from the archived logs reproduced the published numbers. These are separate runs on the same host.
 
-The test host had a 5700X, 96 GiB DDR4-3200 and a 24 GiB RX 7900 XTX. Moeon and Pyroclast used the same two [MXFP4_MOE shards](nemochonk.sha256), Q8_0 draft head and local expert histogram. Both servers allowed 65,536 positions, 16,384 input tokens per batch and eight conversations. The card had a 283 W cap. Both setups targeted 84 °C junction and 85 °C CPU. Moeon used the AM4 launcher with 4,872 resident expert slots and a 512 MiB prefix cache. Pyroclast loaded 4,891 slots. Its external pacing could pause the process while GPU work continued. Moeon paced internally. All rates include cooling.
+The test host had a 5700X, 96 GiB DDR4-3200 and a 24 GiB RX 7900 XTX capped at 283 W. Moeon and Pyroclast used the same two [MXFP4_MOE shards](nemochonk.sha256), Q8_0 draft head and local expert histogram. Both servers allowed 65,536 positions, 16,384 input tokens per batch and eight conversations. Moeon used the AM4 launcher with 4,872 resident expert slots and a 512 MiB prefix cache. Pyroclast loaded 4,891 slots.
+
+The [README comparison](../README.md#speed-on-am4) takes the highest observed rate for each metric independently over three rounds. The best prefill and decode rates can come from different rounds. Each row uses one fresh server, with the first Moeon run used for the default profile. The warmer repeat appears only in the detailed results below. A cold prompt cache means zero input tokens were reused. Timing excludes model loading and warmup.
+
+Moeon [manages temperature automatically](setup.md#thermal-management). External benchmark wrappers paused Pyroclast and llama.cpp while queued GPU work could continue. All rates include cooling.
 
 ### What the client measured
 
@@ -83,13 +87,13 @@ Each configuration started with a fresh server on loopback. The [benchmark clien
 
 Wait four seconds between cases or bursts. Each value below is a median of three observations. First token measures the first streamed fragment, including reasoning. First text measures time to the first visible answer fragment, including the wait for any preceding reasoning. A dash means the engine did not provide a separate answer stream. Generation rates exclude the first token. The engines produced different replies and accepted different numbers of draft tokens.
 
-| Engine and start junction | Code prefill, tok/s | Short decode, tok/s | 4K first token / text (s) | 16K first token / text (s) | 8 clients, tok/s |
+| Engine | Code prefill, tok/s | Short decode, tok/s | 4K first token / text (s) | 16K first token / text (s) | 8 clients, tok/s |
 |---|---:|---:|---:|---:|---:|
-| Moeon, 37 °C | 1,957 | 155.1 | 0.82 / 2.47 | 3.20 / 5.26 | 299.3 |
-| Moeon, 56 °C | 1,966 | 151.6 | 1.04 / 2.68 | 4.08 / 6.14 | 296.8 |
-| Moeon (increased precision), 46 °C | 1,832 | 154.6 | 1.20 / 2.83 | 5.80 / 8.38 | 290.9 |
-| Pyroclast 0.6.3, 48 °C | 2,158 | 148.4 | 1.01 / 2.76 | 3.66 / 6.67 | 169.9 |
-| llama.cpp Vulkan, 48 °C | 643 | 45.8 | 4.23 / — | 16.80 / — | 54.6 |
+| Moeon | 1,957 | 155.1 | 0.82 / 2.47 | 3.20 / 5.26 | 299.3 |
+| Moeon, warmer repeat | 1,966 | 151.6 | 1.04 / 2.68 | 4.08 / 6.14 | 296.8 |
+| Moeon (increased precision) | 1,832 | 154.6 | 1.20 / 2.83 | 5.80 / 8.38 | 290.9 |
+| Pyroclast 0.6.3 | 2,158 | 148.4 | 1.01 / 2.76 | 3.66 / 6.67 | 169.9 |
+| llama.cpp Vulkan | 643 | 45.8 | 4.23 / — | 16.80 / — | 54.6 |
 
 The two runs of the default Moeon profile started at different junction temperatures before model loading. The nine single-stream replies and 24 concurrent replies matched between runs, including their finish reasons. Median cooling during the 16K prompt rose from under 5 ms to 847 ms. Prefill fell from 5,154 to 4,033 tok/s while decode shifted from 155.8 to 155.2 tok/s. Pyroclast had one run at these settings. Treat these differences as observations on this machine. For the text-only defaults and the shorter 128-token replay, see [the source preview measurements](#v010-source-preview). For a comparison with fixed token histories, see [numerical accuracy](precision.md#engine-comparison-on-am4).
 
@@ -99,7 +103,7 @@ The [run settings and measurements](results/am4-v010-engines.json) include the c
 
 The cache size selected by `--moe-cache-fit` exceeded the Vulkan buffer limit. The benchmark used `--moe-cache-mib 8064 --n-cpu-moe 36 --load-mode none`, leaving the last two routed layers on the GPU. Three preliminary trials assigned 0%, 62% and 100% of cache misses to the CPU. The 0% trial gave the highest rate on both a code prefill and a short decode capped at 160 tokens. All three full rounds used that setting. The preliminary trials do not count toward the medians.
 
-An external wrapper started pausing at 79 °C junction with active fans and 72 °C during fan startup. Median paused time over the full request was 0.19 s at 4K and 1.47 s at 16K. Some GPU work can continue during those pauses. The other engines used an 84 °C target and a local expert placement profile that llama.cpp did not use. These are results for specific configurations on one machine.
+The external wrapper for llama.cpp started cooling earlier than Moeon or the wrapper for Pyroclast. Median paused time over the full request was 0.19 s at 4K and 1.47 s at 16K. Some GPU work can continue during those pauses. Only Moeon and Pyroclast used the local expert placement profile. These are results for specific configurations on one machine.
 
 The 4K and 16K token counts matched. On the code request the GGUF chat template produced 1,068 input tokens and the single generated token yielded no visible text. On longer requests it returned reasoning in the content field, so the first answer time is unavailable. The table shows the first streamed content event for this build.
 
@@ -419,11 +423,11 @@ These are medians from [three rounds per configuration](results/am4-pyroclast-06
 | 16K generation, tok/s | 135.0 | 129.1 | 126.5 | 126.6 |
 | Eight clients combined, tok/s | 288.8 | 169.9 | — | 180.3 |
 
-The first two columns are the closest match. Both had eight slots, a 16,384-token batch limit, an 84 °C junction target and an 85 °C CPU target. The AM4 launcher configured 4,872 permanent expert slots. Pyroclast loaded 4,891 with eight chat slots and 4,957 with one. The final column used 524,288 tokens of context, eight chat slots, 4,885 resident experts and the supported subset of the [older AM4 fork's settings](#comparing-the-previous-engine). The exact flags are in the results file. The fork's earlier 157.4 tok/s at 4K came from a different build, so this comparison cannot isolate a version change.
+The first two columns are the closest match. Both had eight slots and a 16,384-token batch limit. The benchmark wrapper for Pyroclast used the same GPU and CPU targets as Moeon. The AM4 launcher configured 4,872 permanent expert slots. Pyroclast loaded 4,891 with eight chat slots and 4,957 with one. The final column used 524,288 tokens of context, eight chat slots, 4,885 resident experts and the supported subset of the [older AM4 fork's settings](#comparing-the-previous-engine). The exact flags are in the results file. The fork's earlier 157.4 tok/s at 4K came from a different build, so this comparison cannot isolate a version change.
 
-Moeon paces work inside the engine, with extra headroom on long prompts. The external wrapper paused the unmodified Pyroclast process while already queued GPU work could continue. The first one-slot attempt hit the 89 °C junction cutoff during the first 16K prefill. The table excludes that attempt. For the last two columns, the wrapper started cooling at 79 °C through the first token and at 82 °C afterward. All times include cooling. Those changes make the one-slot and previous-settings results unsuitable for isolating the cost of a slot or the effect of a specific tuning flag.
+Moeon paces work inside the engine, with extra headroom on long prompts. The external wrapper paused the unmodified Pyroclast process while already queued GPU work could continue. The first one-slot attempt hit the external thermal cutoff during the first 16K prefill. The table excludes that attempt. For the last two columns, the wrapper used [lower pause thresholds](results/am4-pyroclast-063.json). All times include cooling. Those changes make the one-slot and previous-settings results unsuitable for isolating the cost of a slot or the effect of a specific tuning flag.
 
-Across all nine individual replies, moeon generated 138.9 tok/s after the first token of each reply. Pyroclast generated 133.9, 136.5 and 136.7 tok/s in the table’s order. Both eight-slot Pyroclast runs and the moeon run passed all 12 correctness checks. The one-slot test only measured speed. The completed Pyroclast runs peaked at 85, 87 and 88 °C junction with no increase in swap use.
+Across all nine individual replies, Moeon generated 138.9 tok/s after the first token of each reply. Pyroclast generated 133.9, 136.5 and 136.7 tok/s in the table’s order. Both eight-slot Pyroclast runs and the Moeon run passed all 12 correctness checks. The one-slot test only measured speed. Swap use stayed flat across the completed Pyroclast runs.
 
 ### Accuracy and speed on AM4
 
