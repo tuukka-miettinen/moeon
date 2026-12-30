@@ -47,6 +47,8 @@ pub struct GpuPacing {
     junction_c: f32,
     prefill_junction_c: f32,
     stop_c: f32,
+    /// Extra prefill checkpoints are enabled when the hotspot needs them.
+    adaptive: bool,
 }
 
 impl GpuPacing {
@@ -104,6 +106,7 @@ pub struct Monitor {
     last_read: Instant,
     pub paused: Duration,
     quiet: bool,
+    adaptive: bool,
     junction_c: f32,
     fan: PathBuf,
     pub rpm: u32,
@@ -169,6 +172,7 @@ impl Monitor {
             CpuPacing::new(quiet, std::env::var("MOEON_CPU_TARGET_C").ok().as_deref())?;
         let mut monitor = Self {
             quiet,
+            adaptive: std::env::var("MOEON_ADAPTIVE_PACING").as_deref() == Ok("1"),
             junction_c,
             cpu,
             cpu_pacing,
@@ -216,7 +220,20 @@ impl Monitor {
             junction_c,
             prefill_junction_c,
             stop_c: 95.,
+            adaptive: self.adaptive && !self.quiet && !moeon_hip::FP32,
         }
+    }
+    /// Long expert and attention dispatches can leave several sample
+    /// intervals between fences. Tighten the queue while the fans start
+    /// or the last hotspot reading is close to the effective limit.
+    pub(crate) fn extra_prefill_checks(&self) -> bool {
+        let gpu = self.gpu_pacing();
+        gpu.adaptive
+            && (self.rpm == 0
+                || self
+                    .sensors
+                    .iter()
+                    .any(|s| s.name == "junction" && s.current_c >= gpu.prefill_junction_c - 6.))
     }
     pub fn cpu_pacing(&self) -> Option<&CpuPacing> {
         self.cpu.as_ref().map(|_| &self.cpu_pacing)
@@ -405,6 +422,7 @@ mod tests {
     fn monitor(quiet: bool, target: Option<&str>) -> Monitor {
         Monitor {
             quiet,
+            adaptive: false,
             cpu_pacing: CpuPacing::new(quiet, target).unwrap(),
             junction_c: junction_target(None).unwrap(),
             sensors: vec![
@@ -420,6 +438,32 @@ mod tests {
             peak_rpm: 0,
             paused: Duration::ZERO,
         }
+    }
+
+    #[test]
+    fn adaptive_checkpoints_follow_fan_and_hotspot_without_changing_limits() {
+        let mut m = monitor(false, None);
+        assert!(!m.extra_prefill_checks());
+        m.adaptive = true;
+        assert_eq!(m.extra_prefill_checks(), !moeon_hip::FP32);
+        m.rpm = 900;
+        for (target, prefill) in [(90., 86.), (84., 81.), (65., 62.)] {
+            m.junction_c = target;
+            m.sensors[0].current_c = prefill - 6.001;
+            assert!(!m.extra_prefill_checks());
+            m.sensors[0].current_c = prefill - 6.;
+            assert_eq!(m.extra_prefill_checks(), !moeon_hip::FP32);
+            assert!(!m.should_pause(true, 0.));
+            m.sensors[0].current_c = prefill;
+            assert!(m.should_pause(true, 0.));
+            assert!(!m.should_pause(false, 0.));
+            assert_eq!(m.gpu_pacing().stop_c, 95.);
+        }
+        m.quiet = true;
+        m.rpm = 0;
+        assert!(!m.gpu_pacing().adaptive);
+        assert!(!m.extra_prefill_checks());
+        assert!(m.must_drain_prefill());
     }
 
     #[test]

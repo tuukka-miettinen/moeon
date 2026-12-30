@@ -1766,17 +1766,30 @@ impl Pass<'_> {
                     | "index_pair_live"
                     | "index_packed"
                     | "index_packed_compact"
-            ) || (moeon_hip::FP32
-                && matches!(
-                    key,
-                    "attend"
-                        | "duo8"
-                        | "pack8"
-                        | "column_down"
-                        | "fast_down"
-                        | "paired_down"
-                        | "mx_down"
-                ))
+            ) || (matches!(
+                key,
+                "staged_pairs"
+                    | "column_prefill"
+                    | "staged_up"
+                    | "thin_up"
+                    | "mqa_sum4_gathered"
+                    | "mqa_packed"
+                    | "mqa_packed_gathered"
+            ) && self
+                .monitor
+                .as_ref()
+                .is_some_and(|m| m.borrow().extra_prefill_checks()))
+                || (moeon_hip::FP32
+                    && matches!(
+                        key,
+                        "attend"
+                            | "duo8"
+                            | "pack8"
+                            | "column_down"
+                            | "fast_down"
+                            | "paired_down"
+                            | "mx_down"
+                    ))
                 || ((key.starts_with("tile")
                     || key.starts_with("panel")
                     || key == "levels_product")
