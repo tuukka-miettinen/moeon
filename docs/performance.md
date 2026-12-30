@@ -128,6 +128,21 @@ The `jobs-32k` prompt uses the same server with a 65,536-token context, image su
 
 The six replies on each build had identical text across both builds. A second pair of runs with prior image traffic gave 68.0 and 142.9 tok/s at automatic depth. The replies again matched within and across the pair, but the two starting conditions produced different text. Compare builds with the same request history. The [public draft check](../tools/draft.py) warms the prefix first and reverses the order on alternate rounds to isolate generation.
 
+#### Concurrent requests with different draft depths
+
+[`draft_batch.py`](../tools/draft_batch.py) runs each coding task alone at depth zero before sending the same prompts together. It rotates depths across clients and checks the text, finish reason, exact prompt cache hit, per-request token counts and the server's aggregate counters. Source lookup is off to isolate neural proposals. An automatic request may generate no proposals while the batch is busy.
+
+The [two rounds on `61d7255`](results/am4-mixed-draft.json) matched all 36 solo replies. Each request had a 128-token budget. Times include queueing, cooling and HTTP for the simultaneous batch. This server had a 131,072-token context, eight slots, 4 GiB of prompt cache and 2 GiB for spilled KV.
+
+| Clients | History | Matches | Accepted / proposed | Round 1 | Round 2 |
+|---:|---|---:|---:|---:|---:|
+| 2 | Short | 4/4 | 196/305 | 1.57 s | 1.29 s |
+| 4 | Short | 8/8 | 413/674 | 2.78 s | 3.18 s |
+| 8 | Short | 16/16 | 447/610 | 4.18 s | 4.34 s |
+| 4 | 32,768 tokens | 8/8 | 444/625 | 3.17 s | 3.42 s |
+
+On the cached 32K Rust prompt alone, automatic depth accepted 78 of 102 proposals in 49 target passes. The 127 tokens after the first ran at 161.4 tok/s, versus 92.7 with drafting off and 140.4 at depth two. This single cached task is sensitive to draft acceptance.
+
 #### Adding tokens to a 245,760-token history
 
 The [long-context search](design.md) in `9994977` uses integer estimates to rule out keys that cannot enter the top 2,048. It recomputes candidate scores in FP32 and repeats the full search if it cannot prove the result. The estimate never determines which of two tied keys wins.

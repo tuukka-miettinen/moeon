@@ -1,0 +1,1069 @@
+{
+  "model": "NemoChonk MXFP4_MOE with Q8_0 MTP",
+  "host": "5700X and 7900 XTX",
+  "context": 131072,
+  "slots": 8,
+  "kv_spill_gib": 2,
+  "kv_window_blocks": 1,
+  "cache_mib": 4096,
+  "profile": "fast",
+  "junction_target_c": 84,
+  "protocol": "Warm a 32768-token history and run draft.py for rust with depths 0, 2 and auto. Then run draft_batch.py with two rounds and 128 tokens per reply. Each batch compares complete choices and finish reasons to solo depth zero on an exact cache hit. Source lookup disabled throughout.",
+  "measurements": [
+    {
+      "build": "61d7255",
+      "solo": {
+        "history": 32768,
+        "marker": 418023,
+        "summary": {
+          "0": {
+            "decode_tokens": 127,
+            "decode_s": 1.370132307,
+            "passes": 127,
+            "verification_passes": 0,
+            "proposed": 0,
+            "accepted": 0,
+            "cooling_s": 0.0,
+            "decode_tps": 92.69177826926462
+          },
+          "2": {
+            "decode_tokens": 127,
+            "decode_s": 0.904261449,
+            "passes": 56,
+            "verification_passes": 56,
+            "proposed": 111,
+            "accepted": 71,
+            "cooling_s": 0.0,
+            "decode_tps": 140.4461067542425
+          },
+          "auto": {
+            "decode_tokens": 127,
+            "decode_s": 0.786702707,
+            "passes": 49,
+            "verification_passes": 49,
+            "proposed": 102,
+            "accepted": 78,
+            "cooling_s": 0.0,
+            "decode_tps": 161.43328206445335
+          }
+        },
+        "distinct_choices": {
+          "rust": 1
+        },
+        "trials": [
+          {
+            "case": "rust",
+            "depth": "0",
+            "round": 1,
+            "cached": 32771,
+            "decode_tokens": 127,
+            "decode_s": 1.370132307,
+            "decode_tps": 92.69177826926462,
+            "cooling_s": 0.0,
+            "kv_spill_bytes": 330301440,
+            "kv_index_bytes": 66060288,
+            "passes": 127,
+            "verification_passes": 0,
+            "proposed": 0,
+            "accepted": 0,
+            "choice_sha256": "a4e77152d903ba3a7280149d3aa001a9aeeeb9d048b2e8da448a3047eead6ccf"
+          },
+          {
+            "case": "rust",
+            "depth": "2",
+            "round": 1,
+            "cached": 32771,
+            "decode_tokens": 127,
+            "decode_s": 0.904261449,
+            "decode_tps": 140.4461067542425,
+            "cooling_s": 0.0,
+            "kv_spill_bytes": 330301440,
+            "kv_index_bytes": 66060288,
+            "passes": 56,
+            "verification_passes": 56,
+            "proposed": 111,
+            "accepted": 71,
+            "choice_sha256": "a4e77152d903ba3a7280149d3aa001a9aeeeb9d048b2e8da448a3047eead6ccf"
+          },
+          {
+            "case": "rust",
+            "depth": "auto",
+            "round": 1,
+            "cached": 32771,
+            "decode_tokens": 127,
+            "decode_s": 0.786702707,
+            "decode_tps": 161.43328206445335,
+            "cooling_s": 0.0,
+            "kv_spill_bytes": 330301440,
+            "kv_index_bytes": 66060288,
+            "passes": 49,
+            "verification_passes": 49,
+            "proposed": 102,
+            "accepted": 78,
+            "choice_sha256": "a4e77152d903ba3a7280149d3aa001a9aeeeb9d048b2e8da448a3047eead6ccf"
+          }
+        ]
+      },
+      "batches": [
+        {
+          "clients": 2,
+          "history": 0,
+          "solo_sha256": {
+            "rust": "515fb37a00927010225c173cf452e4e24de058912c73e4664c8594415b484929",
+            "python": "4bf9a1f39e425025e386e40cb3d2d3c0f1d0472d628f6605b85fd38432dbd25e"
+          },
+          "trials": [
+            {
+              "elapsed_s": 1.569160644954536,
+              "replies": [
+                {
+                  "case": "rust",
+                  "depth": "0",
+                  "choice_sha256": "515fb37a00927010225c173cf452e4e24de058912c73e4664c8594415b484929",
+                  "matches": true,
+                  "prompt_n": 0,
+                  "cache_n": 23,
+                  "predicted_n": 128,
+                  "shared_n": 0,
+                  "decode_passes": 127,
+                  "speculation": {
+                    "passes": 0,
+                    "proposed": 0,
+                    "accepted": 0,
+                    "mtp_proposed": 0,
+                    "mtp_accepted": 0
+                  },
+                  "prompt_ms": 0.560157,
+                  "predicted_ms": 1566.602326,
+                  "queue_ms": 0.02084,
+                  "cached_text_n": 0
+                },
+                {
+                  "case": "python",
+                  "depth": "2",
+                  "choice_sha256": "4bf9a1f39e425025e386e40cb3d2d3c0f1d0472d628f6605b85fd38432dbd25e",
+                  "matches": true,
+                  "prompt_n": 0,
+                  "cache_n": 39,
+                  "predicted_n": 128,
+                  "shared_n": 0,
+                  "decode_passes": 59,
+                  "speculation": {
+                    "passes": 58,
+                    "proposed": 115,
+                    "accepted": 68,
+                    "mtp_proposed": 115,
+                    "mtp_accepted": 68
+                  },
+                  "prompt_ms": 0.16423100000000002,
+                  "predicted_ms": 920.474921,
+                  "queue_ms": 9.607888,
+                  "cached_text_n": 0
+                }
+              ],
+              "passes": 127,
+              "speculation": {
+                "passes": 58,
+                "proposed": 115,
+                "accepted": 68,
+                "mtp_proposed": 115,
+                "mtp_accepted": 68
+              },
+              "max_packed": 2,
+              "cooling_s": 0.0
+            },
+            {
+              "elapsed_s": 1.29327117302455,
+              "replies": [
+                {
+                  "case": "rust",
+                  "depth": "2",
+                  "choice_sha256": "515fb37a00927010225c173cf452e4e24de058912c73e4664c8594415b484929",
+                  "matches": true,
+                  "prompt_n": 0,
+                  "cache_n": 23,
+                  "predicted_n": 128,
+                  "shared_n": 0,
+                  "decode_passes": 56,
+                  "speculation": {
+                    "passes": 56,
+                    "proposed": 112,
+                    "accepted": 71,
+                    "mtp_proposed": 112,
+                    "mtp_accepted": 71
+                  },
+                  "prompt_ms": 0.16100199999999998,
+                  "predicted_ms": 1097.38282,
+                  "queue_ms": 14.745686,
+                  "cached_text_n": 0
+                },
+                {
+                  "case": "python",
+                  "depth": "auto",
+                  "choice_sha256": "4bf9a1f39e425025e386e40cb3d2d3c0f1d0472d628f6605b85fd38432dbd25e",
+                  "matches": true,
+                  "prompt_n": 0,
+                  "cache_n": 39,
+                  "predicted_n": 128,
+                  "shared_n": 0,
+                  "decode_passes": 70,
+                  "speculation": {
+                    "passes": 69,
+                    "proposed": 78,
+                    "accepted": 57,
+                    "mtp_proposed": 78,
+                    "mtp_accepted": 57
+                  },
+                  "prompt_ms": 0.5883970000000001,
+                  "predicted_ms": 1291.5721740000001,
+                  "queue_ms": 0.022670000000000003,
+                  "cached_text_n": 0
+                }
+              ],
+              "passes": 70,
+              "speculation": {
+                "passes": 69,
+                "proposed": 190,
+                "accepted": 128,
+                "mtp_proposed": 190,
+                "mtp_accepted": 128
+              },
+              "max_packed": 2,
+              "cooling_s": 0.04731897000000007
+            }
+          ]
+        },
+        {
+          "clients": 4,
+          "history": 0,
+          "solo_sha256": {
+            "rust": "515fb37a00927010225c173cf452e4e24de058912c73e4664c8594415b484929",
+            "python": "4bf9a1f39e425025e386e40cb3d2d3c0f1d0472d628f6605b85fd38432dbd25e",
+            "review": "e40cc65e04443c16c4d722ebb5964cb2bece37e5bac723b2c5d73ed0e1893939",
+            "json": "66fe6fc1684c77afc624c03f2047b5ea0b7c516770e8301aa72044bb897af587"
+          },
+          "trials": [
+            {
+              "elapsed_s": 2.777621994027868,
+              "replies": [
+                {
+                  "case": "rust",
+                  "depth": "0",
+                  "choice_sha256": "515fb37a00927010225c173cf452e4e24de058912c73e4664c8594415b484929",
+                  "matches": true,
+                  "prompt_n": 0,
+                  "cache_n": 23,
+                  "predicted_n": 128,
+                  "shared_n": 0,
+                  "decode_passes": 127,
+                  "speculation": {
+                    "passes": 0,
+                    "proposed": 0,
+                    "accepted": 0,
+                    "mtp_proposed": 0,
+                    "mtp_accepted": 0
+                  },
+                  "prompt_ms": 0.472216,
+                  "predicted_ms": 2759.5329699999998,
+                  "queue_ms": 14.843597,
+                  "cached_text_n": 0
+                },
+                {
+                  "case": "python",
+                  "depth": "2",
+                  "choice_sha256": "4bf9a1f39e425025e386e40cb3d2d3c0f1d0472d628f6605b85fd38432dbd25e",
+                  "matches": true,
+                  "prompt_n": 0,
+                  "cache_n": 39,
+                  "predicted_n": 128,
+                  "shared_n": 0,
+                  "decode_passes": 59,
+                  "speculation": {
+                    "passes": 58,
+                    "proposed": 115,
+                    "accepted": 68,
+                    "mtp_proposed": 115,
+                    "mtp_accepted": 68
+                  },
+                  "prompt_ms": 0.224832,
+                  "predicted_ms": 1706.6149309999998,
+                  "queue_ms": 13.752865,
+                  "cached_text_n": 0
+                },
+                {
+                  "case": "review",
+                  "depth": "auto",
+                  "choice_sha256": "e40cc65e04443c16c4d722ebb5964cb2bece37e5bac723b2c5d73ed0e1893939",
+                  "matches": true,
+                  "prompt_n": 0,
+                  "cache_n": 74,
+                  "predicted_n": 128,
+                  "shared_n": 0,
+                  "decode_passes": 110,
+                  "speculation": {
+                    "passes": 50,
+                    "proposed": 50,
+                    "accepted": 17,
+                    "mtp_proposed": 50,
+                    "mtp_accepted": 17
+                  },
+                  "prompt_ms": 0.559286,
+                  "predicted_ms": 2606.4914200000003,
+                  "queue_ms": 0.03124,
+                  "cached_text_n": 69
+                },
+                {
+                  "case": "json",
+                  "depth": "3",
+                  "choice_sha256": "66fe6fc1684c77afc624c03f2047b5ea0b7c516770e8301aa72044bb897af587",
+                  "matches": true,
+                  "prompt_n": 0,
+                  "cache_n": 47,
+                  "predicted_n": 128,
+                  "shared_n": 0,
+                  "decode_passes": 43,
+                  "speculation": {
+                    "passes": 43,
+                    "proposed": 85,
+                    "accepted": 84,
+                    "mtp_proposed": 85,
+                    "mtp_accepted": 84
+                  },
+                  "prompt_ms": 0.629637,
+                  "predicted_ms": 1301.02399,
+                  "queue_ms": 15.424422999999999,
+                  "cached_text_n": 0
+                }
+              ],
+              "passes": 128,
+              "speculation": {
+                "passes": 108,
+                "proposed": 250,
+                "accepted": 169,
+                "mtp_proposed": 250,
+                "mtp_accepted": 169
+              },
+              "max_packed": 4,
+              "cooling_s": 0.197634152
+            },
+            {
+              "elapsed_s": 3.1794542030547746,
+              "replies": [
+                {
+                  "case": "rust",
+                  "depth": "2",
+                  "choice_sha256": "515fb37a00927010225c173cf452e4e24de058912c73e4664c8594415b484929",
+                  "matches": true,
+                  "prompt_n": 0,
+                  "cache_n": 23,
+                  "predicted_n": 128,
+                  "shared_n": 0,
+                  "decode_passes": 56,
+                  "speculation": {
+                    "passes": 56,
+                    "proposed": 112,
+                    "accepted": 71,
+                    "mtp_proposed": 112,
+                    "mtp_accepted": 71
+                  },
+                  "prompt_ms": 0.310083,
+                  "predicted_ms": 2384.2470009999997,
+                  "queue_ms": 50.804621000000004,
+                  "cached_text_n": 0
+                },
+                {
+                  "case": "python",
+                  "depth": "auto",
+                  "choice_sha256": "4bf9a1f39e425025e386e40cb3d2d3c0f1d0472d628f6605b85fd38432dbd25e",
+                  "matches": true,
+                  "prompt_n": 0,
+                  "cache_n": 39,
+                  "predicted_n": 128,
+                  "shared_n": 0,
+                  "decode_passes": 91,
+                  "speculation": {
+                    "passes": 34,
+                    "proposed": 44,
+                    "accepted": 36,
+                    "mtp_proposed": 44,
+                    "mtp_accepted": 36
+                  },
+                  "prompt_ms": 0.21832300000000002,
+                  "predicted_ms": 3126.632208,
+                  "queue_ms": 51.091854,
+                  "cached_text_n": 0
+                },
+                {
+                  "case": "review",
+                  "depth": "3",
+                  "choice_sha256": "e40cc65e04443c16c4d722ebb5964cb2bece37e5bac723b2c5d73ed0e1893939",
+                  "matches": true,
+                  "prompt_n": 0,
+                  "cache_n": 74,
+                  "predicted_n": 128,
+                  "shared_n": 0,
+                  "decode_passes": 75,
+                  "speculation": {
+                    "passes": 75,
+                    "proposed": 183,
+                    "accepted": 52,
+                    "mtp_proposed": 183,
+                    "mtp_accepted": 52
+                  },
+                  "prompt_ms": 0.129891,
+                  "predicted_ms": 2913.3341499999997,
+                  "queue_ms": 0.5492360000000001,
+                  "cached_text_n": 69
+                },
+                {
+                  "case": "json",
+                  "depth": "4",
+                  "choice_sha256": "66fe6fc1684c77afc624c03f2047b5ea0b7c516770e8301aa72044bb897af587",
+                  "matches": true,
+                  "prompt_n": 0,
+                  "cache_n": 47,
+                  "predicted_n": 128,
+                  "shared_n": 0,
+                  "decode_passes": 42,
+                  "speculation": {
+                    "passes": 42,
+                    "proposed": 85,
+                    "accepted": 85,
+                    "mtp_proposed": 85,
+                    "mtp_accepted": 85
+                  },
+                  "prompt_ms": 0.5358459999999999,
+                  "predicted_ms": 1956.1783670000002,
+                  "queue_ms": 0.019049999999999997,
+                  "cached_text_n": 0
+                }
+              ],
+              "passes": 92,
+              "speculation": {
+                "passes": 91,
+                "proposed": 424,
+                "accepted": 244,
+                "mtp_proposed": 424,
+                "mtp_accepted": 244
+              },
+              "max_packed": 4,
+              "cooling_s": 0.2756105999999998
+            }
+          ]
+        },
+        {
+          "clients": 8,
+          "history": 0,
+          "solo_sha256": {
+            "rust": "515fb37a00927010225c173cf452e4e24de058912c73e4664c8594415b484929",
+            "python": "4bf9a1f39e425025e386e40cb3d2d3c0f1d0472d628f6605b85fd38432dbd25e",
+            "review": "e40cc65e04443c16c4d722ebb5964cb2bece37e5bac723b2c5d73ed0e1893939",
+            "json": "66fe6fc1684c77afc624c03f2047b5ea0b7c516770e8301aa72044bb897af587"
+          },
+          "trials": [
+            {
+              "elapsed_s": 4.178956071962602,
+              "replies": [
+                {
+                  "case": "rust",
+                  "depth": "0",
+                  "choice_sha256": "515fb37a00927010225c173cf452e4e24de058912c73e4664c8594415b484929",
+                  "matches": true,
+                  "prompt_n": 0,
+                  "cache_n": 23,
+                  "predicted_n": 128,
+                  "shared_n": 0,
+                  "decode_passes": 127,
+                  "speculation": {
+                    "passes": 0,
+                    "proposed": 0,
+                    "accepted": 0,
+                    "mtp_proposed": 0,
+                    "mtp_accepted": 0
+                  },
+                  "prompt_ms": 0.6235569999999999,
+                  "predicted_ms": 4158.214188,
+                  "queue_ms": 0.024861,
+                  "cached_text_n": 0
+                },
+                {
+                  "case": "python",
+                  "depth": "2",
+                  "choice_sha256": "4bf9a1f39e425025e386e40cb3d2d3c0f1d0472d628f6605b85fd38432dbd25e",
+                  "matches": true,
+                  "prompt_n": 0,
+                  "cache_n": 39,
+                  "predicted_n": 128,
+                  "shared_n": 0,
+                  "decode_passes": 71,
+                  "speculation": {
+                    "passes": 70,
+                    "proposed": 75,
+                    "accepted": 56,
+                    "mtp_proposed": 75,
+                    "mtp_accepted": 56
+                  },
+                  "prompt_ms": 0.119951,
+                  "predicted_ms": 3171.6325150000002,
+                  "queue_ms": 14.135069,
+                  "cached_text_n": 0
+                },
+                {
+                  "case": "review",
+                  "depth": "auto",
+                  "choice_sha256": "e40cc65e04443c16c4d722ebb5964cb2bece37e5bac723b2c5d73ed0e1893939",
+                  "matches": true,
+                  "prompt_n": 0,
+                  "cache_n": 74,
+                  "predicted_n": 128,
+                  "shared_n": 0,
+                  "decode_passes": 127,
+                  "speculation": {
+                    "passes": 0,
+                    "proposed": 0,
+                    "accepted": 0,
+                    "mtp_proposed": 0,
+                    "mtp_accepted": 0
+                  },
+                  "prompt_ms": 0.235292,
+                  "predicted_ms": 4160.596506,
+                  "queue_ms": 13.940907000000001,
+                  "cached_text_n": 69
+                },
+                {
+                  "case": "json",
+                  "depth": "3",
+                  "choice_sha256": "66fe6fc1684c77afc624c03f2047b5ea0b7c516770e8301aa72044bb897af587",
+                  "matches": true,
+                  "prompt_n": 0,
+                  "cache_n": 47,
+                  "predicted_n": 128,
+                  "shared_n": 0,
+                  "decode_passes": 64,
+                  "speculation": {
+                    "passes": 63,
+                    "proposed": 63,
+                    "accepted": 63,
+                    "mtp_proposed": 63,
+                    "mtp_accepted": 63
+                  },
+                  "prompt_ms": 0.158711,
+                  "predicted_ms": 2815.4910600000003,
+                  "queue_ms": 29.627294,
+                  "cached_text_n": 0
+                },
+                {
+                  "case": "rust",
+                  "depth": "4",
+                  "choice_sha256": "515fb37a00927010225c173cf452e4e24de058912c73e4664c8594415b484929",
+                  "matches": true,
+                  "prompt_n": 0,
+                  "cache_n": 23,
+                  "predicted_n": 128,
+                  "shared_n": 0,
+                  "decode_passes": 70,
+                  "speculation": {
+                    "passes": 70,
+                    "proposed": 76,
+                    "accepted": 57,
+                    "mtp_proposed": 76,
+                    "mtp_accepted": 57
+                  },
+                  "prompt_ms": 0.127002,
+                  "predicted_ms": 3148.214151,
+                  "queue_ms": 13.572021999999999,
+                  "cached_text_n": 0
+                },
+                {
+                  "case": "python",
+                  "depth": "1",
+                  "choice_sha256": "4bf9a1f39e425025e386e40cb3d2d3c0f1d0472d628f6605b85fd38432dbd25e",
+                  "matches": true,
+                  "prompt_n": 0,
+                  "cache_n": 39,
+                  "predicted_n": 128,
+                  "shared_n": 0,
+                  "decode_passes": 74,
+                  "speculation": {
+                    "passes": 73,
+                    "proposed": 73,
+                    "accepted": 53,
+                    "mtp_proposed": 73,
+                    "mtp_accepted": 53
+                  },
+                  "prompt_ms": 15.035819,
+                  "predicted_ms": 3223.584589,
+                  "queue_ms": 14.391192,
+                  "cached_text_n": 0
+                },
+                {
+                  "case": "review",
+                  "depth": "auto",
+                  "choice_sha256": "e40cc65e04443c16c4d722ebb5964cb2bece37e5bac723b2c5d73ed0e1893939",
+                  "matches": true,
+                  "prompt_n": 0,
+                  "cache_n": 74,
+                  "predicted_n": 128,
+                  "shared_n": 0,
+                  "decode_passes": 127,
+                  "speculation": {
+                    "passes": 0,
+                    "proposed": 0,
+                    "accepted": 0,
+                    "mtp_proposed": 0,
+                    "mtp_accepted": 0
+                  },
+                  "prompt_ms": 0.125561,
+                  "predicted_ms": 4160.945579,
+                  "queue_ms": 13.687454,
+                  "cached_text_n": 69
+                },
+                {
+                  "case": "json",
+                  "depth": "0",
+                  "choice_sha256": "66fe6fc1684c77afc624c03f2047b5ea0b7c516770e8301aa72044bb897af587",
+                  "matches": true,
+                  "prompt_n": 0,
+                  "cache_n": 47,
+                  "predicted_n": 128,
+                  "shared_n": 0,
+                  "decode_passes": 127,
+                  "speculation": {
+                    "passes": 0,
+                    "proposed": 0,
+                    "accepted": 0,
+                    "mtp_proposed": 0,
+                    "mtp_accepted": 0
+                  },
+                  "prompt_ms": 0.15647100000000003,
+                  "predicted_ms": 4161.212453,
+                  "queue_ms": 13.427651000000001,
+                  "cached_text_n": 0
+                }
+              ],
+              "passes": 128,
+              "speculation": {
+                "passes": 73,
+                "proposed": 287,
+                "accepted": 229,
+                "mtp_proposed": 287,
+                "mtp_accepted": 229
+              },
+              "max_packed": 8,
+              "cooling_s": 0.4073178070000001
+            },
+            {
+              "elapsed_s": 4.335626952990424,
+              "replies": [
+                {
+                  "case": "rust",
+                  "depth": "2",
+                  "choice_sha256": "515fb37a00927010225c173cf452e4e24de058912c73e4664c8594415b484929",
+                  "matches": true,
+                  "prompt_n": 0,
+                  "cache_n": 23,
+                  "predicted_n": 128,
+                  "shared_n": 0,
+                  "decode_passes": 69,
+                  "speculation": {
+                    "passes": 69,
+                    "proposed": 76,
+                    "accepted": 58,
+                    "mtp_proposed": 76,
+                    "mtp_accepted": 58
+                  },
+                  "prompt_ms": 0.106031,
+                  "predicted_ms": 3075.933198,
+                  "queue_ms": 24.649468000000002,
+                  "cached_text_n": 0
+                },
+                {
+                  "case": "python",
+                  "depth": "auto",
+                  "choice_sha256": "4bf9a1f39e425025e386e40cb3d2d3c0f1d0472d628f6605b85fd38432dbd25e",
+                  "matches": true,
+                  "prompt_n": 0,
+                  "cache_n": 39,
+                  "predicted_n": 128,
+                  "shared_n": 0,
+                  "decode_passes": 127,
+                  "speculation": {
+                    "passes": 0,
+                    "proposed": 0,
+                    "accepted": 0,
+                    "mtp_proposed": 0,
+                    "mtp_accepted": 0
+                  },
+                  "prompt_ms": 0.10283199999999999,
+                  "predicted_ms": 4307.305665000001,
+                  "queue_ms": 25.100621999999998,
+                  "cached_text_n": 0
+                },
+                {
+                  "case": "review",
+                  "depth": "3",
+                  "choice_sha256": "e40cc65e04443c16c4d722ebb5964cb2bece37e5bac723b2c5d73ed0e1893939",
+                  "matches": true,
+                  "prompt_n": 0,
+                  "cache_n": 74,
+                  "predicted_n": 128,
+                  "shared_n": 0,
+                  "decode_passes": 86,
+                  "speculation": {
+                    "passes": 86,
+                    "proposed": 110,
+                    "accepted": 41,
+                    "mtp_proposed": 110,
+                    "mtp_accepted": 41
+                  },
+                  "prompt_ms": 0.115642,
+                  "predicted_ms": 3586.106445,
+                  "queue_ms": 24.545066000000002,
+                  "cached_text_n": 69
+                },
+                {
+                  "case": "json",
+                  "depth": "4",
+                  "choice_sha256": "66fe6fc1684c77afc624c03f2047b5ea0b7c516770e8301aa72044bb897af587",
+                  "matches": true,
+                  "prompt_n": 0,
+                  "cache_n": 47,
+                  "predicted_n": 128,
+                  "shared_n": 0,
+                  "decode_passes": 63,
+                  "speculation": {
+                    "passes": 62,
+                    "proposed": 65,
+                    "accepted": 64,
+                    "mtp_proposed": 65,
+                    "mtp_accepted": 64
+                  },
+                  "prompt_ms": 0.591127,
+                  "predicted_ms": 2763.2243320000002,
+                  "queue_ms": 0.01711,
+                  "cached_text_n": 0
+                },
+                {
+                  "case": "rust",
+                  "depth": "1",
+                  "choice_sha256": "515fb37a00927010225c173cf452e4e24de058912c73e4664c8594415b484929",
+                  "matches": true,
+                  "prompt_n": 0,
+                  "cache_n": 23,
+                  "predicted_n": 128,
+                  "shared_n": 0,
+                  "decode_passes": 72,
+                  "speculation": {
+                    "passes": 72,
+                    "proposed": 72,
+                    "accepted": 55,
+                    "mtp_proposed": 72,
+                    "mtp_accepted": 55
+                  },
+                  "prompt_ms": 0.221813,
+                  "predicted_ms": 3199.355826,
+                  "queue_ms": 24.140280999999998,
+                  "cached_text_n": 0
+                },
+                {
+                  "case": "python",
+                  "depth": "auto",
+                  "choice_sha256": "4bf9a1f39e425025e386e40cb3d2d3c0f1d0472d628f6605b85fd38432dbd25e",
+                  "matches": true,
+                  "prompt_n": 0,
+                  "cache_n": 39,
+                  "predicted_n": 128,
+                  "shared_n": 0,
+                  "decode_passes": 127,
+                  "speculation": {
+                    "passes": 0,
+                    "proposed": 0,
+                    "accepted": 0,
+                    "mtp_proposed": 0,
+                    "mtp_accepted": 0
+                  },
+                  "prompt_ms": 0.11847099999999999,
+                  "predicted_ms": 4308.198895,
+                  "queue_ms": 24.341964,
+                  "cached_text_n": 0
+                },
+                {
+                  "case": "review",
+                  "depth": "0",
+                  "choice_sha256": "e40cc65e04443c16c4d722ebb5964cb2bece37e5bac723b2c5d73ed0e1893939",
+                  "matches": true,
+                  "prompt_n": 0,
+                  "cache_n": 74,
+                  "predicted_n": 128,
+                  "shared_n": 0,
+                  "decode_passes": 127,
+                  "speculation": {
+                    "passes": 0,
+                    "proposed": 0,
+                    "accepted": 0,
+                    "mtp_proposed": 0,
+                    "mtp_accepted": 0
+                  },
+                  "prompt_ms": 0.102671,
+                  "predicted_ms": 4307.5592480000005,
+                  "queue_ms": 24.88736,
+                  "cached_text_n": 69
+                },
+                {
+                  "case": "json",
+                  "depth": "0",
+                  "choice_sha256": "66fe6fc1684c77afc624c03f2047b5ea0b7c516770e8301aa72044bb897af587",
+                  "matches": true,
+                  "prompt_n": 0,
+                  "cache_n": 47,
+                  "predicted_n": 128,
+                  "shared_n": 0,
+                  "decode_passes": 127,
+                  "speculation": {
+                    "passes": 0,
+                    "proposed": 0,
+                    "accepted": 0,
+                    "mtp_proposed": 0,
+                    "mtp_accepted": 0
+                  },
+                  "prompt_ms": 0.128481,
+                  "predicted_ms": 4308.075114,
+                  "queue_ms": 24.455405,
+                  "cached_text_n": 0
+                }
+              ],
+              "passes": 128,
+              "speculation": {
+                "passes": 87,
+                "proposed": 323,
+                "accepted": 218,
+                "mtp_proposed": 323,
+                "mtp_accepted": 218
+              },
+              "max_packed": 8,
+              "cooling_s": 0.47262467600000013
+            }
+          ]
+        },
+        {
+          "clients": 4,
+          "history": 32768,
+          "solo_sha256": {
+            "rust": "a4e77152d903ba3a7280149d3aa001a9aeeeb9d048b2e8da448a3047eead6ccf",
+            "python": "4436c0a936026d11a0e8adb7bd33cf2bfbd2c0a51b1e4f8cd108b847da188e72",
+            "review": "b890477e346fd1487cb510cf7cfcdf6763d3aa5a9101249ad5d1d9c1e29ee5ef",
+            "json": "36cf32c3515fe6b381b6296d856b5686af483faf1af5552b00ebf44ad0d9887d"
+          },
+          "trials": [
+            {
+              "elapsed_s": 3.165167402010411,
+              "replies": [
+                {
+                  "case": "rust",
+                  "depth": "0",
+                  "choice_sha256": "a4e77152d903ba3a7280149d3aa001a9aeeeb9d048b2e8da448a3047eead6ccf",
+                  "matches": true,
+                  "prompt_n": 0,
+                  "cache_n": 32771,
+                  "predicted_n": 128,
+                  "shared_n": 0,
+                  "decode_passes": 127,
+                  "speculation": {
+                    "passes": 0,
+                    "proposed": 0,
+                    "accepted": 0,
+                    "mtp_proposed": 0,
+                    "mtp_accepted": 0
+                  },
+                  "prompt_ms": 0.19345199999999999,
+                  "predicted_ms": 3127.6784900000002,
+                  "queue_ms": 32.994191,
+                  "cached_text_n": 32766
+                },
+                {
+                  "case": "python",
+                  "depth": "2",
+                  "choice_sha256": "4436c0a936026d11a0e8adb7bd33cf2bfbd2c0a51b1e4f8cd108b847da188e72",
+                  "matches": true,
+                  "prompt_n": 0,
+                  "cache_n": 32787,
+                  "predicted_n": 128,
+                  "shared_n": 0,
+                  "decode_passes": 56,
+                  "speculation": {
+                    "passes": 55,
+                    "proposed": 110,
+                    "accepted": 71,
+                    "mtp_proposed": 110,
+                    "mtp_accepted": 71
+                  },
+                  "prompt_ms": 0.26388300000000003,
+                  "predicted_ms": 1961.259794,
+                  "queue_ms": 32.603367,
+                  "cached_text_n": 32782
+                },
+                {
+                  "case": "review",
+                  "depth": "auto",
+                  "choice_sha256": "b890477e346fd1487cb510cf7cfcdf6763d3aa5a9101249ad5d1d9c1e29ee5ef",
+                  "matches": true,
+                  "prompt_n": 0,
+                  "cache_n": 32822,
+                  "predicted_n": 128,
+                  "shared_n": 0,
+                  "decode_passes": 99,
+                  "speculation": {
+                    "passes": 42,
+                    "proposed": 42,
+                    "accepted": 28,
+                    "mtp_proposed": 42,
+                    "mtp_accepted": 28
+                  },
+                  "prompt_ms": 0.26182300000000003,
+                  "predicted_ms": 2854.247506,
+                  "queue_ms": 0.829599,
+                  "cached_text_n": 32817
+                },
+                {
+                  "case": "json",
+                  "depth": "3",
+                  "choice_sha256": "36cf32c3515fe6b381b6296d856b5686af483faf1af5552b00ebf44ad0d9887d",
+                  "matches": true,
+                  "prompt_n": 0,
+                  "cache_n": 32795,
+                  "predicted_n": 128,
+                  "shared_n": 0,
+                  "decode_passes": 44,
+                  "speculation": {
+                    "passes": 44,
+                    "proposed": 88,
+                    "accepted": 83,
+                    "mtp_proposed": 88,
+                    "mtp_accepted": 83
+                  },
+                  "prompt_ms": 0.8055589999999999,
+                  "predicted_ms": 1620.9590980000003,
+                  "queue_ms": 0.134491,
+                  "cached_text_n": 32790
+                }
+              ],
+              "passes": 128,
+              "speculation": {
+                "passes": 97,
+                "proposed": 240,
+                "accepted": 182,
+                "mtp_proposed": 240,
+                "mtp_accepted": 182
+              },
+              "max_packed": 8,
+              "cooling_s": 0.15857012500000023
+            },
+            {
+              "elapsed_s": 3.415512567036785,
+              "replies": [
+                {
+                  "case": "rust",
+                  "depth": "2",
+                  "choice_sha256": "a4e77152d903ba3a7280149d3aa001a9aeeeb9d048b2e8da448a3047eead6ccf",
+                  "matches": true,
+                  "prompt_n": 0,
+                  "cache_n": 32771,
+                  "predicted_n": 128,
+                  "shared_n": 0,
+                  "decode_passes": 56,
+                  "speculation": {
+                    "passes": 56,
+                    "proposed": 111,
+                    "accepted": 71,
+                    "mtp_proposed": 111,
+                    "mtp_accepted": 71
+                  },
+                  "prompt_ms": 0.21715199999999998,
+                  "predicted_ms": 2776.228288,
+                  "queue_ms": 0.83447,
+                  "cached_text_n": 32766
+                },
+                {
+                  "case": "python",
+                  "depth": "auto",
+                  "choice_sha256": "4436c0a936026d11a0e8adb7bd33cf2bfbd2c0a51b1e4f8cd108b847da188e72",
+                  "matches": true,
+                  "prompt_n": 0,
+                  "cache_n": 32787,
+                  "predicted_n": 128,
+                  "shared_n": 0,
+                  "decode_passes": 86,
+                  "speculation": {
+                    "passes": 30,
+                    "proposed": 54,
+                    "accepted": 41,
+                    "mtp_proposed": 54,
+                    "mtp_accepted": 41
+                  },
+                  "prompt_ms": 0.27579299999999995,
+                  "predicted_ms": 3376.66454,
+                  "queue_ms": 36.204367,
+                  "cached_text_n": 32782
+                },
+                {
+                  "case": "review",
+                  "depth": "3",
+                  "choice_sha256": "b890477e346fd1487cb510cf7cfcdf6763d3aa5a9101249ad5d1d9c1e29ee5ef",
+                  "matches": true,
+                  "prompt_n": 0,
+                  "cache_n": 32822,
+                  "predicted_n": 128,
+                  "shared_n": 0,
+                  "decode_passes": 60,
+                  "speculation": {
+                    "passes": 59,
+                    "proposed": 133,
+                    "accepted": 67,
+                    "mtp_proposed": 133,
+                    "mtp_accepted": 67
+                  },
+                  "prompt_ms": 0.800749,
+                  "predicted_ms": 2890.696655,
+                  "queue_ms": 0.062901,
+                  "cached_text_n": 32817
+                },
+                {
+                  "case": "json",
+                  "depth": "4",
+                  "choice_sha256": "36cf32c3515fe6b381b6296d856b5686af483faf1af5552b00ebf44ad0d9887d",
+                  "matches": true,
+                  "prompt_n": 0,
+                  "cache_n": 32795,
+                  "predicted_n": 128,
+                  "shared_n": 0,
+                  "decode_passes": 44,
+                  "speculation": {
+                    "passes": 44,
+                    "proposed": 87,
+                    "accepted": 83,
+                    "mtp_proposed": 87,
+                    "mtp_accepted": 83
+                  },
+                  "prompt_ms": 0.184752,
+                  "predicted_ms": 2320.701616,
+                  "queue_ms": 36.45428,
+                  "cached_text_n": 32790
+                }
+              ],
+              "passes": 87,
+              "speculation": {
+                "passes": 86,
+                "proposed": 385,
+                "accepted": 262,
+                "mtp_proposed": 385,
+                "mtp_accepted": 262
+              },
+              "max_packed": 8,
+              "cooling_s": 0.220501359
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
