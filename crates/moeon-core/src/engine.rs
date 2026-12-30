@@ -25,7 +25,7 @@ pub use vision::{Embedding, ImageFormat, Patches};
 /// Prompt arithmetic stays fixed for the lifetime of an engine and its caches.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Prefill {
-    /// Use the ordinary packed projections and grouped experts throughout.
+    /// Apply Q8 scales after the product in selected early projections.
     #[default]
     Fast,
     /// Preserve the additional FP16 residuals in the first half of the model.
@@ -59,11 +59,29 @@ impl Prefill {
             .context("invalid MOEON_PREFILL")
     }
 
-    fn compensated_layers(self, layers: usize) -> usize {
+    fn panel_math(self, layer: usize, layers: usize) -> PanelMath {
         match self {
-            Self::Fast => 0,
-            Self::Accurate => layers / 2,
+            Self::Fast if layer < 16 => PanelMath::Scaled,
+            Self::Accurate if layer < layers / 2 => PanelMath::Split,
+            _ => PanelMath::Rounded,
         }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PanelMath {
+    Rounded,
+    Scaled,
+    Split,
+}
+
+impl PanelMath {
+    // GDP and MQA output, plus the narrow projections on either side of
+    // the routed experts. The shared FFN uses q8 directly, bypassing mat.
+    fn scaled_projection(self, rows: usize, width: usize, height: usize) -> bool {
+        self == Self::Scaled
+            && rows >= 320
+            && matches!((width, height), (D, 768) | (768 | 1536 | 4096, D))
     }
 }
 
@@ -1085,10 +1103,7 @@ impl Engine {
         let b = &self.buf;
         let c = &self.config;
         // The verification build has no FP16 tiles. Keep its original dispatch.
-        let compensated = c
-            .prefill
-            .unwrap_or(Prefill::Accurate)
-            .compensated_layers(self.model.blocks.len());
+        let prefill = c.prefill.unwrap_or(Prefill::Accurate);
         if b.host.is_some() && batch.iter().all(|i| i.state.seen == 0) {
             for bank in self.model.banks_mut() {
                 bank.begin_session();
@@ -1251,7 +1266,7 @@ impl Engine {
                     .copy(b.tables.addr(), b.tables_host.addr(), data.len())?;
             }
             let mut pass = Pass {
-                compensate: false,
+                panel_math: PanelMath::Rounded,
                 gather_tiled,
                 selected: None,
                 tables,
@@ -1309,7 +1324,7 @@ impl Engine {
             let mut read_done = ReadState::None;
             let start = next;
             for i in start..last_layer {
-                pass.compensate = i < compensated;
+                pass.panel_math = prefill.panel_math(i, self.model.blocks.len());
                 if count >= 512 || pass.quiet_pacing() {
                     pass.pace(count >= 512)?;
                     pass.tick("pace")?;
@@ -1661,10 +1676,9 @@ enum ReadState {
 }
 
 struct Pass<'a> {
-    // Preserve Q8 panel and grouped expert residuals in early blocks.
-    // Prepacking the GDP input or FFN output as one half would discard
-    // the residual before the compensated projection could use it.
-    compensate: bool,
+    // Only Split preserves residuals throughout the block, including
+    // packed GDP inputs, shared FFN intermediates and grouped experts.
+    panel_math: PanelMath,
     gather_tiled: bool,
     selected: Option<u64>,
     tables: Tables,
@@ -1764,15 +1778,18 @@ impl Pass<'_> {
                         | "paired_down"
                         | "mx_down"
                 ))
-                || ((key.starts_with("tile") || key.starts_with("panel")) && n.len() == 5 && {
-                    // Compensated panels issue three matrix products per tile.
-                    let products = if matches!(key, "panel_split" | "panel_split_up") {
-                        3
-                    } else {
-                        1
-                    };
-                    products * n[0] * n[1] * n[4] >= 48_000_000_000
-                }))
+                || ((key.starts_with("tile")
+                    || key.starts_with("panel")
+                    || key == "levels_product")
+                    && n.len() == 5
+                    && {
+                        let products = match key {
+                            "panel_split" | "panel_split_up" => 3,
+                            "levels_product" => 2,
+                            _ => 1,
+                        };
+                        products * n[0] * n[1] * n[4] >= 48_000_000_000
+                    }))
         {
             // Charge the kernel to compute time before waiting for a
             // thermal reading. This only records an event in trace mode.
@@ -1791,7 +1808,7 @@ impl Pass<'_> {
         op: PanelOp,
         n: usize,
     ) -> Result<()> {
-        if self.compensate {
+        if self.panel_math == PanelMath::Split {
             debug_assert!(matches!(op, PanelOp::FfnUp | PanelOp::FfnDown));
             return self.packed_split(w, x, y, shape, matches!(op, PanelOp::FfnUp), n);
         }
@@ -1887,8 +1904,62 @@ impl Pass<'_> {
         )
     }
     fn mat(&self, w: &Buffer, x: u64, y: u64, width: usize, height: usize) -> Result<()> {
+        if self.use_tiles
+            && self.panel_math.scaled_projection(self.count, width, height)
+            && let Some(buf) = &self.b.panels
+        {
+            return self.scaled_panels(buf, w, x, y, width, height);
+        }
         self.proj(w, x, y, [width, height, height], false)
     }
+
+    fn scaled_panels(
+        &self,
+        buf: &Buffer,
+        w: &Buffer,
+        x: u64,
+        y: u64,
+        width: usize,
+        height: usize,
+    ) -> Result<()> {
+        debug_assert!(height.is_multiple_of(128) && width.is_multiple_of(64));
+        // Pack each signed Q8 level exactly as a half. One half scale
+        // per 32 weights follows, then two half fragments per activation.
+        // The last wave always reads a full 32 rows, including padding.
+        let weights = width * height;
+        let bytes = 2 * weights + weights / 16;
+        let capacity = buf.size().saturating_sub(bytes) / (4 * width) / 32 * 32;
+        ensure!(capacity > 0, "Q8 panel has no room for an activation tile");
+        let levels = buf.addr();
+        let scales = levels + (2 * weights) as u64;
+        let activations = levels + bytes as u64;
+        self.run(
+            "levels_w",
+            width / 64,
+            height / 16,
+            &[w.addr(), levels, scales],
+            &[width, height],
+        )?;
+        for start in (0..self.count).step_by(capacity) {
+            let rows = capacity.min(self.count - start);
+            self.run(
+                "levels_x",
+                width / 64,
+                rows.next_multiple_of(32) / 16,
+                &[x + (4 * start * width) as u64, activations],
+                &[width, rows],
+            )?;
+            self.run(
+                "levels_product",
+                height / 128,
+                rows.div_ceil(128),
+                &[levels, activations, y + (4 * start * height) as u64, scales],
+                &[width, height, height, 0, rows],
+            )?;
+        }
+        Ok(())
+    }
+
     fn proj(&self, w: &Buffer, x: u64, y: u64, shape: [usize; 3], act: bool) -> Result<()> {
         self.q8(w, x, y, shape, act, self.count)
     }
@@ -2002,7 +2073,7 @@ impl Pass<'_> {
             && width <= 12288
             && width * height <= 12288 * D
         {
-            if self.compensate {
+            if self.panel_math == PanelMath::Split {
                 return self.split_panels(w, x, y, shape, act, n);
             }
             return self.panels(w, x, y, shape, PanelOp::Projection { activate: act }, n);
@@ -2353,8 +2424,10 @@ impl Pass<'_> {
                     &[],
                 )?;
             }
-            let packed =
-                self.use_tiles && self.count >= 320 && b.panels.is_some() && !self.compensate;
+            let packed = self.use_tiles
+                && self.count >= 320
+                && b.panels.is_some()
+                && self.panel_math != PanelMath::Split;
             if packed {
                 let padded = self.count.next_multiple_of(96);
                 assert!(2 * padded * D <= 4 * self.count * D);
@@ -2431,7 +2504,7 @@ impl Pass<'_> {
     ) -> Result<()> {
         let scratch = &self.scratch.gdp;
         let split_packed = self.use_tiles
-            && self.compensate
+            && self.panel_math == PanelMath::Split
             && n >= 320
             && self.b.panels.is_some()
             && n.next_multiple_of(64) <= self.b.safe_y_rows();
@@ -3341,7 +3414,7 @@ impl Pass<'_> {
         let mut first = tiles.start;
         // Each split input and intermediate needs two FP16 fragments.
         // Ordinary panels can hold twice as many rows in the same space.
-        let split = self.compensate;
+        let split = self.panel_math == PanelMath::Split;
         let panel_cap = if split { cap } else { cap * 2 };
         for stripe in plan.groups[tiles.clone()].chunks((panel_cap / 64).max(1)) {
             let table = groups + (first * 8) as u64;
@@ -3524,7 +3597,7 @@ impl Pass<'_> {
             // The split path reserves the padding before the FFN intermediate.
             let rows = self.count.next_multiple_of(FFN_TILE_ROWS);
             self.run(
-                if self.compensate {
+                if self.panel_math == PanelMath::Split {
                     "write_ffn_split_panel"
                 } else {
                     "write_ffn_panel"
@@ -3550,7 +3623,7 @@ impl Pass<'_> {
         if let Some(ffn) = &layer.ffn {
             let height = if ffn.routed.is_some() { 4096 } else { 12288 };
             if packed.is_some() {
-                let (mid, stripe, bytes) = if self.compensate {
+                let (mid, stripe, bytes) = if self.panel_math == PanelMath::Split {
                     let rows = if ffn.routed.is_none() {
                         self.scratch.dense_rows
                     } else {
@@ -3875,9 +3948,27 @@ mod tests {
         for value in ["", "auto", "fp32", "accurte"] {
             assert!(Prefill::resolve(None, Some(value.into())).is_err());
         }
-        assert_eq!(Fast.compensated_layers(40), 0);
-        assert_eq!(Accurate.compensated_layers(40), 20);
         Ok(())
+    }
+
+    #[test]
+    fn scaled_q8_only_applies_to_the_validated_prefill_projections() {
+        use Prefill::*;
+        assert_eq!(Fast.panel_math(0, 40), PanelMath::Scaled);
+        assert_eq!(Fast.panel_math(15, 40), PanelMath::Scaled);
+        assert_eq!(Fast.panel_math(16, 40), PanelMath::Rounded);
+        assert_eq!(Accurate.panel_math(19, 40), PanelMath::Split);
+        assert_eq!(Accurate.panel_math(20, 40), PanelMath::Rounded);
+        let early = Fast.panel_math(0, 40);
+        for (w, h) in [(D, 768), (768, D), (1536, D), (4096, D)] {
+            assert!(!early.scaled_projection(319, w, h));
+            assert!(early.scaled_projection(320, w, h));
+            assert!(!PanelMath::Split.scaled_projection(4096, w, h));
+            assert!(!PanelMath::Rounded.scaled_projection(4096, w, h));
+        }
+        for (w, h) in [(D, 4096), (D, 512), (D, D), (12288, D)] {
+            assert!(!early.scaled_projection(4096, w, h));
+        }
     }
 
     #[test]

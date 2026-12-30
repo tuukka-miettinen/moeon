@@ -97,6 +97,7 @@ KERNEL void smoke(Args a){
 #include "packed.h"
 #include "tiles.h"
 #include "panels.h"
+#include "levels.h"
 #include "expert_tiles.h"
 #include "routing.h"
 #include "split.h"

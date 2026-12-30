@@ -36,6 +36,15 @@ pub(super) struct Quick {
 const MAGIC: &[u8] = b"moeon-quick-v2\n";
 const LEGACY: &[u8] = b"moeon-quick-v1\n";
 
+// Keep the CLI name stable while distinguishing the numerical baseline.
+// The accurate and FP32 calculations retain their existing fixture IDs.
+fn replay_profile(profile: &str) -> &str {
+    match profile {
+        "fast" => "fast-scaled-q8",
+        _ => profile,
+    }
+}
+
 enum Replay<'a> {
     Save(Vec<u8>),
     Check(&'a [u8]),
@@ -43,7 +52,7 @@ enum Replay<'a> {
 
 impl<'a> Replay<'a> {
     fn save(profile: &str) -> Self {
-        Self::Save([MAGIC, profile.as_bytes(), b"\n"].concat())
+        Self::Save([MAGIC, replay_profile(profile).as_bytes(), b"\n"].concat())
     }
 
     fn check(bytes: &'a [u8], profile: &str) -> Result<Self> {
@@ -63,9 +72,10 @@ impl<'a> Replay<'a> {
             .iter()
             .position(|&b| b == b'\n')
             .context("missing replay profile")?;
+        let expected = replay_profile(profile);
         ensure!(
-            data[..end] == *profile.as_bytes(),
-            "quick replay profile differs from {profile}"
+            data[..end] == *expected.as_bytes(),
+            "quick replay profile mismatch, expected {expected}"
         );
         Ok(Self::Check(&data[end + 1..]))
     }
@@ -457,6 +467,9 @@ mod tests {
         assert!(Replay::check(&bytes, "accurate").is_err());
         assert!(Replay::check(&bytes, "fp32").is_err());
         assert!(Replay::check(LEGACY, "fast").is_err());
+        assert!(Replay::check(&[MAGIC, b"fast\n"].concat(), "fast").is_err());
+        Replay::check(&[MAGIC, b"fast-scaled-q8\n"].concat(), "fast")?.finish()?;
+        Replay::check(&[MAGIC, b"accurate\n"].concat(), "accurate")?.finish()?;
         Replay::check(LEGACY, "accurate")?.finish()?;
         Replay::check(LEGACY, "fp32")?.finish()
     }
