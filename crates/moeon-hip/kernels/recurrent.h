@@ -153,14 +153,22 @@ KERNEL void delta_state(Args a){
     *memory=row;
 }
 
-KERNEL void norm_values(Args a){
+template<bool Gate> DEVICE void normalize_values(Args a){
     int row=gx()*8+tid()/32,t=gy(), i=row*64+(tid()&31);
     float* p=a.at(0)+t*VALUES+i;
     float u=p[0],v=p[32];
+    if constexpr(Gate){
+        const auto gate=a.at(2)+t*VALUES+i;
+        const float g=gate[0],h=gate[32];
+        u=u*g*sigmoid(g);
+        v=v*h*sigmoid(h);
+    }
     float inv=invsqrt(reduce32(fma(u,u,v*v))*(1.f/64.f)+1e-5f);
     p[0]=u*inv*a.at(1)[i];
     p[32]=v*inv*a.at(1)[i+32];
 }
+KERNEL void norm_values(Args a){normalize_values<false>(a);}
+KERNEL void norm_gated_values(Args a){normalize_values<true>(a);}
 
 // Each lane owns the float4s that meet in the first XOR steps of
 // reduce32. With eight lanes we add offsets 16 and then 8 locally.
@@ -184,16 +192,19 @@ template<int Parts> DEVICE float dot_lanes(f4* state,const f4* input){
 
 // Read the next inputs together, then visit the rows in temporal
 // order. Only the valid tail can write state, checkpoints or outputs.
-template<int Parts,int Window,bool FuseNorm=false> DEVICE void recurrence_rows(Args a){
+template<int Parts,int Window,bool FuseNorm=false,bool DeferGate=false>
+DEVICE void recurrence_rows(Args a){
+    static_assert(!DeferGate || !FuseNorm);
     constexpr int Lanes=32/Parts;
     Sequence seq=a.at<Sequence>(0)[gy()];
     // Only the long kernel can receive a stripe of a prompt.
     GdpSpan span{seq.start,seq.count,0};
-    if constexpr(Window>2){
+    if constexpr(DeferGate){
         span=gdp_span(seq,a);
         if(!span.count)return;
     }
     int i=(gx()*256+tid())/Lanes, h=i/64, lane=tid()%Lanes;
+    if constexpr(DeferGate)h=__builtin_amdgcn_readfirstlane(h);
     auto memory=reinterpret_cast<f4 GLOBAL*>(gdp_memory(seq,a.n[0]))+i*32+lane;
     f4 state[Parts];
     #pragma unroll
@@ -208,7 +219,7 @@ template<int Parts,int Window,bool FuseNorm=false> DEVICE void recurrence_rows(A
             const float GLOBAL* qkv=a.at(1)+t*CHANNELS;
             auto proj=reinterpret_cast<const f4 GLOBAL*>(qkv+128*h)+lane;
             decay[p]=a.at(2)[24*t+h];
-            gate[p]=a.at(4)[VALUES*t+i];
+            if constexpr(!DeferGate)gate[p]=a.at(4)[VALUES*t+i];
             #pragma unroll
             for(int j=0;j<4;j++){
                 #pragma unroll
@@ -240,8 +251,11 @@ template<int Parts,int Window,bool FuseNorm=false> DEVICE void recurrence_rows(A
                 }
                 float y=dot_lanes<Parts>(state,vectors[p][0])*0.08838834765f;
                 if(!lane){
-                    float g=gate[p];
-                    a.at(5)[VALUES*(span.start+at+p)+i]=y*g*sigmoid(g);
+                    if constexpr(!DeferGate){
+                        float g=gate[p];
+                        y=y*g*sigmoid(g);
+                    }
+                    a.at(5)[VALUES*(span.start+at+p)+i]=y;
                 }
             }
         }
@@ -439,7 +453,8 @@ KERNEL WG256 void delta_filter_norm(Args a){
         p[32]=v*inv*w1;
     }
 }
-// A three-step window holds 192 projection floats per lane. Limit
-// the workgroup to its actual launch size to avoid register spills.
+// The output gate has no effect on future state. For long stripes
+// leave it to norm_gated_values, where every lane can apply a gate.
+// Two rows per wave keep four timesteps of projections in registers.
 KERNEL __attribute__((amdgpu_flat_work_group_size(256,256)))
-void delta_long(Args a){recurrence_rows<4,3>(a);}
+void delta_long(Args a){recurrence_rows<2,4,false,true>(a);}

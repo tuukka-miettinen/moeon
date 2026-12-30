@@ -87,8 +87,34 @@ template<int TM,int TN,int WX=4,bool Pack=false,int Swizzle=0> DEVICE void produ
     auto x=a.at<h16>(1)+(u64)mt*width+u;
     auto w=a.at<h16>(0)+(u64)nt*width+u;
     acc8 acc[TM][TN]={};
-    // Both operands use 32-element blocks.
-    for(int k=0;k<width;k+=32){
+    if constexpr(TM==2 && TN==4){
+        // Keep the two activation fragments while streaming the four
+        // weight fragments. Four consecutive products reuse the same
+        // accumulators in increasing K order. A lone 32-element Q8
+        // block goes first so the main loop always has a full pair.
+        auto step=[&](int k){
+            h16 v[TM];
+            #pragma unroll
+            for(int i=0;i<TM;i++)v[i]=x[(u64)i*width+k];
+            #pragma unroll
+            for(int j=0;j<TN;j++){
+                h16 b=w[(u64)j*width+k];
+                #pragma unroll
+                for(int i=0;i<TM;i++)acc[i][j]=product(v[i],b,acc[i][j]);
+            }
+        };
+        int k=0;
+        if(width&32){
+            step(0);
+            step(16);
+            k=32;
+        }
+        #pragma clang loop unroll(disable)
+        for(;k<width;k+=64){
+            #pragma unroll
+            for(int p=0;p<4;p++)step(k+p*16);
+        }
+    }else for(int k=0;k<width;k+=32){
         #pragma unroll
         for(int p=0;p<2;p++){
             h16 b[TN];

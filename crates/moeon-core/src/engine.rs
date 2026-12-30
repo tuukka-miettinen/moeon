@@ -2319,7 +2319,7 @@ impl Pass<'_> {
                 if !self.use_tiles {
                     self.run("norm_keys", 12, n, &[scratch.filtered], &[])?;
                 }
-                self.advance_delta(g, start, n, false)?;
+                normed = self.advance_delta(g, start, n, false)?;
             }
         }
         if !normed {
@@ -2439,17 +2439,15 @@ impl Pass<'_> {
             self.tick("gdp_state")?;
             return Ok(true);
         }
-        // Four state rows per wave for long prompts. The two-row
-        // path needs fewer registers and keeps short passes responsive.
-        let (key, groups) = if self.use_tiles {
-            if self.count >= 512 * self.seq {
-                ("delta_long", 48)
-            } else {
-                ("delta_short", 96)
-            }
+        let defer_gate = self.use_tiles && self.count >= 512 * self.seq;
+        let (key, groups) = if defer_gate {
+            ("delta_long", 96)
+        } else if self.use_tiles {
+            ("delta_short", 96)
         } else {
             ("delta_state", 192)
         };
+        let out = self.scratch.x + (4 * 1536 * start) as u64;
         self.run(
             key,
             groups,
@@ -2460,13 +2458,24 @@ impl Pass<'_> {
                 b.alpha.addr() + (4 * 24 * start) as u64,
                 b.beta.addr() + (4 * 72 * start) as u64,
                 scratch.gate,
-                self.scratch.x + (4 * 1536 * start) as u64,
+                out,
                 b.undo.as_ref().map_or(0, Buffer::addr),
             ],
             &[g.index, start, n],
         )?;
         self.tick("gdp_state")?;
-        Ok(false)
+        if defer_gate {
+            // The following stripe reuses the gate buffer, so finish the
+            // current rows before advancing the projection window.
+            self.run(
+                "norm_gated_values",
+                3,
+                n,
+                &[out, g.norm.addr(), scratch.gate],
+                &[],
+            )?;
+        }
+        Ok(defer_gate)
     }
 
     fn sparse(

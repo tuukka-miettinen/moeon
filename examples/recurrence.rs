@@ -26,6 +26,7 @@ fn main() -> Result<()> {
     let beta = sample(ROWS * 72, 0.5, 0.45)?;
     let gate = sample(ROWS * V, 0., 3.)?;
     let initial = sample(STATE, 0., 0.2)?;
+    let norm = sample(V, 1., 0.2)?;
     // The first conversation started before this stripe. The next ones
     // exercise one- and two-token tails and resetting history mid-stripe.
     {
@@ -101,7 +102,7 @@ fn main() -> Result<()> {
     let state = d.allocate(4 * STATE)?;
     let saved = d.allocate(4 * STATE)?;
     const NAMES: &[&str] = &["delta_state", "delta_pair", "delta_short", "delta_long"];
-    const ROWS_PER_WAVE: [u32; NAMES.len()] = [1, 1, 2, 4];
+    const ROWS_PER_WAVE: [u32; NAMES.len()] = [1, 1, 2, 2];
     for (n, off, cut) in [
         (1usize, 0, 0),
         (2, 1, 0),
@@ -149,6 +150,21 @@ fn main() -> Result<()> {
                         saved.addr(),
                     ],
                     &[0],
+                ),
+            )?;
+            let offset = (off * V * 4) as u64;
+            let normalize = if NAMES[i] == "delta_long" {
+                "norm_gated_values"
+            } else {
+                "norm_values"
+            };
+            d.run(
+                normalize,
+                [3, n as u32, 1],
+                256,
+                Launch::args(
+                    &[out.addr() + offset, norm.addr(), gate.addr() + offset],
+                    &[],
                 ),
             )
         };
