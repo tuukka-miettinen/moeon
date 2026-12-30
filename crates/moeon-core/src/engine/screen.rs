@@ -1,6 +1,6 @@
 //! Filter history only when the exact 2,048th score can be certified.
-//! Long single-prompt queries pay once to quantize the keys. Mixed
-//! requests and short decode passes use the ordinary search.
+//! Each eligible sequence pays once to quantize its keys. Use the
+//! original projections and global row descriptors for FP32 retries.
 use super::{
     D, Mqa, Pass, Result,
     index::{Search, search_bytes},
@@ -72,6 +72,13 @@ impl Layout {
     }
 }
 
+// These are lower bounds on the work that amortizes the filter.
+// The batch bounds cheaply rule out short turns before visiting any
+// descriptors. Every candidate must also qualify on its own.
+pub(super) fn large_enough(rows: usize, time: usize) -> bool {
+    rows >= 128 && time >= 192 * 1024
+}
+
 impl Pass<'_> {
     pub(super) fn screen_keys(
         &self,
@@ -80,33 +87,34 @@ impl Pass<'_> {
         words: usize,
         fresh: u64,
         search: &mut Search<'_>,
+        sequence: usize,
     ) -> Result<Option<usize>> {
-        if self.seq != 1
-            || !self.use_tiles
-            || moeon_hip::FP32
-            || self.time < 192 * 1024
-            || self.count < 128
-            || self.time - self.count < 8192
-            || self.count > self.b.safe_y_rows()
-        {
+        let (begin, count, history) = self.tables.segment(sequence);
+        let time = history + count;
+        if !large_enough(count, time) || history < 8192 {
             return Ok(None);
         }
-        let Some(plan) = Layout::fit(self.count, self.time, words) else {
+        let Some(plan) = Layout::fit(count, time, words) else {
             return Ok(None);
         };
+        let first = if self.seq == 1 { search.first } else { 0 };
+        debug_assert!(search.interrupt.is_none() || self.seq == 1);
         let mq = &self.scratch.mqa;
         debug_assert!(self.scratch.x + (4 * MQA_WIDTH * self.count) as u64 <= mq.q);
-        debug_assert!(search.first > 0 || fresh != 0);
+        debug_assert!(first > 0 || fresh != 0);
+        // Keep the entire batch's selected positions alive across
+        // sessions. All temporary buffers are reused sequentially.
+        let query = mq.query + (4 * 512 * begin) as u64;
+        let projection = mq.proj + (4 * 4 * begin) as u64;
         let start = search.top + (4 * 2048 * self.count) as u64;
         // For a full prefill chunk, the projection panels are free
         // until attention finishes. Put the signed bytes there and save
         // a contiguous FP16 copy of the old keys in x. A nested forward
         // may overwrite both, so yielding searches always use the pages.
-        let history = self.time - self.count;
         let panels = self.b.panels.as_ref().filter(|buffer| {
             search.interrupt.is_none()
                 && plan.reserved == 0
-                && self.count >= 4096
+                && count >= 4096
                 && 64 * history <= MQA_WIDTH * self.count
                 && 128 * plan.width <= buffer.size()
         });
@@ -132,11 +140,11 @@ impl Pass<'_> {
             (start, gates, current, key, packed)
         } else if plan.reserved != 0 {
             let packed = scores + (4 * plan.width * 32) as u64;
-            (mq.query, mq.proj, fresh, scores, packed)
+            (query, projection, fresh, scores, packed)
         } else {
             (
-                mq.query,
-                mq.proj,
+                query,
+                projection,
                 fresh,
                 panels.map_or(self.scratch.x, |p| p.addr()),
                 start,
@@ -154,11 +162,14 @@ impl Pass<'_> {
             at(plan.scales),
             at(plan.gates),
             scores,
-            search.top,
+            search.top + (4 * 2048 * begin) as u64,
             at(plan.status),
-            self.tables.rows,
+            self.tables.rows + (8 * begin) as u64,
         ];
         let mut key_ptrs = ptrs;
+        // Only key quantization and rescore use a sequence-relative base.
+        // The retry scorers follow absolute sequence IDs from the row table.
+        key_ptrs[0] += (size_of::<[u64; 4]>() * sequence) as u64;
         let (quantize, rescore) = if panels.is_some() {
             // The quantizer and scorer do not read the row table.
             key_ptrs[11] = self.scratch.x;
@@ -168,7 +179,7 @@ impl Pass<'_> {
         };
         // Sampling only controls how much work is likely to survive
         // filtering. Every row must still pass the same strict test.
-        let target = match self.time {
+        let target = match time {
             ..=262_144 => 8192,
             262_145..=524_288 => 10240,
             _ => 13312,
@@ -177,9 +188,9 @@ impl Pass<'_> {
         // table. Even eight full windows use only 8 * 4096 pointers.
         let mut dims: [usize; 11] = [
             m.index,
-            self.time,
-            self.count,
-            self.time - self.count,
+            time,
+            count,
+            history,
             0,
             0,
             plan.width,
@@ -188,26 +199,20 @@ impl Pass<'_> {
             self.tables.index_offset.try_into()?,
             GRID,
         ];
-        if search.first == 0 {
+        if first == 0 {
             self.run("index_reset", 1, 1, &ptrs, &dims)?;
             self.run(
                 "index_quant_queries",
-                self.count.next_multiple_of(TILE) / 2,
+                count.next_multiple_of(TILE) / 2,
                 1,
                 &ptrs,
                 &dims,
             )?;
-            self.run(
-                "index_query_norms",
-                self.count.div_ceil(256),
-                1,
-                &ptrs,
-                &dims,
-            )?;
+            self.run("index_query_norms", count.div_ceil(256), 1, &ptrs, &dims)?;
             self.run(quantize, plan.width / 8, 1, &key_ptrs, &dims)?;
         }
-        for start in (search.first..self.count).step_by(plan.stripe) {
-            let n = plan.stripe.min(self.count - start);
+        for start in (first..count).step_by(plan.stripe) {
+            let n = plan.stripe.min(count - start);
             dims[4] = start;
             dims[5] = n;
             self.run("index_probe", 128, n.div_ceil(TILE), &ptrs, &dims)?;
@@ -232,17 +237,25 @@ impl Pass<'_> {
                 self.run("index_retry_scores", GRID, retry, &ptrs, &dims)?;
                 self.run("index_retry_choose", retry, 1, &ptrs, &dims)?;
             }
-            if search.pause(start + n, self.count, self.time) {
+            if search.pause(start + n, count, time) {
                 return Ok(Some(start + n));
             }
         }
-        Ok(Some(self.count))
+        Ok(Some(count))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn screen_thresholds_apply_to_each_sequence() {
+        let minimum = 192 * 1024;
+        assert!(large_enough(128, minimum));
+        assert!(!large_enough(127, 1 << 20));
+        assert!(!large_enough(16384, minimum - 1));
+    }
+
     #[test]
     fn scratch_fits_the_last_full_and_partial_chunks() {
         for (n, time) in [

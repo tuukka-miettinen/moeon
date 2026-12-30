@@ -1238,9 +1238,8 @@ impl Engine {
             let b = &self.buf;
             let scratch = b.scratch(count);
             let gather_tiled = tables.index_offset != 0
-                && batch.len() == 1
-                && time >= count + 2048
                 && self.use_tiles
+                && time > 2048
                 && !moeon_hip::FP32
                 && count > 16
                 && index::prefer_gather(
@@ -1681,7 +1680,7 @@ struct Pass<'a> {
     panel_math: PanelMath,
     gather_tiled: bool,
     selected: Option<u64>,
-    tables: Tables,
+    tables: Tables<'a>,
     d: &'a Device,
     b: &'a Work,
     scratch: Scratch,

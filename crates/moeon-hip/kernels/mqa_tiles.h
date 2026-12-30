@@ -166,11 +166,13 @@ template<bool Gathered> DEVICE void packed_attention(Args a){
         u32 n=history<WINDOW?history:WINDOW;
         if(base>=n)continue;
         u32 j=base+u;
-        u32 i=j<n?j:base;
+        // Dense tails use a valid gathered slot even when a lane is masked.
+        const u32 slot=j<n?j:base;
+        u32 i=slot;
         if(history>WINDOW)i=a.at<u32>(4)[t*WINDOW+i];
         // The residual still uses the original position, including
         // earlier tokens in the current prompt.
-        const f16 GLOBAL* key=Gathered?a.at<f16>(6)+(t*WINDOW+j)*512:position(seq,a.n[0],i);
+        const f16 GLOBAL* key=Gathered?a.at<f16>(6)+(t*WINDOW+slot)*512:position(seq,a.n[0],i);
         const f16 GLOBAL* res=a.at<f16>(5)+512*kv_slot(seq,i);
         acc8 acc={}, lower={};
         const auto qbase=a.at<h16>(2)+512*t+u;
@@ -265,9 +267,11 @@ template<int V,bool Gathered=false> DEVICE void attention_values(Args a){
     u32 history=seq.history+row.offset+1;
     u32 n=history<WINDOW?history:WINDOW;
     for(u32 j=tid();j<((n+15)&~15u);j+=512/V){
-        u32 i=j<n?j:0;
+        // Dense tails use a valid gathered slot even when a lane is masked.
+        const u32 slot=j<n?j:0;
+        u32 i=slot;
         if(history>WINDOW)i=a.at<u32>(4)[t*WINDOW+i];
-        auto src=Gathered?a.at<f16>(6)+(t*WINDOW+j)*512:position(seq,a.n[0],i);
+        auto src=Gathered?a.at<f16>(6)+(t*WINDOW+slot)*512:position(seq,a.n[0],i);
         values[j]=reinterpret_cast<u64>(src+256);
         residual[j]=reinterpret_cast<u64>(a.at<f16>(5)+512*kv_slot(seq,i)+256);
     }

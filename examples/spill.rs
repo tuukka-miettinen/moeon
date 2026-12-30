@@ -100,6 +100,19 @@ fn replay(e: &mut Engine, spill: bool) -> Result<(Vec<u32>, Vec<u32>)> {
     add(&e.forward(&mut [input(&mut branch, &ids[end..end + 17])])?[0])?;
     ensure!(e.kv_staged_bytes() == staged_before);
     drop(branch);
+    // A dense tail shares a tile with a sparse edit. The gather only
+    // writes valid positions, so masked lanes must use initialized slots.
+    let mut fresh = e.state()?;
+    let mut edited = e.snapshot(&s)?;
+    for row in e.forward(&mut [
+        input(&mut fresh, &ids[..7]),
+        input(&mut edited, &ids[end..end + 12]),
+    ])? {
+        add(&row)?;
+    }
+    ensure!(e.kv_staged_bytes() == staged_before);
+    drop(edited);
+    drop(fresh);
     let mut proposals = Vec::new();
     if e.has_draft() {
         proposals = e

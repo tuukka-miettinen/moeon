@@ -337,7 +337,7 @@ template<bool Packed> DEVICE void rescore_index(Args a){
                 for(int p=0;p<2;p++)
                     values[p]=__builtin_convertvector(a.at<IndexQuad>(11)[j*32+16*p+lane],f4);
             }else{
-                const auto key=a.at(3)+(j-seq.history)*128;
+                const auto key=a.at(3)+(seq.start+j-seq.history)*128;
                 #pragma unroll
                 for(int p=0;p<2;p++){
                     #pragma unroll

@@ -1,6 +1,6 @@
 //! Exact selection of the top 2,048 positions for sparse attention.
-//! Pack a single prompt's keys once. Multiple conversations use the page
-//! tables directly, with per-query causal limits.
+//! For a mixed batch each row uses its own page table and causal limit.
+//! Long sequences can use separate bounded searches inside that batch.
 use super::{D, Mqa, Pass, Read, Result, index_selector};
 
 // Below this size the extra projections and buffers usually cost more
@@ -53,8 +53,8 @@ pub(super) fn prefer_gather(n: usize, words: usize, pages: usize) -> bool {
     pages > 0 && n > 16 && (n < 32 || want * 4 <= layer) && want + n * 16 * 2048 <= words
 }
 
-// Only a single conversation can share its key loads across
-// queries. A mixed batch uses each row's own sequence and offset.
+// Cached decode groups queries only for a single conversation.
+// A mixed decode uses each row's own sequence and offset.
 fn cached_scores(rows: usize, time: usize, single: bool) -> (&'static str, usize, usize) {
     debug_assert!((1..=16).contains(&rows));
     if single && rows > 1 {
@@ -196,10 +196,50 @@ impl Pass<'_> {
         fresh: u64,
         mut search: Search<'_>,
     ) -> Result<usize> {
-        let mq = &self.scratch.mqa;
-        if let Some(done) = self.screen_keys(m, scores, words, fresh, &mut search)? {
-            return Ok(done);
+        // Preserve the packed projection, expert tiles and value pass.
+        // Only the search uses a separate cutoff per long sequence.
+        // Adjacent short requests still run together in the usual path.
+        if super::screen::large_enough(self.count, self.time)
+            && self.use_tiles
+            && !moeon_hip::FP32
+            && self.count <= self.b.safe_y_rows()
+        {
+            for sequence in 0..self.seq {
+                let Some(done) =
+                    self.screen_keys(m, scores, words, fresh, &mut search, sequence)?
+                else {
+                    continue;
+                };
+                if self.seq == 1 {
+                    return Ok(done);
+                }
+                let (begin, n, _) = self.tables.segment(sequence);
+                debug_assert!(search.interrupt.is_none() && done == n);
+                // This search wrote only its own slice of top. Fill the
+                // preceding gap with the ordinary exact scorer before
+                // advancing past both ranges.
+                if search.first < begin {
+                    self.remaining_keys(m, scores, words, fresh, &mut search, begin)?;
+                }
+                search.first = begin + n;
+            }
         }
+        if search.first == self.count {
+            return Ok(self.count);
+        }
+        self.remaining_keys(m, scores, words, fresh, &mut search, self.count)
+    }
+
+    fn remaining_keys(
+        &self,
+        m: &Mqa,
+        scores: u64,
+        words: usize,
+        fresh: u64,
+        search: &mut Search<'_>,
+        end: usize,
+    ) -> Result<usize> {
+        let mq = &self.scratch.mqa;
         // Save the inputs once for all stripes. The history is already
         // rounded to FP16. Keep the new rows and the gates at FP32.
         let mut projection = mq.proj;
@@ -268,8 +308,8 @@ impl Pass<'_> {
         if packed.is_some() && self.time >= LONG && stripe < self.count && stripe >= 10 {
             stripe -= stripe % 10;
         }
-        for start in (search.first..self.count).step_by(stripe) {
-            let n = stripe.min(self.count - start);
+        for start in (search.first..end).step_by(stripe) {
+            let n = stripe.min(end - start);
             let offset = |width: usize| (4 * width * start) as u64;
             let rows = self.tables.rows + offset(2);
             let visible = if self.seq == 1 {
@@ -296,6 +336,14 @@ impl Pass<'_> {
                     ],
                     &[history + start, n, self.time, history],
                 )?;
+            } else if self.seq > 1
+                && self.time >= LONG
+                && self.count > 16
+                && n >= 4
+                && self.use_tiles
+                && !moeon_hip::FP32
+            {
+                self.score_segments(m.index, fresh, scores, start..start + n)?;
             } else {
                 // A stripe can start mid-page. Consecutive rows from one
                 // conversation can share loads across adjacent queries.
@@ -372,7 +420,50 @@ impl Pass<'_> {
                 return Ok(done);
             }
         }
-        Ok(self.count)
+        Ok(end)
+    }
+
+    // Adjacent queries in the same conversation can reuse index keys.
+    // The pair kernels take a single history, so clip each group to
+    // both the score stripe and the boundary of that conversation.
+    fn score_segments(
+        &self,
+        layer: usize,
+        fresh: u64,
+        scores: u64,
+        stripe: std::ops::Range<usize>,
+    ) -> Result<()> {
+        let mq = &self.scratch.mqa;
+        for sequence in 0..self.seq {
+            let Some((rows, visible)) = self.tables.sparse_segment(sequence, &stripe) else {
+                continue;
+            };
+            let start = rows.start;
+            let n = rows.len();
+            let grid = visible.div_ceil(16).min(1024);
+            let offset = |width: usize| (4 * start * width) as u64;
+            // Keep the score stride of the whole batch for selection.
+            self.run(
+                if self.tables.index_offset != 0 {
+                    "index_pair_live"
+                } else {
+                    "index_pair_keys"
+                },
+                grid,
+                n.div_ceil(12),
+                &[
+                    self.tables.seq,
+                    self.tables.rows + offset(2),
+                    mq.query + offset(512),
+                    mq.proj + offset(4),
+                    scores + (4 * self.time * (start - stripe.start)) as u64,
+                    fresh,
+                    self.tables.index_offset,
+                ],
+                &[layer, grid, self.time, n],
+            )?;
+        }
+        Ok(())
     }
 }
 

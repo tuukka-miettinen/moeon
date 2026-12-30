@@ -43,13 +43,33 @@ fn check_layout(
         let history = time - total;
         let padded = total.next_multiple_of(16);
         let width = time.next_multiple_of(CHUNK);
-        let seq = dev.upload(&[0_u64, table.addr(), (total as u64) << 32, history as u64])?;
-        let rows = dev.upload(&(0..total as u32).map(|t| [0, t]).collect::<Vec<_>>())?;
+        // A nonzero start puts fresh keys after an unrelated request.
+        // Include both successful certification and mandatory retries.
+        let begin = if matches!(n, 32 | 9 | 4 | 3) { 41 } else { 0 };
+        let lane = usize::from(begin != 0);
+        let mut descriptors = vec![[0, table.addr(), (begin as u64) << 32, 0]; lane];
+        descriptors.push([
+            0,
+            table.addr(),
+            (total as u64) << 32 | begin as u64,
+            history as u64,
+        ]);
+        let seq = dev.upload(&descriptors)?;
+        let rows = dev.upload(
+            &(0..total as u32)
+                .map(|t| [lane as u32, t])
+                .collect::<Vec<_>>(),
+        )?;
         let gates = dev.upload(&vec![gate; total])?;
         // Fresh index values are read before the cache cast. A few differ
         // only in the low bits. Include very small and very large values.
-        let mut keys = vec![0_f32; 128 * total];
-        for (i, row) in keys.as_chunks_mut::<128>().0.iter_mut().enumerate() {
+        let mut keys = vec![0_f32; 128 * (begin + total)];
+        for (i, row) in keys[begin * 128..]
+            .as_chunks_mut::<128>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
             row[0] = 1. + (i + 1) as f32 / 131072.;
             row[12] = f32::MIN_POSITIVE;
             row[27] = if i % 3 == 0 { 65504. } else { -2. };
@@ -96,6 +116,7 @@ fn check_layout(
         ]
         .map(|x| x as u32);
         let mut key_ptrs = ptrs;
+        key_ptrs[0] += (size_of::<[u64; 4]>() * lane) as u64;
         let (quantize, rescore) = if let Some(keys) = &quads {
             key_ptrs[11] = keys.addr();
             ("index_quant_quads", "index_rescore_quads")
@@ -215,7 +236,7 @@ fn check_layout(
         target.read(4 * first * 2048, &mut got)?;
         ensure!(got == exact, "ordered positions differ at {n}x{time}");
         println!(
-            "{n}x{time} ordered positions match (transposed={transposed}), {certified} rows certified"
+            "{n}x{time} ordered positions match (transposed={transposed}, start={begin}), {certified} rows certified"
         );
     }
     Ok(())
