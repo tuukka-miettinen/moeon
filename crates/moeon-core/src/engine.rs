@@ -1696,6 +1696,8 @@ impl Pass<'_> {
                 | "index_decode"
                 | "index_verify"
                 | "index_bounds"
+                | "index_rescore"
+                | "index_rescore_quads"
                 | "index_probe"
                 | "index_packed"
                 | "index_packed_compact"

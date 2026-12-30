@@ -13,6 +13,19 @@ pub(super) fn check(
     if moeon_hip::FP32 {
         return Ok(());
     }
+    for transposed in [false, true] {
+        check_layout(dev, monitor, table, queries, transposed)?;
+    }
+    Ok(())
+}
+
+fn check_layout(
+    dev: &Device,
+    monitor: &mut Monitor,
+    table: &Buffer,
+    queries: &Buffer,
+    transposed: bool,
+) -> Result<()> {
     const GRID: usize = 160;
     const CHUNK: usize = 32768;
     for (n, time, first, gate) in [
@@ -52,6 +65,9 @@ pub(super) fn check(
         let v = dev.allocate(96 * padded)?;
         let stripe = 4096 + width / 32 + width / 128 + 2 * CHUNK;
         let scratch = dev.allocate(4 * (n * stripe).max(8 * time))?;
+        let quads = transposed
+            .then(|| dev.allocate(256 * history))
+            .transpose()?;
         let ptrs = [
             seq.addr(),
             queries.addr(),
@@ -79,9 +95,21 @@ pub(super) fn check(
             0, time, total, history, first, n, width, keep, 0, offset, GRID,
         ]
         .map(|x| x as u32);
+        let mut key_ptrs = ptrs;
+        let (quantize, rescore) = if let Some(keys) = &quads {
+            key_ptrs[11] = keys.addr();
+            ("index_quant_quads", "index_rescore_quads")
+        } else {
+            ("index_quant_keys", "index_rescore")
+        };
         let launch = |name: &'static str, x: usize, y: usize, threads: u32, skip: usize| {
             let mut args = dims;
             args[8] = skip as u32;
+            let inputs = if name == quantize || name == rescore {
+                &key_ptrs
+            } else {
+                &ptrs
+            };
             // SAFETY: padded inputs have complete 16-position tiles. The
             // score arena holds n candidate lists or eight full retry rows.
             unsafe {
@@ -89,7 +117,7 @@ pub(super) fn check(
                     name,
                     [x as u32, y as u32, 1],
                     threads,
-                    Launch::args(&ptrs, &args),
+                    Launch::args(inputs, &args),
                 )
             }
         };
@@ -127,7 +155,7 @@ pub(super) fn check(
         launch("index_reset", 1, 1, 32, 0)?;
         launch("index_quant_queries", padded / 2, 1, 256, 0)?;
         launch("index_query_norms", total.div_ceil(256), 1, 256, 0)?;
-        launch("index_quant_keys", width / 8, 1, 256, 0)?;
+        launch(quantize, width / 8, 1, 256, 0)?;
         launch("index_probe", 128, n.div_ceil(16), 128, 0)?;
         launch("index_sample", n, 1, 1024, 0)?;
         launch("index_bounds", width / 64, n.div_ceil(16), 128, 0)?;
@@ -161,7 +189,7 @@ pub(super) fn check(
         monitor.pace(dev, true)?;
         launch("index_prefix", n, 1, 1024, 0)?;
         launch("index_collect", width / CHUNK, n, 256, 0)?;
-        launch("index_rescore", GRID, n, 256, 0)?;
+        launch(rescore, GRID, n, 128, 0)?;
         launch("index_certify", n, 1, 1024, 0)?;
         for skip in (0..n).step_by(8) {
             let retry = (n - skip).min(8);
@@ -186,7 +214,9 @@ pub(super) fn check(
         expected.read(0, &mut exact)?;
         target.read(4 * first * 2048, &mut got)?;
         ensure!(got == exact, "ordered positions differ at {n}x{time}");
-        println!("{n}x{time} ordered positions match, {certified} rows certified");
+        println!(
+            "{n}x{time} ordered positions match (transposed={transposed}), {certified} rows certified"
+        );
     }
     Ok(())
 }

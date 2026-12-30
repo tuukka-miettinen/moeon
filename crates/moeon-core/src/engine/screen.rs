@@ -98,6 +98,18 @@ impl Pass<'_> {
         debug_assert!(self.scratch.x + (4 * MQA_WIDTH * self.count) as u64 <= mq.q);
         debug_assert!(search.first > 0 || fresh != 0);
         let start = search.top + (4 * 2048 * self.count) as u64;
+        // For a full prefill chunk, the projection panels are free
+        // until attention finishes. Put the signed bytes there and save
+        // a contiguous FP16 copy of the old keys in x. A nested forward
+        // may overwrite both, so yielding searches always use the pages.
+        let history = self.time - self.count;
+        let panels = self.b.panels.as_ref().filter(|buffer| {
+            search.interrupt.is_none()
+                && plan.reserved == 0
+                && self.count >= 4096
+                && 64 * history <= MQA_WIDTH * self.count
+                && 128 * plan.width <= buffer.size()
+        });
         let (query, projection, current, keys, packed) = if search.interrupt.is_some() {
             let current = start + (4 * self.count * 512) as u64;
             let gates = current + (4 * self.count * 128) as u64;
@@ -122,7 +134,13 @@ impl Pass<'_> {
             let packed = scores + (4 * plan.width * 32) as u64;
             (mq.query, mq.proj, fresh, scores, packed)
         } else {
-            (mq.query, mq.proj, fresh, self.scratch.x, start)
+            (
+                mq.query,
+                mq.proj,
+                fresh,
+                panels.map_or(self.scratch.x, |p| p.addr()),
+                start,
+            )
         };
         let scores = scores + (4 * plan.reserved) as u64;
         let at = |offset: usize| packed + (4 * offset) as u64;
@@ -140,6 +158,14 @@ impl Pass<'_> {
             at(plan.status),
             self.tables.rows,
         ];
+        let mut key_ptrs = ptrs;
+        let (quantize, rescore) = if panels.is_some() {
+            // The quantizer and scorer do not read the row table.
+            key_ptrs[11] = self.scratch.x;
+            ("index_quant_quads", "index_rescore_quads")
+        } else {
+            ("index_quant_keys", "index_rescore")
+        };
         // Sampling only controls how much work is likely to survive
         // filtering. Every row must still pass the same strict test.
         let target = match self.time {
@@ -178,7 +204,7 @@ impl Pass<'_> {
                 &ptrs,
                 &dims,
             )?;
-            self.run("index_quant_keys", plan.width / 8, 1, &ptrs, &dims)?;
+            self.run(quantize, plan.width / 8, 1, &key_ptrs, &dims)?;
         }
         for start in (search.first..self.count).step_by(plan.stripe) {
             let n = plan.stripe.min(self.count - start);
@@ -196,7 +222,7 @@ impl Pass<'_> {
             self.pace(true)?;
             self.run("index_prefix", n, 1, &ptrs, &dims)?;
             self.run("index_collect", plan.width / CHUNK, n, &ptrs, &dims)?;
-            self.run("index_rescore", GRID, n, &ptrs, &dims)?;
+            self.run(rescore, GRID, n, &key_ptrs, &dims)?;
             self.run("index_certify", n, 1, &ptrs, &dims)?;
             // Each kernel exits immediately on a certified row. No
             // host synchronization is needed to decide about retries.

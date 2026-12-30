@@ -42,7 +42,7 @@ DEVICE float norm_upper(Args a,float sum){
 // For each vector store 128 signed bytes and a float scale. For a key k
 // and its reconstruction K record upper bounds on ||K|| and ||k-K||.
 // For queries store ||q|| (the original) and ||q-Q||.
-template<bool IsQuery> DEVICE void pack_filter(Args a){
+template<bool IsQuery, bool Save=false> DEVICE void pack_filter(Args a){
     const u32 z=gx()*8+tid()/32, lane=tid()%32;
     const u32 h=IsQuery?z%4:0,t=IsQuery?z/4:z;
     // Group 32 successive keys of each reference column. Two
@@ -62,6 +62,15 @@ template<bool IsQuery> DEVICE void pack_filter(Args a){
     }else{
         auto seq=a.at<Sequence>(0)[0];
         auto src=cached_index(seq,a.n[0],t,a.n[9]).key;
+        if constexpr(Save){
+            if(t<seq.history){
+                // Save the original FP16 bits in dot-product order.
+                IndexQuad quad;
+                #pragma unroll
+                for(int i=0;i<4;i++)quad[i]=src[i*32+lane];
+                a.at<IndexQuad>(11)[t*32+lane]=quad;
+            }
+        }
         #pragma unroll
         for(int i=0;i<4;i++)v[i]=index_key(a.p[3],seq,t,i*32+lane,src);
     }
@@ -107,6 +116,7 @@ template<bool IsQuery> DEVICE void pack_filter(Args a){
     }
 }
 KERNEL WG256 void index_quant_keys(Args a){pack_filter<false>(a);}
+KERNEL WG256 void index_quant_quads(Args a){pack_filter<false,true>(a);}
 KERNEL WG256 void index_quant_queries(Args a){pack_filter<true>(a);}
 KERNEL WG256 void index_query_norms(Args a){
     u32 t=gx()*256+tid();
@@ -309,29 +319,62 @@ KERNEL WG256 void index_collect(Args a){
         }
     }
 }
-KERNEL WG256 void index_rescore(Args a){
+// A half wave loads each surviving key. Add the two 16-lane
+// fragments first to preserve the original 32-lane XOR tree.
+template<bool Packed> DEVICE void rescore_index(Args a){
     auto w=filter_scratch(a,gy());
-    u32 t=a.n[4]+gy(), count=w.row->count;
+    const u32 t=a.n[4]+gy(), count=w.row->count;
     if(count>FILTER_CAP||count<2048)return;
-    auto src=a.at(1)+512*t,gate=a.at(2)+4*t;
-    auto seq=a.at<Sequence>(0)[0];
-    const u32 lane=tid()%32;
-    for(u32 i=gx()*8+tid()/32;i<count;i+=a.n[10]*8){
-        u32 j=w.ids[i];
-        auto key=cached_index(seq,a.n[0],j,a.n[9]).key;
-        float d[4]={};
-        #pragma unroll
-        for(int c=0;c<4;c++){
-            float v=index_key(a.p[3],seq,j,32*c+lane,key);
+    const auto src=a.at(1)+512*t,gate=a.at(2)+4*t;
+    const auto seq=a.at<Sequence>(0)[0];
+    const u32 lane=tid()%16;
+    for(u32 i=gx()*8+tid()/16;i<count;i+=a.n[10]*8){
+        const u32 j=w.ids[i];
+        f4 values[2];
+        if constexpr(Packed){
+            if(j<seq.history){
+                #pragma unroll
+                for(int p=0;p<2;p++)
+                    values[p]=__builtin_convertvector(a.at<IndexQuad>(11)[j*32+16*p+lane],f4);
+            }else{
+                const auto key=a.at(3)+(j-seq.history)*128;
+                #pragma unroll
+                for(int p=0;p<2;p++){
+                    #pragma unroll
+                    for(int c=0;c<4;c++)values[p][c]=key[32*c+16*p+lane];
+                }
+            }
+        }else{
+            auto key=cached_index(seq,a.n[0],j,a.n[9]).key;
             #pragma unroll
-            for(int h=0;h<4;h++)d[h]=fma(v,src[128*h+32*c+lane],d[h]);
+            for(int p=0;p<2;p++){
+                #pragma unroll
+                for(int c=0;c<4;c++)values[p][c]=index_key(a.p[3],seq,j,32*c+16*p+lane,key);
+            }
         }
         float z=0.f;
         #pragma unroll
-        for(int h=0;h<4;h++)z=fma(index_max(reduce32(d[h]),0.f),gate[h],z);
+        for(int h=0;h<4;h++){
+            float pair[2]={};
+            #pragma unroll
+            for(int p=0;p<2;p++){
+                #pragma unroll
+                for(int c=0;c<4;c++)
+                    pair[p]=fma(values[p][c],src[128*h+32*c+16*p+lane],pair[p]);
+            }
+            float dot=pair[0]+pair[1];
+            dot+=partner<8>(dot);
+            dot+=partner<4>(dot);
+            dot+=partner<2>(dot);
+            dot+=partner<1>(dot);
+            z=fma(index_max(dot,0.f),gate[h],z);
+        }
         if(!lane)w.scores[candidate_slot(i)]=ordered(z);
     }
 }
+KERNEL WG128 void index_rescore(Args a){rescore_index<false>(a);}
+KERNEL WG128 void index_rescore_quads(Args a){rescore_index<true>(a);}
+
 
 // Certify that no excluded key can beat or tie the exact 2048th.
 // Include every possible tie in the compact row before selection.
