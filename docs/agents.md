@@ -8,7 +8,7 @@ Read streaming events promptly. A stalled stream has a bounded queue. If 255 eve
 
 If the server has [image input](setup.md#image-input) enabled, set `input` to `["text", "image"]` in the Pi model entry. Leave the text-only setting in place when `/health` reports `"vision": false`. Use the server's `max_ctx` for `contextWindow` if you raise `--context`. Reserve room for tool results and the reply.
 
-For a long session, keep the same server running and [budget enough cache for the history](setup.md#keeping-older-live-kv-pages-in-ram). With `MOEON_CACHE_MIB=16384`, a [synthetic edit](performance.md#full-window-retrieval-and-edits) reused 1,048,064 positions and returned its first visible text in 645 ms. The cold request took 9 min 32 s. This measured a short API edit with reasoning off. Pi also sends tool definitions, instructions and tool results. Changing the start of the prompt or compacting the conversation can require a long prefill. Watch `timings.cache_n` and `timings.prompt_n` to see how much work a turn actually reused.
+For a long session, keep the same server running and [budget enough cache for the history](setup.md#keeping-older-live-kv-pages-in-ram). With `MOEON_CACHE_MIB=16384`, a [v0.1.0 synthetic edit](performance.md#full-window-retrieval-and-edits) reused 1,048,064 positions and returned its first visible text in 615 ms. The cold request took 9 min 29 s. We measured one API edit with reasoning off, the optional draft head and 8 GiB for KV spill. Pi also sends tool definitions, instructions and tool results. Changing the start of the prompt or compacting the conversation can require a long prefill. Watch `timings.cache_n` and `timings.prompt_n` to see how much work a turn actually reused.
 
 Merge the `providers.moeon` entry in [pi-models.json](../examples/pi-models.json) into your [Pi models configuration](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/models.md), normally `~/.pi/agent/models.json`. Preserve existing providers. Match the context limit to the server's `--context`. The string `local` satisfies clients that expect a key.
 
@@ -51,7 +51,7 @@ When `/health` reports `"vision": true`, add `supports_vision: true` under `mode
 
 For a repeatable API check without any client-side tool execution, run `python3 tools/agents.py --clients 2 --rows 32`. It submits an ordinary file result and an escaped JSON result, checks the tool name, arguments and final answer, and prints JSON timings. Each request uses a synthetic marker. Specify `--marker` to replay the same pair on a fresh process.
 
-### Client and workflow checks
+## Client and workflow checks
 
 Run `python3 tools/demo.py` from the source directory with an otherwise idle server. One client searches a 16,360-token synthetic build log. A second client asks for a file while that log is being processed, receives simulated contents and must return the expected value. The first client changes just the final question. The script checks the new answer and requires a cache hit near the end of the log. It never executes a tool.
 
@@ -59,11 +59,14 @@ Run `python3 tools/demo.py` from the source directory with an otherwise idle ser
 
 In [one run at `07cb3e8`](results/am4-v010-agents.json) with the [text-only defaults](setup.md#start-the-server) and `--marker 371213`, the tool call arrived in 704 ms. After the simulated read, the first answer text took 373 ms and the short client finished before the long one. The log returned `945501` with first text at 5.02 s. The edit reused 16,128 tokens, evaluated 234 new tokens and returned `PASS-945501` with first text at 274 ms. This is a single demonstration including cooling.
 
-In a separate [vision check](results/am4-vision-spill.json), Pi used its read tool on a PNG and returned the exact label. Hermes used a different inline PNG in one Chat Completions call and returned its label. Both used isolated profiles on the same local server. We disabled tool search in the Hermes test profile to expose only one test function.
+We checked the [v0.1.0 engine](results/am4-v010-agents.json) with isolated client profiles and local fixtures. Pi 1.12.0 read the test file and returned its phrase. Hermes Agent 1.1.1 had one registered function and the 65,536-token configuration above. Both Hermes profiles called the function exactly once with the expected ticket and returned the right phrase.
 
-We tested Pi 1.12.0 with a fresh agent directory, the read tool and one fixture file. It returned the requested phrase. We also tested Hermes Agent 1.1.1 with the 65,536-token configuration above. Its Python agent had one registered test function, tool search disabled and no memory or existing workspace context. It called the function with the expected ticket number and used its result in the next reply. These checks cover one tool each. Other client versions, plugins and full tool catalogs need separate validation.
+| Hermes profile | Tool access | API calls |
+|---|---|---:|
+| Default | The client exposed `tool_search`, `tool_describe` and `tool_call` | 3 |
+| `tools.tool_search.enabled` set to `"off"` | The agent could call the function directly | 2 |
 
-On the v0.1.0 engine, the isolated Pi read and both Hermes configurations passed. For the direct Hermes check we set `tools.tool_search.enabled` to `"off"` in the test profile. The default profile exposed `tool_search`, `tool_describe` and `tool_call` instead of the test function itself. Both profiles invoked the synthetic function exactly once with the requested ticket and returned the expected phrase. The direct path used two API calls and the default path used three. These were local fixtures with no external service access.
+These checks cover one tool per client. Other versions, plugins and full tool catalogs need separate validation. In an [earlier vision check](results/am4-vision-spill.json), Pi used its read tool on a PNG and Hermes received a different inline PNG. Both returned the exact labels.
 
 Run the six-turn check against an idle local server.
 
@@ -73,7 +76,11 @@ python3 tools/workflow.py --clients 2 --rows 32 --marker 719063
 
 The two simulated agents read a Python fixture, make an edit, receive a failing test, apply the suggested fix, run the test again and report a code. One uses plain tool output, the other uses JSON strings. The client checks every function name, argument and final answer. It never writes a project file or executes a command. By default the model chooses the tool. Use `--named` to constrain each call, or `--target-only` for direct decoding. Use separate fresh processes with the same marker for comparisons.
 
-### Two clients using normal GPU pacing
+On v0.1.0, [both six-turn sessions](results/am4-v010-agents.json) passed in 2.05 s with the text-only defaults, 2.10 s with the draft head at 79 °C and 1.82 s in the [tuned configuration](performance.md#v010-source-preview). Each time covers both clients running together.
+
+<a id="two-clients-using-normal-gpu-pacing"></a>
+
+### Earlier checks with two clients
 
 We repeated both isolated real-client checks with `MOEON_BLOCKING_SYNC=1` on the [standard MXFP4 setup](performance.md#standard-mode-on-the-radeon-rx-7900-xtx). Pi read the fixture and returned its phrase. Hermes chose the ticket function, sent the expected argument and used the result. These are end-to-end checks for each client with one tool.
 

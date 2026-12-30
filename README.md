@@ -8,7 +8,7 @@ moeon is a Rust inference engine for coding agents. It runs [NemoChonk Nano 95B 
 
 ## Quick start
 
-You’ll need Linux x86-64, a dedicated 24 GiB RX 7900 XTX (gfx1100), at least 50 GiB of **available** host RAM, Rust, HIP, Clang and LLD. Check the [CPU and sensor requirements](docs/setup.md#requirements) first.
+You’ll need Linux x86-64, a dedicated 24 GiB RX 7900 XTX (gfx1100), at least 50 GiB of **available** host RAM, Rust 1.90+, HIP, Clang and LLD. Check the [CPU and sensor requirements](docs/setup.md#requirements) first.
 
 [Download and verify the two Uncensored MXFP4_MOE shards](docs/setup.md#get-the-model). Start in the extracted source directory with just the text model. The first run needs no draft head, vision projector or expert profile.
 
@@ -33,7 +33,7 @@ curl -fsS http://127.0.0.1:8080/v1/chat/completions \
 
 Connect [Pi or Hermes](docs/agents.md) to `http://127.0.0.1:8080/v1` with model `nemochonk`. The default limit is 65,536 positions per conversation. Add the [optional Q8_0 draft head](docs/setup.md#optional-multi-token-prediction) for speculative decoding.
 
-Try `python3 tools/demo.py` on an idle server for a [two-client tool call and cached edit](docs/agents.md#client-and-workflow-checks). The demo uses synthetic data and runs no model-generated commands.
+Try `python3 tools/demo.py` on an idle server for a [two-client tool call and cached edit](docs/agents.md#client-and-workflow-checks). The demo uses synthetic data and runs no model-generated commands. On a Ryzen 7 5700X with 96 GiB DDR4 and an RX 7900 XTX, one text-only run took 5.02 s to show the first text for a 16K log. After changing the last question, the server reused 16,128 tokens and showed the first text in 274 ms.
 
 For screenshots, load the [BF16 vision projector](docs/setup.md#image-input). For long sessions, raise `--context` up to 1,048,576 positions and optionally [move older KV pages into RAM](docs/setup.md#keeping-older-live-kv-pages-in-ram).
 

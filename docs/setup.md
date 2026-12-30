@@ -6,8 +6,9 @@ Extract the source archive or use a checkout of the version you want to test. Ru
 
 - Linux x86-64, a 24 GiB RX 7900 XTX (gfx1100) visible to HIP, and at least 50 GiB of available host RAM. The AM4 profile uses AVX2, FMA and F16C. The test machine has a Ryzen 7 5700X and 96 GiB of DDR4-3200.
 - Access to `/dev/kfd`, the GPU render node, AMD GPU temperature sensors and the Ryzen `k10temp` sensor.
-- Rust with Cargo, HIP, and Clang and LLD with AMDGPU support. The workspace declares Rust 1.90 as its minimum. The v0.1.0 checks used Rust 1.99.1, HIP 7.1 and Clang/LLD 21.1.8 on Ubuntu 26.04.1. If detection fails, set `MOEON_CLANG`, `MOEON_LLD` and `MOEON_HIP` to the compiler, linker and `libamdhip64` library paths.
+- Rust 1.90 or later with Cargo, HIP, and Clang and LLD with AMDGPU support. We built v0.1.0 from a fresh source export using both Rust 1.90.0 and 1.99.1 on Ubuntu 26.04.1 with HIP 7.1 and Clang/LLD 21.1.8. The performance measurements use Rust 1.99.1. If detection fails, set `MOEON_CLANG`, `MOEON_LLD` and `MOEON_HIP` to the compiler, linker and `libamdhip64` library paths.
 - Both GGUF shards of **NemoChonk Nano 95B A7B Preview Uncensored MXFP4_MOE**. The download takes about 50 GiB on disk, separate from the RAM requirement. Keep other GGUFs outside the shard directory.
+- The download and HTTP examples use `curl` and `sha256sum`. The optional demo and test scripts use the Python standard library. We tested with Python 3.14.4. Use Python 3.10 or later for replay comparisons.
 
 ## Get the model
 
@@ -125,6 +126,8 @@ sh examples/am4-xtx.sh --context 1048576 --kv-spill 8 --kv-window 32
 `--kv-spill` sets a shared budget in GiB of **page-locked host RAM**. The default is zero. `--kv-window` counts blocks of 4,096 tokens per live conversation. The default keeps at least eight recent blocks on the GPU. At the start of each pass the engine can move complete older blocks into the remaining budget. If the budget fills, later blocks stay in VRAM. Reserve space for the model, the operating system, your other applications and any inactive prefix cache before choosing this budget.
 
 The example keeps at least 131,072 recent positions in VRAM and allows up to 8 GiB in host RAM. The engine copies KV bytes without converting them. When space permits, the GPU keeps a copy of the index keys for each transferred block. Those keys occupy one fifth of the block, so 8 GiB of live host pages can save about 6.4 GiB of GPU payload before temporary buffers and allocation overhead.
+
+Budget additional RAM beyond the 50 GiB text-only requirement. In the [v0.1.0 full-window check](performance.md#full-window-retrieval-and-edits), the 96 GiB host started with about 76 GiB available and reached a low of 20.7 GiB. This run used the draft head, 8 GiB for KV spill and the prefix budget below. The 82 °C pacing target on that machine allowed a brief 88 °C junction peak. A pacing target can be exceeded. The launcher defaults to 79 °C.
 
 A wide prefill can stage one attention layer at a time into two temporary GPU buffers. While one is in use, the next one loads. During generation the GPU can search its local index and gather the selected keys and values once per query across heads. A short edit to a long prompt can use the same strategy when the index is resident and the selected rows fit in the attention workspace. The engine can also read mapped RAM directly when space is tight. PCIe traffic can slow generation. `MOEON_HOST_CACHE_MIB` separately controls storage of inactive prefixes.
 

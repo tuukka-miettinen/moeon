@@ -31,20 +31,47 @@ The [AtomicChat model folder](https://huggingface.co/AtomicChat/NemoChonk-Nano-9
 
 ## 3. Test the exact source users will receive
 
-Use a fresh export of the candidate with a separate build directory. Follow only the public instructions. Run GPU checks individually on an idle card with normal monitoring. Record configuration and results against the candidate commit.
+We used the engine at `07cb3e8` and [repeated checks from a fresh archive of `0f7fe4e`](results/am4-v010-release.json) with independent build directories. Both contain the same application, kernel, example and Cargo inputs. Run GPU checks individually and leave thermal guards in place.
 
-| Check | Evidence to collect before launch |
+| Check | Candidate evidence |
 |---|---|
-| Source and build | Run the [workspace checks](handoff.md#before-committing-another-change), build with the locked dependencies and run `devices --check`, `inspect nemochonk` and the [long smoke test](setup.md#build-and-verify). Verify `moeon --version` and `/health`. |
-| Numerical behavior | Run the [quick comparison](optimizations.md#between-optimizations) against the trusted fixture for **each** profile with identical settings. Investigate any changed logit, choice or draft proposal. Use the [numerical correction rules](precision.md#accuracy-requirements) for intentional arithmetic changes. |
-| Coding agents | Run isolated Pi and Hermes tool calls, [six-turn workflows](agents.md#client-and-workflow-checks) and [file edits](../tools/edits.py). Check tool arguments, exact edits and visible final answers. |
-| Concurrent work | Run [mixed draft checks](../tools/draft_batch.py) at 2, 4 and 8 clients. Check for cross-request leakage, incorrect rollback and stalls when a long append overlaps a short coding reply. |
-| Optional features | Check [picture identity and reuse](../tools/vision.py), [spilled versus resident KV](../examples/spill.rs) and a cached edit with retrieval. For a million-token launch claim, repeat the [full-window edit procedure](handoff.md#million-token-sessions-images-and-concurrency) on the candidate. Otherwise label the earlier result by revision. |
-| Performance and thermals | Repeat the [three-round HTTP replay](handoff.md#reproduce-the-baseline) and a six-round run with the final three rounds reported separately. Use fresh prompts in both. Measure cached edits, visible latency and aggregate throughput separately. Record cooling, peak temperatures, memory and swap growth. Run first with public defaults. Label tuned runs including MTP, expert profile, power limit and temperature targets separately. |
+| Source and build | Rust 1.90.0 and 1.99.1 built the locked source with identical AMDGPU instruction bytes. Formatting, Clippy, workspace, precision, FP32, CPU-only, tokenizer and Python tests passed. The CLI and health endpoint reported 0.1.0. [Device, model and long smoke checks](setup.md#build-and-verify) passed on the text-only build, including retrieval at 2,425 tokens. |
+| Numerical behavior | [All 24 captures](results/am4-v010-parity.json) and 9,216 rows of per-position metrics matched the evaluated correction exactly. The [FP64 thresholds](precision.md#scaled-q8-in-fast-prefill) passed for prefill and decode. Both `fast` and `accurate` passed the two-client workflow. Each clean-build replay matched 12,845,056 FP32 logits, three greedy choices and 30 draft proposals against its own fixture. |
+| Coding agents | [Pi and Hermes](agents.md#client-and-workflow-checks) passed isolated tool calls. The [coding checks](results/am4-v010-agents.json) passed both six-turn sessions and all six exact file edits. The clients used synthetic fixtures. |
+| Concurrent work | All 28 replies and finish reasons in the [2, 4 and 8-client checks](results/am4-v010-agents.json) matched solo depth-zero replies. Run the exact-hit test on a fresh server. An earlier two-client trial after a long prompt missed the cache prerequisite. A 32,768-token prompt overlapped a short reply with first text in 210 ms. |
+| Vision | The [BF16 projector](results/am4-v010-release.json) passed picture identity, a maximum-size grid and concurrent text checks. Both image repeats after a 32K log restored 32,852 positions. |
+| KV and interleaving | [RAM-backed KV](../examples/spill.rs) matched 3,932,160 FP32 scores and three proposals against resident pages. [A long append](../examples/interrupt.rs) matched 63,438,848 FP32 scores and three proposals across 239 interruptions. |
+| Long context | [One 1,048,320-token retrieval](performance.md#full-window-retrieval-and-edits) took 9 min 29 s cold. The cached edit took 615 ms to first text. Both answers and all four concurrent branches were correct. Draft depths zero, three and automatic returned the same Rust reply. Peak junction was 88 °C with an 82 °C target. |
+| Performance and thermals | [Three-round and sustained six-round HTTP replays](performance.md#v010-source-preview) covered 48 uncached requests, then 12 more on an independent build across the two profiles. All six fast requests and four follow-ups matched the original candidate’s request and reply hashes. Decode exceeded 160 tok/s in the tuned configuration. Sustained wall prefill on a warm card missed 5,000 tok/s at both lengths. Keep the timing and cooling disclosures in the release. |
 
 **Hold the release** for a broken clean install, incorrect tool output, cache corruption, unexplained numerical regression, unsafe thermal behavior or memory exhaustion on the documented path. Fix or narrow an unverified optional feature claim. The 5,000 prefill and 160 decode tok/s targets remain development goals. Report measured wall rates first.
 
-The [16K runs at `4287a64`](handoff.md#before-scaled-q8-at-4287a64) reached 5,220 prefill tok/s from a cool start and 4,357 after sustained use. These are historical results from before scaled Q8. The 128-token generations contained only reasoning. Use the [two-client demo](../tools/demo.py) to measure visible answers and cache reuse.
+The 128-token replay generations contained reasoning only. Use the [two-client demo](../tools/demo.py) to measure visible answers and cache reuse. Use the [earlier measurements](handoff.md#before-scaled-q8-at-4287a64) only when comparing with the original fast profile.
+
+### Prepare a local source archive
+
+From a clean checkout of the reviewed commit, make a distribution file and verify its checksum. Use the same revision for the eventual release tag. The checksum covers this specific archive. Other services can compress the same source differently.
+
+```sh
+set -eu
+test -z "$(git status --porcelain)"
+out=$(mktemp -d)
+git rev-parse HEAD > "$out/revision"
+git archive --format=tar.gz --prefix=moeon-0.1.0/ --output="$out/moeon-0.1.0.tar.gz" HEAD
+(
+  cd "$out"
+  sha256sum moeon-0.1.0.tar.gz > moeon-0.1.0.tar.gz.sha256
+  sha256sum -c moeon-0.1.0.tar.gz.sha256
+  tar -xzf moeon-0.1.0.tar.gz
+  cd moeon-0.1.0
+  test -s LICENSE
+  test -s third_party/Pyroclast-LICENSE
+  python3 -B -m unittest discover -s tools
+)
+printf 'Local archive and checksum in %s\n' "$out"
+```
+
+Compare the unpacked files against the checkout and repeat the [build checks](setup.md#build-and-verify) if application or build inputs changed.
 
 ## 4. Publish and learn
 

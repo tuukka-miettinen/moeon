@@ -6,7 +6,7 @@ For AM4 and a dedicated RX 7900 XTX, start with [the AM4 profile](#am4-profile).
 
 ## v0.1.0 source preview
 
-We measured `07cb3e8` with [scaled Q8](precision.md#scaled-q8-in-fast-prefill) on a Ryzen 7 5700X, 96 GiB DDR4-3200 and one RX 7900 XTX at 283 W. All runs used the two Uncensored MXFP4_MOE shards, `fast`, 65,536 positions, 16,384 rows per batch and a 512 MiB prefix cache. The [raw HTTP results](results/am4-v010-http.json) include request and response hashes, per-request timings, cooling and guard readings.
+We measured `07cb3e8` with [scaled Q8](precision.md#scaled-q8-in-fast-prefill) on a Ryzen 7 5700X, 96 GiB DDR4-3200 and one RX 7900 XTX at 283 W. All replays in the table used the two Uncensored MXFP4_MOE shards, 65,536 positions, 16,384 rows per batch and a 512 MiB prefix cache. Prefill used `fast` unless marked `accurate`. The [raw HTTP results](results/am4-v010-http.json) include request and response hashes, per-request timings, cooling and guard readings.
 
 Throughput is in tokens per second. Start °C is the junction temperature before the first request. Each test started a fresh server. Each prompt had zero cached tokens. An uncached prompt can run on a warm card. **Wall** includes cooling and **active** subtracts measured cooling. Decode excludes the first generated token. These 128-token generations used their budget on reasoning. The first token in this test gives no assurance of a visible answer. For real client latency, see the [tool call and cached edit](agents.md#client-and-workflow-checks).
 
@@ -24,16 +24,24 @@ Throughput is in tokens per second. Start °C is the junction temperature before
 | Previous fast | 4–6 | 56 | 16,360 | 4,026 / 5,128 | 177.0 / 177.0 | 872 ms | 4.08 s |
 | v0.1.0 | 4–6 | 54 | 4,096 | 4,074 / 5,178 | 167.0 / 167.0 | 214 ms | 1.02 s |
 | v0.1.0 | 4–6 | 54 | 16,360 | 3,952 / 5,044 | 170.3 / 170.3 | 891 ms | 4.16 s |
+| Rebuilt fast | 1–3 | 50 | 4,096 | 4,914 / 5,185 | 167.8 / 167.8 | 45 ms | 0.85 s |
+| Rebuilt fast | 1–3 | 50 | 16,360 | 4,655 / 5,159 | 170.9 / 170.9 | 343 ms | 3.55 s |
+| Rebuilt accurate | 1–3 | 53 | 4,096 | 2,810 / 3,608 | 164.8 / 164.8 | 305 ms | 1.48 s |
+| Rebuilt accurate | 1–3 | 53 | 16,360 | 2,750 / 3,515 | 168.5 / 168.5 | 1,295 ms | 5.98 s |
 
-The first four rows use the public 79 °C target without a local expert profile. They use the v0.1.0 engine. The previous fast and v0.1.0 rows use the Q8_0 draft head, a [local expert histogram](#build-a-local-expert-profile) and an 84 °C target. Those settings are specific to this machine. A different expert placement can change both timing and outputs.
+The first four rows use the public 79 °C target without a local expert profile. They use the v0.1.0 engine. The remaining rows use the Q8_0 draft head, a [local expert histogram](#build-a-local-expert-profile) and an 84 °C target. Those settings are specific to this machine. A different expert placement can change both timing and outputs.
 
-We compared the previous fast build (`7c9140d`) and v0.1.0 on matching requests, running the previous build first for three rounds and reversing the order for the two six-round runs. Scaled Q8 reduced median active prefill throughput by **1.4–1.9%** across the four comparisons. It [passed the independent accuracy checks](precision.md#scaled-q8-in-fast-prefill). The original fast profile had missed the four-text decode KL limit. The corrected build reproduced the validated Q8 scores exactly. Compared with the initial fast build, 17 of 18 generated reasoning streams changed. The single-token kernels are unchanged, but changed prompt states affect the generated tokens and draft acceptance.
+We compared the previous fast build (`7c9140d`) and v0.1.0 on matching requests, running the previous build first for three rounds and reversing the order for the two six-round runs. Scaled Q8 reduced median active prefill throughput by **1.45–1.87%** across the four comparisons. It [passed the independent accuracy checks](precision.md#scaled-q8-in-fast-prefill). The original fast profile had missed the four-text decode KL limit. The corrected build reproduced the validated Q8 scores exactly. Compared with the initial fast build, 17 of 18 generated reasoning streams changed. The single-token kernels are unchanged, but changed prompt states affect the generated tokens and draft acceptance.
 
-Tuned v0.1.0 exceeded 5,000 active prefill tok/s and 160 wall decode tok/s at both lengths. Sustained wall prefill remained below 5,000 tok/s at **both** lengths on this warmed card. The [cooler runs at `4287a64`](handoff.md#before-scaled-q8-at-4287a64) used earlier arithmetic. We retained the power limit, pacing and external guards. Further sustained prefill work is planned for v0.1.1.
+We [rebuilt the candidate from a source archive](results/am4-v010-release.json) and repeated the same three rounds. In fast mode, the request and response hashes matched the original candidate on all six uncached prompts and four follow-ups. The GPU started 5 °C cooler and paused less. With `--prefill accurate`, active prefill was about 30–32% slower than the rebuilt fast profile. Both profiles passed the two-client coding workflow.
+
+Tuned v0.1.0 with fast prefill exceeded 5,000 active prefill tok/s and 160 wall decode tok/s at both lengths. Sustained wall prefill remained below 5,000 tok/s at **both** lengths on this warmed card. The [cooler runs at `4287a64`](handoff.md#before-scaled-q8-at-4287a64) used earlier arithmetic. We retained the power limit, pacing and external guards. Further sustained prefill work is planned for v0.1.1.
 
 In the [coding checks](results/am4-v010-agents.json), both six-turn sessions returned the expected calls and answers. Together they took 2.05 s with the text-only defaults, 2.10 s with the draft head at 79 °C and 1.82 s in the tuned configuration. On a separate eight-client burst, median combined throughput was 235.0 tok/s with the draft head at 79 °C and 269.6 tok/s in the tuned configuration. These rates include prompt processing and cooling. The clients generated 920 tokens altogether in each burst.
 
 The [mixed drafting check](../tools/draft_batch.py) on a fresh tuned server matched 28 of 28 replies and finish reasons across 2, 4 and 8 clients. The model also reproduced six exact file edits. In a separate overlap check, a short interactive reply started in 210 ms during a 32,768-token prompt. All of these checks used synthetic data. See [client setup and verification](agents.md#client-and-workflow-checks).
+
+A [million-token synthetic retrieval](#full-window-retrieval-and-edits) took 9 min 29 s to first visible text. After a small edit the server reused 1,048,064 positions. The first visible text arrived in 615 ms. This required a live server and enough prefix cache to retain the log.
 
 To reproduce the request mix, launch the [AM4 server](setup.md#start-the-server) on an idle GPU. Use a fresh process for each command. For the six-round run, take the median of rounds 4–6 per length from `measurements`. The top-level `medians` cover all rounds.
 
@@ -57,6 +65,12 @@ The [AM4 worker setting](../crates/moeon-core/src/engine/host/am4.rs) counts dis
 The AM4 launcher also enables [faster cache adaptation for six to eight clients](#expert-placement-with-six-to-eight-clients) and [CPU experts above 4K](#cpu-experts-above-4k). It sets `MOEON_LONG_PREFILL_CPU_ROWS` to the value of `MOEON_PREFILL_CPU_ROWS` (384 by default) unless you specify a separate limit. The setting applies to the number of tokens in a single packed forward pass. Individual conversations can be shorter. The binary and the AVX2 launcher default to zero for both `MOEON_BUSY_CACHE` and the long-prompt limit.
 
 ### Image prompts and draft verification
+
+The [v0.1.0 image and KV checks](results/am4-v010-release.json) used a Q8_0 draft head and an 82 °C junction target. The image server identified both colors after a 32,768-token log and restored all 32,852 positions on each repeat. In the overlap test, the client submitted a large image after it saw the first text at 122 ms. The server ran 48 interleaved steps and the largest gap between text events was 173 ms. The two-image reply matched at draft depths zero and three, with 54 of 121 proposed tokens accepted.
+
+In a separate [resident versus RAM-backed comparison](../examples/spill.rs), all 3,932,160 FP32 scores and three proposals matched. We also [interrupted a 16,384-token append](../examples/interrupt.rs) after a 196,608-token history to run a short stream. All 63,438,848 scores and three proposals matched their uninterrupted references across 239 interruptions.
+
+#### Earlier AM4 measurements
 
 The [AM4 image checks](results/am4-vision-spill.json) use the BF16 projector, fast prefill, a 65,536-position context, Q8_0 MTP and a one-block live KV window with a 1 GiB spill budget. Each image timing is one server-side observation. Queue time is separate. The first 224 × 224 image took 350 ms to the first token. A different image of the same size took 285 ms. Repeating the original prompt reused all 89 positions and took 0.17 ms. A 1,700 × 1,700 input, scaled to the maximum grid, took 5.17 s including text prefill. The encoder streams weights into two temporary buffers and can keep the worker busy during a large image.
 
@@ -102,7 +116,7 @@ We also started each server from scratch for the [32K draft check](setup.md#keep
 
 A million-token limit tells you what fits. To test a follow-up turn, [context.py](../tools/context.py) puts a six-digit code 5% of the way into a synthetic job log. It asks for the code, changes only the last instruction and asks for the same code prefixed with `PASS-`. Reasoning is off. Both answers have to match exactly and stop normally.
 
-These [AM4 runs](results/am4-full-window.json) used fast prefill, the Q8_0 draft head and the [long-context launcher settings](setup.md#keeping-older-live-kv-pages-in-ram). We allowed up to 8 GiB of live KV in RAM, kept at least the last 131,072 positions on the GPU and set `MOEON_CACHE_MIB=16384`. The latter limits how much history can be retained across requests. The default 512 MiB cannot retain a full window.
+The [earlier AM4 runs](results/am4-full-window.json) and the [v0.1.0 check](results/am4-v010-release.json) used fast prefill, the Q8_0 draft head and the [long-context launcher settings](setup.md#keeping-older-live-kv-pages-in-ram). We allowed up to 8 GiB of live KV in RAM, kept at least the last 131,072 positions on the GPU and set `MOEON_CACHE_MIB=16384`. The latter limits how much history can be retained across requests. The default 512 MiB cannot retain a full window.
 
 | Revision | Input tokens | First text, cold | Cold prefill, tok/s | Positions reused | New positions | First text after edit | Answers correct |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
@@ -111,8 +125,13 @@ These [AM4 runs](results/am4-full-window.json) used fast prefill, the Q8_0 draft
 | `6d9dc27` | 1,048,320 | 21 min 19 s | 820 | 1,048,064 | 258 | 1,326 ms | 2/2 |
 | `b1eb35c` | 1,048,320 | 21 min 22 s | 818 | 1,048,064 | 258 | 1,066 ms | 2/2 |
 | `61d7255` | 1,048,320 | 9 min 32 s | 1,834 | 1,048,064 | 258 | 645 ms | 2/2 |
+| v0.1.0 | 1,048,320 | 9 min 29 s | 1,843 | 1,048,064 | 258 | 615 ms | 2/2 |
 
-Each row covers one cold request and one edit. At `b1eb35c` the edit gathered selected KV rows directly from RAM. This avoided staging 7,280 MiB of complete layer data on that turn. The staging counter excludes the selected reads over PCIe. By `61d7255` the server could [exclude low-scoring keys](#adding-tokens-to-a-245760-token-history) during prefill. The three million-token runs peaked at 8,190 MiB of live KV in RAM and 1,638 MiB of GPU index data. They spent 490, 482 and 167 seconds respectively pacing for temperature across both requests. Available system memory stayed above 19 GiB and swap usage did not increase.
+Each row covers one cold request and one edit. At `b1eb35c` the edit gathered selected KV rows directly from RAM. This avoided staging 7,280 MiB of complete layer data on that turn. The staging counter excludes the selected reads over PCIe. By `61d7255` the server could [exclude low-scoring keys](#adding-tokens-to-a-245760-token-history) during prefill. The three earlier million-token runs peaked at 8,190 MiB of live KV in RAM and 1,638 MiB of GPU index data. They spent 490, 482 and 167 seconds respectively pacing for temperature across both requests. Available system memory stayed above 19 GiB and swap usage did not increase.
+
+On v0.1.0 we used the [same test sequence](handoff.md#million-token-sessions-images-and-concurrency) with an 82 °C junction target, a local expert profile and the 283 W cap. Prefill and the edit included 192 seconds of cooling. RAM held 8,190 MiB of KV with 1,638 MiB of index data on the GPU. The server reduced GPU-resident expert slots from 4,872 to 2,880. Over the entire check the external monitor recorded an 88 °C junction peak and at least 21,235 MiB of available host RAM.
+
+Four branches on this cached history returned the correct codes in 3.73 s total. We then warmed a Rust prompt of 1,048,323 tokens and generated 128 tokens per draft setting with source lookup disabled. Reply and finish reason matched across all three settings. After the first token, throughput was 50.1 tok/s with drafting off, 73.1 at depth three and 84.9 at automatic depth. Automatic depth accepted 75 of 102 proposals. Each setting ran once.
 
 The edit saved a long prefill because almost the whole prompt matched. Changing the system message or tool definitions near the beginning can lose that reuse. Retrieving one code in a repetitive log does not measure comprehension of a million tokens of source code.
 

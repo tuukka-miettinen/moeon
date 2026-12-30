@@ -1,0 +1,722 @@
+{
+  "source": "0f7fe4e5973b8719e5e5287eb2a7a1b084bb4ac7",
+  "engine": "07cb3e871db065538a1a823d84ef0b96ff1893fe",
+  "scope": "Release verification on the same AM4 host as am4-v010-http.json. The application and build inputs did not change between engine and source. Later documentation updates leave these inputs unchanged.",
+  "build": "Locked, offline, independent Cargo target directories. HIP 7.1, Ubuntu Clang and LLD 21.1.8 on x86-64 Ubuntu 26.04.1. Actual executable hashes can vary across builds. The compiled AMDGPU .text matched the evaluated binary.",
+  "builds": {
+    "compilers": {
+      "1.90.0": {
+        "cli_version": "moeon 0.1.0",
+        "cli_sha256": "4a4bad476cae6336a3ad7f640ff14fe7c6a1e5a36d5f7084f26744185839d574",
+        "gpu_text_sha256": "c21f1d2e2257b08a667f8a02a6c78f969363d22ab4dc49304c692ed0f403e8aa"
+      },
+      "1.99.1": {
+        "cli_version": "moeon 0.1.0",
+        "cli_sha256": "d2a8f6c6a147b1f6110e854036b9e14ce1e56e82c5f6ea7d7e45c5e82cc70fec",
+        "gpu_text_sha256": "c21f1d2e2257b08a667f8a02a6c78f969363d22ab4dc49304c692ed0f403e8aa"
+      }
+    },
+    "tests": {
+      "default_including_precision_and_tokenizer": 159,
+      "fp32_including_tokenizer": 133,
+      "cpu_only": 132,
+      "python": 47
+    }
+  },
+  "repeat": {
+    "server": {
+      "status": "ok",
+      "engine": "moeon",
+      "version": "0.1.0",
+      "precision_profile": "fast",
+      "vision": false,
+      "model": "nemochonk",
+      "max_ctx": 65536,
+      "slots": 8,
+      "vram_experts": 4872,
+      "configured_experts": 4872,
+      "total_experts": 14336
+    },
+    "process": {
+      "start_junction_c": 45,
+      "peak_junction_c": 84.0,
+      "peak_cpu_c": 66.875,
+      "peak_fan_rpm": 1043,
+      "peak_vram_mib": 24536,
+      "min_available_ram_mib": 30091,
+      "swap_growth_mib": 0
+    },
+    "before_replay_junction_c": 50.0,
+    "server_peak_through_replay_c": 84.0,
+    "options": {
+      "cases": [
+        "4k",
+        "16k"
+      ],
+      "rounds": 3,
+      "duration_s": null,
+      "require_cold": true,
+      "repeat_input": false,
+      "clients": 2,
+      "tokens": 128,
+      "run": 31014323,
+      "mtp_depth": null,
+      "no_lookup": false,
+      "pause": 1.0
+    },
+    "last_three_medians": {
+      "4096": {
+        "prefill_tps": 4913.853,
+        "active_prefill_tps": 5184.647,
+        "decode_tps": 167.842,
+        "active_decode_tps": 167.842,
+        "prefill_pause_ms": 44.931,
+        "decode_pause_ms": 0.0,
+        "first_ms": 852.306
+      },
+      "16360": {
+        "prefill_tps": 4654.909,
+        "active_prefill_tps": 5158.704,
+        "decode_tps": 170.872,
+        "active_decode_tps": 170.872,
+        "prefill_pause_ms": 343.23,
+        "decode_pause_ms": 0.0,
+        "first_ms": 3547.959
+      }
+    },
+    "measurements": [
+      {
+        "round": 1,
+        "prompt_tokens": 4096,
+        "output": 128,
+        "request_sha256": "f34bbad1f0d016228eaed7d428822b2a1498ed4bf128beb502370e4621fe6ba3",
+        "response_sha256": "178c33e6bb7d1c2783db470b2c53e5e5d8f687f02699834a6a6be6511ad6b569",
+        "answer_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "finish": "length",
+        "first_ms": 1021.1386,
+        "visible_ms": null,
+        "prefill_tps": 4104.8638,
+        "active_prefill_tps": 4828.6745,
+        "decode_tps": 152.3313,
+        "active_decode_tps": 152.3313,
+        "prefill_pause_ms": 149.5747,
+        "decode_pause_ms": 0.0
+      },
+      {
+        "round": 1,
+        "prompt_tokens": 16360,
+        "output": 128,
+        "request_sha256": "ceeca04a77b550975af64ea1590896ec832028f20ab6eb093665b4af2db91f82",
+        "response_sha256": "e357db5263ba8ab5b2a1567ec4e2007e8d743be6f70082aa98209975612fd3f7",
+        "answer_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "finish": "length",
+        "first_ms": 3282.5989,
+        "visible_ms": null,
+        "prefill_tps": 5014.3487,
+        "active_prefill_tps": 5110.7093,
+        "decode_tps": 148.5637,
+        "active_decode_tps": 148.5637,
+        "prefill_pause_ms": 61.5159,
+        "decode_pause_ms": 0.0
+      },
+      {
+        "round": 2,
+        "prompt_tokens": 4096,
+        "output": 128,
+        "request_sha256": "13199705de539e310ee8f987ee007d8dbc9de6e77e011166ebc48bb1aa713045",
+        "response_sha256": "c0881b14c7bc144a190a000b114d2fd2da9ae6226e4b3e63fa6eecf93b65d5e3",
+        "answer_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "finish": "length",
+        "first_ms": 819.9915,
+        "visible_ms": null,
+        "prefill_tps": 5100.2079,
+        "active_prefill_tps": 5184.6473,
+        "decode_tps": 167.8424,
+        "active_decode_tps": 167.8424,
+        "prefill_pause_ms": 13.0797,
+        "decode_pause_ms": 0.0
+      },
+      {
+        "round": 2,
+        "prompt_tokens": 16360,
+        "output": 128,
+        "request_sha256": "d482c382fd18765076653ee1a57c11f82963e1804a051d1999ba1dc64eb8ace5",
+        "response_sha256": "e9fec349e3af287e17ed6e79a765f01a2326270e49e15c22eba768de03fe527f",
+        "answer_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "finish": "length",
+        "first_ms": 3547.9585,
+        "visible_ms": null,
+        "prefill_tps": 4654.9086,
+        "active_prefill_tps": 5158.7036,
+        "decode_tps": 170.8722,
+        "active_decode_tps": 170.8722,
+        "prefill_pause_ms": 343.2301,
+        "decode_pause_ms": 0.0
+      },
+      {
+        "round": 3,
+        "prompt_tokens": 4096,
+        "output": 128,
+        "request_sha256": "52548680ee7a3daad9c9cb339c9e8207bbab3943b5ed1e5f9299bf779f1f72ee",
+        "response_sha256": "d1ff4ff1fcd2e2e3d320a1c53b71120b5829c5089c90182fc98d2dd83580c803",
+        "answer_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "finish": "length",
+        "first_ms": 852.3064,
+        "visible_ms": null,
+        "prefill_tps": 4913.8534,
+        "active_prefill_tps": 5193.811,
+        "decode_tps": 170.3832,
+        "active_decode_tps": 170.3832,
+        "prefill_pause_ms": 44.9308,
+        "decode_pause_ms": 0.0
+      },
+      {
+        "round": 3,
+        "prompt_tokens": 16360,
+        "output": 128,
+        "request_sha256": "da8534ab89613e1b8fb79cb62ca1a7a5a475841c5925df7874703e0d920cdaa6",
+        "response_sha256": "cfb245debdb68a14b13a818bd24195b534be33e92ef178a984060b34aa0ff25c",
+        "answer_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "finish": "length",
+        "first_ms": 3837.9816,
+        "visible_ms": null,
+        "prefill_tps": 4282.235,
+        "active_prefill_tps": 5177.7472,
+        "decode_tps": 174.9827,
+        "active_decode_tps": 174.9827,
+        "prefill_pause_ms": 660.7596,
+        "decode_pause_ms": 0.0
+      }
+    ],
+    "cold_matching_requests_and_replies": 6,
+    "followup_matching_requests_and_replies": 4,
+    "settings": "Same 84 C tuned configuration and request markers as release in am4-v010-http.json. Rebuilt with Rust 1.99.1 from an independent source archive and target directory."
+  },
+  "vision": {
+    "setup": {
+      "junction_target_c": 82,
+      "context": 65536,
+      "kv_spill_gib": 1,
+      "kv_window": 1,
+      "cache_mib": 4096,
+      "projector": "BF16 Pixtral",
+      "guard": {
+        "start_junction_c": 50,
+        "peak_junction_c": 84.0,
+        "peak_cpu_c": 72.75,
+        "peak_fan_rpm": 1521,
+        "peak_vram_mib": 24548,
+        "min_available_ram_mib": 26390,
+        "swap_growth_mib": 0
+      }
+    },
+    "full_image_prompt": 3097,
+    "repeat_red_reused": 89,
+    "image_draft": {
+      "accepted": 54,
+      "proposed": 121
+    },
+    "mixed": {
+      "image_projections": 1,
+      "interleaved_steps": 48,
+      "text_first_ms": 122.4711,
+      "text_max_gap_ms": 173.1099
+    },
+    "cached_log": {
+      "history": 32768,
+      "marker": 418023,
+      "kv_spill_written_bytes": 330301440,
+      "replies": [
+        {
+          "color": "red",
+          "depth": 0,
+          "reply_sha256": "ee2836975b90801fbf5622578b1bee56ef5949a8df0f7a6170a2df40851d2350",
+          "correct": true,
+          "cached": 32512,
+          "fresh": 340
+        },
+        {
+          "color": "blue",
+          "depth": 3,
+          "reply_sha256": "72078112cc664f8a9573dc8acb950a1dfcf467e663d3503d99245018d9fd46dc",
+          "correct": true,
+          "cached": 32512,
+          "fresh": 340
+        },
+        {
+          "color": "red",
+          "depth": 3,
+          "reply_sha256": "ee2836975b90801fbf5622578b1bee56ef5949a8df0f7a6170a2df40851d2350",
+          "correct": true,
+          "cached": 32852,
+          "fresh": 0
+        },
+        {
+          "color": "blue",
+          "depth": 0,
+          "reply_sha256": "72078112cc664f8a9573dc8acb950a1dfcf467e663d3503d99245018d9fd46dc",
+          "correct": true,
+          "cached": 32852,
+          "fresh": 0
+        }
+      ]
+    }
+  },
+  "guard_observations": "All guard measurements cover individual runs. The host already had heavy swap usage before these checks. A separate model checksum read overlapped compilation and filled the last 2 MiB of swap. Use the RAM low-water marks alongside the swap deltas.",
+  "engine_inputs": "Same as the engine in am4-v010-parity.json. The repeat, accurate, standalone, KV and full-window checks use the clean build. Vision was checked on the original engine build.",
+  "standalone": {
+    "devices_check": "gfx1100 kernel and memory, AVX2, FMA, F16C",
+    "inspect": "2 shards and 1048 tensors, Tekken byte round trip",
+    "text_only_smoke": {
+      "packed_and_forked": true,
+      "retrieved": true,
+      "retrieval_tokens": 2425,
+      "guard": {
+        "start_junction_c": 48,
+        "peak_junction_c": 77.0,
+        "peak_cpu_c": 63.25,
+        "peak_fan_rpm": 793,
+        "peak_vram_mib": 19293,
+        "min_available_ram_mib": 30360,
+        "swap_growth_mib": 0
+      }
+    },
+    "q8_cases_per_compiler": 16,
+    "quick_rust_1_90_fast": {
+      "logits": 12845056,
+      "greedy_choices": 3,
+      "draft_proposals": 30,
+      "exact": true
+    },
+    "quick_fast": {
+      "logits": 12845056,
+      "greedy_choices": 3,
+      "draft_proposals": 30,
+      "exact": true
+    },
+    "quick_accurate": {
+      "logits": 12845056,
+      "greedy_choices": 3,
+      "draft_proposals": 30,
+      "exact": true
+    }
+  },
+  "kv": {
+    "junction_target_c": 82,
+    "resident_vs_spilled": {
+      "logits": 3932160,
+      "proposals": 3,
+      "exact": true,
+      "guard": {
+        "start_junction_c": 49,
+        "peak_junction_c": 83.0,
+        "peak_cpu_c": 71.625,
+        "peak_fan_rpm": 738,
+        "peak_vram_mib": 20523,
+        "min_available_ram_mib": 30127,
+        "swap_growth_mib": 0
+      }
+    },
+    "interrupt_long": {
+      "logits": 63438848,
+      "proposals": 3,
+      "interruptions": 239,
+      "exact": true,
+      "guard": {
+        "start_junction_c": 49,
+        "peak_junction_c": 85.0,
+        "peak_cpu_c": 64.875,
+        "peak_fan_rpm": 1620,
+        "peak_vram_mib": 23402,
+        "min_available_ram_mib": 28771,
+        "swap_growth_mib": 0
+      }
+    }
+  },
+  "accurate": {
+    "server": {
+      "status": "ok",
+      "engine": "moeon",
+      "version": "0.1.0",
+      "precision_profile": "accurate",
+      "vision": false,
+      "model": "nemochonk",
+      "max_ctx": 65536,
+      "slots": 8,
+      "vram_experts": 4872,
+      "configured_experts": 4872,
+      "total_experts": 14336
+    },
+    "process": {
+      "start_junction_c": 48,
+      "peak_junction_c": 86.0,
+      "peak_cpu_c": 65.25,
+      "peak_fan_rpm": 1813,
+      "peak_vram_mib": 24538,
+      "min_available_ram_mib": 30054,
+      "swap_growth_mib": 0
+    },
+    "before_replay_junction_c": 53.0,
+    "server_peak_through_replay_c": 85.0,
+    "options": {
+      "cases": [
+        "4k",
+        "16k"
+      ],
+      "rounds": 3,
+      "duration_s": null,
+      "require_cold": true,
+      "repeat_input": false,
+      "clients": 2,
+      "tokens": 128,
+      "run": 31014323,
+      "mtp_depth": null,
+      "no_lookup": false,
+      "pause": 1.0
+    },
+    "last_three_medians": {
+      "4096": {
+        "prefill_tps": 2809.792,
+        "active_prefill_tps": 3608.092,
+        "decode_tps": 164.802,
+        "active_decode_tps": 164.802,
+        "prefill_pause_ms": 304.843,
+        "decode_pause_ms": 0.0,
+        "first_ms": 1479.293
+      },
+      "16360": {
+        "prefill_tps": 2749.914,
+        "active_prefill_tps": 3514.779,
+        "decode_tps": 168.498,
+        "active_decode_tps": 168.498,
+        "prefill_pause_ms": 1294.645,
+        "decode_pause_ms": 0.0,
+        "first_ms": 5983.845
+      }
+    },
+    "measurements": [
+      {
+        "round": 1,
+        "prompt_tokens": 4096,
+        "output": 128,
+        "request_sha256": "f34bbad1f0d016228eaed7d428822b2a1498ed4bf128beb502370e4621fe6ba3",
+        "response_sha256": "1cd89e959732b5733977238d286ca62416370a343c513d9bc26d474977cc5e5b",
+        "answer_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "finish": "length",
+        "first_ms": 1530.3167,
+        "visible_ms": null,
+        "prefill_tps": 2717.8553,
+        "active_prefill_tps": 3407.0097,
+        "decode_tps": 146.0021,
+        "active_decode_tps": 146.0021,
+        "prefill_pause_ms": 304.8434,
+        "decode_pause_ms": 0.0
+      },
+      {
+        "round": 1,
+        "prompt_tokens": 16360,
+        "output": 128,
+        "request_sha256": "ceeca04a77b550975af64ea1590896ec832028f20ab6eb093665b4af2db91f82",
+        "response_sha256": "de4e0f309c3e07116a0e622890c3264c76c8af335390c1a1a1cc15583a7c9a83",
+        "answer_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "finish": "length",
+        "first_ms": 5870.2356,
+        "visible_ms": null,
+        "prefill_tps": 2797.1531,
+        "active_prefill_tps": 3546.2437,
+        "decode_tps": 167.6267,
+        "active_decode_tps": 167.6267,
+        "prefill_pause_ms": 1235.4718,
+        "decode_pause_ms": 0.0
+      },
+      {
+        "round": 2,
+        "prompt_tokens": 4096,
+        "output": 128,
+        "request_sha256": "13199705de539e310ee8f987ee007d8dbc9de6e77e011166ebc48bb1aa713045",
+        "response_sha256": "a0d9580f5169bc84cad80f1be880e2958763c4a25b4d9c16333babc070e80ec1",
+        "answer_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "finish": "length",
+        "first_ms": 1445.7051,
+        "visible_ms": null,
+        "prefill_tps": 2863.9076,
+        "active_prefill_tps": 3623.7122,
+        "decode_tps": 164.8969,
+        "active_decode_tps": 164.8969,
+        "prefill_pause_ms": 299.8812,
+        "decode_pause_ms": 0.0
+      },
+      {
+        "round": 2,
+        "prompt_tokens": 16360,
+        "output": 128,
+        "request_sha256": "d482c382fd18765076653ee1a57c11f82963e1804a051d1999ba1dc64eb8ace5",
+        "response_sha256": "606f17faec0b28c3790d9a88ed2e56d59e757b806b03656075879f733974720f",
+        "answer_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "finish": "length",
+        "first_ms": 5983.8447,
+        "visible_ms": null,
+        "prefill_tps": 2749.9142,
+        "active_prefill_tps": 3514.7789,
+        "decode_tps": 168.4976,
+        "active_decode_tps": 168.4976,
+        "prefill_pause_ms": 1294.6452,
+        "decode_pause_ms": 0.0
+      },
+      {
+        "round": 3,
+        "prompt_tokens": 4096,
+        "output": 128,
+        "request_sha256": "52548680ee7a3daad9c9cb339c9e8207bbab3943b5ed1e5f9299bf779f1f72ee",
+        "response_sha256": "6daa86c48bb5fa808015b3bf3dadd5a9a17fb3f8fcbc0c8b9d108f16be8923e5",
+        "answer_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "finish": "length",
+        "first_ms": 1479.2932,
+        "visible_ms": null,
+        "prefill_tps": 2809.7922,
+        "active_prefill_tps": 3608.0918,
+        "decode_tps": 164.8015,
+        "active_decode_tps": 164.8015,
+        "prefill_pause_ms": 322.5329,
+        "decode_pause_ms": 0.0
+      },
+      {
+        "round": 3,
+        "prompt_tokens": 16360,
+        "output": 128,
+        "request_sha256": "da8534ab89613e1b8fb79cb62ca1a7a5a475841c5925df7874703e0d920cdaa6",
+        "response_sha256": "920603cb718d36d7ad40c131d069f9c387a3c7b91ee480ff4af34d439003901f",
+        "answer_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "finish": "length",
+        "first_ms": 6064.3387,
+        "visible_ms": null,
+        "prefill_tps": 2705.7373,
+        "active_prefill_tps": 3475.9249,
+        "decode_tps": 178.1513,
+        "active_decode_tps": 178.1513,
+        "prefill_pause_ms": 1339.7502,
+        "decode_pause_ms": 0.0
+      }
+    ],
+    "settings": "Same 84 C tuned configuration as release in am4-v010-http.json, with --prefill accurate.",
+    "workflows_completed": 2
+  },
+  "full_window": {
+    "guard": {
+      "start_junction_c": 49,
+      "peak_junction_c": 88.0,
+      "peak_cpu_c": 78.0,
+      "peak_fan_rpm": 1398,
+      "peak_vram_mib": 24530,
+      "min_available_ram_mib": 21235,
+      "swap_growth_mib": 0
+    },
+    "target_c": 82,
+    "cache_mib": 16384,
+    "kv_spill_gib": 8,
+    "kv_window": 32,
+    "max_ctx": 1048576,
+    "draft": true,
+    "marker": 418023,
+    "percent": 5,
+    "retrieved": true,
+    "original": {
+      "finish": "stop",
+      "first_visible_ms": 568820.438,
+      "turn_ms": 568852.6747,
+      "cache_n": 0,
+      "prompt_n": 1048320,
+      "shared_n": 0,
+      "predicted_n": 3,
+      "prompt_pause_ms": 191817.4578,
+      "predicted_pause_ms": 0.0,
+      "decode_passes": 1,
+      "speculation": {
+        "passes": 1,
+        "proposed": 1,
+        "accepted": 1,
+        "mtp_proposed": 1,
+        "mtp_accepted": 1
+      },
+      "prompt_ms": 568789.0221,
+      "predicted_ms": 29.5765,
+      "decode_tps": 67.6214
+    },
+    "prefill_tps": 1843.0735,
+    "edit_correct": true,
+    "edit": {
+      "finish": "stop",
+      "first_visible_ms": 614.9372,
+      "turn_ms": 679.6845,
+      "cache_n": 1048064,
+      "prompt_n": 258,
+      "shared_n": 0,
+      "predicted_n": 5,
+      "prompt_pause_ms": 151.8532,
+      "predicted_pause_ms": 0.0,
+      "decode_passes": 2,
+      "speculation": {
+        "passes": 2,
+        "proposed": 4,
+        "accepted": 2,
+        "mtp_proposed": 4,
+        "mtp_accepted": 2
+      },
+      "prompt_ms": 604.9569,
+      "predicted_ms": 63.058,
+      "decode_tps": 63.4337
+    },
+    "branches_elapsed_s": 3.7271,
+    "branches": [
+      {
+        "branch": "A",
+        "correct": true,
+        "finish": "stop",
+        "first_visible_ms": 3388.2133,
+        "turn_ms": 3704.8137,
+        "cache_n": 1048064,
+        "prompt_n": 387,
+        "shared_n": 371,
+        "predicted_n": 5,
+        "prompt_pause_ms": 940.6294,
+        "predicted_pause_ms": 135.0279,
+        "decode_passes": 4,
+        "speculation": {
+          "passes": 0,
+          "proposed": 0,
+          "accepted": 0,
+          "mtp_proposed": 0,
+          "mtp_accepted": 0
+        }
+      },
+      {
+        "branch": "B",
+        "correct": true,
+        "finish": "stop",
+        "first_visible_ms": 3398.2982,
+        "turn_ms": 3693.3565,
+        "cache_n": 1048320,
+        "prompt_n": 131,
+        "shared_n": 0,
+        "predicted_n": 5,
+        "prompt_pause_ms": 813.1138,
+        "predicted_pause_ms": 135.0279,
+        "decode_passes": 4,
+        "speculation": {
+          "passes": 0,
+          "proposed": 0,
+          "accepted": 0,
+          "mtp_proposed": 0,
+          "mtp_accepted": 0
+        }
+      },
+      {
+        "branch": "C",
+        "correct": true,
+        "finish": "stop",
+        "first_visible_ms": 3384.3411,
+        "turn_ms": 3687.7751,
+        "cache_n": 1048320,
+        "prompt_n": 131,
+        "shared_n": 0,
+        "predicted_n": 5,
+        "prompt_pause_ms": 813.1138,
+        "predicted_pause_ms": 135.0279,
+        "decode_passes": 4,
+        "speculation": {
+          "passes": 0,
+          "proposed": 0,
+          "accepted": 0,
+          "mtp_proposed": 0,
+          "mtp_accepted": 0
+        }
+      },
+      {
+        "branch": "D",
+        "correct": true,
+        "finish": "stop",
+        "first_visible_ms": 3395.3246,
+        "turn_ms": 3691.7294,
+        "cache_n": 1048064,
+        "prompt_n": 387,
+        "shared_n": 371,
+        "predicted_n": 5,
+        "prompt_pause_ms": 940.6294,
+        "predicted_pause_ms": 135.0279,
+        "decode_passes": 4,
+        "speculation": {
+          "passes": 0,
+          "proposed": 0,
+          "accepted": 0,
+          "mtp_proposed": 0,
+          "mtp_accepted": 0
+        }
+      }
+    ],
+    "kv_spill_bytes": 8587837440,
+    "kv_index_bytes": 1717567488,
+    "long_draft": [
+      {
+        "case": "rust",
+        "depth": "0",
+        "round": 1,
+        "cached": 1048323,
+        "decode_tokens": 127,
+        "decode_s": 2.5335,
+        "decode_tps": 50.1291,
+        "cooling_s": 0.6494,
+        "kv_spill_bytes": 8587837440,
+        "kv_index_bytes": 1717567488,
+        "passes": 127,
+        "verification_passes": 0,
+        "proposed": 0,
+        "accepted": 0,
+        "choice_sha256": "68bdb3f661a662f930b207a1ecc95a69924ccef004b77d2a0c8cd02e8d56d464"
+      },
+      {
+        "case": "rust",
+        "depth": "3",
+        "round": 1,
+        "cached": 1048323,
+        "decode_tokens": 127,
+        "decode_s": 1.738,
+        "decode_tps": 73.0717,
+        "cooling_s": 0.4125,
+        "kv_spill_bytes": 8587837440,
+        "kv_index_bytes": 1717567488,
+        "passes": 49,
+        "verification_passes": 48,
+        "proposed": 144,
+        "accepted": 78,
+        "choice_sha256": "68bdb3f661a662f930b207a1ecc95a69924ccef004b77d2a0c8cd02e8d56d464"
+      },
+      {
+        "case": "rust",
+        "depth": "auto",
+        "round": 1,
+        "cached": 1048323,
+        "decode_tokens": 127,
+        "decode_s": 1.4967,
+        "decode_tps": 84.8543,
+        "cooling_s": 0.3592,
+        "kv_spill_bytes": 8587837440,
+        "kv_index_bytes": 1717567488,
+        "passes": 52,
+        "verification_passes": 52,
+        "proposed": 102,
+        "accepted": 75,
+        "choice_sha256": "68bdb3f661a662f930b207a1ecc95a69924ccef004b77d2a0c8cd02e8d56d464"
+      }
+    ],
+    "prompt_and_edit_pause_s": 191.9693,
+    "draft_vocab": 65536,
+    "vram_experts_before": 4872,
+    "vram_experts_after_edit": 2880,
+    "kv_spill_bytes_after_edit": 8587837440,
+    "kv_index_bytes_after_edit": 1717567488,
+    "kv_staged_bytes_after_edit": 249980518400,
+    "kv_staged_bytes_after_all_checks": 265247784960,
+    "tuning": "Fast prefill, AM4 launcher, Q8_0 MTP, local expert histogram, 16,384 rows per batch and 174 hot experts per routed layer at startup. The prefix cache and KV spill have separate budgets.",
+    "method": "One synthetic log with a six-digit code at 5 percent. Run tools/context.py with --edit, then tools/branches.py with four clients and --reuse-history, then tools/draft.py on one cached Rust prompt without source lookup. The server stays up for all three checks. First visible text is measured client-side. Draft throughput excludes the first generated token."
+  }
+}
