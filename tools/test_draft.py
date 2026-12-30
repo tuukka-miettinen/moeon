@@ -1,6 +1,7 @@
 import unittest
 
-from draft import check_drafting
+from draft import check_drafting, task
+from interleave import log_prompt
 
 
 def counters(passes, proposed, accepted):
@@ -9,6 +10,14 @@ def counters(passes, proposed, accepted):
 
 
 class DraftChecks(unittest.TestCase):
+    def test_long_history_replaces_only_the_retrieval_question(self):
+        messages, code = log_prompt(418023, 131072)
+        log, question = messages[0]["content"].rsplit("\n", 1)
+        text = task("review", 131072, 418023)
+        self.assertIn("build approval code = " + code, text)
+        self.assertEqual(text, log + "\n" + task("review"))
+        self.assertNotIn(question, text)
+
     def test_exact_cache_hit_accounts_for_every_token_after_the_first(self):
         check_drafting("0", 127, 127, counters(0, 0, 0))
         check_drafting("auto", 127, 59, counters(58, 93, 68))

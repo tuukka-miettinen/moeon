@@ -12,6 +12,7 @@ import sys
 import time
 import urllib.request
 
+from interleave import log_prompt
 from replay import idle, prompt
 
 PROMPTS = {
@@ -31,7 +32,13 @@ PROMPTS = {
 LONG_CASE = "jobs-32k"
 
 
-def task(case):
+def task(case, history=0, marker=418023):
+    if history:
+        # Share the log fixture and placement of the approval code with
+        # context.py. Replace only the final question with a coding task.
+        messages, _ = log_prompt(marker, history)
+        log = messages[0]["content"].rsplit("\n", 1)[0]
+        return log + "\n" + PROMPTS[case]
     if case != LONG_CASE:
         return PROMPTS[case]
     # Keep the header and 1,240 complete rows from the standard 16K
@@ -40,16 +47,16 @@ def task(case):
     return block * 2 + "Write a robust job retriever using Python and include tests. Explain your design."
 
 
-def complete(base, case, depth, tokens):
+def complete(base, text, depth, tokens, timeout):
     request = dict(model="nemochonk", temperature=0, seed=1, reasoning_effort="none",
-                   messages=[dict(role="user", content=task(case))],
+                   messages=[dict(role="user", content=text)],
                    max_tokens=tokens, moeon_lookup=False)
     if depth != "auto":
         request["moeon_mtp_depth"] = int(depth)
     req = urllib.request.Request(
         base.rstrip("/") + "/v1/chat/completions", json.dumps(request).encode(),
         {"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=600) as response:
+    with urllib.request.urlopen(req, timeout=timeout) as response:
         result = json.load(response)
     choice = result["choices"][0]
     payload = json.dumps(choice, ensure_ascii=False, sort_keys=True).encode()
@@ -74,13 +81,15 @@ def check_drafting(depth, size, passes, spec):
         raise RuntimeError(f"no neural proposals at depth {depth}")
 
 
-def measure(args, case, depth, cycle):
+def measure(args, case, text, depth, cycle):
     time.sleep(args.pause)
     a = idle(args.base)
-    timing, digest = complete(args.base, case, depth, args.tokens)
+    timing, digest = complete(args.base, text, depth, args.tokens, args.timeout)
     b = idle(args.base)
     if not timing["cache_n"] or timing["prompt_n"]:
         raise RuntimeError("expected an exact prompt hit, check --cache-mib and available VRAM")
+    if timing["cache_n"] < args.history - 256:
+        raise RuntimeError("cached prompt is shorter than the requested log history")
     size = timing["predicted_n"] - 1
     seconds = timing["predicted_ms"] / 1000
     if size < 1 or seconds <= 0:
@@ -101,6 +110,10 @@ def main():
     parser.add_argument("--base", default="http://127.0.0.1:8080")
     parser.add_argument("--tokens", type=int, default=128)
     parser.add_argument("--rounds", type=int, default=2)
+    parser.add_argument("--history", type=int, default=0,
+                        help="replace the last question in a context.py log of this many tokens")
+    parser.add_argument("--marker", type=int, default=418023,
+                        help="log marker for --history, matching context.py or interleave.py")
     parser.add_argument("--pause", type=float, default=2)
     parser.add_argument("--depths", nargs="+", choices=("0", "1", "2", "3", "4", "auto"),
                         default=["0", "2", "auto"])
@@ -111,19 +124,27 @@ def main():
         parser.error("use at least two tokens, one round and a finite nonnegative pause")
     if len(set(args.depths)) != len(args.depths) or len(set(args.cases)) != len(args.cases):
         parser.error("use each depth and case only once")
+    if args.history and not 256 <= args.history <= 1048576:
+        parser.error("--history must be zero or between 256 and 1048576 tokens")
+    if args.history and LONG_CASE in args.cases:
+        parser.error("jobs-32k already contains a log, use an ordinary case with --history")
+    if not 0 <= args.marker <= 999999:
+        parser.error("--marker must be in 0..999999")
+    args.timeout = 14400 if args.history >= 262144 else 600
     info = idle(args.base)
     if not info.get("mtp"):
         parser.error("this test requires a server with MOEON_MTP enabled")
     rows = []
     for i, case in enumerate(args.cases):
-        complete(args.base, case, "0", 1)
+        text = task(case, args.history, args.marker)
+        complete(args.base, text, "0", 1, args.timeout)
         # Rotate across tasks and reverse each second round. The same
         # prompt stays hot throughout each block of comparisons.
         pivot = i % len(args.depths)
         order = args.depths[pivot:] + args.depths[:pivot]
         for cycle in range(args.rounds):
             for depth in (order if cycle % 2 == 0 else order[::-1]):
-                row = measure(args, case, depth, cycle)
+                row = measure(args, case, text, depth, cycle)
                 print(case, depth, f"{row['decode_tps']:.1f} tok/s", file=sys.stderr)
                 rows.append(row)
     summary = {}
@@ -136,6 +157,7 @@ def main():
     distinct = {case: len({r["choice_sha256"] for r in rows if r["case"] == case})
                 for case in args.cases}
     print(json.dumps(dict(draft_vocab=info["mtp_vocab"], automatic=end.get("mtp_adaptive"),
+                          history=args.history, marker=args.marker if args.history else None,
                           summary=summary, distinct_choices=distinct, trials=rows,
                           peak_fan_rpm=end["peak_fan_rpm"], sensors=end["sensors"],
                           cpu=end.get("cpu_sensor")), indent=2))

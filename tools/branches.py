@@ -23,18 +23,19 @@ def branch(args, prefix, code, barrier, lane):
     msg, timing = complete(args.base, messages=[dict(role="user", content=prompt)],
                            reasoning_effort="none", max_tokens=32, seed=1,
                            timeout=14400 if args.length >= 262144 else 600)
-    # A peer admitted slightly earlier can already have retained a
-    # checkpoint in the common extension before the new question.
-    check_history(args.history, timing["cache_n"], through=args.length)
+    # A peer or a previous run can also have cached the new question.
+    # --length counts the old question. We reserve 32 tokens for the
+    # replacement's extra words in addition to the 32-token reply.
+    check_history(args.history, timing["cache_n"], through=args.length + 32)
     shared = timing.get("shared_n", 0)
-    if not 0 <= shared < timing["prompt_n"]:
+    if not 0 <= shared < max(1, timing["prompt_n"]):
         raise RuntimeError("shared prefill must leave each branch its own prediction row")
     correct = timing["finish"] == "stop" and msg["content"].strip() == f"{tag}-{code}"
     return dict(branch=tag, correct=correct, **timing)
 
 
 def check(args):
-    history = prime(args)
+    history = prime(args, reuse=args.reuse_history)
     messages, code = log_prompt(args.marker, args.length, args.history)
     prefix = messages[0]["content"].rsplit("\n", 1)[0]
     barrier = threading.Barrier(args.clients)
@@ -56,12 +57,18 @@ def check(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", default="http://127.0.0.1:8080")
-    parser.add_argument("--marker", type=int, default=secrets.randbelow(900000))
+    parser.add_argument("--marker", type=int)
     parser.add_argument("--history", type=int, default=65536)
+    parser.add_argument("--reuse-history", action="store_true",
+                        help="require the specified --history and --marker to be cached already")
     parser.add_argument("--length", type=int, default=65792,
                         help="extended log length including the original question before replacement")
     parser.add_argument("--clients", type=int, default=4, choices=range(2, 9))
     args = parser.parse_args()
+    if args.marker is None:
+        if args.reuse_history:
+            parser.error("--reuse-history requires the original --marker")
+        args.marker = secrets.randbelow(900000)
     health = get(args.base, "/health")
     if health.get("engine") != "moeon" or health["slots"] < args.clients:
         parser.error("use a moeon endpoint with one slot per client")

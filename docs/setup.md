@@ -113,8 +113,17 @@ To reuse the prefix after an edit, allow room for a full checkpoint. The AM4 lau
 ```sh
 MOEON_CACHE_MIB=16384 sh examples/am4-xtx.sh --context 1048576 --kv-spill 8 --kv-window 32
 # From a second terminal, check a code near the beginning and change the final instruction.
-python3 tools/context.py --lengths 1048320 --percent 5 --edit
+python3 tools/context.py --lengths 1048320 --marker 418023 --percent 5 --edit
 ```
+
+Keep the server running to check several clients and neural drafting against that same log. Use at least four slots and load the matching MTP head. The first command checks the cached approval code, then gives each client a different final instruction. The second replaces the retrieval question with a Rust task and checks the reply and finish reason with drafting disabled, fixed at three guesses and automatic. It also checks the number of proposals, acceptances and target passes. Source lookup is off during this comparison.
+
+```sh
+python3 tools/branches.py --marker 418023 --history 1048320 --reuse-history --length 1048448 --clients 4
+python3 tools/draft.py --marker 418023 --history 1048320 --cases rust --depths 0 3 auto --rounds 1
+```
+
+The history length refers to the original log including its question. Leave room for the new question and answer. Both `branches.py` and `interleave.py` check a cold history by default. With `--reuse-history`, they require a hit at least as long as the last retained page boundary. This check uses the server's reply, so a cache miss can still incur a full prefill.
 
 To test four independent continuations of one cached conversation, use a fresh server with at least four slots. The [branch check](../tools/branches.py) primes a 65,536-token log and submits four extensions at once. Each reply must reuse the history and return the original approval code with its own letter prefix. The report measures new writes to RAM and layer copies back to the GPU across all four requests.
 
@@ -151,6 +160,6 @@ Both use the same quantized model, 16-bit KV cache and single-token decode kerne
 
 - **Low VRAM.** Try `MOEON_HOT=160 sh examples/am4-xtx.sh` to keep fewer experts on the GPU. Changing [placement](performance.md#am4-profile) can affect replies. You can also [profile your workload](performance.md#build-a-local-expert-profile).
 - **Cooling pauses.** The [AM4 profile](performance.md#cpu-pacing-with-the-standard-gpu-settings) pauses at 85 °C CPU and resumes below 84 °C once the GPU has cooled. A 90 °C CPU reading stops inference. Monitor temperatures independently.
-- **Long prompts.** Two [16K test runs](performance.md#live-http-results) at higher GPU targets were incomplete. The full suite completed with `MOEON_JUNCTION_C=70 sh examples/am4-xtx.sh` on the test host. This setting adds cooling time.
+- **Long prompts.** The default GPU junction pacing target is 79 °C. To reproduce the [full-window tests](performance.md#am4-profile), use `MOEON_JUNCTION_C=84 sh examples/am4-xtx.sh` with the context and cache flags above. This setting controls software pauses. It leaves board power and fan settings alone. The engine allows extra cooling time during large batches and fan startup. Actual sensor readings can exceed the target.
 
 For performance work, follow the [tuning checklist](optimizations.md#between-optimizations) and [repeatable HTTP measurements](performance.md#repeatable-http-measurements).

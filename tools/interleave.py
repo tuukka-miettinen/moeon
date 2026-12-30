@@ -25,12 +25,16 @@ def log_prompt(marker, length, history=0):
     return fixture(marker, rows, length - 34 - rows * 13, 5, prefix_rows=prefix)
 
 
-def prime(args):
-    """Create a long history before either timed request begins."""
+def prime(args, *, reuse=False):
+    """Create or check a cached log before timed requests begin."""
     messages, answer = log_prompt(args.marker, args.history)
     msg, timing = complete(args.base, messages=messages, reasoning_effort="none", max_tokens=32,
                            timeout=14400 if args.history >= 262144 else 600)
-    if timing["cache_n"] or timing["prompt_n"] != args.history:
+    if timing["cache_n"] + timing["prompt_n"] != args.history:
+        raise RuntimeError("unexpected log length, check the template and marker")
+    if reuse:
+        check_history(args.history, timing["cache_n"])
+    elif timing["cache_n"]:
         raise RuntimeError("expected a cold history of the requested size, try a fresh marker")
     if msg["content"].strip() != answer or timing["finish"] != "stop":
         raise RuntimeError("failed to retrieve the approval code before extending the history")
@@ -119,15 +123,21 @@ def stream(args, started, interactive):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", default="http://127.0.0.1:8080")
-    parser.add_argument("--marker", type=int, default=secrets.randbelow(900000))
+    parser.add_argument("--marker", type=int)
     background = parser.add_mutually_exclusive_group()
     background.add_argument("--length", type=int, default=8192)
     background.add_argument("--image", action="store_true", help="use a cold full-size PNG with --mmproj")
     parser.add_argument("--history", type=int, default=0,
                         help="warm this many log tokens before testing an extension to --length")
+    parser.add_argument("--reuse-history", action="store_true",
+                        help="require the specified --history and --marker to be cached already")
     parser.add_argument("--long-first", action="store_true", help="admit the long prompt first")
     parser.add_argument("--tokens", type=int, default=128)
     args = parser.parse_args()
+    if args.marker is None:
+        if args.reuse_history:
+            parser.error("--reuse-history requires the original --marker")
+        args.marker = secrets.randbelow(900000)
     health = get(args.base, "/health")
     if health.get("engine") != "moeon" or health["slots"] < 2:
         parser.error("use a moeon endpoint with at least two slots")
@@ -141,8 +151,10 @@ def main():
         parser.error("check marker, length and tokens")
     if args.history and (args.image or not 1024 <= args.history < args.length):
         parser.error("--history requires a text prompt and 1024 <= history < length")
+    if args.reuse_history and not args.history:
+        parser.error("--reuse-history requires --history")
     ready = threading.Event()
-    history = prime(args) if args.history else None
+    history = prime(args, reuse=args.reuse_history) if args.history else None
     before = idle(args.base)
     with concurrent.futures.ThreadPoolExecutor(2) as pool:
         first = pool.submit(stream, args, ready, not args.long_first)

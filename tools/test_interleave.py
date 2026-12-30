@@ -42,6 +42,8 @@ class ConcurrentRequests(unittest.TestCase):
         self.assertTrue(result("B-426871")["correct"])
         self.assertIn("uppercase letter B", complete.call_args.kwargs["messages"][0]["content"])
         self.assertTrue(result("B-426871", cache_n=65792)["correct"])
+        self.assertTrue(result("B-426871", cache_n=65795, prompt_n=16)["correct"])
+        self.assertTrue(result("B-426871", cache_n=65811, prompt_n=0)["correct"])
         self.assertTrue(result("B-426871", shared_n=480)["correct"])
         for shared in (-1, 514, 515):
             with self.subTest(shared=shared), self.assertRaises(RuntimeError):
@@ -63,6 +65,21 @@ class ConcurrentRequests(unittest.TestCase):
             complete.return_value = (dict(content=text), stats)
             with self.assertRaises(RuntimeError):
                 prime(args)
+
+    @patch("interleave.complete")
+    def test_reusing_history_requires_a_recent_hit_and_the_same_length(self, complete):
+        args = Namespace(base="http://example.invalid", marker=418023, history=32768)
+        for cached in (32512, 32768):
+            stats = dict(cache_n=cached, prompt_n=args.history - cached, finish="stop")
+            complete.return_value = (dict(content="426871"), stats)
+            self.assertEqual(prime(args, reuse=True), stats)
+            with self.assertRaises(RuntimeError):
+                prime(args)
+        for cached, fresh in [(0, 32768), (32256, 512), (32768, 1)]:
+            stats = dict(cache_n=cached, prompt_n=fresh, finish="stop")
+            complete.return_value = (dict(content="426871"), stats)
+            with self.assertRaises(RuntimeError):
+                prime(args, reuse=True)
 
     def test_long_draft_prompt_is_opt_in(self):
         long = task(LONG_CASE)
