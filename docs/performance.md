@@ -72,8 +72,9 @@ These [AM4 runs](results/am4-full-window.json) used fast prefill, the Q8_0 draft
 | `6d9dc27` | 196,608 | 69.85 s | 2,815 | 196,352 | 258 | 391 ms | 2/2 |
 | `6d9dc27` | 1,048,320 | 21 min 19 s | 820 | 1,048,064 | 258 | 1,326 ms | 2/2 |
 | `b1eb35c` | 1,048,320 | 21 min 22 s | 818 | 1,048,064 | 258 | 1,066 ms | 2/2 |
+| `61d7255` | 1,048,320 | 9 min 32 s | 1,834 | 1,048,064 | 258 | 645 ms | 2/2 |
 
-Each row covers one cold request and one edit. At `b1eb35c` the edit gathered selected KV rows directly from RAM. This avoided staging 7,280 MiB of complete layer data on that turn. The staging counter excludes the selected reads over PCIe. Both million-token runs peaked at 8,190 MiB of live KV in RAM and 1,638 MiB of GPU index data. They spent 490 and 482 seconds respectively pacing for temperature across both requests. Available system memory stayed above 19 GiB and swap usage did not increase.
+Each row covers one cold request and one edit. At `b1eb35c` the edit gathered selected KV rows directly from RAM. This avoided staging 7,280 MiB of complete layer data on that turn. The staging counter excludes the selected reads over PCIe. By `61d7255` the server could [exclude low-scoring keys](#adding-tokens-to-a-245760-token-history) during prefill. The three million-token runs peaked at 8,190 MiB of live KV in RAM and 1,638 MiB of GPU index data. They spent 490, 482 and 167 seconds respectively pacing for temperature across both requests. Available system memory stayed above 19 GiB and swap usage did not increase.
 
 The edit saved a long prefill because almost the whole prompt matched. Changing the system message or tool definitions near the beginning can lose that reuse. Retrieving one code in a repetitive log does not measure comprehension of a million tokens of source code.
 
@@ -86,6 +87,8 @@ The [capacity replay](../tools/replay.py) filled the last position with 1,048,44
 | `b1eb35c` | 0 | 22 min 51 s | 765 | 46.5 | 562 | 1,120 |
 
 At `b1eb35c` the two prefill times were within 1% of each other. Streaming left room for 2,025 more GPU expert slots. Each row is a single run, and the middle run produced different reasoning from the other two. Two short, low-priority kernel compilations also overlapped its prefill. The decode rates therefore include variation from the generated sequence and expert routing. The [measurements](results/am4-full-window.json) include request and response hashes, intermediate memory use and pause times. No run increased swap usage.
+
+A separate capacity replay at `61d7255` stopped when the external guard measured 89 °C at the junction. The last reported progress was 1,032,192 prompt tokens. This run has no final rate. The retrieval and edit test on the same build completed with a peak of 88 °C.
 
 #### Four branches of one cached log
 
@@ -183,6 +186,14 @@ In a [warm HTTP comparison](results/am4-long-draft.json) we replaced the questio
 | `85fcf07` | 88.6 | 126.7 | 153.3 | 158.4 | 139.8 | 168.6 |
 
 Automatic drafting accepted 82 of 105 proposals in 45 passes on each build. Depth four saved three more passes but needed 167 proposals. Source lookup was off. The newer build also changed the timing of concurrent admissions. Each server first answered all 14 branch questions correctly in bursts of four, two and eight requests. Repeated branches could reuse earlier answers' prompt checkpoints.
+
+On the 1,048,320-token log at `61d7255`, four concurrent branches retrieved the correct code in 3.89 seconds total. We then warmed the Rust prompt and repeated the same [draft check](results/am4-long-draft.json). All three 128-token responses matched, including the finish reason. Automatic depth was fastest in this one sequence. It verified 37 fewer proposals than depth three while needing four more target passes.
+
+| Draft depth | Decode, tok/s | Target passes | Accepted | Proposed |
+| --- | ---: | ---: | ---: | ---: |
+| Off | 47.5 | 127 | 0 | 0 |
+| Three | 67.2 | 47 | 80 | 138 |
+| Automatic | 79.2 | 51 | 76 | 101 |
 
 ### AM4 prefill and generation
 

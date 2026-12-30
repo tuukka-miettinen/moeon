@@ -810,6 +810,113 @@
         "elapsed_s": 1322.44,
         "status": 0
       }
+    },
+    {
+      "revision": "61d7255",
+      "profile": "fast",
+      "context": 1048576,
+      "kv_spill_gib": 8,
+      "kv_window_blocks": 32,
+      "cache_mib": 16384,
+      "effort": "none",
+      "trials": [
+        {
+          "target": 1048320,
+          "actual": 1048320,
+          "marker": 418023,
+          "percent": 5,
+          "initial_correct": true,
+          "correct": true,
+          "timing": {
+            "first_visible_ms": 571673.1329929898,
+            "turn_ms": 571705.7635500096,
+            "finish": "stop",
+            "prompt_n": 1048320,
+            "cache_n": 0,
+            "predicted_n": 3,
+            "shared_n": 0,
+            "decode_passes": 1,
+            "speculation": {
+              "passes": 1,
+              "proposed": 1,
+              "accepted": 1,
+              "mtp_proposed": 1,
+              "mtp_accepted": 1
+            },
+            "prompt_ms": 571638.997166,
+            "predicted_ms": 30.285261000000002,
+            "queue_ms": 0.058761,
+            "cached_text_n": 0,
+            "decode_tps": 66.03872424939642
+          },
+          "edit": {
+            "timing": {
+              "first_visible_ms": 644.5380150107667,
+              "turn_ms": 709.1599829727784,
+              "finish": "stop",
+              "prompt_n": 258,
+              "cache_n": 1048064,
+              "predicted_n": 5,
+              "shared_n": 0,
+              "decode_passes": 2,
+              "speculation": {
+                "passes": 2,
+                "proposed": 4,
+                "accepted": 2,
+                "mtp_proposed": 4,
+                "mtp_accepted": 2
+              },
+              "prompt_ms": 635.609824,
+              "predicted_ms": 63.471774999999994,
+              "queue_ms": 0.035311,
+              "cached_text_n": 1044754,
+              "decode_tps": 63.020137691123345
+            },
+            "correct": true,
+            "reused": true
+          },
+          "prefill_tps": 1833.8846810613504,
+          "pause_s": 166.797744958,
+          "passes": 68,
+          "peak_rpm": 1534
+        }
+      ],
+      "sampled_max_kv_bytes": 8587837440,
+      "sampled_max_index_bytes": 1717567488,
+      "final_stats": {
+        "speculation": {
+          "passes": 3,
+          "proposed": 5,
+          "accepted": 3,
+          "mtp_proposed": 5,
+          "mtp_accepted": 3
+        },
+        "prefix_cache_bytes": 13999200296,
+        "prefix_entries": 5,
+        "kv_spill_bytes": 8587837440,
+        "kv_index_bytes": 1717567488,
+        "kv_staged_bytes": 249980518400,
+        "kv_spill_written_bytes": 8587837440,
+        "thermal_pause_s": 166.797744958,
+        "vram_experts": 2880,
+        "prefix_hits": 1
+      },
+      "guard": {
+        "min_available_mib": 21410,
+        "swap_growth_mib": 0,
+        "peak_cpu": 78.125,
+        "peak_rpm": 1534,
+        "peak": {
+          "edge": 64.0,
+          "junction": 88.0,
+          "mem": 84.0
+        },
+        "error": null,
+        "frames": 24591,
+        "peak_vram_mib": 24550,
+        "elapsed_s": 628.73,
+        "status": 0
+      }
     }
   ],
   "streamed_decode": {
