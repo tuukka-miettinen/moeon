@@ -570,7 +570,7 @@ dependencies = [
 
 [[package]]
 name = "moeon"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -586,7 +586,7 @@ dependencies = [
 
 [[package]]
 name = "moeon-bench"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "moeon-core",
@@ -596,14 +596,14 @@ dependencies = [
 
 [[package]]
 name = "moeon-cache"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "rustc-hash",
 ]
 
 [[package]]
 name = "moeon-core"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -622,7 +622,7 @@ dependencies = [
 
 [[package]]
 name = "moeon-hip"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -632,7 +632,7 @@ dependencies = [
 
 [[package]]
 name = "moeon-router"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "half",
@@ -642,7 +642,7 @@ dependencies = [
 
 [[package]]
 name = "moeon-serve"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",

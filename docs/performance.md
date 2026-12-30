@@ -1,6 +1,6 @@
 # Performance notebook
 
-moeon 0.0.1 is under development. The main question is how long a coding agent waits for the next usable answer. A raw matrix rate, a fixed-history replay and a generated tool call measure different things.
+The main question is how long a coding agent waits for the next usable answer. A raw matrix rate, a fixed-history replay and a generated tool call measure different things.
 
 For AM4 and a dedicated RX 7900 XTX, start with [the AM4 profile](#am4-profile). See [AM4 prefill and generation](#am4-prefill-and-generation) for recent timings and [accuracy and speed on AM4](#accuracy-and-speed-on-am4) for the precision baseline. Older entries preserve the settings used for each measurement.
 

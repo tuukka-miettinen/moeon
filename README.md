@@ -2,7 +2,7 @@
 
 moeon is a Rust inference engine for coding agents. It runs [NemoChonk Nano 95B A7B](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) locally on **AM4 systems with DDR4 and a Radeon RX 7900 XTX**.
 
-**0.0.1 · in development** · [Setup](docs/setup.md) · [Pi and Hermes](docs/agents.md) · [How it works](docs/design.md) · [Benchmarks](docs/performance.md#accuracy-and-speed-on-am4)
+**v0.1.0 · source preview** · [Setup](docs/setup.md) · [Pi and Hermes](docs/agents.md) · [How it works](docs/design.md) · [Benchmarks](docs/performance.md#accuracy-and-speed-on-am4)
 
 <a id="getting-started-for-ai-agents"></a>
 
