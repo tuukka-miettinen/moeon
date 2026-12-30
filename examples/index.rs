@@ -1,6 +1,8 @@
 //! Exact sparse index comparison on artificial pages. The new selector
 //! must reproduce both membership and ordering, including all-tie rows.
 mod kv;
+#[path = "index/screen.rs"]
+mod screen;
 
 use anyhow::{Result, ensure};
 use moeon_core::thermal::Monitor;
@@ -58,6 +60,7 @@ fn main() -> Result<()> {
     if !moeon_hip::FP32 {
         check_mixed(&dev, table.addr(), index_offset, data.addr())?;
     }
+    screen::check(&dev, &mut monitor, &table, &data)?;
     for (count, len, tied) in [
         (7usize, 2052usize, false),
         (257, 2303, false),

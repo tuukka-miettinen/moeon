@@ -1,5 +1,6 @@
 //! Check that pausing a large append during index selection preserves
 //! the final state, an interior checkpoint and a short interactive stream.
+//! Pass `--long` to cross the long-context key filtering threshold.
 use anyhow::{Result, ensure};
 use moeon_core::{
     engine::{BetweenLayers, Config, Engine, Input},
@@ -82,23 +83,26 @@ fn probe(
     Ok(scores)
 }
 
-fn check(e: &mut Engine) -> Result<()> {
+fn check(e: &mut Engine, history: usize) -> Result<()> {
     let mut ids = vec![BOS];
-    for i in 0..8000 {
+    for i in 0.. {
         e.tokenizer.append(
             &format!("fn branch_{i:04}() -> usize {{ {i} * 5 }}\n"),
             &mut ids,
         );
+        if ids.len() >= history + 16384 {
+            break;
+        }
     }
     let mut base = e.state()?;
-    for chunk in ids[..65536].chunks(16384) {
+    for chunk in ids[..history].chunks(16384) {
         e.forward(&mut [Input {
             state: &mut base,
             ids: chunk,
             predict: false,
         }])?;
     }
-    let extension = &ids[65536..65536 + 16384];
+    let extension = &ids[history..history + 16384];
     let expected = probe(e, &base, extension, None)?;
     let mut hook = Interrupt {
         turns: 0,
@@ -134,14 +138,19 @@ fn check(e: &mut Engine) -> Result<()> {
 }
 
 fn main() -> Result<()> {
+    let history = match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
+        [] => 65536,
+        [arg] if arg == "--long" => 196608,
+        _ => anyhow::bail!("usage: interrupt [--long]"),
+    };
     let config = Config {
         hot: 128,
-        context: 98304,
+        context: history + 32768,
         batch: 16384,
         kv_spill: 1,
         kv_window: 1,
         ..Config::default()
     };
     let mut e = Engine::open(std::env::var("MOEON_MODEL")?.as_ref(), config)?;
-    e.with_gpu_experts(check)
+    e.with_gpu_experts(|e| check(e, history))
 }

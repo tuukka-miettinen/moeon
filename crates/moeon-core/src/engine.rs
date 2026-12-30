@@ -3,6 +3,7 @@ mod draft;
 mod host;
 mod index;
 mod scratch;
+mod screen;
 mod spill;
 mod tables;
 mod trace;
@@ -1694,13 +1695,16 @@ impl Pass<'_> {
                 | "mqa_sum4_gathered"
                 | "index_decode"
                 | "index_verify"
+                | "index_bounds"
+                | "index_probe"
                 | "index_packed"
                 | "index_packed_compact"
                 | "filter_norm"
                 | "column_prefill"
                 | "column_split"
                 | "staged_pairs" => 128,
-                "routes_wave" => 32,
+                "index_reset" | "routes_wave" => 32,
+                "index_sample" | "index_certify" | "index_prefix" => 1024,
                 k if k.starts_with("index_cached") => 1024,
                 _ => 256,
             };

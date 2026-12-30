@@ -91,6 +91,9 @@ KERNEL void smoke(Args a){
 #include "recurrent.h"
 #include "attention.h"
 #include "index.h"
+#ifndef MOEON_FP32
+#include "screen.h"
+#endif
 #include "packed.h"
 #include "tiles.h"
 #include "panels.h"

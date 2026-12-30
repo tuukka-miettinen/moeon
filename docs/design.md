@@ -48,6 +48,16 @@ The target and draft search the same page layout. An optional parallel page tabl
 
 Long prompts pack previously stored index keys at the cache precision and preserve the current keys at FP32. For small groups of long queries, the GPU computes score histograms in parallel over groups of 8,192 positions. It resolves the threshold one byte at a time and emits positions in the original lane order, including ties. The `index` and `split_attention` examples compare the results with the reference kernels.
 
+For one prompt with at least 196,608 visible positions and 128 new rows, [the long-context search](../crates/moeon-core/src/engine/screen.rs) can rule out keys before computing every FP32 score. It uses spare scratch space and falls back to the full search if it cannot fit a stripe and its retry buffers.
+
+1. For each query and key, reconstruct a vector from signed bytes and one FP32 scale. Keep upper bounds on the vector norms and the measured reconstruction errors. An integer dot product of 128 signed levels with magnitude at most 127 fits exactly in FP32.
+2. With original vectors `q, k` and reconstructions `Q, K`, the absolute dot product error is at most `‖q‖ ‖k−K‖ + ‖q−Q‖ ‖K‖`. Clamping at zero cannot increase this error. Add the four bounds weighted by the absolute gate values. The [GPU kernels](../crates/moeon-hip/kernels/screen.h) check the inflated norms, add a rounding allowance of `2^-15 ‖q‖ ‖K‖` per head and include a positive floor for underflow. Invalid inputs or a failed norm check disable filtering.
+3. An 8,192-key sample suggests a cutoff. Each causal key whose upper bound reaches that cutoff stays in the candidate list. Score these keys again with the original FP32 operations in the original reduction order. Keep the result only when the exact 2,048th score strictly exceeds the cutoff. This includes every possible tie. Fewer than 2,048 or more than 32,768 candidates also force a full search of that row.
+
+The [index test](../examples/index/screen.rs) checks the omitted keys individually against the original scores. It also checks the final ordered positions for partial stripes, equal scores, negative gates, out-of-range values and a deliberately undersized candidate set.
+
+Run `cargo run --locked --release --example interrupt -- --long` with `MOEON_MODEL` and `MOEON_MTP` to check a 16,384-token append to a 196,608-token history while a second conversation decodes between search stripes.
+
 ## How to verify a change
 
 - Run `cargo test --workspace --locked` for the CPU tests. Test changed kernels on the GPU against their reference implementations with uneven shapes and partial groups.

@@ -22,6 +22,14 @@ pub(super) struct Search<'a> {
     pub interrupt: Option<&'a mut dyn super::BetweenLayers>,
 }
 
+impl Search<'_> {
+    pub(super) fn pause(&mut self, done: usize, count: usize, visible: usize) -> bool {
+        done < count
+            && (done - self.first) * visible >= 128 << 20
+            && self.interrupt.as_mut().is_some_and(|h| h.ready())
+    }
+}
+
 struct Packed {
     queries: u64,
     keys: u64,
@@ -189,6 +197,9 @@ impl Pass<'_> {
         mut search: Search<'_>,
     ) -> Result<usize> {
         let mq = &self.scratch.mqa;
+        if let Some(done) = self.screen_keys(m, scores, words, fresh, &mut search)? {
+            return Ok(done);
+        }
         // Save the inputs once for all stripes. The history is already
         // rounded to FP16. Keep the new rows and the gates at FP32.
         let mut projection = mq.proj;
@@ -357,10 +368,7 @@ impl Pass<'_> {
             // Make progress even if staging and projecting the inputs
             // already took a full turn. Finish the current stripe first.
             let done = start + n;
-            if done < self.count
-                && (done - search.first) * visible >= 128 << 20
-                && search.interrupt.as_mut().is_some_and(|h| h.ready())
-            {
+            if search.pause(done, self.count, visible) {
                 return Ok(done);
             }
         }

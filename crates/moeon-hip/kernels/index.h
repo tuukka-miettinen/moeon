@@ -32,6 +32,10 @@ template<bool Indexed> DEVICE IndexSource index_source(Sequence seq,u32 layer,u3
     return {position(seq,layer,j)+512,KV};
 }
 
+DEVICE IndexSource cached_index(Sequence seq,u32 layer,u32 j,u64 offset){
+    return offset?index_source<true>(seq,layer,j,offset):index_source<false>(seq,layer,j,0);
+}
+
 template<bool Indexed> DEVICE void score_keys(Args a){
     int t=gy(), lane=tid()&31;
     Row row=a.at<Row>(1)[t];
@@ -311,22 +315,22 @@ KERNEL WG256 void index_long_emit(Args a){index_parts<2>(a);}
 // Keep one query in registers for all four radix passes and emission.
 // Split each reference lane's strided walk into four consecutive pieces.
 // The score stride can be larger than the live range of this stripe.
-template<int Items> DEVICE void choose_cached(Args a){
+// For a prefiltered row, keys are already arranged in reference
+// visitation order, transposed into 256-wide stripes. Return the
+// threshold as well as the positions so the caller can check omissions.
+template<int Items,bool Filtered=false>
+DEVICE u32 rank_cached(u32 n,const u32 GLOBAL* keys,u32 GLOBAL* dst,
+                       const u32 GLOBAL* ids=nullptr){
     static_assert(Items<=64);
     SHARED u32 count[8][256], prefix, remaining, sums[32], offset[256];
-    const u32 t=gx(), col=tid()%256, part=tid()/256;
-    Row r=a.at<Row>(1)[t];
-    Sequence s=a.at<Sequence>(0)[r.sequence];
-    const u32 n=s.history+r.offset+1;
-    if(n<=2048)return;
-    const auto keys=a.at<u32>(2)+t*a.n[0];
-    auto dst=a.at<u32>(3)+2048*t;
+    const u32 col=tid()%256, part=tid()/256;
     const u32 first=col+256*part*Items;
+    const u32 rank=Filtered?(col*4+part)*Items:first;
+    constexpr u32 step=Filtered?1:256;
     u32 v[Items];
     #pragma unroll
     for(int i=0;i<Items;i++){
-        u32 j=first+256*i;
-        v[i]=j<n?keys[j]:0;
+        v[i]=rank+step*i<n?keys[first+256*i]:0;
     }
     if(!tid()){prefix=0;remaining=2048;}
     u32 mask=0;
@@ -337,7 +341,7 @@ template<int Items> DEVICE void choose_cached(Args a){
         u32 seek=prefix, need=remaining;
         #pragma unroll
         for(int i=0;i<Items;i++){
-            if((v[i]&mask)==seek && first+256*i<n)
+            if((v[i]&mask)==seek && rank+step*i<n)
                 __atomic_fetch_add(count[(tid()/32)%8]+((v[i]>>shift)&255),1u,__ATOMIC_RELAXED);
         }
         sync_lds();
@@ -359,7 +363,7 @@ template<int Items> DEVICE void choose_cached(Args a){
     u32 threshold=prefix,counts=0;
     #pragma unroll
     for(int i=0;i<Items;i++){
-        counts+=(v[i]>threshold)+((v[i]==threshold && first+256*i<n)<<16);
+        counts+=(v[i]>threshold)+((v[i]==threshold && rank+step*i<n)<<16);
     }
     count[part][col]=counts;
     sync_lds();
@@ -377,10 +381,22 @@ template<int Items> DEVICE void choose_cached(Args a){
     u32 base=before&65535, tie=2048-remaining+(before>>16);
     #pragma unroll
     for(int i=0;i<Items;i++){
-        u32 j=first+256*i;
-        if(v[i]>threshold)dst[base++]=j;
-        else if(v[i]==threshold && tie<2048 && j<n)dst[tie++]=j;
+        u32 j=rank+step*i;
+        if(v[i]>threshold)dst[base++]=Filtered?ids[j]:j;
+        else if(v[i]==threshold && tie<2048 && j<n)dst[tie++]=Filtered?ids[j]:j;
     }
+    return threshold;
+}
+
+template<int Items> DEVICE void choose_cached(Args a){
+    const u32 t=gx();
+    Row r=a.at<Row>(1)[t];
+    Sequence s=a.at<Sequence>(0)[r.sequence];
+    const u32 n=s.history+r.offset+1;
+    if(n<=2048)return;
+    const auto keys=a.at<u32>(2)+t*a.n[0];
+    auto dst=a.at<u32>(3)+2048*t;
+    rank_cached<Items>(n,keys,dst);
 }
 KERNEL __attribute__((amdgpu_flat_work_group_size(1024,1024)))
 void index_cached4(Args a){choose_cached<4>(a);}
@@ -499,8 +515,7 @@ template<int Rows,int Keys,int Lanes> DEVICE void decode_scores(Args a){
     u32 base=(gx()*(128/Lanes)+tid()/Lanes)*Keys;
     if(end<=2048||base>=end)return;
 
-    auto src=a.p[6]?index_source<true>(seq,a.n[0],base,a.p[6])
-                   :index_source<false>(seq,a.n[0],base,0);
+    auto src=cached_index(seq,a.n[0],base,a.p[6]);
     float keys[Keys][Parts][4];
     #pragma unroll
     for(int j=0;j<Keys;j++){
