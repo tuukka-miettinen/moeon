@@ -1,0 +1,787 @@
+{
+  "date": "2026-12-30",
+  "baseline": "538b625",
+  "hardware": "Ryzen 7 5700X, 96 GiB DDR4-3200, RX 7900 XTX 24 GiB, 283 W",
+  "profile": "Moeon (fast-scaled-q8)",
+  "guards": "Automatic thermal management and independent supervisor active. No swap growth in completed comparisons.",
+  "measurement": "Local instrumented A/B builds. No network or model load in these timings. All wall times include cooling.",
+  "mixed": {
+    "binary_sha256": "fe91a54967096374a5dff3a4396b9ffb4578a48c265cb50c7a9a65ed43a74d71",
+    "configuration": "Batch limit 16384, 128 hot experts per routed layer, RAM KV budget 1 GiB, KV window 1 block, GPU target override 82 C. AM4 CPU/GPU routing, local profile, Q8 draft.",
+    "protocol": "Synthetic Rust prefix. Each case warms once, clears borrowed slots and restores the same expert policy and permanent cache before each measurement. Order before, after, after, before. All times cover only the packed append, excluding cache restoration and continuation checks.",
+    "correctness": "Compared all final-row FP32 scores, branches at internal cuts where available, follow-up rows and three draft proposals per conversation, bit for bit. Counts per case cover one full check. Expert traffic includes follow-ups unless marked as the append. Staged bytes exclude direct gathers.",
+    "per_sweep_fp32": 28835840,
+    "per_sweep_drafts": 123,
+    "matched": true,
+    "cases": [
+      {
+        "history": [
+          245760,
+          245797
+        ],
+        "append": [
+          5,
+          12
+        ],
+        "fp32_logits": 1310720,
+        "draft_ids": 6,
+        "expert_pairs_copied": 213,
+        "full_check_traffic": {
+          "copies": 322,
+          "resident": 6832,
+          "cpu_rows": 502
+        },
+        "before": [
+          {
+            "wall_ms": 73.215,
+            "active_ms": 64.791,
+            "pause_ms": 8.425,
+            "staged_layer_bytes": 0
+          },
+          {
+            "wall_ms": 71.857,
+            "active_ms": 63.149,
+            "pause_ms": 8.708,
+            "staged_layer_bytes": 0
+          }
+        ],
+        "after": [
+          {
+            "wall_ms": 65.644,
+            "active_ms": 56.957,
+            "pause_ms": 8.688,
+            "staged_layer_bytes": 0
+          },
+          {
+            "wall_ms": 65.934,
+            "active_ms": 57.362,
+            "pause_ms": 8.573,
+            "staged_layer_bytes": 0
+          }
+        ]
+      },
+      {
+        "history": [
+          245760,
+          245797
+        ],
+        "append": [
+          9,
+          19
+        ],
+        "fp32_logits": 1572864,
+        "draft_ids": 6,
+        "expert_pairs_copied": 295,
+        "full_check_traffic": {
+          "copies": 389,
+          "resident": 11103,
+          "cpu_rows": 548
+        },
+        "before": [
+          {
+            "wall_ms": 100.613,
+            "active_ms": 87.022,
+            "pause_ms": 13.59,
+            "staged_layer_bytes": 0
+          },
+          {
+            "wall_ms": 105.472,
+            "active_ms": 88.279,
+            "pause_ms": 17.193,
+            "staged_layer_bytes": 0
+          }
+        ],
+        "after": [
+          {
+            "wall_ms": 81.138,
+            "active_ms": 72.711,
+            "pause_ms": 8.427,
+            "staged_layer_bytes": 0
+          },
+          {
+            "wall_ms": 81.469,
+            "active_ms": 72.91,
+            "pause_ms": 8.559,
+            "staged_layer_bytes": 0
+          }
+        ]
+      },
+      {
+        "history": [
+          245760,
+          245797
+        ],
+        "append": [
+          32,
+          17
+        ],
+        "fp32_logits": 1572864,
+        "draft_ids": 6,
+        "expert_pairs_copied": 331,
+        "full_check_traffic": {
+          "copies": 410,
+          "resident": 16725,
+          "cpu_rows": 570
+        },
+        "before": [
+          {
+            "wall_ms": 167.55,
+            "active_ms": 132.213,
+            "pause_ms": 35.338,
+            "staged_layer_bytes": 922746880
+          },
+          {
+            "wall_ms": 170.093,
+            "active_ms": 134.319,
+            "pause_ms": 35.774,
+            "staged_layer_bytes": 922746880
+          }
+        ],
+        "after": [
+          {
+            "wall_ms": 147.748,
+            "active_ms": 108.474,
+            "pause_ms": 39.274,
+            "staged_layer_bytes": 0
+          },
+          {
+            "wall_ms": 139.611,
+            "active_ms": 109.741,
+            "pause_ms": 29.869,
+            "staged_layer_bytes": 0
+          }
+        ]
+      },
+      {
+        "history": [
+          0,
+          245797
+        ],
+        "append": [
+          7,
+          28
+        ],
+        "fp32_logits": 1310720,
+        "draft_ids": 6,
+        "expert_pairs_copied": 401,
+        "full_check_traffic": {
+          "copies": 469,
+          "resident": 11432,
+          "cpu_rows": 598
+        },
+        "before": [
+          {
+            "wall_ms": 156.8,
+            "active_ms": 118.114,
+            "pause_ms": 38.686,
+            "staged_layer_bytes": 922746880
+          },
+          {
+            "wall_ms": 147.608,
+            "active_ms": 121.841,
+            "pause_ms": 25.767,
+            "staged_layer_bytes": 922746880
+          }
+        ],
+        "after": [
+          {
+            "wall_ms": 104.579,
+            "active_ms": 87.141,
+            "pause_ms": 17.438,
+            "staged_layer_bytes": 0
+          },
+          {
+            "wall_ms": 103.52,
+            "active_ms": 86.322,
+            "pause_ms": 17.198,
+            "staged_layer_bytes": 0
+          }
+        ]
+      },
+      {
+        "history": [
+          245760,
+          245797
+        ],
+        "append": [
+          43,
+          84
+        ],
+        "fp32_logits": 1572864,
+        "draft_ids": 6,
+        "expert_pairs_copied": 504,
+        "full_check_traffic": {
+          "copies": 560,
+          "resident": 36771,
+          "cpu_rows": 909
+        },
+        "before": [
+          {
+            "wall_ms": 276.034,
+            "active_ms": 237.147,
+            "pause_ms": 38.888,
+            "staged_layer_bytes": 922746880
+          },
+          {
+            "wall_ms": 267.588,
+            "active_ms": 236.09,
+            "pause_ms": 31.498,
+            "staged_layer_bytes": 922746880
+          }
+        ],
+        "after": [
+          {
+            "wall_ms": 206.582,
+            "active_ms": 175.71,
+            "pause_ms": 30.872,
+            "staged_layer_bytes": 922746880
+          },
+          {
+            "wall_ms": 204.037,
+            "active_ms": 177.2,
+            "pause_ms": 26.836,
+            "staged_layer_bytes": 922746880
+          }
+        ]
+      },
+      {
+        "history": [
+          245760,
+          245797,
+          246026,
+          245760,
+          245797,
+          246026,
+          245760,
+          245797
+        ],
+        "append": [
+          1,
+          17,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1
+        ],
+        "fp32_logits": 4456448,
+        "draft_ids": 24,
+        "expert_pairs_copied": 184,
+        "full_check_traffic": {
+          "copies": 348,
+          "resident": 13879,
+          "cpu_rows": 397
+        },
+        "before": [
+          {
+            "wall_ms": 96.232,
+            "active_ms": 79.032,
+            "pause_ms": 17.2,
+            "staged_layer_bytes": 0
+          },
+          {
+            "wall_ms": 85.771,
+            "active_ms": 77.325,
+            "pause_ms": 8.446,
+            "staged_layer_bytes": 0
+          }
+        ],
+        "after": [
+          {
+            "wall_ms": 81.467,
+            "active_ms": 72.794,
+            "pause_ms": 8.673,
+            "staged_layer_bytes": 0
+          },
+          {
+            "wall_ms": 81.871,
+            "active_ms": 73.257,
+            "pause_ms": 8.614,
+            "staged_layer_bytes": 0
+          }
+        ]
+      },
+      {
+        "history": [
+          0,
+          245797,
+          0
+        ],
+        "append": [
+          5,
+          18,
+          2
+        ],
+        "fp32_logits": 1835008,
+        "draft_ids": 9,
+        "expert_pairs_copied": 281,
+        "full_check_traffic": {
+          "copies": 386,
+          "resident": 9729,
+          "cpu_rows": 462
+        },
+        "before": [
+          {
+            "wall_ms": 91.804,
+            "active_ms": 74.637,
+            "pause_ms": 17.167,
+            "staged_layer_bytes": 0
+          },
+          {
+            "wall_ms": 82.24,
+            "active_ms": 73.526,
+            "pause_ms": 8.714,
+            "staged_layer_bytes": 0
+          }
+        ],
+        "after": [
+          {
+            "wall_ms": 74.941,
+            "active_ms": 66.361,
+            "pause_ms": 8.58,
+            "staged_layer_bytes": 0
+          },
+          {
+            "wall_ms": 75.155,
+            "active_ms": 66.672,
+            "pause_ms": 8.483,
+            "staged_layer_bytes": 0
+          }
+        ]
+      },
+      {
+        "history": [
+          245760,
+          245797
+        ],
+        "append": [
+          128,
+          129
+        ],
+        "fp32_logits": 1572864,
+        "draft_ids": 6,
+        "expert_pairs_copied": 710,
+        "full_check_traffic": {
+          "copies": 748,
+          "resident": 70277,
+          "cpu_rows": 1210
+        },
+        "before": [
+          {
+            "wall_ms": 468.12,
+            "active_ms": 424.162,
+            "pause_ms": 43.958,
+            "staged_layer_bytes": 922746880
+          },
+          {
+            "wall_ms": 480.291,
+            "active_ms": 427.123,
+            "pause_ms": 53.169,
+            "staged_layer_bytes": 922746880
+          }
+        ],
+        "after": [
+          {
+            "wall_ms": 232.269,
+            "active_ms": 192.816,
+            "pause_ms": 39.452,
+            "staged_layer_bytes": 922746880
+          },
+          {
+            "wall_ms": 244.672,
+            "active_ms": 188.87,
+            "pause_ms": 55.803,
+            "staged_layer_bytes": 922746880
+          }
+        ]
+      },
+      {
+        "history": [
+          245760,
+          245797,
+          246026,
+          245760
+        ],
+        "append": [
+          257,
+          233,
+          128,
+          173
+        ],
+        "fp32_logits": 3145728,
+        "draft_ids": 12,
+        "expert_pairs_copied": 1044,
+        "full_check_traffic": {
+          "copies": 1168,
+          "resident": 213616,
+          "cpu_rows": 2460
+        },
+        "before": [
+          {
+            "wall_ms": 1239.919,
+            "active_ms": 1108.805,
+            "pause_ms": 131.115,
+            "staged_layer_bytes": 922746880
+          },
+          {
+            "wall_ms": 1200.934,
+            "active_ms": 1091.086,
+            "pause_ms": 109.849,
+            "staged_layer_bytes": 922746880
+          }
+        ],
+        "after": [
+          {
+            "wall_ms": 407.817,
+            "active_ms": 320.936,
+            "pause_ms": 86.882,
+            "staged_layer_bytes": 922746880
+          },
+          {
+            "wall_ms": 397.533,
+            "active_ms": 315.286,
+            "pause_ms": 82.247,
+            "staged_layer_bytes": 922746880
+          }
+        ]
+      },
+      {
+        "history": [
+          245760,
+          245797,
+          246026,
+          245760,
+          245797
+        ],
+        "append": [
+          1,
+          133,
+          67,
+          259,
+          6
+        ],
+        "fp32_logits": 3407872,
+        "draft_ids": 15,
+        "expert_pairs_copied": 870,
+        "full_check_traffic": {
+          "copies": 990,
+          "resident": 129164,
+          "cpu_rows": 1804
+        },
+        "before": [
+          {
+            "wall_ms": 729.946,
+            "active_ms": 690.484,
+            "pause_ms": 39.462,
+            "staged_layer_bytes": 922746880
+          },
+          {
+            "wall_ms": 735.82,
+            "active_ms": 682.801,
+            "pause_ms": 53.019,
+            "staged_layer_bytes": 922746880
+          }
+        ],
+        "after": [
+          {
+            "wall_ms": 317.9,
+            "active_ms": 257.644,
+            "pause_ms": 60.256,
+            "staged_layer_bytes": 922746880
+          },
+          {
+            "wall_ms": 315.3,
+            "active_ms": 258.544,
+            "pause_ms": 56.756,
+            "staged_layer_bytes": 922746880
+          }
+        ]
+      },
+      {
+        "history": [
+          0,
+          245797,
+          0,
+          245760,
+          0
+        ],
+        "append": [
+          16,
+          147,
+          72,
+          153,
+          31
+        ],
+        "fp32_logits": 3932160,
+        "draft_ids": 15,
+        "expert_pairs_copied": 1168,
+        "full_check_traffic": {
+          "copies": 1355,
+          "resident": 116861,
+          "cpu_rows": 2505
+        },
+        "before": [
+          {
+            "wall_ms": 575.348,
+            "active_ms": 523.016,
+            "pause_ms": 52.332,
+            "staged_layer_bytes": 922746880
+          },
+          {
+            "wall_ms": 560.775,
+            "active_ms": 520.601,
+            "pause_ms": 40.175,
+            "staged_layer_bytes": 922746880
+          }
+        ],
+        "after": [
+          {
+            "wall_ms": 298.276,
+            "active_ms": 255.003,
+            "pause_ms": 43.273,
+            "staged_layer_bytes": 922746880
+          },
+          {
+            "wall_ms": 289.645,
+            "active_ms": 254.892,
+            "pause_ms": 34.752,
+            "staged_layer_bytes": 922746880
+          }
+        ]
+      },
+      {
+        "history": [
+          245760,
+          245797
+        ],
+        "append": [
+          2048,
+          2048
+        ],
+        "fp32_logits": 1572864,
+        "draft_ids": 6,
+        "expert_pairs_copied": 1977,
+        "full_check_traffic": {
+          "copies": 2034,
+          "resident": 1052269,
+          "cpu_rows": 6051
+        },
+        "before": [
+          {
+            "wall_ms": 5874.473,
+            "active_ms": 5262.526,
+            "pause_ms": 611.947,
+            "staged_layer_bytes": 922746880
+          },
+          {
+            "wall_ms": 5887.101,
+            "active_ms": 5260.346,
+            "pause_ms": 626.755,
+            "staged_layer_bytes": 922746880
+          }
+        ],
+        "after": [
+          {
+            "wall_ms": 1593.965,
+            "active_ms": 1185.888,
+            "pause_ms": 408.078,
+            "staged_layer_bytes": 922746880
+          },
+          {
+            "wall_ms": 1583.224,
+            "active_ms": 1198.466,
+            "pause_ms": 384.757,
+            "staged_layer_bytes": 922746880
+          }
+        ]
+      },
+      {
+        "history": [
+          245760,
+          245797
+        ],
+        "append": [
+          4096,
+          4096
+        ],
+        "fp32_logits": 1572864,
+        "draft_ids": 6,
+        "expert_pairs_copied": 2450,
+        "full_check_traffic": {
+          "copies": 2539,
+          "resident": 2105778,
+          "cpu_rows": 6937
+        },
+        "before": [
+          {
+            "wall_ms": 11828.333,
+            "active_ms": 10454.908,
+            "pause_ms": 1373.425,
+            "staged_layer_bytes": 922746880
+          },
+          {
+            "wall_ms": 11798.416,
+            "active_ms": 10437.261,
+            "pause_ms": 1361.155,
+            "staged_layer_bytes": 922746880
+          }
+        ],
+        "after": [
+          {
+            "wall_ms": 2903.846,
+            "active_ms": 2206.16,
+            "pause_ms": 697.686,
+            "staged_layer_bytes": 922746880
+          },
+          {
+            "wall_ms": 2949.688,
+            "active_ms": 2198.026,
+            "pause_ms": 751.662,
+            "staged_layer_bytes": 922746880
+          }
+        ]
+      }
+    ]
+  },
+  "gpu_experts": {
+    "resident": {
+      "binary_sha256": "3ccfb09ed2c36920ce522eac9c5129388bb3bba09978f59d2f109bc314f7db58",
+      "cases_passed": 12,
+      "note": "Same synthetic history, GPU expert arithmetic throughout. Cache warmed across runs, so these timings are illustrative. Two 4096-row appends measured together.",
+      "before_ms": [
+        11815.265,
+        11706.028
+      ],
+      "after_ms": [
+        3099.787,
+        3104.825
+      ]
+    },
+    "ram": {
+      "binary_sha256": "3ccfb09ed2c36920ce522eac9c5129388bb3bba09978f59d2f109bc314f7db58",
+      "cases_passed": 12,
+      "note": "Same synthetic history, GPU expert arithmetic throughout. Cache warmed across runs, so these timings are illustrative. Two 4096-row appends measured together.",
+      "before_ms": [
+        12026.383,
+        11999.367
+      ],
+      "after_ms": [
+        3152.216,
+        3120.728
+      ]
+    }
+  },
+  "adaptive_pacing": {
+    "binary_sha256": "52dee9265a6060f6a42d34866a1b60cc8903cbbb8710d389ee57d08a252f2fdb",
+    "protocol": "Fixed 16360-token input with a diagnostic GPU target of 84 C, 174 hot experts per routed layer. Five controls and two trials of the selected checkpoint policy interleaved with other prototypes in a 23-run stress test. Same input, restored cache and power limit. Overshoot is the largest hotspot excess at monitor checks above the active prefill threshold. No HTTP traffic.",
+    "runs": [
+      {
+        "position": 1,
+        "adaptive": false,
+        "wall_tps": 4099.8,
+        "active_tps": 4993.9,
+        "pause_ms": 714.41,
+        "checkpoints": 1004,
+        "reads": 333,
+        "max_overshoot_c": 4,
+        "score_hash": "b0c7eeae4186e4e5"
+      },
+      {
+        "position": 2,
+        "adaptive": true,
+        "wall_tps": 3869.6,
+        "active_tps": 4925.7,
+        "pause_ms": 906.5,
+        "checkpoints": 1671,
+        "reads": 426,
+        "max_overshoot_c": 3,
+        "score_hash": "b0c7eeae4186e4e5"
+      },
+      {
+        "position": 6,
+        "adaptive": false,
+        "wall_tps": 4016.7,
+        "active_tps": 4956.0,
+        "pause_ms": 771.94,
+        "checkpoints": 1004,
+        "reads": 327,
+        "max_overshoot_c": 4,
+        "score_hash": "b0c7eeae4186e4e5"
+      },
+      {
+        "position": 12,
+        "adaptive": false,
+        "wall_tps": 4066.7,
+        "active_tps": 4964.0,
+        "pause_ms": 727.26,
+        "checkpoints": 1004,
+        "reads": 332,
+        "max_overshoot_c": 4,
+        "score_hash": "b0c7eeae4186e4e5"
+      },
+      {
+        "position": 18,
+        "adaptive": false,
+        "wall_tps": 3993.6,
+        "active_tps": 4952.8,
+        "pause_ms": 793.35,
+        "checkpoints": 1004,
+        "reads": 330,
+        "max_overshoot_c": 3,
+        "score_hash": "b0c7eeae4186e4e5"
+      },
+      {
+        "position": 22,
+        "adaptive": true,
+        "wall_tps": 3851.1,
+        "active_tps": 4876.4,
+        "pause_ms": 893.17,
+        "checkpoints": 1764,
+        "reads": 445,
+        "max_overshoot_c": 3,
+        "score_hash": "b0c7eeae4186e4e5"
+      },
+      {
+        "position": 23,
+        "adaptive": false,
+        "wall_tps": 3931.3,
+        "active_tps": 4937.6,
+        "pause_ms": 848.13,
+        "checkpoints": 1004,
+        "reads": 325,
+        "max_overshoot_c": 5,
+        "score_hash": "b0c7eeae4186e4e5"
+      }
+    ]
+  },
+  "verification": {
+    "candidate": "1e531dd",
+    "mixed_search": "9205c23",
+    "note": "Final source checks used release-mode examples on the same GPU. Adaptive pacing on for both precision profiles and the KV check. The benchmark controls used separate instrumented binaries.",
+    "fast": {
+      "matched_fp32_logits": 12845056,
+      "greedy_choices": 3,
+      "draft_ids": 30
+    },
+    "accurate": {
+      "matched_fp32_logits": 12845056,
+      "greedy_choices": 3,
+      "draft_ids": 30
+    },
+    "index": {
+      "ordered_matches": 14,
+      "matches_with_nonzero_start": 8,
+      "max_tested_positions": 1048576
+    },
+    "resident_vs_spilled": {
+      "matched_fp32_logits": 4456448,
+      "draft_ids": 3
+    },
+    "example_sha256": {
+      "index": "b4d6aea36dfe6b30b99cd012da068675d0503ebc36fc23f34280346c26aaf6c7",
+      "spill": "e3680885518b05826997608af7449d54eb478515f2c415eea6ee8a8b87e8bb63",
+      "precision": "b7e3e9f09e287f99954b4923351c19f233a7ef579363749bdd182615336553de"
+    }
+  }
+}

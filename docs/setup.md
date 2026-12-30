@@ -1,4 +1,4 @@
-# Set up moeon on AM4
+# Set up Moeon on AM4
 
 Extract the source archive or use a checkout of the version you want to test. Run the [quick start](../README.md#quick-start) from that directory with an idle RX 7900 XTX. Run the server, smoke test and standalone benchmarks one at a time.
 
@@ -54,6 +54,18 @@ The smoke test checks generation, packed sessions, prefix restoration and retrie
 sh examples/am4-xtx.sh --port 8080
 ```
 
+The [AM4 launcher](../examples/am4-xtx.sh) configures the raw `serve` command for a dedicated 24 GiB GPU. Both start on `127.0.0.1:8080` with eight slots, a 65,536-token context per conversation and the default Moeon profile.
+
+| Setting | AM4 launcher | Direct `moeon serve nemochonk` |
+|---|---:|---:|
+| Maximum tokens in a batch | 16,384 | 2,048 |
+| Average resident experts per routed layer | 174 | 144 |
+| Prefix retention budget | 512 MiB | 1,024 MiB |
+| CPU temperature monitoring | On | Off in standard mode |
+| Adaptive neural drafting with a draft head | On | Off |
+
+The launcher supplies `--batch`, `--hot` and `--cache-mib`. Set `MOEON_BATCH`, `MOEON_HOT` and `MOEON_CACHE_MIB` before running it to change those values. Other options such as `--port`, `--slots`, `--context` and `--prefill` go directly after the script name. To see the underlying options, run `target/release/moeon serve --help`.
+
 Keep the API on loopback because it has no authentication. After loading, try a request from a second terminal.
 
 ```sh
@@ -75,7 +87,7 @@ For speculative decoding, download the [Unsloth Q8_0 draft head](https://hugging
 export MOEON_MTP=/path/to/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf
 ```
 
-The separate GGUF needs the 41-block layout with the prediction layer at block 40. The loader checks its tokenizer and both shared vocabulary matrices. Allow about 1.68 GiB of extra VRAM plus one extra KV layer. The target model verifies proposals. Unset `MOEON_MTP` to use source lookup alone.
+The separate GGUF needs the 41-block layout with the prediction layer at block 40. The loader checks its tokenizer and both shared vocabulary matrices. Allow about 1.68 GiB of extra VRAM plus one extra KV layer. The target model verifies proposals. The AM4 launcher enables [adaptive drafting](agents.md#checking-speculative-output) for single greedy requests. Leave `MOEON_MTP` unset to use source lookup alone.
 
 ### Image input
 
@@ -87,7 +99,7 @@ sh examples/am4-xtx.sh --mmproj /path/to/mmproj-NemoChonk-Nano-95B-A7B-Preview-B
 
 Check for `"vision": true` in `/health`. The projector adds about 3.2 GiB of pinned system RAM. GPU weight and activation buffers are temporary. Decoded image data and embeddings share a separate 256 MiB cache. The server checks the original compressed bytes for an exact match and keeps different images separate in the prefix cache. `/stats` counts fresh encodings in `image_projections`.
 
-Send a user or tool message with an array of content parts. For example, from a second terminal run
+Send a user or tool message with an array of content parts. Save a screenshot as `screenshot.png` and run the following in a second terminal.
 
 ```sh
 python3 - screenshot.png <<'PY'
@@ -117,19 +129,19 @@ The preprocessing and model layout follow the [MIT-licensed Pyroclast reference]
 
 ### Keeping older live KV pages in RAM
 
-For long conversations on a machine with spare system RAM, try
+On a machine with spare system RAM, this command expands the context limit. For repeated edits near the end of a full window, use the larger prefix budget below.
 
 ```sh
 sh examples/am4-xtx.sh --context 1048576 --kv-spill 8 --kv-window 32
 ```
 
-`--kv-spill` sets a shared budget in GiB of **page-locked host RAM**. The default is zero. `--kv-window` counts blocks of 4,096 tokens per live conversation. The default keeps at least eight recent blocks on the GPU. At the start of each pass the engine can move complete older blocks into the remaining budget. If the budget fills, later blocks stay in VRAM. Reserve space for the model, the operating system, your other applications and any inactive prefix cache before choosing this budget.
+`--kv-spill` sets a shared budget in GiB of **page-locked host RAM**. The default is zero. `--kv-window` accepts 1–256 blocks of 4,096 tokens per live conversation. The default keeps at least eight recent blocks on the GPU. At the start of each pass the engine can move complete older blocks into the remaining budget. If the budget fills, later blocks stay in VRAM. Reserve space for the model, the operating system, your other applications and any inactive prefix cache before choosing this budget.
 
 The example keeps at least 131,072 recent positions in VRAM and allows up to 8 GiB in host RAM. The engine copies KV bytes without converting them. When space permits, the GPU keeps a copy of the index keys for each transferred block. Those keys occupy one fifth of the block, so 8 GiB of live host pages can save about 6.4 GiB of GPU payload before temporary buffers and allocation overhead.
 
-Budget additional RAM beyond the 50 GiB text-only requirement. In the [v0.1.0 full-window check](performance.md#full-window-retrieval-and-edits), the 96 GiB host started with about 76 GiB available and reached a low of 20.7 GiB. This run used the draft head, 8 GiB for KV spill and the prefix budget below. The 82 °C pacing target on that machine allowed a brief 88 °C junction peak. A pacing target can be exceeded. The launcher defaults to 79 °C.
+Budget additional RAM beyond the 50 GiB text-only requirement. In the [v0.1.0 full-window check](performance.md#full-window-retrieval-and-edits), the 96 GiB host started with about 76 GiB available and reached a low of 20.7 GiB. This run used the draft head, 8 GiB for KV spill and the larger [prefix retention budget](#retaining-a-million-token-conversation). It also used a lower hotspot setting than the [current AM4 defaults](#thermal-management).
 
-A wide prefill can stage one attention layer at a time into two temporary GPU buffers. While one is in use, the next one loads. During generation the GPU can search its local index and gather the selected keys and values once per query across heads. A short edit to a long prompt can use the same strategy when the index is resident and the selected rows fit in the attention workspace. The engine can also read mapped RAM directly when space is tight. PCIe traffic can slow generation. `MOEON_HOST_CACHE_MIB` separately controls storage of inactive prefixes.
+A wide prefill can stage one attention layer at a time into two temporary GPU buffers. While one is in use, the next one loads. During generation the GPU can search its local index and gather the selected keys and values once per query across heads. A short edit to a long prompt can use the same strategy when the index is resident and the selected rows fit in the attention workspace. The engine can also read mapped RAM directly when space is tight. PCIe traffic can slow generation. `MOEON_HOST_CACHE_MIB` separately controls storage of inactive prefixes, from 0 MiB (default) to 8,192 MiB. Check `host_prefix_bytes` and `host_prefix_hits` in `/stats` to see whether this cache helps.
 
 `/stats` reports the current shared allocation in `kv_spill_bytes`, the device index for those pages in `kv_index_bytes`, cumulative writes to RAM in `kv_spill_written_bytes` and cumulative layer copies back to VRAM in `kv_staged_bytes`. Snapshots can retain blocks after a request ends. Direct mapped reads, including selected rows gathered during generation or an edit, are excluded from the staging counter.
 
@@ -137,16 +149,16 @@ To exercise the full window on a local server with the settings above, run `pyth
 
 For a shorter check of drafting with live KV in RAM, enable MTP and start the server with `MOEON_CACHE_MIB=1024 sh examples/am4-xtx.sh --kv-spill 1 --kv-window 1`. Then run `python3 tools/draft.py --cases jobs-32k --depths 0 3 auto --rounds 2` against the idle server. It warms a 32,279-token prompt, disables source lookup and checks the full response and finish reason across draft depths. Each trial reports the number of cached tokens, live bytes in RAM, GPU index bytes and accepted proposals.
 
-Run `python3 tools/draft_batch.py --clients 4` on a fresh server with MTP and prefix caching to mix draft settings in a single burst. It compares each coding reply against its solo result with drafting off. It checks that target passes overlap and that the individual proposal and acceptance counts sum to the server totals. Automatic depth can skip neural guesses while three or more agents decode together.
+For [mixed draft settings](agents.md#verify-drafting), start with a fresh server or allow enough prefix cache for exact hits on each prompt. A previous long conversation can occupy most of the default 512 MiB cache even when the server is idle.
 
-The test needs an exact cache hit on every measured prompt. A previous long conversation can occupy most of the default 512 MiB cache even when the server is idle. Normal requests can evaluate an uncached suffix. To measure drafting in isolation, run the check before other workloads or allow more space with `MOEON_CACHE_MIB`.
+### Retaining a million-token conversation
 
-Each response includes `timings.decode_passes` and `timings.speculation`. After the first token, each target pass contributes one token plus the accepted guesses. The request's `speculation.passes` counts passes with proposals for that request. The server's `/stats` counts a shared verification batch once. The `mtp_proposed` and `mtp_accepted` fields count just the neural guesses within the totals.
+The live KV spill budget and the prefix cache serve different purposes. To reuse the prefix after an edit, allow room for a full checkpoint. With MTP, a full window contains 11.25 GiB of pages plus the index, recurrent state and metadata. The retention budget counts both live GPU and spilled pages. It does not allocate the entire budget at startup or increase the pinned RAM limit. Sharing a prefix between snapshots counts each shared allocation once.
 
-To reuse the prefix after an edit, allow room for a full checkpoint. The AM4 launcher's default 512 MiB cache is too small for this case. With MTP, a full window contains 11.25 GiB of pages plus the index, recurrent state and metadata. The retention budget counts both live GPU and spilled pages. It does not allocate the entire budget at startup or increase the pinned RAM limit. Sharing a prefix between snapshots counts each shared allocation once.
+The [measured full-window run](performance.md#full-window-retrieval-and-edits) used the Q8_0 draft head, a local expert profile and the lower hotspot setting below. Run the server in one terminal and the clients in another. A cold full-window test can take several minutes.
 
 ```sh
-MOEON_CACHE_MIB=16384 sh examples/am4-xtx.sh --context 1048576 --kv-spill 8 --kv-window 32
+MOEON_JUNCTION_C=82 MOEON_CACHE_MIB=16384 sh examples/am4-xtx.sh --context 1048576 --kv-spill 8 --kv-window 32
 # From a second terminal, check a code near the beginning and change the final instruction.
 python3 tools/context.py --lengths 1048320 --marker 418023 --percent 5 --edit
 ```
@@ -160,6 +172,8 @@ python3 tools/draft.py --marker 418023 --history 1048320 --cases rust --depths 0
 
 The history length refers to the original log including its question. Leave room for the new question and answer. Both `branches.py` and `interleave.py` check a cold history by default. With `--reuse-history`, they require a hit at least as long as the last retained page boundary. This check uses the server's reply, so a cache miss can still incur a full prefill.
 
+### Testing shorter branches
+
 To test four independent continuations of one cached conversation, use a fresh server with at least four slots. The [branch check](../tools/branches.py) primes a 65,536-token log and submits four extensions at once. Each reply must reuse the history and return the original approval code with its own letter prefix. The report measures new writes to RAM and layer copies back to the GPU across all four requests.
 
 ```sh
@@ -170,6 +184,8 @@ python3 tools/branches.py --clients 6 --histories 3 --history 16384 --length 204
 ```
 
 The second check warms three different 16K logs. It assigns two clients to each log and verifies that every client returns its own letter and the code from the right log. With `--histories`, the first log uses `--marker` and each subsequent marker advances by one, wrapping at one million.
+
+### Reading request timings
 
 Use the timing fields to distinguish the work saved when clients edit a shared history.
 
@@ -214,7 +230,9 @@ These are the AM4 defaults in standard mode with the GPU fans running.
 
 During large prefills, Moeon limits queued GPU work between checks and starts cooling 4 °C earlier by default. If the fan reports zero RPM or the reading is unavailable, the junction threshold is at most 74 °C for small batches and 72 °C for large ones. This gives the fans time to start.
 
-You can lower either target at startup. `MOEON_JUNCTION_C` accepts whole degrees from 65 to 90 °C. For targets below 90 °C, large prefills pause 3 °C below the target with the fans running. For example, the [tuned 4K and 16K runs](performance.md#v010-source-preview) used `MOEON_JUNCTION_C=84`, which starts cooling at 81 °C during large prefills. The [full-window check](handoff.md#million-token-sessions-images-and-concurrency) used a junction target of 82 °C. `MOEON_CPU_TARGET_C` accepts values from 60 to 85 °C.
+**Optional adaptive pacing.** Start with `MOEON_ADAPTIVE_PACING=1 sh examples/am4-xtx.sh` to add checkpoints in batches over 2,048 rows. They begin 6 °C below the prefill threshold and also apply when the fan reading is zero or unavailable. Cooling and stop thresholds stay the same. The option is off by default and has no effect in quiet mode or an FP32 build. In `/stats`, `gpu_pacing.adaptive` reports whether the option is enabled. See the [stress test](handoff.md#adaptive-thermal-pacing) for the throughput cost.
+
+You can lower either target at startup. `MOEON_JUNCTION_C` accepts whole degrees from 65 to 90 °C. For targets below 90 °C, large prefills pause 3 °C below the target with the fans running. For example, the [full-window check](#retaining-a-million-token-conversation) used `MOEON_JUNCTION_C=82`, which starts cooling at 79 °C during large prefills with the fans running. `MOEON_CPU_TARGET_C` accepts values from 60 to 85 °C.
 
 For quieter operation, `MOEON_QUIET=1` selects [lower thresholds](performance.md#quiet-operation) and adds rest periods based on current temperatures and fan speed.
 

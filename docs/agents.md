@@ -2,7 +2,15 @@
 
 Follow [setup](setup.md), then start `sh examples/am4-xtx.sh --port 8080` on an idle GPU. The first launch maps both checkpoint files and populates pinned host memory. Wait for a successful `curl --fail http://127.0.0.1:8080/health`. Leave `--host` on loopback. For an agent on a different machine use `ssh -N -L 8080:127.0.0.1:8080 user@server`. This server has no API authentication, TLS or tenant isolation.
 
-Read streaming events promptly. A stalled stream has a bounded queue. If 255 events are waiting and another delta arrives, moeon ends that request with an explicit error and keeps the remaining clients running. Check each event for an `error` field before parsing its choices. A length finish reason means the response reached its generation or context limit.
+Read streaming events promptly. A stalled stream has a bounded queue. If 255 events are waiting and another delta arrives, Moeon ends that request with an explicit error and keeps the remaining clients running. Check each event for an `error` field before parsing its choices. A length finish reason means the response reached its generation or context limit.
+
+## Recommended setup for a 24/7 Pi and Hermes server
+
+On the tested AM4 machine, run one [AM4 server](setup.md#start-the-server) for both clients. Start with the default Moeon profile, eight slots, a 65,536-token context and 512 MiB of prefix cache. Leave [automatic temperature management](setup.md#thermal-management) enabled. The measurements cover individual requests and repeated bursts. They do not establish 24-hour stability.
+
+- **For faster replies**, load the [Q8_0 draft head](setup.md#optional-multi-token-prediction) and leave [adaptive drafting](#checking-speculative-output) on. Check `mtp` and `mtp_adaptive` in `/stats`.
+- **For faster edits**, keep the server running and the start of the conversation stable. Check `timings.cache_n` after a tool call. If long conversations displace one another, [size the cache for the history](setup.md#retaining-a-million-token-conversation) before raising the context limit.
+- **For sustained load**, compare `thermal_pause_s` before and after a busy period. Use [the continuous replay](performance.md#repeatable-http-measurements) on an idle server to see how much time this machine spends cooling.
 
 ## Pi
 
@@ -12,7 +20,7 @@ For a long session, keep the same server running and [budget enough cache for th
 
 Merge the `providers.moeon` entry in [pi-models.json](../examples/pi-models.json) into your [Pi models configuration](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/models.md), normally `~/.pi/agent/models.json`. Preserve existing providers. Match the context limit to the server's `--context`. The string `local` satisfies clients that expect a key.
 
-For an isolated test with Pi 1.12.0, use a temporary agent directory from the repository root. This gives the model a single read tool and a harmless test file.
+Run `pi --offline --list-models nemochonk` to check that the provider and context are visible. For an isolated test with Pi 1.12.0, use a temporary agent directory from the repository root. This gives the model a single read tool and a harmless test file.
 
 ```sh
 (
@@ -22,7 +30,7 @@ For an isolated test with Pi 1.12.0, use a temporary agent directory from the re
   cp examples/pi-models.json "$trial/agent/models.json"
   printf '%s\n' 'Verification phrase = NEON-SPRUCE-729' > "$trial/project/verify.txt"
   cd "$trial/project"
-  PI_CODING_AGENT_DIR="$trial/agent" pi --provider moeon --model nemochonk \
+  PI_CODING_AGENT_DIR="$trial/agent" pi --offline --provider moeon --model nemochonk \
     --no-session --no-extensions --no-mcp --no-skills --no-themes \
     --no-context-files --no-approve --no-prompt-templates --thinking off \
     --tools read -p 'Use read on verify.txt. Reply only with the verification phrase.'
@@ -33,7 +41,7 @@ Check for a `read` call followed by `NEON-SPRUCE-729`. The model emits a tool re
 
 ## Hermes Agent
 
-Use an isolated [custom endpoint](https://github.com/NousResearch/hermes-agent/blob/main/apps/docs/content/en/integrations/providers.md) in Hermes. Select Chat Completions, set the model to `nemochonk` and match the context window. Keep existing fallback plans in your regular profile.
+In an isolated Hermes profile, configure a [custom endpoint](https://github.com/NousResearch/hermes-agent/blob/main/apps/docs/content/en/integrations/providers.md) in Hermes. Select Chat Completions, set the model to `nemochonk` and match the context window. Merge the following `model` settings into the test profile’s `config.yaml`. Keep fallback plans in your regular profile.
 
 [Hermes requires at least 64,000 positions](https://github.com/NousResearch/hermes-agent/blob/main/apps/docs/content/en/getting-started/quickstart.mdx). The default server context is 65,536. Requests allocate pages as they grow. The context limit is per conversation and all live conversations share the available VRAM. Check `max_ctx` in `/health` when connecting to an existing server.
 
@@ -59,7 +67,7 @@ Run `python3 tools/demo.py` from the source directory with an otherwise idle ser
 
 In [one run at `07cb3e8`](results/am4-v010-agents.json) with [text-only serving](setup.md#start-the-server) and `--marker 371213`, the tool call arrived in 704 ms. After the simulated read, the first answer text took 373 ms and the short client finished before the long one. The log returned `945501` with first text at 5.02 s. The edit reused 16,128 tokens, evaluated 234 new tokens and returned `PASS-945501` with first text at 274 ms.
 
-In a [second run from the source archive](results/am4-v010-engines.json) at `b31f785`, the same demo returned both expected answers. The first text arrived in 5.49 s for the log and 282 ms for the edit, with the same 16,128 tokens reused. Both demonstrations used a 79 °C target and include cooling.
+In a [second run from the source archive](results/am4-v010-engines.json) at `b31f785`, the same demo returned both expected answers. The first text arrived in 5.49 s for the log and 282 ms for the edit, with the same 16,128 tokens reused. Both runs used the earlier cooling settings and include time spent cooling.
 
 The [v0.1.0 client tests](results/am4-v010-agents.json) used isolated client profiles and local fixtures. Pi 1.12.0 read the test file and returned its phrase. Hermes Agent 1.1.1 had one registered function and the 65,536-token configuration above. Both Hermes profiles called the function exactly once with the expected ticket and returned the right phrase.
 
@@ -78,52 +86,64 @@ python3 tools/workflow.py --clients 2 --rows 32 --marker 719063
 
 The two simulated agents read a Python fixture, make an edit, receive a failing test, apply the suggested fix, run the test again and report a code. One uses plain tool output, the other uses JSON strings. The client checks every function name, argument and final answer. It never writes a project file or executes a command. By default the model chooses the tool. Use `--named` to constrain each call, or `--target-only` for direct decoding. Use separate fresh processes with the same marker for comparisons.
 
-At a 79 °C target, [both six-turn sessions](results/am4-v010-agents.json) passed in 2.05 s without drafting and 2.10 s with the draft head. The [tuned configuration](performance.md#v010-source-preview) at 84 °C took 1.82 s. Each time covers both clients running together.
-
-<a id="two-clients-using-normal-gpu-pacing"></a>
-
-### Earlier checks with two clients
-
-Both clients ran again in isolation with `MOEON_BLOCKING_SYNC=1` on the [standard MXFP4 setup](performance.md#standard-mode-on-the-radeon-rx-7900-xtx). Pi read the fixture and returned its phrase. Hermes chose the ticket function, sent the expected argument and used the result. These are end-to-end checks for each client with one tool.
-
-With the RX 7900 XTX launcher, `MOEON_TOOL_DRAFT=1` enables proposals for argument keys and past values in greedy tool calls. Set it to `0` to disable those proposals. The check covered [the same real clients and 126 simulated turns](performance.md#checking-the-tool-scheduler-with-real-clients) on this build. The median for two simulated agents was 2.26 seconds.
-
-The [separate two-agent simulation](results/agent-workflow.json) exercised 36 turns across three runs. Each run had two clients working at the same time and six turns per client. Both chose the correct tools, sent the right arguments and returned the expected final answers in every run.
-
-| Marker | Time for both clients | Input reused | Target passes |
-| ---: | ---: | ---: | ---: |
-| 719063 | 3.64 s | 82.3% | 61 |
-| 719064 | 3.20 s | 82.3% | 61 |
-| 719065 | 3.21 s | 82.3% | 61 |
-
-The median was **3.21 seconds**. The first run used a freshly loaded server. The remaining two reused the same process, with different markers so the initial reads started uncached. Each subsequent run started once the CPU cooled to 54 °C or below. These gaps are outside the measured times. The recorded times include model work and loopback HTTP. Real tool execution would add time.
-
-```sh
-for marker in 719063 719064 719065
-do
-  python3 tools/workflow.py --clients 2 --rows 32 --marker "$marker"
-done
-```
-
-The loop runs back to back. Run each command separately for the same cooling conditions.
+[Both six-turn sessions](results/am4-v010-agents.json) passed in 2.05 s together without a draft head and 2.10 s with one. Those tests used the earlier pacing defaults. Real tool execution adds time.
 
 ## Protocol
 
 - `GET /health`, `GET /stats`, `GET /status` and `GET /v1/models` are read-only. Stats omit prompt text.
-- `POST /v1/chat/completions` takes text messages, OpenAI function tools and [optional inline images](setup.md#image-input) in user or tool messages. Streaming uses server-sent events, a keep-alive every 15 seconds and a terminal `[DONE]`. Set `stream_options.include_usage` for token accounting.
-- `tool_choice` supports `auto`, `none`, `required` and a named function. Tools are limited to listed names. Arguments must parse as a JSON object. The caller must enforce argument schemas and approve sensitive actions.
-- The default is greedy with reasoning disabled. Supply `reasoning_effort` as `low`, `high` or `max` to enable thinking. Set `max_tokens` or `max_completion_tokens` with room for reasoning and the answer. A capped result reports `finish_reason: length`.
-- One scheduler accepts up to eight live sessions. Higher `priority` values between −100 and 100 enter the next free slot first. Each request retains its own sampling state. With [layer scheduling](performance.md#streaming-while-reading-another-prompt), a coding reply can continue during a long prefill. The `suspended` field counts temporarily paused requests, which remain included in `active`. The `interleaved_steps` counter tracks other passes completed during those pauses. The cache matches token histories across requests in the same process. [Intermediate checkpoints](performance.md#checkpoints-inside-prefill) can reuse part of a long prompt even when its last few lines change.
-- Sampled generation accepts `temperature`, `top_p`, `top_k`, `min_p` and `seed`. Only one choice per request is supported. Structured response schemas and the Responses API are outside the current scope.
+- `POST /v1/chat/completions` takes text messages, function tools and [optional inline images](setup.md#image-input) in user or tool messages. Use model `nemochonk` and one choice per request. Structured response schemas and the Responses API are outside the current scope.
+- For streaming, set `stream` to true. The server sends server-sent events, a keep-alive every 15 seconds and a terminal `[DONE]`. Read `delta.content` for visible text, `delta.reasoning_content` for reasoning and `delta.tool_calls` for tools. The final event with a finish reason includes [timings](setup.md#reading-request-timings). Set `stream_options.include_usage` for token counts.
+- `tool_choice` supports `auto`, `none`, `required` and a named function. Tools are limited to listed names. Set `parallel_tool_calls` to false to request one call at a time. Arguments must parse as a JSON object. The client must enforce schemas and approve sensitive actions.
+
+### Reasoning and output limits
+
+Generation is greedy with reasoning off by default. Sampling accepts `temperature`, `top_p`, `top_k`, `min_p` and `seed`. Set `reasoning_effort` to `low`, `high` or `max` to enable reasoning. Moeon maps `minimal` and `medium` to `low`. Both `none` and `off` disable it.
+
+Allow room for reasoning and the answer. `max_completion_tokens` takes precedence over `max_tokens`. Without either field the cap is 8,192 tokens or the remaining context, whichever is smaller. A reply that runs out of space reports `finish_reason: length`. A short cap can leave no visible text.
+
+### Concurrent requests
+
+The scheduler has eight slots by default. Use `--slots` to select one to eight, up to the batch size. Waiting requests with higher `priority` enter the next free slot first. Priorities range from −100 to 100. If the admission queue is full the server returns HTTP 429.
+
+With [layer scheduling](design.md#from-a-request-to-a-token), a coding reply can continue during a long prefill. In `/stats`, `suspended` counts paused requests, which remain included in `active`. The `interleaved_steps` counter tracks other passes completed during those pauses. [Prefix checkpoints](setup.md#retaining-a-million-token-conversation) let the next turn reuse part of a long prompt even when its last few lines change.
 
 ## Checking speculative output
 
-The server can propose continuations from the current conversation and unambiguous portions of a tool name. All proposals go through the target model and normal sampler. To compare with ordinary generation, set `"moeon_speculation": false` on an individual request. Set `MOEON_LOOKUP=0` to disable lookup at server start. Check `speculation` in `/stats` for passes, proposed positions and accepted positions. Run `python3 tools/compare.py` for six controlled comparisons after warming the prompt cache.
+The server can copy matching spans from the conversation, suggest unambiguous tool names and use an optional [Q8_0 draft head](setup.md#optional-multi-token-prediction) when lookup has no match. The target model verifies proposals with the request’s sampler and constraints. Only the client executes tools.
 
-To test a complete file rewrite with the [JSON escape lookup](performance.md#rewriting-a-file-through-a-tool), run `python3 tools/edits.py`. It checks a proposed `write_file` call against the expected bytes and compares lookup on and off. The test uses three synthetic read results and never executes a tool.
+The [AM4 launcher](../examples/am4-xtx.sh) enables adaptive drafting and tool argument lookup. With the draft head loaded, check `mtp` and `mtp_adaptive` in `/stats`.
 
-With [the optional MTP head](setup.md#optional-multi-token-prediction), the server proposes up to two tokens for a lone chat and one token per chat for two active decoders. At three or more decoders the default switches to source lookup alone. As chats finish, the remaining chats can draft again. Set `moeon_mtp_depth` to an integer from 0 to 4 to override this per request. All chats together have up to eight extra verification positions. Set `moeon_lookup` to false to measure neural proposals alone. The server prioritizes fresh prompt rows over speculation. When comparing modes on one live server, switching speculation off disables proposals while the same draft KV remains up to date.
+| Active decoders | Automatic neural drafting on AM4 |
+|---|---|
+| One greedy request | Up to four tokens according to draft confidence |
+| One sampling request | Up to two tokens |
+| Two requests | Up to one token per decoder |
+| Three or more requests | Source lookup only until fewer decoders remain |
 
-With `MOEON_MTP_ADAPTIVE=1`, a single greedy request can instead propose one to four tokens based on draft confidence. Explicit `moeon_mtp_depth` takes precedence. Sampling requests and multiple active streams keep their usual limits. Check `mtp` and `mtp_adaptive` in `/stats` and compare the choices with [the draft benchmark](performance.md#letting-confidence-set-the-draft-length).
+These limits apply to **neural** guesses. Lookup can propose more tokens. All chats together have up to eight extra verification positions. The server prioritizes fresh prompt rows. Without `MOEON_MTP_ADAPTIVE=1` the single-decoder limit defaults to two.
 
-Run `python3 tools/draft.py --depths 0 1 2 3 4 auto` against an idle server with MTP and prompt caching enabled. The test compares the reply and finish reason for each coding prompt. It also checks that enabled depths actually proposed tokens, the verification passes respected the depth limit, and accepted guesses plus target passes account for every token after the cached first one. Add `--cases jobs-32k` for a 32,279-token coding prompt. The benchmark disables source lookup so that the counters measure neural drafting alone.
+| Per-request option | Effect |
+|---|---|
+| `"moeon_speculation": false` | Turn off both kinds of proposals. A loaded draft head still updates its KV state. |
+| `"moeon_mtp_depth": 0` | Turn off neural proposals and keep lookup available. |
+| `"moeon_mtp_depth": 1` through `4` | Set a fixed maximum neural depth, subject to the batch budget. |
+| `"moeon_lookup": false` | Disable copying and tool suggestions to isolate neural proposals. |
+
+Set `MOEON_TOOL_DRAFT=0` at launch to disable suggestions for argument keys and past values in greedy tool calls. `MOEON_LOOKUP=0` disables lookup across requests.
+
+### Verify drafting
+
+Use a fresh server with the draft head and prefix caching for the mixed-client test. Run the other checks on an idle server.
+
+```sh
+python3 tools/draft_batch.py --clients 4
+python3 tools/draft.py --depths 0 1 2 3 4 auto
+python3 tools/compare.py
+python3 tools/edits.py
+```
+
+- `draft_batch.py` compares each concurrent reply and finish reason with its solo result, and checks proposal counts across requests. The [v0.1.0 checks](results/am4-v010-agents.json) matched all 28 replies across bursts of two, four and eight clients.
+- `draft.py` disables lookup and checks the reply, finish reason, depth limit and proposal counts. After the cached first token, target passes plus accepted guesses must equal the remaining output length. Add `--cases jobs-32k` for a 32,279-token coding prompt.
+- `compare.py` tests ordinary and speculative generation on six examples. `edits.py` checks the exact bytes of three synthetic file rewrites with lookup on and off. Neither script executes a tool.
+
+Use `timings.speculation.mtp_proposed` and `timings.speculation.mtp_accepted` for neural guesses alone. In `/stats` a verification batch shared by several clients counts as one pass.

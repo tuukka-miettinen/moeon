@@ -6,18 +6,18 @@
 
 ## Speed on AM4
 
-Moeon v0.1.0, Pyroclast and llama.cpp b13762 ran on a Ryzen 7 5700X, 96 GiB DDR4-3200 and an RX 7900 XTX capped at 283 W. All three used the same Uncensored MXFP4_MOE weights and [Q8_0 draft head](docs/setup.md#optional-multi-token-prediction).
+Moeon v0.1.0 (`538b625`), Pyroclast and llama.cpp b13762 ran on a Ryzen 7 5700X, 96 GiB DDR4-3200 and an RX 7900 XTX capped at 283 W. All three used the same Uncensored MXFP4_MOE weights and [Q8_0 draft head](docs/setup.md#optional-multi-token-prediction).
 
 **Best tok/s per column across three rounds.** Each configuration started on a fresh server. The 4K and 16K tests used a cold prompt cache and excluded model loading and warmup.
 
 | Engine | 4K prefill | 4K decode | 16K prefill | 16K decode | 8 clients total |
 |---|---:|---:|---:|---:|---:|
-| Moeon | 5,141 | 157.4 | 5,169 | 156.0 | 302.5 |
-| Moeon (increased precision) | 3,497 | 154.3 | 2,882 | 158.0 | 302.6 |
-| Pyroclast 0.6.3 | 4,211 | 135.4 | 4,516 | 132.5 | 170.7 |
-| llama.cpp Vulkan | 1,028 | 44.6 | 1,055 | 46.2 | 54.6 |
+| Moeon | 5,145 | 157.7 | 5,128 | 156.3 | 303.9 |
+| Moeon (increased precision) | 3,125 | 154.0 | 2,798 | 158.4 | 299.4 |
+| Pyroclast 0.6.3 | 4,214 | 131.9 | 4,532 | 126.2 | 179.3 |
+| llama.cpp Vulkan | 1,033 | 44.5 | 1,070 | 46.4 | 53.9 |
 
-The eight-client rate includes prompt processing. All rates include cooling pauses. **Moeon manages temperature automatically** by pacing inference. The benchmark used external wrappers to pause Pyroclast and llama.cpp. See [test settings, medians and latency](docs/performance.md#engine-comparison-on-am4) or [results without a draft head](docs/performance.md#http-replay-with-the-new-thermal-defaults).
+The eight-client rate includes prompt processing. **Moeon manages temperature automatically.** All engines ran with the case open and no external cooling pauses. The increased-precision run used a lower cooling threshold after two interruptions. See [medians and latency](docs/performance.md#engine-comparison-on-am4), [Moeon with cooling pauses disabled](docs/performance.md#effect-of-cooling-pauses) and [results without a draft head](docs/performance.md#http-replay-with-the-new-thermal-defaults).
 
 <a id="accuracy-first"></a>
 <a id="precision-rule"></a>
@@ -46,7 +46,7 @@ In a [separate 12-text validation of scaled Q8](docs/precision.md#scaled-q8-in-t
 
 ## Cached edits and long context
 
-The default context is **65,536 tokens** including the reply. For up to **1,048,576 tokens**, raise `--context` and [move older KV pages to RAM](docs/setup.md#keeping-older-live-kv-pages-in-ram).
+The default context is **65,536 tokens** including the reply. For up to **1,048,576 tokens**, raise `--context` and [move older KV pages to RAM](docs/setup.md#keeping-older-live-kv-pages-in-ram). To reuse that history after an edit, [increase the prefix cache](docs/setup.md#retaining-a-million-token-conversation) as well.
 
 | Time to first visible text | New prompt | Edited last question | Tokens reused |
 |---|---:|---:|---:|
@@ -55,11 +55,15 @@ The default context is **65,536 tokens** including the reply. For up to **1,048,
 
 The table covers two runs on the synthetic 16K log and one on the million-token log. The longer run used a 16 GiB prefix cache. A restart, cache eviction or edit near the beginning can require reading the whole history again.
 
+In a [mixed-batch test](docs/performance.md#mixed-long-context-edits), adding 4,096 tokens to each of two chats sharing a cached 245,760-token prefix took **2.93 s** with per-conversation attention filtering, down from 11.81 s. This measures the batched model pass before generation.
+
 ## Built-in thermal management
 
 The AM4 launcher enables automatic CPU and GPU temperature monitoring. Moeon limits queued GPU work during large prefills, pauses inference when a sensor reaches its threshold and resumes once all sensors have cooled. It stops inference if a safety limit is reached. Fan curves and power limits stay under system control.
 
 Check `/stats` for sensor readings, fan speed and time spent cooling. The [thermal settings guide](docs/setup.md#thermal-management) covers thresholds, quiet mode and per-request timing.
+
+For long prompts, `MOEON_ADAPTIVE_PACING=1` enables [experimental adaptive pacing](docs/handoff.md#adaptive-thermal-pacing). Moeon checks more often while the fans start or the hotspot approaches the cooling threshold. This reduced overshoot in a stress test and cost some throughput. It is off by default.
 
 <a id="getting-started-for-ai-agents"></a>
 
@@ -86,15 +90,13 @@ curl -fsS http://127.0.0.1:8080/v1/chat/completions \
 
 <a id="optional-multi-token-prediction"></a>
 
-Connect [Pi or Hermes](docs/agents.md) to `http://127.0.0.1:8080/v1` with model `nemochonk`. On an idle server, `python3 tools/demo.py` runs the 16K example alongside a simulated tool call.
+Connect [Pi or Hermes](docs/agents.md#recommended-setup-for-a-247-pi-and-hermes-server) to `http://127.0.0.1:8080/v1` with model `nemochonk`. The [AM4 launcher](docs/setup.md#start-the-server) starts with eight slots. On an idle server, `python3 tools/demo.py` runs the 16K example alongside a simulated tool call.
 
-- For speculative decoding, add the [Q8_0 draft head](docs/setup.md#optional-multi-token-prediction). The target model verifies proposed tokens.
+- For [adaptive drafting](docs/agents.md#checking-speculative-output), add the [Q8_0 draft head](docs/setup.md#optional-multi-token-prediction). The target model verifies proposed tokens.
 - To run **Moeon (increased precision)**, use `sh examples/am4-xtx.sh --prefill accurate`. Both [prefill profiles](docs/setup.md#choosing-a-prefill-profile) use the same weights.
 - For screenshots, load the [BF16 vision projector](docs/setup.md#image-input).
 
 ## Development
-
-The [v0.1.1 roadmap](docs/handoff.md#adaptive-thermal-pacing) includes **adaptive thermal pacing**. The proposed feature would use temperature trends and fan speed to adjust when cooling starts during long prompts.
 
 With inputs, settings and expert placement fixed, speed changes must reproduce every FP32 logit, greedy choice and draft proposal in [each profile’s replay](docs/optimizations.md#between-optimizations). For both prefill and decode, numerical corrections require [at least 99% top-1 agreement, mean KL at most 0.0005 nats and a paired loss check](docs/precision.md#accuracy-requirements). See the [AM4 handoff](docs/handoff.md) for experiments and next steps.
 
