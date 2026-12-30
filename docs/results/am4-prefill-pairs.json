@@ -1,0 +1,320 @@
+{
+  "profile": "fast",
+  "hot": 174,
+  "batch": 16384,
+  "cpu_workers": "am4",
+  "gpu": "RX 7900 XTX",
+  "gpu_limit_w": 283,
+  "junction_target_c": 84,
+  "cpu_target_c": 85,
+  "description": "Fixed prompt inside a single process per size. Each pass starts from the same expert placement and a new conversation. Time the forward pass through the final full-vocabulary logits, including synchronization. Omit model loading, restoring expert slots and the HTTP layer.",
+  "comparison": "Diagnostic switches for the Q8 panel and recurrent kernel changes in a04e938. Active time removes deliberate cooling from wall time.",
+  "workloads": [
+    {
+      "prompt_tokens": 4096,
+      "traffic_and_output": {
+        "resident_rows": 602211,
+        "routed_rows": 1146880,
+        "pairs_copied": 3686,
+        "promotions": 340,
+        "cpu_jobs": 10241,
+        "final_logits_fnv1a64": "37b2e71fc675494a"
+      },
+      "median": {
+        "control": {
+          "repetitions": 4,
+          "wall_ms": 1115.395,
+          "pause_ms": 299.585,
+          "active_ms": 809.23,
+          "wall_tps": 3673.15,
+          "active_tps": 5061.65
+        },
+        "panels": {
+          "repetitions": 3,
+          "wall_ms": 1117.44,
+          "pause_ms": 296.88,
+          "active_ms": 812.52,
+          "wall_tps": 3665.5,
+          "active_tps": 5041.1
+        },
+        "recurrence": {
+          "repetitions": 3,
+          "wall_ms": 1080.85,
+          "pause_ms": 267.87,
+          "active_ms": 812.97,
+          "wall_tps": 3789.6,
+          "active_tps": 5038.3
+        },
+        "combined": {
+          "repetitions": 3,
+          "wall_ms": 1088.29,
+          "pause_ms": 291.18,
+          "active_ms": 797.11,
+          "wall_tps": 3763.7,
+          "active_tps": 5138.6
+        }
+      },
+      "peak_junction_c": 86.0,
+      "peak_cpu_c": 68.625,
+      "observations": [
+        {
+          "wall_ms": 936.15,
+          "pause_ms": 135.53,
+          "active_ms": 800.63,
+          "wall_tps": 4375.4,
+          "active_tps": 5116.0,
+          "configuration": "control"
+        },
+        {
+          "wall_ms": 1037.91,
+          "pause_ms": 247.08,
+          "active_ms": 790.82,
+          "wall_tps": 3946.4,
+          "active_tps": 5179.4,
+          "configuration": "combined"
+        },
+        {
+          "wall_ms": 1097.28,
+          "pause_ms": 289.47,
+          "active_ms": 807.8,
+          "wall_tps": 3732.9,
+          "active_tps": 5070.6,
+          "configuration": "panels"
+        },
+        {
+          "wall_ms": 1058.59,
+          "pause_ms": 251.54,
+          "active_ms": 807.05,
+          "wall_tps": 3869.3,
+          "active_tps": 5075.3,
+          "configuration": "recurrence"
+        },
+        {
+          "wall_ms": 1097.55,
+          "pause_ms": 291.83,
+          "active_ms": 805.72,
+          "wall_tps": 3731.9,
+          "active_tps": 5083.6,
+          "configuration": "control"
+        },
+        {
+          "wall_ms": 1117.44,
+          "pause_ms": 304.92,
+          "active_ms": 812.52,
+          "wall_tps": 3665.5,
+          "active_tps": 5041.1,
+          "configuration": "panels"
+        },
+        {
+          "wall_ms": 1088.29,
+          "pause_ms": 291.18,
+          "active_ms": 797.11,
+          "wall_tps": 3763.7,
+          "active_tps": 5138.6,
+          "configuration": "combined"
+        },
+        {
+          "wall_ms": 1080.85,
+          "pause_ms": 267.87,
+          "active_ms": 812.97,
+          "wall_tps": 3789.6,
+          "active_tps": 5038.3,
+          "configuration": "recurrence"
+        },
+        {
+          "wall_ms": 1136.78,
+          "pause_ms": 307.34,
+          "active_ms": 829.44,
+          "wall_tps": 3603.2,
+          "active_tps": 4938.3,
+          "configuration": "control"
+        },
+        {
+          "wall_ms": 1122.05,
+          "pause_ms": 303.57,
+          "active_ms": 818.48,
+          "wall_tps": 3650.5,
+          "active_tps": 5004.4,
+          "configuration": "recurrence"
+        },
+        {
+          "wall_ms": 1121.95,
+          "pause_ms": 296.88,
+          "active_ms": 825.07,
+          "wall_tps": 3650.8,
+          "active_tps": 4964.4,
+          "configuration": "panels"
+        },
+        {
+          "wall_ms": 1108.58,
+          "pause_ms": 309.0,
+          "active_ms": 799.57,
+          "wall_tps": 3694.8,
+          "active_tps": 5122.7,
+          "configuration": "combined"
+        },
+        {
+          "wall_ms": 1133.24,
+          "pause_ms": 320.5,
+          "active_ms": 812.74,
+          "wall_tps": 3614.4,
+          "active_tps": 5039.7,
+          "configuration": "control"
+        }
+      ]
+    },
+    {
+      "prompt_tokens": 16360,
+      "traffic_and_output": {
+        "resident_rows": 2578662,
+        "routed_rows": 4580800,
+        "pairs_copied": 5961,
+        "promotions": 55,
+        "cpu_jobs": 10375,
+        "final_logits_fnv1a64": "a410093f52ce5ed9"
+      },
+      "median": {
+        "control": {
+          "repetitions": 4,
+          "wall_ms": 4371.49,
+          "pause_ms": 956.84,
+          "active_ms": 3404.6,
+          "wall_tps": 3742.5,
+          "active_tps": 4805.3
+        },
+        "panels": {
+          "repetitions": 3,
+          "wall_ms": 4341.63,
+          "pause_ms": 965.99,
+          "active_ms": 3379.08,
+          "wall_tps": 3768.2,
+          "active_tps": 4841.6
+        },
+        "recurrence": {
+          "repetitions": 3,
+          "wall_ms": 4333.35,
+          "pause_ms": 959.27,
+          "active_ms": 3374.08,
+          "wall_tps": 3775.4,
+          "active_tps": 4848.7
+        },
+        "combined": {
+          "repetitions": 3,
+          "wall_ms": 4273.97,
+          "pause_ms": 942.68,
+          "active_ms": 3318.1,
+          "wall_tps": 3827.8,
+          "active_tps": 4930.5
+        }
+      },
+      "peak_junction_c": 86.0,
+      "peak_cpu_c": 77.5,
+      "observations": [
+        {
+          "wall_ms": 4098.76,
+          "pause_ms": 790.79,
+          "active_ms": 3307.97,
+          "wall_tps": 3991.4,
+          "active_tps": 4945.6,
+          "configuration": "control"
+        },
+        {
+          "wall_ms": 4210.14,
+          "pause_ms": 913.1,
+          "active_ms": 3297.05,
+          "wall_tps": 3885.9,
+          "active_tps": 4962.0,
+          "configuration": "combined"
+        },
+        {
+          "wall_ms": 4365.14,
+          "pause_ms": 986.06,
+          "active_ms": 3379.08,
+          "wall_tps": 3747.9,
+          "active_tps": 4841.6,
+          "configuration": "panels"
+        },
+        {
+          "wall_ms": 4375.28,
+          "pause_ms": 991.32,
+          "active_ms": 3383.96,
+          "wall_tps": 3739.2,
+          "active_tps": 4834.6,
+          "configuration": "recurrence"
+        },
+        {
+          "wall_ms": 4395.73,
+          "pause_ms": 964.14,
+          "active_ms": 3431.59,
+          "wall_tps": 3721.8,
+          "active_tps": 4767.5,
+          "configuration": "control"
+        },
+        {
+          "wall_ms": 4335.17,
+          "pause_ms": 931.91,
+          "active_ms": 3403.26,
+          "wall_tps": 3773.8,
+          "active_tps": 4807.2,
+          "configuration": "panels"
+        },
+        {
+          "wall_ms": 4273.97,
+          "pause_ms": 942.68,
+          "active_ms": 3331.29,
+          "wall_tps": 3827.8,
+          "active_tps": 4911.0,
+          "configuration": "combined"
+        },
+        {
+          "wall_ms": 4314.08,
+          "pause_ms": 945.56,
+          "active_ms": 3368.53,
+          "wall_tps": 3792.2,
+          "active_tps": 4856.7,
+          "configuration": "recurrence"
+        },
+        {
+          "wall_ms": 4353.28,
+          "pause_ms": 949.54,
+          "active_ms": 3403.74,
+          "wall_tps": 3758.1,
+          "active_tps": 4806.5,
+          "configuration": "control"
+        },
+        {
+          "wall_ms": 4333.35,
+          "pause_ms": 959.27,
+          "active_ms": 3374.08,
+          "wall_tps": 3775.4,
+          "active_tps": 4848.7,
+          "configuration": "recurrence"
+        },
+        {
+          "wall_ms": 4341.63,
+          "pause_ms": 965.99,
+          "active_ms": 3375.64,
+          "wall_tps": 3768.2,
+          "active_tps": 4846.5,
+          "configuration": "panels"
+        },
+        {
+          "wall_ms": 4296.96,
+          "pause_ms": 978.87,
+          "active_ms": 3318.1,
+          "wall_tps": 3807.3,
+          "active_tps": 4930.5,
+          "configuration": "combined"
+        },
+        {
+          "wall_ms": 4389.7,
+          "pause_ms": 984.24,
+          "active_ms": 3405.46,
+          "wall_tps": 3726.9,
+          "active_tps": 4804.1,
+          "configuration": "control"
+        }
+      ]
+    }
+  ]
+}

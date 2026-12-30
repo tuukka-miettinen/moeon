@@ -112,6 +112,19 @@ The six replies on each build had identical text across both builds. A second pa
 
 ### AM4 prefill and generation
 
+#### Fast prefill at fixed inputs
+
+The [paired prefill runs](results/am4-prefill-pairs.json) isolate two changes in `a04e938`. The large Q8 projections now reuse activation fragments across a 64-column step. In long recurrent batches, the GPU applies the output gate just before normalization, after the serial state updates. These two changes preserve the order of the floating-point operations for each output.
+
+| Input tokens | Active tok/s before | Active tok/s after | Wall tok/s before | Wall tok/s after |
+| ---: | ---: | ---: | ---: | ---: |
+| 4,096 | 5,062 | 5,139 | 3,673 | 3,764 |
+| 16,360 | 4,805 | 4,931 | 3,743 | 3,828 |
+
+These are median forward-pass rates on the AM4 profile at an 84 °C junction target. Wall time includes cooling. Active time subtracts the engine's cooling pauses. Each process cycled through the control four times and each of the three variants three times, restoring the initial expert placement between runs. The longer input repeats the fixed 4K fixture. All 13 passes at each length agreed on the final logit digest, resident rows, transfers, promotions and CPU assignments. Neither change alone improved median active throughput at 4K. The combination improved it by 1.5% at 4K and 2.6% at 16K. These runs exclude tokenization and HTTP overhead.
+
+#### Accurate prefill over HTTP
+
 The timings below for `4da23cd` use the arithmetic now selected by `--prefill accurate`. The current default is [fast prefill](setup.md#choosing-a-prefill-profile).
 
 We measured [`4da23cd`](results/am4-4da23cd-prefill.json) on the Ryzen 7 5700X and 283 W RX 7900 XTX using the AM4 profile above. A single client sent uncached prompts to a fresh local server over three rounds. The table shows medians including cooling. Generation starts after the first token. All 14 response digests, including warm-ups, matched the archived `531b1fb` run.
