@@ -1,0 +1,142 @@
+{
+  "checkpoint": "NemoChonk-Nano-95B-A7B-Preview-Uncensored-MXFP4_MOE",
+  "baseline": "Fast prefill at 223035d",
+  "correction": {
+    "profile": "fast",
+    "layers_zero_based": [
+      0,
+      15
+    ],
+    "minimum_panel_rows": 320,
+    "projections": "GDP and MQA output, routed expert shrink and expansion",
+    "arithmetic": "Convert Q8 levels to FP16 exactly. Round each activation to FP16 and round its remaining error separately to FP16. Accumulate both fragments against the same 32 levels in FP32, then apply the original scale with an FP32 fused multiply-add. Leave all other projections and the decode steps unchanged."
+  },
+  "procedure": {
+    "source": "Read each file with git show at the listed revision. Tokenize the unchanged bytes with the precision example. Keep the first inputs + 1 IDs and serialize as decimal integers separated by one space, with one final newline.",
+    "labels": "Score the last 384 input positions using the next ID as the label for each. The final ID is only a label.",
+    "reference": "CPU FP64 with one OpenBLAS thread, position tie order and FP32 output logits",
+    "capture": "precision capture --batch 16384 --hot 166 --prefill fast, one new process per text and mode",
+    "modes": [
+      "prefill",
+      "decode"
+    ],
+    "vocabulary": 262144,
+    "validation": "Apply precision compare --check-accuracy --independent to all twelve texts together once per mode. The six previously examined groups are development sets.",
+    "thresholds": {
+      "min_top1": 0.99,
+      "max_kl": 0.0005,
+      "max_paired_loss_increase": 0.002,
+      "max_paired_loss_plus_two_document_standard_errors": 0.002
+    }
+  },
+  "texts": [
+    {
+      "name": "ind2_00",
+      "inputs": 960,
+      "score_from": 576,
+      "file": "tools/vision.py",
+      "commit": "223035d92d61f317da5e2bf4bb1e055793eeea0f",
+      "ids_sha256": "4d0083aa1a387409d8d5c039729e531f437f5b41ee6530e05ea4613474a484db",
+      "count": 1390
+    },
+    {
+      "name": "ind2_01",
+      "inputs": 960,
+      "score_from": 576,
+      "file": "tools/replay.py",
+      "commit": "223035d92d61f317da5e2bf4bb1e055793eeea0f",
+      "ids_sha256": "1a3a403497269591d9277d6867d8a4408a0e8e5d24014b25016db906d1ace6f7",
+      "count": 3528
+    },
+    {
+      "name": "ind2_02",
+      "inputs": 960,
+      "score_from": 576,
+      "file": "tools/test_replay.py",
+      "commit": "223035d92d61f317da5e2bf4bb1e055793eeea0f",
+      "ids_sha256": "d35d0d75a10ead881841c31eee21e1b874dfe3f12288897c4b823020c9771ed4",
+      "count": 1541
+    },
+    {
+      "name": "ind2_03",
+      "inputs": 1920,
+      "score_from": 1536,
+      "file": "crates/moeon-hip/kernels/columns.h",
+      "commit": "223035d92d61f317da5e2bf4bb1e055793eeea0f",
+      "ids_sha256": "dca7c94fefa7279a15d1a3e73878f862fef1c32c61c721e962c6f69c6588bff7",
+      "count": 3301
+    },
+    {
+      "name": "ind2_04",
+      "inputs": 1920,
+      "score_from": 1536,
+      "file": "crates/moeon-hip/kernels/recurrent.h",
+      "commit": "223035d92d61f317da5e2bf4bb1e055793eeea0f",
+      "ids_sha256": "24d8828ead7f1afaae94e723d27c0f8e5c206eff9aefe3c897a60bed38305bcc",
+      "count": 5581
+    },
+    {
+      "name": "ind2_05",
+      "inputs": 1920,
+      "score_from": 1536,
+      "file": "crates/moeon-hip/kernels/routing.h",
+      "commit": "223035d92d61f317da5e2bf4bb1e055793eeea0f",
+      "ids_sha256": "67eed2770d72f7a4bc8666b66e58e468c5584c6bcac146644a7d960b5804ee60",
+      "count": 6191
+    },
+    {
+      "name": "ind2_06",
+      "inputs": 3072,
+      "score_from": 2688,
+      "file": "crates/moeon-hip/src/lib.rs",
+      "commit": "223035d92d61f317da5e2bf4bb1e055793eeea0f",
+      "ids_sha256": "2302996ef5bcc386109ecc1d0a5c32ddaefe63c5cfdff1252889d4ece9d27493",
+      "count": 5585
+    },
+    {
+      "name": "ind2_07",
+      "inputs": 3072,
+      "score_from": 2688,
+      "file": "crates/moeon-router/src/host.rs",
+      "commit": "223035d92d61f317da5e2bf4bb1e055793eeea0f",
+      "ids_sha256": "2da897d702f2b9dfcf36cfd9bf7a403ec0089e9384a5c7ff01d9b033fbdb1a4a",
+      "count": 8727
+    },
+    {
+      "name": "ind2_08",
+      "inputs": 3072,
+      "score_from": 2688,
+      "file": "examples/attention.rs",
+      "commit": "223035d92d61f317da5e2bf4bb1e055793eeea0f",
+      "ids_sha256": "57142fd0ed640f6ae8b05d36e558216bf42a0e61edcf34a3fc9bb63c116c73dc",
+      "count": 5554
+    },
+    {
+      "name": "ind2_09",
+      "inputs": 4608,
+      "score_from": 4224,
+      "file": "docs/results/am4-fp32.json",
+      "commit": "223035d92d61f317da5e2bf4bb1e055793eeea0f",
+      "ids_sha256": "559a210ae4659ede0a5ba3f3f2296da20cb77ea2f06a0c70316db701ec62a84a",
+      "count": 27017
+    },
+    {
+      "name": "ind2_10",
+      "inputs": 4608,
+      "score_from": 4224,
+      "file": "docs/results/am4-77b46d1-accuracy.json",
+      "commit": "223035d92d61f317da5e2bf4bb1e055793eeea0f",
+      "ids_sha256": "fd694f4e22c7dc32a23298eb24446daf018c173ab576bd8c07d24ee3be56d415",
+      "count": 37649
+    },
+    {
+      "name": "ind2_11",
+      "inputs": 4608,
+      "score_from": 4224,
+      "file": "docs/results/am4-77b46d1-replay.json",
+      "commit": "223035d92d61f317da5e2bf4bb1e055793eeea0f",
+      "ids_sha256": "b0f280f44cf2c02d1f9b5c60aef9c9c6115c4166a3b8bb26f2f737ae15d684b3",
+      "count": 12215
+    }
+  ]
+}
