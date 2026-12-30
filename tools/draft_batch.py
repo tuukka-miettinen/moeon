@@ -44,7 +44,10 @@ def measure(args, texts, expected, cycle):
         barrier.wait(30)
         timing, digest = complete(args.base, texts[case], depth, args.tokens, args.timeout)
         if timing["prompt_n"] or not timing["cache_n"]:
-            raise RuntimeError("expected an exact hit on every prompt, check --cache-mib")
+            raise RuntimeError(
+                f"{case} at depth {depth} needed an exact cache hit, got "
+                f"{timing['cache_n']} cached and {timing['prompt_n']} fresh tokens. "
+                "Run this check on a fresh server or increase --cache-mib.")
         if "speculation" not in timing or "decode_passes" not in timing:
             raise RuntimeError("server does not provide per-request draft counters")
         size = timing["predicted_n"] - 1

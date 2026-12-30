@@ -1,7 +1,9 @@
 import unittest
+from argparse import Namespace
+from unittest.mock import patch
 
 from draft import check_drafting, task
-from draft_batch import check_batch
+from draft_batch import check_batch, measure
 from interleave import log_prompt
 
 
@@ -11,6 +13,13 @@ def counters(passes, proposed, accepted):
 
 
 class DraftChecks(unittest.TestCase):
+    @patch("draft_batch.idle", return_value={})
+    @patch("draft_batch.complete", return_value=({"cache_n": 12, "prompt_n": 5}, "same"))
+    def test_prefill_is_reported_separately_from_a_draft_mismatch(self, _complete, _idle):
+        args = Namespace(base="unused", clients=2, cases=["rust"], depths=["2"], tokens=8, timeout=1)
+        with self.assertRaisesRegex(RuntimeError, "rust at depth 2.*12 cached and 5 fresh"):
+            measure(args, {"rust": "unused"}, {"rust": "same"}, 0)
+
     def test_multi_client_can_skip_automatic_but_never_fake_proposals(self):
         check_drafting("auto", 127, 127, counters(0, 0, 0), allow_skip=True)
         with self.assertRaises(RuntimeError):

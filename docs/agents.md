@@ -63,6 +63,8 @@ In a separate [vision check](results/am4-vision-spill.json), Pi used its read to
 
 We tested Pi 1.12.0 with a fresh agent directory, the read tool and one fixture file. It returned the requested phrase. We also tested Hermes Agent 1.1.1 with the 65,536-token configuration above. Its Python agent had one registered test function, tool search disabled and no memory or existing workspace context. It called the function with the expected ticket number and used its result in the next reply. These checks cover one tool each. Other client versions, plugins and full tool catalogs need separate validation.
 
+On the v0.1.0 engine, the isolated Pi read and both Hermes configurations passed. For the direct Hermes check we set `tools.tool_search.enabled` to `"off"` in the test profile. The default profile exposed `tool_search`, `tool_describe` and `tool_call` instead of the test function itself. Both profiles invoked the synthetic function exactly once with the requested ticket and returned the expected phrase. The direct path used two API calls and the default path used three. These were local fixtures with no external service access.
+
 Run the six-turn check against an idle local server.
 
 ```sh
