@@ -70,17 +70,24 @@ fn draft_limit(override_depth: Option<usize>, lanes: usize) -> usize {
     })
 }
 
-// Cold arrivals should cost a solo request at most one short window.
-// A warm request waits only if a peer is already in tokenization.
-// Time spent in the queue counts towards both deadlines.
+const SHARED_MIN: usize = 192;
+
+// Keep a short window open for simultaneous appends, including
+// requests whose peers have yet to finish parsing the HTTP body.
+// An exact hit or a small edit cannot share a stretch of this size.
+fn brief_resume(cached: usize, total: usize) -> bool {
+    cached > 0 && total - cached <= SHARED_MIN
+}
+
+// Time spent restoring the prefix counts towards both deadlines.
 fn gather_delay(
     slots: usize,
     ready: usize,
     in_flight: usize,
     elapsed: Duration,
-    warm: bool,
+    brief: bool,
 ) -> Duration {
-    if ready >= slots || (warm && in_flight <= ready) {
+    if ready >= slots || (brief && in_flight <= ready) {
         return Duration::ZERO;
     }
     let limit_us = if in_flight > ready { 5000 } else { 1500 };
@@ -184,12 +191,12 @@ impl Job {
     /// A permit is held during tokenization as well as inference.
     /// On an idle server we can see a second prompt being prepared
     /// before the channel has received it. Never wait for a full batch.
-    fn gather(&self, rx: &mpsc::Receiver<Job>, slots: usize, warm: bool) {
+    fn gather(&self, rx: &mpsc::Receiver<Job>, slots: usize, admitted: usize, brief: bool) {
         let capacity = rx.max_capacity();
         loop {
             let in_flight = capacity.saturating_sub(self.permit.semaphore().available_permits());
-            let ready = 1 + rx.len();
-            let wait = gather_delay(slots, ready, in_flight, self.submitted.elapsed(), warm);
+            let ready = admitted + rx.len();
+            let wait = gather_delay(slots, ready, in_flight, self.submitted.elapsed(), brief);
             if wait.is_zero() {
                 break;
             }
@@ -339,7 +346,7 @@ fn shared_rows<'a>(
             return 0;
         }
         end = end.min(peer.ids.len().saturating_sub(1));
-        if end < pos + 192 {
+        if end < pos + SHARED_MIN {
             return 0;
         }
         if let Some(i) = head.ids[pos..end]
@@ -349,7 +356,7 @@ fn shared_rows<'a>(
         {
             end = pos + i;
         }
-        if end < pos + 192
+        if end < pos + SHARED_MIN
             || !head
                 .marks
                 .iter()
@@ -1109,18 +1116,10 @@ impl Queue {
         }
         self.publish(model);
         loop {
-            if self.pending.is_empty() && self.active.is_empty() {
+            let idle = self.pending.is_empty() && self.active.is_empty();
+            if idle {
                 match rx.blocking_recv() {
-                    Some(j) => {
-                        // Give a simultaneous cold burst one prefill instead
-                        // of running whichever socket happened to win alone.
-                        // Already queued time counts against the entire window.
-                        if self.slots > 1 && j.priority == 0 {
-                            let warm = self.cache.matched(j.prompt.cache_key(), j.gpu_only) != 0;
-                            j.gather(&rx, self.slots, warm);
-                        }
-                        self.pending.push(j);
-                    }
+                    Some(j) => self.pending.push(j),
                     None => {
                         if let Some(path) = profile
                             && model.traffic.routed > 0
@@ -1134,6 +1133,21 @@ impl Queue {
             }
             self.poll(&mut rx);
             self.admit_jobs(model, false);
+            // Restore checkpoints while other sockets tokenize. Take a
+            // second look before committing to a whole prefill on one lane.
+            if idle
+                && self.room()
+                && let Some(lane) = self.active.first()
+                && lane.job.priority == 0
+                && lane.first.is_none()
+            {
+                let brief = brief_resume(lane.cache_hit, lane.input_len);
+                lane.job.gather(&rx, self.slots, self.active.len(), brief);
+                if !rx.is_empty() {
+                    self.poll(&mut rx);
+                    self.admit_jobs(model, false);
+                }
+            }
             if let Err(e) = self.advance_jobs(model, &mut rx) {
                 for lane in &self.active {
                     lane.job.error(&e.to_string());
@@ -1246,6 +1260,10 @@ mod tests {
 
     #[test]
     fn idle_bursts_observe_bounds() {
+        assert!(brief_resume(8192, 8192));
+        assert!(brief_resume(8192, 8192 + SHARED_MIN));
+        assert!(!brief_resume(8192, 8192 + SHARED_MIN + 1));
+        assert!(!brief_resume(0, 100));
         let us = Duration::from_micros;
         assert_eq!(gather_delay(1, 1, 1, us(0), false), us(0));
         assert_eq!(gather_delay(8, 8, 9, us(0), false), us(0));
