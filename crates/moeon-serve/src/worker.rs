@@ -223,7 +223,10 @@ fn send_delta(sink: &mpsc::Sender<Packet>, delta: Value) -> Result<()> {
 struct Lane {
     job: Job,
     started: Instant,
-    first: Option<Instant>,
+    // Cooling is engine-wide. Subtract snapshots at admission, first
+    // token and finish so overlapping requests each see their own wait.
+    paused_at_start: Duration,
+    first: Option<(Instant, Duration)>,
     state: State,
     input_len: usize,
     cache_hit: usize,
@@ -249,7 +252,13 @@ impl Lane {
         }
         Ok(())
     }
-    fn advance(&mut self, tokenizer: &Tokenizer, logits: &Scores, row: usize) -> Result<()> {
+    fn advance(
+        &mut self,
+        tokenizer: &Tokenizer,
+        logits: &Scores,
+        row: usize,
+        paused: Duration,
+    ) -> Result<()> {
         // A verified run can yield multiple tokens from a single target
         // pass. An ordinary decode pass supplies just row zero. Exclude
         // the first token, which comes from prefill or a cache hit.
@@ -260,14 +269,14 @@ impl Lane {
         self.job.prompt.push(token);
         let chunk = self.job.decoder.accept(token, tokenizer)?;
         self.emit(chunk)?;
-        self.first.get_or_insert_with(Instant::now);
+        self.first.get_or_insert_with(|| (Instant::now(), paused));
         if self.job.decoder.count >= self.job.limit {
             let last = self.job.decoder.cap();
             self.emit(last)?;
         }
         if let Some(finish) = self.job.decoder.finish {
             let end = Instant::now();
-            let first = self.first.unwrap();
+            let (first, paused_at_first) = self.first.unwrap();
             let ms = |b: Instant, a: Instant| b.duration_since(a).as_secs_f64() * 1000.;
             let n = self.job.decoder.count;
             debug_assert_eq!(n, 1 + self.decode_passes + self.spec.accepted as usize);
@@ -287,6 +296,8 @@ impl Lane {
             let timings = json!({"prompt_n":self.input_len-self.cache_hit,"cache_n":self.cache_hit,"predicted_n":n,
                 "shared_n":self.shared,"decode_passes":self.decode_passes,"speculation":self.spec,
                 "prompt_ms":ms(first,self.started),"predicted_ms":ms(end,first),
+                "prompt_pause_ms":(paused_at_first-self.paused_at_start).as_secs_f64()*1000.,
+                "predicted_pause_ms":(paused-paused_at_first).as_secs_f64()*1000.,
                 "queue_ms":ms(self.started,self.job.submitted),"cached_text_n":self.job.prompt.reused_text_tokens});
             let _ = self.job.sink.try_send(Packet::Done {
                 message: self.job.decoder.message(),
@@ -557,6 +568,7 @@ impl Queue {
             );
         }
         let started = Instant::now();
+        let paused_at_start = model.monitor.paused;
         job.gpu_only |= !model.has_cpu_workers();
         let p = &job.prompt;
         let input_len = p.ids.len();
@@ -588,11 +600,12 @@ impl Queue {
             marks,
             input_len,
             started,
+            paused_at_start,
             first: None,
             done: false,
         };
         if let Some(logits) = logits {
-            lane.advance(&model.tokenizer, &logits, 0)?;
+            lane.advance(&model.tokenizer, &logits, 0, model.monitor.paused)?;
         }
         self.active.push(lane);
         Ok(())
@@ -790,7 +803,7 @@ impl Queue {
                 keep = row + 1;
                 // Draw only from the ordinary target distribution. On a
                 // disagreement the freshly sampled token becomes pending.
-                if let Err(e) = lane.advance(&tok, logits, row) {
+                if let Err(e) = lane.advance(&tok, logits, row, trial.thermal_pause) {
                     lane.job.error(&e.to_string());
                     lane.done = true;
                     break;
@@ -1156,7 +1169,7 @@ impl Queue {
                 lane.marks.remove(0);
             }
             if let Some(logits) = prediction
-                && let Err(e) = lane.advance(&model.tokenizer, &logits, 0)
+                && let Err(e) = lane.advance(&model.tokenizer, &logits, 0, model.monitor.paused)
             {
                 lane.job.error(&e.to_string());
                 lane.done = true;

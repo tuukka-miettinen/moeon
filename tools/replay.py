@@ -72,6 +72,21 @@ def per_second(count, ms):
     return count * 1000 / ms if count > 0 and ms > 0 else None
 
 
+def cooling_rates(timing):
+    """Keep wall rates comparable with servers that predate per-phase counters."""
+    if "prompt_pause_ms" not in timing and "predicted_pause_ms" not in timing:
+        return {}
+    result = {}
+    for phase, label, skip in (("prompt", "prefill", 0), ("predicted", "decode", 1)):
+        elapsed = timing[f"{phase}_ms"]
+        pause = timing.get(f"{phase}_pause_ms")
+        if pause is None or not 0 <= pause <= elapsed:
+            raise RuntimeError(f"invalid cooling time for {phase}")
+        result[f"{label}_pause_ms"] = pause
+        result[f"active_{label}_tps"] = per_second(timing[f"{phase}_n"] - skip, elapsed - pause)
+    return result
+
+
 def measure(args, case, run, index, gate):
     body = dict(
         model="nemochonk", temperature=0, seed=index + 1,
@@ -137,6 +152,7 @@ def measure(args, case, run, index, gate):
         decode_tps=per_second(count-1, timing["predicted_ms"]),
         queue_ms=timing.get("queue_ms"), sha256=digest.hexdigest(),
         request_sha256=hashlib.sha256(req.data).hexdigest(), answer_sha256=answer.hexdigest(),
+        **cooling_rates(timing),
     )
 
 
@@ -193,7 +209,10 @@ def summarize(rows, cases):
         starts = [r["last_start_ms"] for r in runs if r["last_start_ms"] is not None]
         group["last_start_ms"] = statistics.median(starts) if starts else None
         requests = [r for batch in runs for r in batch["requests"]]
-        for k in ("first_ms", "visible_ms", "prefill_tps", "decode_tps"):
+        fields = ["first_ms", "visible_ms", "prefill_tps", "decode_tps"]
+        if requests and all("prefill_pause_ms" in r for r in requests):
+            fields += ["prefill_pause_ms", "decode_pause_ms", "active_prefill_tps", "active_decode_tps"]
+        for k in fields:
             values = [r[k] for r in requests if r[k] is not None]
             group[k] = statistics.median(values) if values else None
         group["cache_hits"] = sum(r["cached"] > 0 for r in requests)

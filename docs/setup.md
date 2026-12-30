@@ -150,6 +150,10 @@ Use the timing fields to distinguish the work saved when clients edit a shared h
 | `timings.prompt_n` | All remaining prompt positions for this request. Add this to `cache_n` for the prompt length. |
 | `timings.shared_n` | Positions within `prompt_n` evaluated once for several simultaneous clients. Each participating client reports these rows. |
 | `timings.cached_text_n` | Tokens from previously encoded text blocks. This saves tokenizer work and can overlap any of the other counts. |
+| `timings.prompt_pause_ms` | Cooling included in `prompt_ms` between admission and the first generated token. |
+| `timings.predicted_pause_ms` | Cooling included in `predicted_ms` from the first token to completion. |
+
+[HTTP replay](../tools/replay.py) keeps cooling in `prefill_tps` and `decode_tps`. The additional `active_prefill_tps` and `active_decode_tps` subtract only the corresponding cooling time. Scheduling and other work during the request still count. Concurrent requests can observe the same pause. Use the change in `/stats` field `thermal_pause_s` for the whole batch instead of summing per-request waits.
 
 With prefix caching enabled, simultaneous text requests can share a new stretch of at least 192 tokens after an identical history. Several groups can share different stretches in one batch, even when other clients are decoding. The last row stays private so each decoder receives its own prediction. A cached append long enough to share can wait briefly for peers. Exact hits and short edits skip that wait.
 

@@ -7,7 +7,8 @@ import unittest
 from argparse import Namespace
 from unittest.mock import patch
 
-from replay import CASES, DEFAULT_CASES, EXPECTED, measure, prompt, run_series, summarize, sustained, usage
+from replay import (CASES, DEFAULT_CASES, EXPECTED, cooling_rates, measure, prompt,
+                    run_series, summarize, sustained, usage)
 
 
 class DigestTest(unittest.TestCase):
@@ -27,7 +28,8 @@ class DigestTest(unittest.TestCase):
             {"choices": [{"delta": {"reasoning_content": "plan"}}]},
             {"choices": [{"delta": {"content": "an"}}]},
             {"choices": [{"delta": {"content": "swer"}, "finish_reason": "stop"}],
-             "timings": dict(prompt_n=44, cache_n=0, predicted_n=3, prompt_ms=20, predicted_ms=15)},
+             "timings": dict(prompt_n=44, cache_n=0, predicted_n=3, prompt_ms=20, predicted_ms=15,
+                             prompt_pause_ms=4, predicted_pause_ms=5)},
         ]
         lines = [b"data: " + json.dumps(event).encode() for event in events]
         urlopen.return_value = io.BytesIO(b"\n".join(lines + [b"data: [DONE]"]))
@@ -36,6 +38,19 @@ class DigestTest(unittest.TestCase):
         self.assertEqual(row["request_sha256"], hashlib.sha256(body).hexdigest())
         self.assertEqual(row["sha256"], hashlib.sha256(b"plananswer").hexdigest())
         self.assertEqual(row["answer_sha256"], hashlib.sha256(b"answer").hexdigest())
+        self.assertEqual((row["prefill_tps"], row["active_prefill_tps"]), (2200, 2750))
+        self.assertAlmostEqual(row["decode_tps"], 2000 / 15)
+        self.assertEqual(row["active_decode_tps"], 200)
+
+    def test_cooling_rates_for_old_servers_and_one_token_cache_hits(self):
+        timing = dict(prompt_n=0, predicted_n=1, prompt_ms=1, predicted_ms=0)
+        self.assertEqual(cooling_rates(timing), {})
+        timing.update(prompt_pause_ms=0, predicted_pause_ms=0)
+        self.assertEqual(cooling_rates(timing), dict(prefill_pause_ms=0, decode_pause_ms=0,
+                                                   active_prefill_tps=None, active_decode_tps=None))
+        for pause in (-1, 2, None):
+            with self.assertRaisesRegex(RuntimeError, "cooling time"):
+                cooling_rates(dict(timing, prompt_pause_ms=pause))
 
 
 class SeriesTest(unittest.TestCase):

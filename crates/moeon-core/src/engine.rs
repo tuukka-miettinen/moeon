@@ -199,6 +199,9 @@ impl Scores {
 #[must_use]
 pub struct Trial<'e> {
     pub logits: Vec<Scores>,
+    /// Cumulative engine cooling time when this verification batch
+    /// finished. All trials in the same batch observe the same value.
+    pub thermal_pause: std::time::Duration,
     dev: &'e Device,
     undo: &'e Buffer,
     start: usize,
@@ -1050,6 +1053,7 @@ impl Engine {
             let count = item.ids.len();
             trials.push(Trial {
                 logits: logits.by_ref().take(count).collect(),
+                thermal_pause: self.monitor.paused,
                 dev: &self.dev,
                 undo: self.buf.undo.as_ref().unwrap(),
                 start,
