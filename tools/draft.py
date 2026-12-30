@@ -56,6 +56,24 @@ def complete(base, case, depth, tokens):
     return result["timings"], hashlib.sha256(payload).hexdigest()
 
 
+def check_drafting(depth, size, passes, spec):
+    """Check one cached solo turn with source lookup disabled."""
+    limit = 4 if depth == "auto" else int(depth)
+    proposed, accepted = spec["mtp_proposed"], spec["mtp_accepted"]
+    if (proposed, accepted) != (spec["proposed"], spec["accepted"]):
+        raise RuntimeError("unexpected source proposals during a neural draft test")
+    if not (0 <= accepted <= proposed and 0 <= spec["passes"] <= passes
+            and spec["passes"] <= proposed <= spec["passes"] * limit):
+        raise RuntimeError(f"inconsistent draft counters at depth {depth} ({spec})")
+    # The cache supplied the first token. Each target pass contributes
+    # one new token plus exactly the guesses it accepted.
+    if size != passes + accepted:
+        raise RuntimeError(f"{size} decode tokens from {passes} passes and {accepted} accepted guesses")
+    # A two-token reply can have just one pending row and no space to draft.
+    if limit and size > 1 and not proposed:
+        raise RuntimeError(f"no neural proposals at depth {depth}")
+
+
 def measure(args, case, depth, cycle):
     time.sleep(args.pause)
     a = idle(args.base)
@@ -68,11 +86,13 @@ def measure(args, case, depth, cycle):
     if size < 1 or seconds <= 0:
         raise RuntimeError("need at least two generated tokens")
     spec = {k: v - a["speculation"][k] for k, v in b["speculation"].items()}
+    passes = b["passes"] - a["passes"]
+    check_drafting(depth, size, passes, spec)
     return dict(case=case, depth=depth, round=cycle + 1,
                 cached=timing["cache_n"], decode_tokens=size, decode_s=seconds,
                 decode_tps=size / seconds, cooling_s=b["thermal_pause_s"] - a["thermal_pause_s"],
                 kv_spill_bytes=b.get("kv_spill_bytes", 0), kv_index_bytes=b.get("kv_index_bytes", 0),
-                passes=b["passes"] - a["passes"], proposed=spec["mtp_proposed"],
+                passes=passes, verification_passes=spec["passes"], proposed=spec["mtp_proposed"],
                 accepted=spec["mtp_accepted"], choice_sha256=digest)
 
 
@@ -110,7 +130,7 @@ def main():
     for depth in args.depths:
         group = [r for r in rows if r["depth"] == depth]
         totals = {k: sum(row[k] for row in group) for k in (
-            "decode_tokens", "decode_s", "passes", "proposed", "accepted", "cooling_s")}
+            "decode_tokens", "decode_s", "passes", "verification_passes", "proposed", "accepted", "cooling_s")}
         summary[depth] = dict(totals, decode_tps=totals["decode_tokens"] / totals["decode_s"])
     end = idle(args.base)
     distinct = {case: len({r["choice_sha256"] for r in rows if r["case"] == case})
