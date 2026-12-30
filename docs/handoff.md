@@ -1,19 +1,23 @@
 # AM4 optimization handoff · 30 December 2026
 
-Start from `a77dc71` or later. The last inference change was `e3c082f`. The timing change in `a77dc71` lets you measure how much cooling each phase incurred. Fast prefill remains the default. Use `--prefill accurate` for the validated arithmetic. The experimental Q8 correction below is still outside the serving build.
+Start from `4287a64` or later (building on `3d88bbb` and `a77dc71`). Two thermal/pacing optimizations landed: `445cf61` pipelines active-fan prefill checkpoints with a two-fence ping-pong (`Stream::pace_fence()`), bounding queued work to at most one checkpoint without draining the GPU or idling across sysfs reads; `4287a64` overlaps normal short-batch (`<512` rows) sysfs sensor reads with in-flight attention/routing and `lm_head` GPU work. Fast prefill remains the default. Use `--prefill accurate` for the validated arithmetic. The experimental Q8 correction passed independent validation below and remains outside the serving build pending parity and speed integration.
 
 The priority is responsive coding in Pi and Hermes. Aim for **5,000 prefill tok/s and 160 decode tok/s** in the median single-client HTTP request at **both** 4K and 16K, including cooling. Preserve correctness, time to first visible text, streaming latency and throughput with two, four and eight clients. Track cached edits separately. A short edit and a full cold prefill have very different costs.
 
 ## What the latest build does
 
-The [three-round HTTP replay](results/am4-http-phases.json) used a Ryzen 7 5700X, 96 GiB DDR4, a 24 GiB RX 7900 XTX capped at 283 W, NemoChonk MXFP4_MOE, Q8_0 MTP and fast prefill. Each request started with zero cached tokens. Active rates subtract just the cooling recorded during that phase.
+The [baseline three-round HTTP replay at `a77dc71`](results/am4-http-phases.json) and the follow-up replays at `4287a64` used a Ryzen 7 5700X, 96 GiB DDR4, a 24 GiB RX 7900 XTX capped at 283 W, NemoChonk MXFP4_MOE, Q8_0 MTP and fast prefill. Each request started with zero cached tokens. Active rates subtract just the cooling recorded during that phase. All 10 cold and follow-up response digests at `4287a64` matched `a77dc71` bit for bit.
 
-| Input | Prefill wall / active, tok/s | Decode wall / active, tok/s | Prefill / decode cooling | Time to first token |
-|---:|---:|---:|---:|---:|
-| 4,096 | 3,740 / 5,045 | 139.8 / 164.5 | 263 / 116 ms | 1.12 s |
-| 16,360 | 3,653 / 4,838 | 144.1 / 167.2 | 1,097 / 134 ms | 4.50 s |
+| Build / thermal state | Input | Prefill wall / active, tok/s | Decode wall / active, tok/s | Prefill / decode cooling | Time to first token | Peak junction |
+|---|---:|---:|---:|---:|---:|---:|
+| `a77dc71` (baseline) | 4,096 | 3,740 / 5,045 | 139.8 / 164.5 | 263 / 116 ms | 1.12 s | 87 °C |
+| `a77dc71` (baseline) | 16,360 | 3,653 / 4,838 | 144.1 / 167.2 | 1,097 / 134 ms | 4.50 s | 87 °C |
+| `4287a64` (cold 3-round, start 37/44/48 °C) | 4,096 | 5,256 / 5,256 | 164.6 / 164.6 | 0 / 0 ms | 0.79 s | 80 °C |
+| `4287a64` (cold 3-round, start 37/44/48 °C) | 16,360 | 5,220 / 5,220 | 166.6 / 166.6 | 0 / 0 ms | 3.17 s | 80 °C |
+| `4287a64` (6-round warm, rounds 4–6 heat-soaked) | 4,096 | 5,248 / 5,285 | 167.3 / 167.3 | 5 / 0 ms | 0.80 s | 85 °C |
+| `4287a64` (6-round warm, rounds 4–6 heat-soaked) | 16,360 | 4,357 / 5,266 | 177.3 / 177.3 | 650 / 0 ms | 3.77 s | 85 °C |
 
-**Both wall targets remain open.** Even excluding cooling, 16K prefill needs about 3.3% more throughput. These prompts spent their 128-token allowance on reasoning. Use the [agent checks](agents.md#client-and-workflow-checks) to measure useful replies and tool calls.
+**Active prefill now exceeds 5,200 tok/s at both 4K and 16K (+4.2–4.8% at 4K, +7.9–8.8% at 16K), and decode cleared 160+ wall tok/s with zero decode pauses in both cold and heat-soaked runs.** Heat-soaked 16K wall prefill improved from 3,653 to 4,357 tok/s (+19.3%, cooling cut from 1,097 to 650 ms at 85 °C peak vs 87 °C), so closing the remaining ~643 tok/s gap on heat-soaked 16K wall prefill remains the primary open target. These prompts spent their 128-token allowance on reasoning. Use the [agent checks](agents.md#client-and-workflow-checks) to measure useful replies and tool calls.
 
 The [earlier 5K result](results/am4-dcca809.json) was real. At `dcca809` the older suite measured 5,023.5 and 5,087.9 prefill tok/s, with 147.1 and 149.8 decode tok/s. That suite used different requests and generation lengths. The [fixed-input kernel replay](results/am4-prefill-pairs.json) at `a04e938` measured 5,139 and 4,931 active prefill tok/s. Keep those series separate from the table above.
 
@@ -35,11 +39,11 @@ python3 tools/replay.py --cases 16k code clients --tokens 32 --rounds 1 --run 31
 
 The repeated prompt restored all 16,360 positions and reached the first reasoning token in 18 ms. Inspect `cache_n`, `prompt_n`, `shared_n`, `decode_passes` and `speculation` in HTTP timings. In the replay report check `first_ms` separately from `visible_ms`. Use the change in `/stats` field `thermal_pause_s` for a batch because clients can overlap the same wait.
 
-## Resume in this order
+## Completed investigations and next steps
 
-1. **Isolate cooling from computation.** Compare `dcca809`, that build with only [the thermal change](../crates/moeon-core/src/thermal.rs) from `4da23cd`, then the current build. Use the same client, requests, placement, draft settings and server startup state. Repeat in reverse order. Record starting junction and memory temperatures, pauses, request and answer digests, draft acceptances and expert transfers. The thermal change limits queued GPU work between sensor checks. Keep external safeguards active. Comparing the old and new builds alone cannot isolate its effect.
-2. **Finish the independent accuracy check.** Use the frozen inputs below before tuning on any more texts. Keep the candidate separate until both quality and speed are established.
-3. **Improve decode on varied coding turns.** Compare automatic depth to target-only and fixed depth three. Measure accepted proposals per target pass, draft cost, first visible token and gaps while streaming. The next local experiment compares 65,536, 32,768 and 16,384 draft vocabulary entries using synthetic coding fixtures. Validate any policy on different prompts with source lookup enabled and disabled. Rerun two-, four- and eight-client checks and [Pi and Hermes](agents.md).
+1. **Thermal isolation (completed).** Forward and reverse `suite-am4.sh` runs at `MOEON_JUNCTION_C=84` comparing `dcca809`, `dcca809` + `4da23cd`'s `thermal.rs`, and `a77dc71` confirmed both mechanisms: on a warm GPU, unbounded queuing in `dcca809` jumped from 79 to 89 °C and tripped the external GPU guard, proving queue bounding is required; `4da23cd`'s alternating `park()` drains kept peak junction at 85 °C but added ~28 ms active at 4K and ~88 ms active at 16K plus ~50 ms active at 16K from compensated MQA in `a77dc71`. `445cf61` replaced active-fan prefill `park()` drains with `Stream::pace_fence()`, recovering the drain bubbles while tightening the queue bound to one checkpoint (`85 °C` peak across six back-to-back 4K+16K rounds).
+2. **Independent 12-text Q8 validation (completed — passed both modes).** All 12 FP64 references and 48 GPU captures (`qc2` vs `223035d` fast prefill) ran cleanly (`0` swap growth) and passed `compare --check-accuracy --independent` in both prefill and decode ([results](results/am4-scaled-validation.json)). Next: rebase and verify bit-parity and speed of the `ready-qc3` prototype before deciding whether to adopt scaled Q8 into default `fast` prefill.
+3. **Close heat-soaked 16K wall prefill (`4,357 -> 5,000+ tok/s`) and further improve decode.** At 4,097 tokens (`762 ms` active), the largest remaining active prefill blocks are Q8 dense GEMMs (`panel24`/`panel_up24`/`gdp_prepare`, ~305 ms, already near 100–115 TF/s WMMA peak), MXFP4 MoE tiles (`tile_experts`, ~195 ms), tiled MQA (`mqa_sum4`, ~57 ms at 4K, ~230+ ms at 16K — note fast mode still executes 3×-WMMA compensated MQA and `mqa_sum4` is register-bound at `V=4`), and `delta_long` (~48 ms). For decode on varied coding turns, compare automatic depth to target-only and fixed depth three, test `MOEON_MTP_VOCAB` (`65536` / `32768` / `16384`) on synthetic coding fixtures with source lookup on/off, and rerun 2/4/8-client and [Pi and Hermes](agents.md) checks.
 4. **Test long mixed batches.** The next prototype applies the exact index filtering in [screen.rs](../crates/moeon-core/src/engine/screen.rs) separately to each sequence. Check packed row offsets, fresh FP32 keys, causal cutoffs, ties, rollback and the full-search fallback. Compare solo and mixed appends to a 245,760-token history. Test both spilled and resident KV. The prototype still needs compilation and correctness checks.
 
 ## Accuracy boundary
@@ -55,7 +59,7 @@ For a numerical change, use the [FP64 and paired loss rules](precision.md#accura
 
 The candidate applies each 32-value Q8 scale in FP32 after accumulating two activation fragments against exact levels. It affects selected prompt projections in layers 0–15. The [six development groups](results/am4-scaled-development.json) met the top-1, KL and mean paired-loss limits. Several small groups exceeded the paired-loss margin after adding two standard errors. Preliminary timings showed a roughly 1–1.5% active prefill cost.
 
-The [12 independent texts, token hashes and arithmetic](results/am4-scaled-validation-inputs.json) were frozen in `18d46c7`. The independent run is pending. Reproduce the baseline at `223035d`, use one OpenBLAS thread for the CPU reference and capture each text in a fresh process with `--hot 166 --batch 16384 --prefill fast`. Use [compare](precision.md#comparing-captures) with `--check-accuracy --independent` across all twelve texts once per mode. Require ≥99% top-1 agreement, mean KL ≤0.0005, paired loss increase ≤0.002 nats/token and document mean plus two standard errors ≤0.002. Require independent evidence of improvement. Keep those texts out of further tuning.
+The [12 independent texts, token hashes and arithmetic](results/am4-scaled-validation-inputs.json) frozen in `18d46c7` have now been validated against `223035d` fast prefill (`--hot 166 --batch 16384 --prefill fast`, one OpenBLAS thread for FP64, fresh process per text and mode). Both modes passed `precision compare --check-accuracy --independent` ([full results](results/am4-scaled-validation.json)): prefill matched 4,581/4,608 FP64 choices (99.41% vs 4,570 baseline), mean KL 0.000221 ± 0.000013 (−0.000074 vs baseline, lower on 9/12 texts), paired loss +0.000261 ± 0.000579 nats/token (document mean + 2 SE = +0.001419 ≤ +0.002); decode matched 4,584/4,608 (99.48% vs 4,579 baseline), mean KL 0.000193 ± 0.000010 (−0.000104 vs baseline, lower on 9/12 texts), paired loss −0.000135 ± 0.000572 nats/token (document mean + 2 SE = +0.001009 ≤ +0.002). Keep those texts out of further tuning.
 
 ## Million-token sessions, images and concurrency
 
