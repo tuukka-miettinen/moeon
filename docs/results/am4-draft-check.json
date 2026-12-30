@@ -1,0 +1,261 @@
+{
+  "revision": "b1eb35c with an instrumentation switch for draft thresholds",
+  "setup": "MOEON_CACHE_MIB=1536 sh examples/am4-xtx.sh --context 65536",
+  "target": "NemoChonk Nano 95B A7B MXFP4_MOE",
+  "draft": "Q8_0",
+  "profile": "fast",
+  "temperature": 0,
+  "reasoning_effort": "none",
+  "seed": 1,
+  "moeon_lookup": true,
+  "max_tokens": 256,
+  "rounds": 3,
+  "prelude": "One reply with max_tokens 1 and lookup and draft disabled before each group.",
+  "source_format": "Here is the existing implementation.\n{source}\n\n{question}",
+  "digest": "SHA-256 of compact key-sorted UTF-8 JSON choices[0]",
+  "unit": "Run times include cooling and exclude the first token. Pooled throughput divides total subsequent tokens by total time.",
+  "guard": {
+    "min_available_mib": 28316,
+    "swap_growth_mib": 0,
+    "peak_cpu": 76.875,
+    "peak_rpm": 1389,
+    "peak": {
+      "edge": 61.0,
+      "junction": 86.0,
+      "mem": 84.0
+    },
+    "error": null,
+    "frames": 8010,
+    "peak_vram_mib": 24525,
+    "elapsed_s": 205.557,
+    "status": 0
+  },
+  "policies": {
+    "default": 0,
+    "keep_first": [
+      0,
+      80,
+      70,
+      80,
+      65,
+      90,
+      75,
+      100
+    ],
+    "skip_uncertain": [
+      35,
+      80,
+      70,
+      80,
+      65,
+      90,
+      75,
+      100
+    ]
+  },
+  "policy_notes": "Zero selects the original decision. Arrays specify paired joint probability limits in percent for keeping a candidate and continuing to the next depth.",
+  "summary": {
+    "default": {
+      "replies": 24,
+      "predicted_after_first": 6120,
+      "passes": 2846,
+      "mtp_proposed": 4216,
+      "mtp_accepted": 2737,
+      "decode_ms": 37750.935887,
+      "tokens_per_s": 162.11518618555618
+    },
+    "keep_first": {
+      "replies": 24,
+      "predicted_after_first": 6120,
+      "passes": 2866,
+      "mtp_proposed": 4170,
+      "mtp_accepted": 2705,
+      "decode_ms": 37607.648921,
+      "tokens_per_s": 162.7328529059579
+    },
+    "skip_uncertain": {
+      "replies": 24,
+      "predicted_after_first": 6120,
+      "passes": 2883,
+      "mtp_proposed": 3950,
+      "mtp_accepted": 2688,
+      "decode_ms": 37841.926983000005,
+      "tokens_per_s": 161.725379438244
+    }
+  },
+  "fields": [
+    "policy",
+    "decode_ms",
+    "passes",
+    "proposed",
+    "accepted",
+    "mtp_proposed",
+    "mtp_accepted"
+  ],
+  "observations": [
+    {
+      "case": "events",
+      "prompt": {
+        "question": "Implement a configurable EventEmitter in TypeScript with strict typing for emitters and listeners. Include tests."
+      },
+      "cache_n": 25,
+      "choice_sha256": "50da70647c47caaee9619ee9eeb3300af57e544b38954027f3f358c15bbb0d39",
+      "predicted_after_first": 255,
+      "runs": [
+        ["default", 1770.516334, 127, 230, 128, 212, 126],
+        ["skip_uncertain", 1560.879205, 127, 213, 128, 195, 126],
+        ["keep_first", 1560.3787489999997, 126, 224, 129, 206, 127],
+        ["skip_uncertain", 1550.7978090000001, 127, 213, 128, 195, 126],
+        ["keep_first", 1554.30246, 126, 224, 129, 206, 127],
+        ["default", 1584.5167330000002, 127, 230, 128, 212, 126],
+        ["keep_first", 1552.6844509999999, 126, 224, 129, 206, 127],
+        ["default", 1584.712656, 127, 229, 128, 211, 126],
+        ["skip_uncertain", 1550.731278, 127, 213, 128, 195, 126]
+      ]
+    },
+    {
+      "case": "range",
+      "prompt": {
+        "question": "In a stream of timestamps how can you find contiguous blocks of duration at least 3s when gaps up to 50 ms are allowed? Show a Python implementation."
+      },
+      "cache_n": 39,
+      "choice_sha256": "b818e81206172d390bb2adfd69860120ba61f0b2fa329240e991501b93c655e8",
+      "predicted_after_first": 255,
+      "runs": [
+        ["skip_uncertain", 1737.8597220000001, 113, 243, 142, 207, 134],
+        ["keep_first", 1556.400184, 112, 246, 143, 210, 135],
+        ["default", 1540.3188599999999, 114, 238, 141, 202, 132],
+        ["keep_first", 1536.770739, 112, 246, 143, 210, 135],
+        ["default", 1539.790074, 114, 238, 141, 202, 132],
+        ["skip_uncertain", 1543.95667, 113, 243, 142, 207, 134],
+        ["default", 1536.996562, 114, 238, 141, 202, 132],
+        ["skip_uncertain", 1541.7290160000002, 113, 243, 142, 207, 134],
+        ["keep_first", 1548.290951, 113, 246, 142, 210, 134]
+      ]
+    },
+    {
+      "case": "parallel",
+      "prompt": {
+        "question": "Discuss when to use processes rather than threads in Python. Give a minimal example of a safe worker pool and graceful shutdown."
+      },
+      "cache_n": 29,
+      "choice_sha256": "31d8cf6bc4273156afdf9e15ed3b8d2a544099c2cc683b0d8c02ee3768385114",
+      "predicted_after_first": 255,
+      "runs": [
+        ["keep_first", 1741.915538, 135, 183, 120, 177, 119],
+        ["default", 1594.685611, 133, 190, 122, 184, 121],
+        ["skip_uncertain", 1561.8197550000002, 135, 170, 120, 164, 119],
+        ["default", 1585.479084, 133, 190, 122, 184, 121],
+        ["skip_uncertain", 1566.943743, 135, 170, 120, 164, 119],
+        ["keep_first", 1581.497659, 135, 183, 120, 177, 119],
+        ["skip_uncertain", 1564.4286160000001, 135, 170, 120, 164, 119],
+        ["keep_first", 1583.5648519999997, 135, 183, 120, 177, 119],
+        ["default", 1585.512805, 133, 190, 122, 184, 121]
+      ]
+    },
+    {
+      "case": "trigger",
+      "prompt": {
+        "question": "Write a config snippet with 12 array elements for a build system, each element contains a unique step name, timeout, and the same three settings under options. Return JSON."
+      },
+      "cache_n": 40,
+      "choice_sha256": "617865b134c88df9ec2b62c184d9fb582029abb1bc542d9e15790b3aa3801ebe",
+      "predicted_after_first": 255,
+      "runs": [
+        ["default", 1083.457861, 67, 247, 188, 89, 63],
+        ["skip_uncertain", 937.0772830000001, 68, 246, 187, 88, 59],
+        ["keep_first", 927.801546, 68, 248, 187, 90, 59],
+        ["skip_uncertain", 924.799763, 68, 246, 187, 88, 59],
+        ["keep_first", 927.015678, 68, 248, 187, 90, 59],
+        ["default", 913.392234, 67, 247, 188, 89, 63],
+        ["keep_first", 926.5289829999999, 68, 248, 187, 90, 59],
+        ["default", 912.507074, 67, 247, 188, 89, 63],
+        ["skip_uncertain", 940.452901, 68, 246, 187, 88, 59]
+      ]
+    },
+    {
+      "case": "seed",
+      "prompt": {
+        "source": "crates/moeon-router/src/host/columns.rs",
+        "question": "Review vectorization and memory safety. Write a short summary then propose a deterministic test case for uneven workgroup sizes."
+      },
+      "cache_n": 4099,
+      "choice_sha256": "02dc1427b9d7c0be89fd9197c3a1a45bf68e7fb81a409ca56f083aead1f610a3",
+      "predicted_after_first": 255,
+      "runs": [
+        ["skip_uncertain", 1956.346303, 146, 196, 109, 154, 100],
+        ["keep_first", 1811.3125289999998, 145, 217, 110, 175, 101],
+        ["default", 1791.3462610000001, 144, 218, 111, 176, 103],
+        ["keep_first", 1793.200112, 145, 217, 110, 175, 101],
+        ["default", 1792.664257, 144, 218, 111, 176, 103],
+        ["skip_uncertain", 1762.963598, 146, 195, 109, 153, 100],
+        ["default", 1789.538421, 144, 218, 111, 176, 103],
+        ["skip_uncertain", 1766.033793, 146, 196, 109, 154, 100],
+        ["keep_first", 1787.5568099999998, 145, 217, 110, 175, 101]
+      ]
+    },
+    {
+      "case": "pages",
+      "prompt": {
+        "source": "crates/moeon-core/src/state.rs",
+        "question": "Walk me through the lifecycle for two generations sharing a prefix. Identify at least two edge cases to test."
+      },
+      "cache_n": 1968,
+      "choice_sha256": "fc0b9e3595ea2ebe8203de33dfdf2bc9c4e9b57a5d8454b066f3f3c1aae6e8d0",
+      "predicted_after_first": 255,
+      "runs": [
+        ["keep_first", 1787.509578, 121, 209, 134, 191, 130],
+        ["default", 1627.559644, 122, 206, 133, 188, 129],
+        ["skip_uncertain", 1623.048283, 123, 205, 132, 187, 128],
+        ["default", 1623.341777, 122, 206, 133, 188, 129],
+        ["skip_uncertain", 1620.536854, 123, 205, 132, 187, 128],
+        ["keep_first", 1601.055142, 121, 209, 134, 191, 130],
+        ["skip_uncertain", 1623.59374, 123, 205, 132, 187, 128],
+        ["keep_first", 1669.040647, 121, 209, 134, 191, 130],
+        ["default", 1658.5733579999999, 122, 206, 133, 188, 129]
+      ]
+    },
+    {
+      "case": "utf",
+      "prompt": {
+        "source": "crates/moeon-serve/src/prompt.rs",
+        "question": "How can we test the encoding of tool calls containing newlines and non-ASCII text? Provide a diff for regression tests."
+      },
+      "cache_n": 4093,
+      "choice_sha256": "06a4d6572cde58e63f121a6f025c0db6399db1271e67a14d3513e9f10ab47246",
+      "predicted_after_first": 255,
+      "runs": [
+        ["default", 1649.07957, 117, 222, 138, 192, 133],
+        ["skip_uncertain", 1528.736297, 118, 206, 137, 182, 133],
+        ["keep_first", 1532.4742410000001, 118, 209, 137, 185, 133],
+        ["skip_uncertain", 1586.243695, 118, 206, 137, 182, 133],
+        ["keep_first", 1534.2710809999999, 118, 209, 137, 185, 133],
+        ["default", 1697.591983, 117, 222, 138, 192, 133],
+        ["keep_first", 1538.047123, 118, 209, 137, 185, 133],
+        ["default", 1616.3606160000002, 117, 222, 138, 192, 133],
+        ["skip_uncertain", 1731.9666140000002, 118, 206, 137, 182, 133]
+      ]
+    },
+    {
+      "case": "traceback",
+      "prompt": {
+        "source": "crates/moeon-core/src/engine.rs",
+        "question": "Explain the error-handling logic in a prefill using a concrete example. Mention which Rust modules the other developer should read."
+      },
+      "cache_n": 33505,
+      "choice_sha256": "f78f720a4171fb53376f7ae73b6a9d1cbdb18003239999fc5a11667f4cf38f49",
+      "predicted_after_first": 255,
+      "runs": [
+        ["skip_uncertain", 1942.163511, 131, 185, 124, 140, 97],
+        ["keep_first", 1709.67028, 130, 201, 125, 156, 98],
+        ["default", 1739.6612519999999, 125, 199, 130, 163, 106],
+        ["keep_first", 1969.674924, 130, 201, 125, 156, 98],
+        ["default", 1747.732984, 125, 199, 130, 163, 106],
+        ["skip_uncertain", 1842.5865350000001, 131, 185, 124, 140, 97],
+        ["default", 1785.599876, 124, 201, 131, 162, 104],
+        ["skip_uncertain", 1876.231999, 131, 185, 124, 140, 97],
+        ["keep_first", 1876.6846639999999, 130, 201, 125, 156, 98]
+      ]
+    }
+  ]
+}

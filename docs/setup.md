@@ -124,6 +124,8 @@ MOEON_CACHE_MIB=4096 sh examples/am4-xtx.sh --context 131072 --kv-spill 2 --kv-w
 python3 tools/branches.py --clients 4
 ```
 
+The response separates two forms of reuse. `timings.cache_n` counts positions already in the model's prefix cache. `timings.cached_text_n` counts tokens taken from previously encoded text blocks. Editing the end of a large message can save work in both places. These counts can overlap.
+
 ### Choosing a prefill profile
 
 The server starts in `fast` mode by default. Choose `accurate` to keep the previous prompt arithmetic and reduce rounding error on long inputs.

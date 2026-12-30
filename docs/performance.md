@@ -26,6 +26,16 @@ The [vision test](../tools/vision.py) compared a two-image coding reply at MTP d
 
 On four **cached** coding prompts with source lookup disabled, [draft.py](../tools/draft.py) checked depths zero through four and automatic depth. All six responses per prompt had the same content and finish reason. Automatic depth accepted 292 out of 405 proposals. Pooled throughput after the first token was 190.0 tok/s with automatic depth and 113.1 tok/s at depth zero. These short histories exercise different workloads from the fresh 4K and 16K HTTP replays.
 
+With source lookup enabled, [eight more cached prompts](results/am4-draft-check.json) tested two experimental draft policies against the default. We rotated the order for three rounds per prompt. For each prompt, all nine replies had the same content and finish reason. Each run generated 255 tokens after the first token. The timings include cooling.
+
+| Automatic policy | Target passes for 6,120 tokens | MTP accepted / proposed | Pooled decode |
+| --- | ---: | ---: | ---: |
+| Current | 2,846 | 2,737 / 4,216 | 162.1 tok/s |
+| Keep the first guess and require 80% to try a second | 2,866 | 2,705 / 4,170 | 162.7 tok/s |
+| Same thresholds, drop a first guess below 35% | 2,883 | 2,688 / 3,950 | 161.7 tok/s |
+
+The second policy beat the current one on three of eight tasks. The third won on five. We kept the current policy. These figures describe cached coding requests with different histories. The fixed 4K and 16K measurements use different prompts.
+
 #### Interactive text during image processing
 
 The [overlap measurements](results/am4-image-concurrency.json) used a full-size 1,540 × 1,540 PNG and a 384-token coding stream, with two or more slots. The server can now give a different request two decoding steps between image layers. If the second prompt is short it can also read that prompt during the gap. A request for an image already being encoded waits for that projection.
@@ -79,14 +89,15 @@ At `b1eb35c` the two prefill times were within 1% of each other. Streaming left 
 
 #### Four branches of one cached log
 
-The [branch check](../tools/branches.py) warmed a 65,536-token history and sent four extensions concurrently. Each client had to return a different letter followed by the same approval code. All eight replies across two builds matched. Every extension reused 65,280 or 65,536 positions. The [server settings](setup.md#keeping-older-live-kv-pages-in-ram) allowed 2 GiB of live KV in RAM and kept at least the last 4,096 positions in VRAM.
+The [branch check](../tools/branches.py) warmed a 65,536-token history and sent four extensions concurrently. Each client had to return a different letter followed by the same approval code. All twelve replies across three builds matched. Every extension reused 65,280 or 65,536 positions. The [server settings](setup.md#keeping-older-live-kv-pages-in-ram) allowed 2 GiB of live KV in RAM and kept at least the last 4,096 positions in VRAM.
 
 | Revision | Additional KV written to RAM | KV staged into VRAM | Time for all four replies |
 | --- | ---: | ---: | ---: |
 | `b1eb35c` | 315 MiB | 2,960 MiB | 1.226 s |
 | `567ddb7` | 0 MiB | 1,160 MiB | 1.096 s |
+| `3191591` | 0 MiB | 1,160 MiB | 1.068 s |
 
-These are [single runs](results/am4-full-window.json) after priming. At `567ddb7` a branch that still has the original GPU pages can reuse another branch's immutable RAM copy. When the scheduler packs branches together, each layer of a shared host page needs only one transfer. Direct mapped reads are excluded from the staging counter. Request arrival order can affect how much work is shared.
+These are [single runs](results/am4-full-window.json) after priming. At `567ddb7` a branch that still has the original GPU pages can reuse another branch's immutable RAM copy. When the scheduler packs branches together, each layer of a shared host page needs only one transfer. Direct mapped reads are excluded from the staging counter. Request arrival order can affect how much work is shared. At `3191591` the tokenizer reused 60,867 tokens from unchanged text in each branch. The two earlier builds retokenized the entire message after the edit.
 
 #### Drafting with old KV pages in RAM
 
