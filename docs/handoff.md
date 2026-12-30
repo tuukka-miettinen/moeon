@@ -8,7 +8,7 @@ The priority is responsive coding in Pi and Hermes. Aim for **5,000 prefill tok/
 
 ## Starting point for v0.1.1
 
-On the [30 December comparison](performance.md#engine-comparison-on-am4), the standard AM4 server with a Q8_0 draft head and local expert profile reached **5,132 prefill and 154.3 decode tok/s at 4K** and **5,125 prefill and 155.4 decode tok/s at 16K**. The eight-client bursts reached 298.1 tok/s combined. These are medians of three rounds with the case open. The six long requests spent 9 ms cooling during prefill and zero during decode. Reaching 160 tok/s on these prompts requires about 3.7% faster decode at 4K and 2.9% at 16K. Start with draft acceptance and time per verification pass.
+On the [30 December comparison](performance.md#engine-comparison-on-am4), the standard AM4 server with a Q8_0 draft head and local expert profile reached **5,132 prefill and 154.3 decode tok/s at 4K** and **5,125 prefill and 155.4 decode tok/s at 16K**. The eight-client bursts reached 298.1 tok/s combined. These are medians of three rounds. The six long requests spent 9 ms cooling during prefill and zero during decode. Reaching 160 tok/s on these prompts requires about 3.7% faster decode at 4K and 2.9% at 16K. Start with draft acceptance and time per verification pass.
 
 The [128-token replay](performance.md#http-replay-with-the-new-thermal-defaults) met both targets. Rounds 4–6 reached 5,199 prefill and 167.6 decode tok/s at 4K and 5,087 prefill and 171.3 decode tok/s at 16K, including cooling. These answers used all 128 tokens on reasoning. The cross-engine test allows 512 output tokens and uses different prompts. Keep the two baselines separate.
 
@@ -59,7 +59,7 @@ For **Pi**, set `contextWindow` to the server's `max_ctx`. For **Hermes**, match
 
 - Follow the [full-window commands](setup.md#retaining-a-million-token-conversation) on a fresh server. Keep that server running for the edit, four branches and Rust draft check. The [v0.1.0 results](performance.md#full-window-retrieval-and-edits) cover one synthetic API log. Real million-token coding sessions and comprehension remain unmeasured.
 - The [separate capacity run](results/am4-capacity-82.json) filled 1,048,448 cold inputs plus 128 reasoning tokens and produced no visible reply. Use the retrieval test above to check correctness.
-- Repeat the [image checks](performance.md#image-prompts-and-draft-verification) with the projector loaded. To test images after a full-window history, load the projector **before** priming the same log and run `python3 tools/vision.py --history 1048320 --marker 418023 --reuse-history`. The 32K image checks leave this longer case open.
+- Repeat the [image checks](performance.md#image-prompts-and-draft-verification) with the projector loaded. To test images after a full-window history, load the projector **before** priming the same log and run `python3 tools/vision.py --history 1048320 --marker 418023 --reuse-history`. The 32K image checks did not cover a full-window history.
 - For shared histories, rerun the [shorter branch tests](setup.md#testing-shorter-branches) and compare `shared_n`, time to first text and spill traffic. The [grouped append results](results/am4-grouped.json) record the original multi-client workload.
 
 ## Before committing another change

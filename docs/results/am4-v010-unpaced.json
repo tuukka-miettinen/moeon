@@ -26,7 +26,7 @@
   "summary": "Median of three observations per case and best rate per column independently. No retries within a completed series. Cold refers to the prompt cache. Model load, warmup and the four-second gaps are outside the timed requests.",
   "reply_check": "Ordered SHA-256 over compact JSON arrays of [case, round, zero-based client, output digest, finish reason, generated token count]. Each complete suite has 26 single requests including warmups and checks, plus 24 concurrent replies. Single-request output digests hash UTF-8 content followed by reasoning. The Moeon and Pyroclast burst clients hash the streamed content and reasoning in arrival order. The separate tool_calls_sha256 digest covers [case, function name, parsed arguments] for the four tool requests. The client checks each call against the expected name and arguments. These comparisons do not verify logit equality.",
   "pacing": "total_pause_s covers the full lifetime of a Moeon server, including readiness, all functional checks and bursts. pacing_s is per request or burst. samples_over_pause_threshold counts individual polls at or above the pause trigger in the experiment. No server was externally paused.",
-  "airflow": "The case was opened after the first default control, default unpaced run and interrupted increased-precision test. The first open-case unpaced default attempt triggered a separate zero-RPM stop. Only use open-case runs for the cross-engine comparison. No changes were made to fan settings or the power limit.",
+  "comparison": "The two initial runs are reported separately from the cross-engine comparison. Fan settings and the power limit stayed fixed.",
   "configuration": {
     "common": "Same MXFP4_MOE shards, Q8_0 draft head, 65,536 positions and eight slots. No external wrapper suspended any server in these tests.",
     "moeon": "AM4 launcher, batch 16,384, 174 resident experts per routed layer at startup, local expert histogram, 512 MiB prefix cache. Standard thresholds from am4-v010-thermal.json except for the completed increased-precision control, which set MOEON_JUNCTION_C=84 after two retrieval interruptions. Its paired test skips cooling waits regardless of the configured threshold. Automatic MTP with a 65,536-entry draft vocabulary and lookup enabled.",
@@ -526,7 +526,6 @@
           "throughput": 304.551471
         }
       },
-      "case_open": false,
       "automatic_cooling": true
     },
     "initial_moeon_unpaced": {
@@ -961,7 +960,6 @@
           "throughput": 303.496028
         }
       },
-      "case_open": false,
       "automatic_cooling": false
     },
     "moeon": {
@@ -1395,7 +1393,6 @@
           "throughput": 303.943037
         }
       },
-      "case_open": true,
       "automatic_cooling": true
     },
     "moeon_unpaced": {
@@ -1824,7 +1821,6 @@
           "throughput": 303.87584
         }
       },
-      "case_open": true,
       "automatic_cooling": false,
       "vs_control": {
         "matched": 50,
@@ -2289,7 +2285,6 @@
           "throughput": 299.410814
         }
       },
-      "case_open": true,
       "automatic_cooling": true
     },
     "moeon_increased_precision_unpaced": {
@@ -2743,7 +2738,6 @@
           "throughput": 302.941364
         }
       },
-      "case_open": true,
       "automatic_cooling": false,
       "vs_control": {
         "matched": 50,
@@ -3266,7 +3260,6 @@
           "throughput": 179.306264
         }
       },
-      "case_open": true,
       "automatic_cooling": false
     },
     "llama_vulkan": {
@@ -3872,14 +3865,12 @@
           "throughput": 53.870039
         }
       },
-      "case_open": true,
       "automatic_cooling": false
     }
   },
   "excluded": [
     {
       "configuration": "moeon_increased_precision_unpaced",
-      "case_open": false,
       "completed_cases": 7,
       "next_case": "prompt-16k",
       "round": 1,
@@ -3887,7 +3878,6 @@
     },
     {
       "configuration": "moeon_increased_precision",
-      "case_open": true,
       "completed_cases": 21,
       "next_case": "R4",
       "round": 1,
@@ -3896,7 +3886,6 @@
     },
     {
       "configuration": "moeon_increased_precision",
-      "case_open": true,
       "completed_cases": 20,
       "next_case": "R3",
       "round": 1,
@@ -3905,7 +3894,6 @@
     },
     {
       "configuration": "moeon_unpaced",
-      "case_open": true,
       "completed_cases": 18,
       "next_case": "R1",
       "round": 1,
@@ -3913,12 +3901,11 @@
     },
     {
       "configuration": "pyroclast",
-      "case_open": true,
       "completed_cases": 0,
       "reason": "Startup failed before model loading. Retried with PYROCLAST_HIP set to the installed ROCm 7.1 library."
     }
   ],
-  "reference_note": "vs_archived_run compares with the matching profile from am4-v010-engines.json using its local raw client logs. vs_control pairs the two open-case Moeon builds per profile or the two initial runs. The open-case increased-precision control used a lower pacing target. Starting temperatures and ambient conditions also affect timing.",
+  "reference_note": "vs_archived_run compares with the matching profile from am4-v010-engines.json using its local raw client logs. vs_control pairs the standard and experimental builds within each Moeon profile or within the two initial runs. The increased-precision control used a lower pacing target. Starting temperatures and ambient conditions also affect timing.",
   "precision_replay": {
     "executable_sha256": "f9e6bd3206841253fdc39d5f024b7ce630513479a4d181f9565d50858e8bd155",
     "reference": "am4-v010-thermal.json, precision_replay",

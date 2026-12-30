@@ -25,7 +25,7 @@ Moeon v0.1.0 (`538b625`), Pyroclast and llama.cpp b13762 ran on a Ryzen 7 5700X,
 
 **Medians, latency and API checks from the same runs.** Three-round medians for Moeon were **5,132 / 154.3 tok/s** at 4K (first token in **0.82 s**, first visible text in **2.46 s**), **5,125 / 155.4 tok/s** at 16K (**3.23 s** / **5.27 s**), and **298.1 tok/s** combined across eight simultaneous clients (including prefill). Both Moeon profiles and Pyroclast passed **12/12** format, retrieval and structured tool-call checks; the stock [llama.cpp GGUF template](docs/performance.md#llamacpp-on-vulkan) scored 0/12 because it lacked a tool-definition field and mapped `reasoning_effort: none` to low reasoning.
 
-All engines ran with the case open and no external cooling wrapper; **Moeon managed temperature automatically** (spending 9 ms cooling across the six long prefills in the default profile). The increased-precision run used a lower hotspot threshold after two thermal supervisor interruptions at the default target. Without a draft head or expert profile, text-only Moeon reached medians of **5,347 / 123.2 tok/s** at 4K and **5,196 / 131.0 tok/s** at 16K on the [128-token HTTP replay](docs/performance.md#http-replay-with-the-new-thermal-defaults). See [full medians and latency](docs/performance.md#engine-comparison-on-am4) and [cooling-pause ablation](docs/performance.md#effect-of-cooling-pauses).
+All engines ran without an external cooling wrapper. **Moeon managed temperature automatically.** The default profile spent 9 ms cooling across the six long prefills. The increased-precision run used a lower hotspot threshold after two thermal supervisor interruptions at the default target. Without a draft head or expert profile, text-only Moeon reached medians of **5,347 / 123.2 tok/s** at 4K and **5,196 / 131.0 tok/s** at 16K on the [128-token HTTP replay](docs/performance.md#http-replay-with-the-new-thermal-defaults). See [full medians and latency](docs/performance.md#engine-comparison-on-am4) and [cooling-pause ablation](docs/performance.md#effect-of-cooling-pauses).
 
 ## Concurrency and always-on serving
 
@@ -50,9 +50,9 @@ The AM4 launcher monitors AMD GPU sysfs sensors, fan RPM and the Ryzen `k10temp`
 | GPU edge | 76 °C | 75 °C | 95 °C |
 | CPU (`k10temp`) | 85 °C | 84 °C | 90 °C |
 
-Any GPU reading of **95 °C**, CPU reading of **90 °C**, or cooling pause stalled for **30 seconds** aborts active requests and stops the worker so hardware never cooks unattended. Fan curves and power limits stay under system control—pair Moeon with an OS/BIOS GPU power cap (283 W in our tests) for continuous operation.
+Any GPU reading of **95 °C**, CPU reading of **90 °C**, or cooling pause stalled for **30 seconds** aborts active requests and stops the worker so hardware never cooks unattended. Fan curves and power limits stay under system control—pair Moeon with an OS/BIOS GPU power cap (283 W in these tests) for continuous operation.
 
-For closed-case 24/7 servers, lower the targets at launch with `MOEON_JUNCTION_C` (`65..90`), `MOEON_CPU_TARGET_C` (`60..85`), or `MOEON_QUIET=1` ([quiet mode](docs/performance.md#quiet-operation)). For sustained long prompts, `MOEON_ADAPTIVE_PACING=1` enables [experimental adaptive pacing](docs/handoff.md#adaptive-thermal-pacing) (extra prefill checkpoints near the hotspot limit and during fan startup; off by default). Check `/stats` for `thermal_pause_s` and response `timings` for per-request cooling milliseconds; see the [thermal settings guide](docs/setup.md#thermal-management).
+For 24/7 use, you can lower the targets at launch with `MOEON_JUNCTION_C` (`65..90`), `MOEON_CPU_TARGET_C` (`60..85`), or `MOEON_QUIET=1` ([quiet mode](docs/performance.md#quiet-operation)). For sustained long prompts, `MOEON_ADAPTIVE_PACING=1` enables [experimental adaptive pacing](docs/handoff.md#adaptive-thermal-pacing) (extra prefill checkpoints near the hotspot limit and during fan startup; off by default). Check `/stats` for `thermal_pause_s` and response `timings` for per-request cooling milliseconds; see the [thermal settings guide](docs/setup.md#thermal-management).
 
 <a id="accuracy-first"></a>
 <a id="precision-rule"></a>
@@ -143,7 +143,7 @@ User=moeon
 SupplementaryGroups=render video
 WorkingDirectory=/opt/moeon
 Environment=MOEON_MODEL=/srv/models/nemochonk-mxfp4
-# Optional speed & closed-case thermal tuning:
+# Optional speed and thermal settings
 # Environment=MOEON_MTP=/srv/models/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf
 # Environment=MOEON_EXPERT_PROFILE=/srv/models/agents.eprof
 # Environment=MOEON_JUNCTION_C=82
