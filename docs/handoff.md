@@ -12,6 +12,14 @@ Use the [v0.1.0 replays](performance.md#v010-source-preview) for comparisons. Wi
 
 The [rebuilt Moeon binary with the default profile](results/am4-v010-release.json) matched all ten request and reply hashes from the three-round run and its follow-ups. For an arithmetic comparison, use [the frozen captures](results/am4-v010-parity.json) and the `fast-scaled-q8` fixture. Earlier builds of the default profile use different arithmetic.
 
+### Adaptive thermal pacing
+
+**Planned for v0.1.1.** With the GPU fans running, v0.1.0 uses a [fixed 3 °C margin](setup.md#thermal-management) for large prefills. In the [six-round release replay](results/am4-v010-http.json), cooling took 6.40 s of 30.62 s of prefill across 12 requests, about 21%. Decode recorded no cooling pauses. The server measured a peak junction temperature of 87 °C with the target set to 84 °C.
+
+Test whether recent changes in junction temperature, fan speed and batch duration can guide the prefill margin. Allow extra time to cool when the hotspot rises quickly. Compare the candidate with the fixed margin at the same target, including warm starts and sustained 16K prompts. Preserve the queue bound, fan startup thresholds, independent temperature stops and hardware settings.
+
+Use the [baseline replay](#reproduce-the-baseline) to compare wall throughput, cooling time, peak temperatures and first-token latency. Check cached tool turns and concurrent replies as well. Keep the existing [accuracy requirements](precision.md#accuracy-requirements).
+
 ## Before scaled Q8 at 4287a64
 
 Two changes reduced the cost of thermal checks. `445cf61` bounds queued work with two alternating fences during active-fan prefill. `4287a64` overlaps short-batch sensor reads with running GPU work. These results use the original default arithmetic.

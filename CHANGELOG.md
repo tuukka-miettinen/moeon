@@ -9,6 +9,7 @@ First preview for running [Pi and Hermes](docs/agents.md) on Linux with AM4, DDR
 - Stream text and tool calls through the local chat completions endpoint. Multiple conversations can share prompt computation and reuse cached prefixes.
 - Use an optional Q8_0 MTP head for speculative decoding. The target model verifies proposals. The client controls tool execution.
 - Supply inline images with the optional BF16 projector. Extend the default 65,536 positions up to 1,048,576 and optionally [keep older live KV pages in RAM](docs/setup.md#keeping-older-live-kv-pages-in-ram).
+- [Built-in thermal management](docs/setup.md#thermal-management) pauses and resumes inference automatically on AM4. Check temperatures, fan speed and time spent cooling in `/stats`. Moeon leaves fan curves and power limits unchanged.
 
 ### Precision
 
@@ -19,4 +20,4 @@ First preview for running [Pi and Hermes](docs/agents.md) on Linux with AM4, DDR
 
 - Keep the unauthenticated server on loopback. GPU kernels target gfx1100. Other cards, models and quantizations have no release validation.
 - A cold long prompt can take minutes. A retained prefix makes a small edit much faster. Server restarts, eviction or changes near the beginning can require a full replay.
-- [HTTP measurements](docs/performance.md#v010-source-preview) include both public defaults and a tuned configuration. Cooling reduced sustained prefill throughput at 4K and 16K. Further tuning is planned for v0.1.1. Leave power and thermal safeguards in place.
+- [HTTP measurements](docs/performance.md#v010-source-preview) include both public defaults and a tuned configuration. Cooling reduced sustained prefill throughput at 4K and 16K. [Adaptive thermal pacing](docs/handoff.md#adaptive-thermal-pacing) is planned for v0.1.1.

@@ -4,7 +4,7 @@
 
 The engine revision is `07cb3e871db065538a1a823d84ef0b96ff1893fe` on `release/v0.1.0`. It includes `f4c1219` for scaled Q8 and the 0.1.0 workspace version. The starting point was `88b9664`, 45 commits ahead of [public main](https://github.com/tuukka-miettinen/moeon) at `a683631` on 30 December 2026. Recheck the remote and tag list before publication.
 
-**Scope.** The accuracy correction is included in v0.1.0. Sustained 16K prefill under thermal pressure is a v0.1.1 performance task. Preserve hardware protections throughout. Leave new model families, additional GPU targets, binary packaging and sponsorship for later.
+**Scope.** v0.1.0 includes the accuracy correction and [built-in thermal management](setup.md#thermal-management). The v0.1.1 roadmap includes [adaptive thermal pacing](handoff.md#adaptive-thermal-pacing) for sustained prefill. Preserve hardware protections throughout. Leave new model families, additional GPU targets, binary packaging and sponsorship for later.
 
 ## 1. Freeze a candidate
 

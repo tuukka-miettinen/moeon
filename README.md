@@ -2,7 +2,7 @@
 
 **Moeon is a local Rust inference server for coding agents on AMD hardware.** It runs [NemoChonk Nano 95B A7B](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) on one 24 GiB Radeon RX 7900 XTX by splitting the model between VRAM and system RAM. [Pi and Hermes](docs/agents.md) can share the server, stream replies, call tools, send screenshots and reuse conversation history.
 
-[Quick start](#quick-start) · [Speed](#speed-on-am4) · [Accuracy](#numerical-accuracy) · [Cached edits](#cached-edits-and-long-context) · [Design](docs/design.md) · [v0.1.0 preview](CHANGELOG.md)
+[Quick start](#quick-start) · [Speed](#speed-on-am4) · [Accuracy](#numerical-accuracy) · [Cached edits](#cached-edits-and-long-context) · [Thermal management](#built-in-thermal-management) · [Design](docs/design.md) · [v0.1.0 preview](CHANGELOG.md)
 
 ## Speed on AM4
 
@@ -59,6 +59,14 @@ The default context is **65,536 tokens** including the reply. For up to **1,048,
 
 The table covers two runs on the synthetic 16K log and one on the million-token log. The longer run used a 16 GiB prefix cache. A restart, cache eviction or edit near the beginning can require reading the whole history again.
 
+## Built-in thermal management
+
+The AM4 launcher enables CPU and GPU temperature monitoring by default. If a temperature reaches its threshold, Moeon pauses inference until both the CPU and GPU cool down. It leaves fan curves and power limits unchanged.
+
+With the fans running, the default GPU junction (hotspot) target is **79 °C**. During large prefills, Moeon limits queued GPU work and starts cooling at **76 °C**. The CPU target is **85 °C**. Temperatures can overshoot between checks. A reading of **90 °C** or higher on any monitored temperature sensor stops inference.
+
+Check `/stats` for current and peak temperatures, fan speed and total cooling time in `thermal_pause_s`. The [thermal settings guide](docs/setup.md#thermal-management) explains the 84 °C benchmark target, quiet mode and how to measure cooling for a single request.
+
 <a id="getting-started-for-ai-agents"></a>
 
 ## Quick start
@@ -91,6 +99,8 @@ Connect [Pi or Hermes](docs/agents.md) to `http://127.0.0.1:8080/v1` with model 
 - For screenshots, load the [BF16 vision projector](docs/setup.md#image-input).
 
 ## Development
+
+The [v0.1.1 roadmap](docs/handoff.md#adaptive-thermal-pacing) includes **adaptive thermal pacing**. The proposed feature would adjust the current 3 °C prefill margin using temperature trends and fan speed to reduce delays on long prompts.
 
 With inputs, settings and expert placement fixed, speed changes must reproduce every FP32 logit, greedy choice and draft proposal in [each profile’s replay](docs/optimizations.md#between-optimizations). For both prefill and decode, numerical corrections require [at least 99% top-1 agreement, mean KL at most 0.0005 nats and a paired loss check](docs/precision.md#accuracy-requirements). See the [AM4 handoff](docs/handoff.md) for experiments and next steps.
 

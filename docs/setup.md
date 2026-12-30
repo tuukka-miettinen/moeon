@@ -182,7 +182,7 @@ Use the timing fields to distinguish the work saved when clients edit a shared h
 | `timings.prompt_pause_ms` | Cooling included in `prompt_ms` between admission and the first generated token. |
 | `timings.predicted_pause_ms` | Cooling included in `predicted_ms` from the first token to completion. |
 
-[HTTP replay](../tools/replay.py) keeps cooling in `prefill_tps` and `decode_tps`. The additional `active_prefill_tps` and `active_decode_tps` subtract only the corresponding cooling time. Scheduling and other work during the request still count. Concurrent requests can observe the same pause. Use the change in `/stats` field `thermal_pause_s` for the whole batch instead of summing per-request waits.
+[HTTP replay](../tools/replay.py) keeps cooling in `prefill_tps` and `decode_tps`. The additional `active_prefill_tps` and `active_decode_tps` subtract only the corresponding cooling time. Scheduling and other work during the request still count. For concurrent requests, [measure cooling across the whole batch](#measuring-cooling-time).
 
 With prefix caching enabled, simultaneous text requests can share a new stretch of at least 192 tokens after an identical history. Several groups can share different stretches in one batch, even when other clients are decoding. The last row stays private so each decoder receives its own prediction. A cached append long enough to share can wait briefly for peers. Exact hits and short edits skip that wait.
 
@@ -198,10 +198,41 @@ Both `serve` and `bench` accept `--prefill`. The flag overrides `MOEON_PREFILL`.
 
 Both use the same quantized model, 16-bit KV cache and single-token decode kernels. They can choose different tokens after processing a prompt. See the [accuracy checks](precision.md#accuracy-requirements) for the measurement method. The separate `fp32` verification build has fixed arithmetic. Omit the flag and unset `MOEON_PREFILL` when using it.
 
+## Thermal management
+
+The [AM4 launcher](../examples/am4-xtx.sh) enables [CPU pacing](performance.md#cpu-pacing-with-the-standard-gpu-settings) with `MOEON_CPU_PACING=1`. Moeon reads the Ryzen `k10temp` sensor, GPU temperatures and GPU fan speed. The [temperature monitor](../crates/moeon-core/src/thermal.rs) pauses inference when any temperature reaches its threshold. Work resumes only when **every** monitored temperature is below its resume threshold.
+
+These are the AM4 defaults in standard mode with the GPU fans running.
+
+| Sensor | Pause at | Resume below |
+|---|---:|---:|
+| GPU junction (hotspot), decode and small batches | 79 °C | 78 °C |
+| GPU junction, large prefill batches | 76 °C | 75 °C |
+| GPU memory | 83 °C | 82 °C |
+| GPU edge | 76 °C | 75 °C |
+| CPU | 85 °C | 84 °C |
+
+During large prefills, Moeon limits queued GPU work between checks and starts cooling 3 °C earlier. If the fan reports zero RPM or the reading is unavailable, the junction threshold is at most 74 °C for small batches and 72 °C for large ones. This gives the fans time to start.
+
+You can change either target at startup. `MOEON_JUNCTION_C` accepts whole degrees from 65 to 85 °C. `MOEON_CPU_TARGET_C` accepts values from 60 to 85 °C. The [tuned 4K and 16K runs](performance.md#v010-source-preview) used `MOEON_JUNCTION_C=84`, which set the large-prefill threshold to 81 °C with the fans running. The [full-window check](handoff.md#million-token-sessions-images-and-concurrency) used a junction target of 82 °C.
+
+For quieter operation, `MOEON_QUIET=1` selects [lower thresholds](performance.md#quiet-operation) and adds rest periods based on current temperatures and fan speed.
+
+Temperatures can exceed the targets between checks. The engine stops inference if any monitored temperature reaches 90 °C or if a cooling pause reaches 30 seconds without sufficient cooling. Moeon leaves fan controls and power limits unchanged. Keep hardware protections and independent monitoring in place, including during loading and shutdown.
+
+### Measuring cooling time
+
+Run this in another terminal while the server is running.
+
+```sh
+curl -fsS http://127.0.0.1:8080/stats
+```
+
+Look for `sensors` and `cpu_sensor` (current and peak temperatures), `fan_rpm`, `peak_fan_rpm` and `thermal_pause_s` (cumulative seconds). For a single response, `timings.prompt_pause_ms` measures cooling up to the first token and `timings.predicted_pause_ms` measures cooling afterward. Concurrent requests can share a pause. For a batch, compare `thermal_pause_s` before and after the batch.
+
 ## Troubleshooting
 
 - **Low VRAM.** Try `MOEON_HOT=160 sh examples/am4-xtx.sh` to keep fewer experts on the GPU. Changing [placement](performance.md#am4-profile) can affect replies. You can also [profile your workload](performance.md#build-a-local-expert-profile).
-- **Cooling pauses.** The [AM4 profile](performance.md#cpu-pacing-with-the-standard-gpu-settings) pauses at 85 °C CPU and resumes below 84 °C once the GPU has cooled. A 90 °C CPU reading stops inference. Monitor temperatures independently.
-- **Long prompts.** The default GPU junction pacing target is 79 °C. The [full-window capacity check](handoff.md#million-token-sessions-images-and-concurrency) used 82 °C and the tuned 4K and 16K HTTP tests used 84 °C. The software target controls pauses. Actual sensor readings can exceed it. Keep independent monitoring, board power limits and fan controls in place.
+- **Slow long prompts.** Check [cooling time](#measuring-cooling-time) and the [pause thresholds](#thermal-management). Compare wall and active rates on the same input to see how much time went to cooling.
 
 For performance work, follow the [tuning checklist](optimizations.md#between-optimizations) and [repeatable HTTP measurements](performance.md#repeatable-http-measurements).
