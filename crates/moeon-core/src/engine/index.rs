@@ -1,7 +1,26 @@
 //! Exact selection of the top 2,048 positions for sparse attention.
 //! Pack a single prompt's keys once. Multiple conversations use the page
 //! tables directly, with per-query causal limits.
-use super::{D, Mqa, Pass, Result, index_selector};
+use super::{D, Mqa, Pass, Read, Result, index_selector};
+
+// Below this size the extra projections and buffers usually cost more
+// than waiting for the end of the sparse layer. A 16K append to a 64K
+// history qualifies, as does a 1K append near the end of a 1M window.
+pub(super) fn long_search(count: usize, time: usize) -> bool {
+    count.saturating_mul(time) >= 1 << 30
+}
+
+/// A yielding search owns a table of completed rows, packed inputs
+/// and four gates per query. Everything else may be overwritten.
+pub(super) fn search_bytes(count: usize, time: usize) -> usize {
+    (count * (2048 + 512 + 128 + 4) + (time - count) * 64) * 4
+}
+
+pub(super) struct Search<'a> {
+    pub top: u64,
+    pub first: usize,
+    pub interrupt: Option<&'a mut dyn super::BetweenLayers>,
+}
 
 struct Packed {
     queries: u64,
@@ -31,6 +50,33 @@ fn part_words(time: usize) -> usize {
 }
 
 impl Pass<'_> {
+    /// Build just the index from the unmodified residuals. The regular
+    /// layer will append KV, route and update the streams exactly once.
+    /// At a stripe boundary all live inputs are in the search buffer.
+    pub(super) fn search_before_layer(
+        &self,
+        read: &Read,
+        m: &Mqa,
+        search: Search<'_>,
+    ) -> Result<usize> {
+        debug_assert!(self.attention_tiles().is_some() && self.seq == 1);
+        if search.first != 0 {
+            let space = self.scratch.mqa.prefill_space(self.count);
+            return self.select_keys(m, space.scores, space.score_words, 0, search);
+        }
+        self.read(read)?;
+        let idx = self.scratch.mqa.idx;
+        self.mat(&m.key, self.scratch.x, idx, D, 128)?;
+        self.run(
+            "center_index",
+            self.count,
+            1,
+            &[idx, m.kn.addr(), m.kb.addr(), idx],
+            &[],
+        )?;
+        self.search_index(m, false, search)
+    }
+
     /// Gather the chosen key/value pairs once before the heads reuse
     /// them. A short query from a different lane may still be dense.
     pub(super) fn gather_spilled(&self, m: &Mqa) -> Result<()> {
@@ -123,13 +169,48 @@ impl Pass<'_> {
         })
     }
 
-    pub(super) fn select_keys(&self, m: &Mqa, scores: u64, words: usize, fresh: u64) -> Result<()> {
+    pub(super) fn select_keys(
+        &self,
+        m: &Mqa,
+        scores: u64,
+        words: usize,
+        fresh: u64,
+        mut search: Search<'_>,
+    ) -> Result<usize> {
         let mq = &self.scratch.mqa;
-        let packed = self.packed_index(scores, words);
+        // Save the inputs once for all stripes. The history is already
+        // rounded to FP16. Keep the new rows and the gates at FP32.
+        let mut projection = mq.proj;
+        let packed = if search.interrupt.is_some() {
+            debug_assert_eq!(self.seq, 1);
+            let queries = search.top + (4 * self.count * 2048) as u64;
+            let current = queries + (4 * self.count * 512) as u64;
+            let keys = current + (4 * self.count * 128) as u64;
+            projection = keys + (4 * (self.time - self.count) * 64) as u64;
+            if search.first == 0 {
+                // SAFETY: both ranges hold count*4 FP32 gates and the
+                // persistent search buffer outlives the compute stream.
+                unsafe {
+                    self.d
+                        .stream
+                        .copy(projection, mq.proj, self.count * 4 * 4)?;
+                }
+            }
+            Some(Packed {
+                queries,
+                keys,
+                current,
+                key_words: 0,
+            })
+        } else {
+            self.packed_index(scores, words)
+        };
         let occupied = packed.as_ref().map_or(0, |p| p.key_words);
         let scores = scores + (4 * occupied) as u64;
         let words = words - occupied;
-        if let Some(p) = &packed {
+        if search.first == 0
+            && let Some(p) = &packed
+        {
             self.run(
                 if p.current == 0 {
                     "index_pack"
@@ -165,7 +246,7 @@ impl Pass<'_> {
         if packed.is_some() && self.time >= LONG && stripe < self.count && stripe >= 10 {
             stripe -= stripe % 10;
         }
-        for start in (0..self.count).step_by(stripe) {
+        for start in (search.first..self.count).step_by(stripe) {
             let n = stripe.min(self.count - start);
             let offset = |width: usize| (4 * width * start) as u64;
             let rows = self.tables.rows + offset(2);
@@ -187,7 +268,7 @@ impl Pass<'_> {
                     &[
                         p.queries + offset(512),
                         p.keys,
-                        mq.proj + offset(4),
+                        projection + offset(4),
                         scores,
                         p.current,
                     ],
@@ -223,7 +304,7 @@ impl Pass<'_> {
             if self.count <= 2048 && n * visible >= 8 * 1024 * 1024 {
                 self.pace(true)?;
             }
-            let top = self.b.y.addr() + offset(2048);
+            let top = search.top + offset(2048);
             if self.use_tiles
                 && visible >= LONG
                 && n <= MAX_SPLIT
@@ -254,14 +335,38 @@ impl Pass<'_> {
                     &[self.time],
                 )?;
             }
+            // Make progress even if staging and projecting the inputs
+            // already took a full turn. Finish the current stripe first.
+            let done = start + n;
+            if done < self.count
+                && (done - search.first) * visible >= 128 << 20
+                && search.interrupt.as_mut().is_some_and(|h| h.ready())
+            {
+                return Ok(done);
+            }
         }
-        Ok(())
+        Ok(self.count)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stripe_interrupts_only_need_storage_for_very_long_searches() {
+        use crate::state::MAX_CONTEXT;
+        assert!(!long_search(16_384, 16_384));
+        assert!(!long_search(16, MAX_CONTEXT));
+        assert!(long_search(16_384, 65_536));
+        assert!(long_search(1024, MAX_CONTEXT));
+        let (count, time) = (16_384, MAX_CONTEXT);
+        let bytes = search_bytes(count, time);
+        assert_eq!(
+            bytes,
+            count * (2048 + 512 + 128 + 4) * 4 + (time - count) * 128 * 2
+        );
+    }
+
     #[test]
     fn full_window_edit_fits_the_shared_workspace() {
         use super::super::scratch::Scratch;

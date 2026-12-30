@@ -122,8 +122,8 @@ impl Config {
     }
 }
 
-/// A scheduler can run a short, independent batch between completed
-/// text or image layers. Called on the inference thread, never concurrently.
+/// Run a short independent batch between layers or between stripes of a
+/// long index search. Calls run serially on the inference thread.
 pub trait BetweenLayers {
     fn ready(&mut self) -> bool;
     fn run(&mut self, engine: &mut Engine) -> Result<()>;
@@ -1177,6 +1177,8 @@ impl Engine {
             hook = None;
         }
         let mut next = 0;
+        let mut selections: Option<Buffer> = None;
+        let mut progress = 0;
         let mut spare = Spare::default();
         let has_marks = cuts.iter().any(|&v| v > 0);
         // Reserve and copy only distinct host slices. Reuse the same
@@ -1227,7 +1229,9 @@ impl Engine {
                     pinned.len(),
                 )
                 && pinned.iter().all(|&p| index_pages[p] != 0);
-            let mut staging = if let Some(layer) = first.filter(|_| stage && !gather_tiled) {
+            let mut staging = if let Some(layer) =
+                first.filter(|_| stage && !gather_tiled && selections.is_none())
+            {
                 Some(spill::Streamed::new(d, &pages, &pinned, &aliases, layer)?)
             } else {
                 None
@@ -1244,6 +1248,7 @@ impl Engine {
             let mut pass = Pass {
                 compensate: false,
                 gather_tiled,
+                selected: None,
                 tables,
                 d,
                 b,
@@ -1326,6 +1331,46 @@ impl Engine {
                 } else {
                     None
                 };
+                pass.selected = None;
+                if let Some(selected) = selections.as_ref()
+                    && let Some(scheduler) = hook.as_mut()
+                    && let Attention::Sparse(m) = &self.model.blocks[i].attention
+                {
+                    // Run selection before starting host work. A nested
+                    // pass may replace every ordinary scratch buffer.
+                    if progress == 0 && staging.is_some() {
+                        // SAFETY: the previous layer could have rebound
+                        // the table to its staged keys. The original pages
+                        // remain owned by this batch until it completes.
+                        unsafe {
+                            d.stream.copy(
+                                b.tables.addr(),
+                                b.tables_host.addr(),
+                                pages.len() * 8,
+                            )?;
+                        }
+                    }
+                    progress = pass.search_before_layer(
+                        &self.model.blocks[i].read,
+                        m,
+                        index::Search {
+                            top: selected.addr(),
+                            first: progress,
+                            interrupt: Some(&mut **scheduler),
+                        },
+                    )?;
+                    if progress < count {
+                        // Resume at the same model layer.
+                        break;
+                    }
+                    if stage && !gather_tiled && staging.is_none() {
+                        staging =
+                            Some(spill::Streamed::new(d, &pages, &pinned, &aliases, m.index)?);
+                    }
+                    pass.selected = Some(selected.addr());
+                    read_done = ReadState::None;
+                    progress = 0;
+                }
                 let staged = if let (Some(kv), Attention::Sparse(m)) =
                     (&mut staging, &self.model.blocks[i].attention)
                 {
@@ -1364,6 +1409,20 @@ impl Engine {
                 drop(pass);
                 if !self.between_layers(&mut spare, has_marks, *hook.as_mut().unwrap())? {
                     hook = None;
+                    // Finish any partially selected layer through the
+                    // ordinary path, including its normal staging policy.
+                    selections = None;
+                    progress = 0;
+                } else if selections.is_none()
+                    && batch.len() == 1
+                    && self.use_tiles
+                    && !moeon_hip::FP32
+                    && index::long_search(count, time)
+                    && self.reserve((160 << 20) + index::search_bytes(count, time))?
+                {
+                    // Keep the search buffers only when another
+                    // request has actually interrupted a very long read.
+                    selections = Some(self.dev.allocate(index::search_bytes(count, time))?);
                 }
                 continue;
             }
@@ -1595,6 +1654,7 @@ struct Pass<'a> {
     // the residual before the compensated projection could use it.
     compensate: bool,
     gather_tiled: bool,
+    selected: Option<u64>,
     tables: Tables,
     d: &'a Device,
     b: &'a Work,
@@ -2596,6 +2656,57 @@ impl Pass<'_> {
         )
     }
 
+    fn search_index(&self, m: &Mqa, proj_done: bool, search: index::Search<'_>) -> Result<usize> {
+        let b = self.b;
+        let x = self.scratch.x;
+        let mq = &self.scratch.mqa;
+        let tiles = self.attention_tiles();
+        if self.use_tiles && self.count <= 4 {
+            const KEYS: [&str; 4] = [
+                "center_mquery1",
+                "center_mquery2",
+                "center_mquery3",
+                "center_mquery4",
+            ];
+            self.run(
+                KEYS[self.count - 1],
+                64,
+                1,
+                &[m.query.addr(), x, mq.query, m.qn.addr(), m.qb.addr()],
+                &[],
+            )?;
+        } else {
+            self.run(
+                "center_query",
+                self.count,
+                1,
+                &[x, m.qn.addr(), m.qb.addr(), b.y.addr()],
+                &[],
+            )?;
+            self.mat(&m.query, b.y.addr(), mq.query, D, 512)?;
+        }
+        if !proj_done {
+            if m.proj.size() == D * 4 * 4 {
+                self.run(
+                    "mat32",
+                    1,
+                    self.count,
+                    &[m.proj.addr(), x, mq.proj],
+                    &[D, 4, 4, 0],
+                )?;
+            } else {
+                self.mat(&m.proj, x, mq.proj, D, 4)?;
+            }
+        }
+        // The normalized index keys of the current rows still live
+        // immediately after the 512-wide index queries.
+        let (scores, score_words, fresh) = match tiles {
+            Some(space) => (space.scores, space.score_words, mq.idx),
+            None => (mq.scores, mq.score_words, 0),
+        };
+        self.select_keys(m, scores, score_words, fresh, search)
+    }
+
     fn attend(
         &self,
         out: &Buffer,
@@ -2608,51 +2719,16 @@ impl Pass<'_> {
         let x = self.scratch.x;
         let mq = &self.scratch.mqa;
         let tiles = self.attention_tiles();
-        if self.time > 2048 {
-            if self.use_tiles && self.count <= 4 {
-                const KEYS: [&str; 4] = [
-                    "center_mquery1",
-                    "center_mquery2",
-                    "center_mquery3",
-                    "center_mquery4",
-                ];
-                self.run(
-                    KEYS[self.count - 1],
-                    64,
-                    1,
-                    &[m.query.addr(), x, mq.query, m.qn.addr(), m.qb.addr()],
-                    &[],
-                )?;
-            } else {
-                self.run(
-                    "center_query",
-                    self.count,
-                    1,
-                    &[x, m.qn.addr(), m.qb.addr(), b.y.addr()],
-                    &[],
-                )?;
-                self.mat(&m.query, b.y.addr(), mq.query, D, 512)?;
-            }
-            if !proj_done {
-                if m.proj.size() == D * 4 * 4 {
-                    self.run(
-                        "mat32",
-                        1,
-                        self.count,
-                        &[m.proj.addr(), x, mq.proj],
-                        &[D, 4, 4, 0],
-                    )?;
-                } else {
-                    self.mat(&m.proj, x, mq.proj, D, 4)?;
-                }
-            }
-            // The normalized index keys of the current rows still live
-            // immediately after the 512-wide index queries.
-            let (scores, score_words, fresh) = match tiles {
-                Some(space) => (space.scores, space.score_words, mq.idx),
-                None => (mq.scores, mq.score_words, 0),
-            };
-            self.select_keys(m, scores, score_words, fresh)?;
+        if self.time > 2048 && self.selected.is_none() {
+            self.search_index(
+                m,
+                proj_done,
+                index::Search {
+                    top: b.y.addr(),
+                    first: 0,
+                    interrupt: None,
+                },
+            )?;
         }
         if let Some(space) = tiles {
             let z = space.scores;
@@ -2666,7 +2742,7 @@ impl Pass<'_> {
                 let offset = |width: usize| (4 * start * width) as u64;
                 let rows = self.tables.rows + offset(2);
                 let q = mq.q + offset(4096);
-                let top = b.y.addr() + offset(2048);
+                let top = self.selected.unwrap_or(b.y.addr()) + offset(2048);
                 let dest = x + offset(4096);
                 let window = self.time.min(2048);
                 let gathered = if self.gather_tiled {

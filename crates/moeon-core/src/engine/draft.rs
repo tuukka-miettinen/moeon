@@ -167,6 +167,7 @@ impl Engine {
             let pass = Pass {
                 compensate: false,
                 gather_tiled: false,
+                selected: None,
                 tables,
                 d,
                 b,
