@@ -26,6 +26,30 @@ The [vision test](../tools/vision.py) compared a two-image coding reply at MTP d
 
 On four **cached** coding prompts with source lookup disabled, [draft.py](../tools/draft.py) checked depths zero through four and automatic depth. All six responses per prompt had the same content and finish reason. Automatic depth accepted 292 out of 405 proposals. Pooled throughput after the first token was 190.0 tok/s with automatic depth and 113.1 tok/s at depth zero. These short histories exercise different workloads from the fresh 4K and 16K HTTP replays.
 
+#### Interactive text during image processing
+
+The [overlap measurements](results/am4-image-concurrency.json) used a full-size 1,540 × 1,540 PNG and a 384-token coding stream, with two or more slots. The server can now give a different request two decoding steps between image layers. If the second prompt is short it can also read that prompt during the gap. A request for an image already being encoded waits for that projection.
+
+| On the same build | Image first, wait for first coding text | Stream first, longest gap | Stream first, image elapsed |
+| --- | ---: | ---: | ---: |
+| `MOEON_INTERLEAVE=0` | 5.49 s | 5.22 s | 5.28 s |
+| Default | 0.25 s | 0.20 s | 6.85 s |
+
+These are single observations with cooling. The interleaved image took longer while the coding stream kept making progress. The stream-first answer matched byte for byte with interleaving on and off. In the image-first test, both coding replies ran to the 384-token limit and their text differed across schedules. The client checks that the stream produces text and that the image answer names the right color. It does not evaluate the code. Four simultaneous requests for the same green image used one projection. A fifth client received the correct arithmetic answer in 0.18 s.
+
+To reproduce the streaming comparison, launch the [image server](setup.md#image-input) with at least two slots. Run each command once, restart with `MOEON_INTERLEAVE=0` and repeat in the same order.
+
+```sh
+python3 tools/interleave.py --image --long-first --tokens 384 --marker 715101
+python3 tools/interleave.py --image --tokens 384 --marker 600232
+```
+
+The [image encoder](../crates/moeon-hip/kernels/vision.h) now packs high and low FP16 probability fragments back into each FP32 score row. This allows 256 queries per stripe with the same maximum scratch footprint. The value product uses one 16 × 16 tile per wave. On the largest input the projector took 6.69 s before and 3.66 s after, including 1.67 s and 0.27 s of cooling respectively. Subtracting those pauses gives 5.03 s and 3.40 s.
+
+The [projection check](../examples/vision.rs) compared all 40,808,448 FP32 values across eleven input sizes. Every bit matched. It also checked two images while a second conversation advanced after each of 31 encoder stages. To compare a later change, set `MOEON_MODEL` and `MOEON_MMPROJ`, run `cargo run --release --example vision -- --save DIR` before the change with a new directory and use `--check DIR` afterwards.
+
+We also started each server from scratch for the [32K draft check](setup.md#keeping-older-live-kv-pages-in-ram). After warming the prompt, we tried depth zero, depth three and automatic, then repeated them in reverse order. Both builds returned identical choices, finish reasons and proposal counts. At `8580c11` automatic drafting accepted 142 of 164 proposals and ran at 150.4 tok/s pooled, compared with 121.5 at depth three and 94.3 with drafting off. After mixed image and text traffic, the draft settings still agreed within each run, but the reply differed between runs. The two interleaved runs processed different numbers of text steps during projection. Match the starting state and batch schedule when checking a kernel change.
+
 ### Full-window retrieval and edits
 
 A million-token limit tells you what fits. To test a follow-up turn, [context.py](../tools/context.py) puts a six-digit code 5% of the way into a synthetic job log. It asks for the code, changes only the last instruction and asks for the same code prefixed with `PASS-`. Reasoning is off. Both answers have to match exactly and stop normally.
