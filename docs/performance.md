@@ -54,15 +54,18 @@ We also started each server from scratch for the [32K draft check](setup.md#keep
 
 A million-token limit tells you what fits. To test a follow-up turn, [context.py](../tools/context.py) puts a six-digit code 5% of the way into a synthetic job log. It asks for the code, changes only the last instruction and asks for the same code prefixed with `PASS-`. Reasoning is off. Both answers have to match exactly and stop normally.
 
-These [AM4 runs](results/am4-full-window.json) used `6d9dc27`, fast prefill, the Q8_0 draft head and the [long-context launcher settings](setup.md#keeping-older-live-kv-pages-in-ram). We allowed up to 8 GiB of live KV in RAM, kept at least the last 131,072 positions on the GPU and set `MOEON_CACHE_MIB=16384`. The latter limits how much history can be retained across requests. The default 512 MiB cannot retain a full window.
+These [AM4 runs](results/am4-full-window.json) used fast prefill, the Q8_0 draft head and the [long-context launcher settings](setup.md#keeping-older-live-kv-pages-in-ram). We allowed up to 8 GiB of live KV in RAM, kept at least the last 131,072 positions on the GPU and set `MOEON_CACHE_MIB=16384`. The latter limits how much history can be retained across requests. The default 512 MiB cannot retain a full window.
 
-| Input tokens | First text, cold | Cold prefill, tok/s | Positions reused | New positions | First text after edit | Answers correct |
-| ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| 32,768 | 7.92 s | 4,138 | 32,512 | 258 | 309 ms | 2/2 |
-| 196,608 | 69.85 s | 2,815 | 196,352 | 258 | 391 ms | 2/2 |
-| 1,048,320 | 21 min 19 s | 820 | 1,048,064 | 258 | 1,326 ms | 2/2 |
+| Revision | Input tokens | First text, cold | Cold prefill, tok/s | Positions reused | New positions | First text after edit | Answers correct |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| `6d9dc27` | 32,768 | 7.92 s | 4,138 | 32,512 | 258 | 309 ms | 2/2 |
+| `6d9dc27` | 196,608 | 69.85 s | 2,815 | 196,352 | 258 | 391 ms | 2/2 |
+| `6d9dc27` | 1,048,320 | 21 min 19 s | 820 | 1,048,064 | 258 | 1,326 ms | 2/2 |
+| `b1eb35c` | 1,048,320 | 21 min 22 s | 818 | 1,048,064 | 258 | 1,066 ms | 2/2 |
 
-Each length was tested once. At the longest length the server spent 490 seconds pacing for temperature across the two requests. Live pages in RAM peaked at 8,190 MiB and their GPU index used 1,638 MiB. Available system memory stayed above 19 GiB and swap usage did not increase. The edit saved a long prefill because almost the whole prompt matched. Changing the system message or tool definitions near the beginning can lose that reuse. Retrieving one code in a repetitive log does not measure comprehension of a million tokens of source code.
+Each row covers one cold request and one edit. At `b1eb35c` the edit gathered selected KV rows directly from RAM. This avoided staging 7,280 MiB of complete layer data on that turn. The staging counter excludes the selected reads over PCIe. Both million-token runs peaked at 8,190 MiB of live KV in RAM and 1,638 MiB of GPU index data. They spent 490 and 482 seconds respectively pacing for temperature across both requests. Available system memory stayed above 19 GiB and swap usage did not increase.
+
+The edit saved a long prefill because almost the whole prompt matched. Changing the system message or tool definitions near the beginning can lose that reuse. Retrieving one code in a repetitive log does not measure comprehension of a million tokens of source code.
 
 The separate [capacity replay](../tools/replay.py) at `223035d` filled the last position, with 1,048,448 cold prompt tokens and 128 generated tokens. It reached 860 tok/s prefill and 24.8 tok/s decode, including cooling. The reply used its entire allowance on reasoning and returned **no visible answer**. The first token at 20 min 20 s was a reasoning token.
 

@@ -389,6 +389,95 @@
         "elapsed_s": 1320.404,
         "status": 0
       }
+    },
+    {
+      "revision": "b1eb35c",
+      "profile": "fast",
+      "context": 1048576,
+      "kv_spill_gib": 8,
+      "kv_window_blocks": 32,
+      "cache_mib": 16384,
+      "effort": "none",
+      "trials": [
+        {
+          "target": 1048320,
+          "actual": 1048320,
+          "marker": 418023,
+          "percent": 5,
+          "initial_correct": true,
+          "correct": true,
+          "timing": {
+            "first_visible_ms": 1281935.0276010227,
+            "turn_ms": 1281971.4519830304,
+            "finish": "stop",
+            "prompt_n": 1048320,
+            "cache_n": 0,
+            "predicted_n": 3,
+            "prompt_ms": 1281901.870535,
+            "predicted_ms": 33.6626,
+            "queue_ms": 1.566097,
+            "cached_text_n": 0,
+            "decode_tps": 59.413117228021605
+          },
+          "edit": {
+            "timing": {
+              "first_visible_ms": 1066.1963939783163,
+              "turn_ms": 1137.8441639826633,
+              "finish": "stop",
+              "prompt_n": 258,
+              "cache_n": 1048064,
+              "predicted_n": 5,
+              "prompt_ms": 1037.134617,
+              "predicted_ms": 70.026251,
+              "queue_ms": 0.765779,
+              "cached_text_n": 0,
+              "decode_tps": 57.12143578841597
+            },
+            "correct": true,
+            "reused": true
+          },
+          "prefill_tps": 817.7849054565191,
+          "pause_s": 481.606873129,
+          "passes": 68,
+          "peak_rpm": 1524
+        }
+      ],
+      "sampled_max_kv_bytes": 8587837440,
+      "sampled_max_index_bytes": 1717567488,
+      "final_stats": {
+        "speculation": {
+          "passes": 3,
+          "proposed": 5,
+          "accepted": 3,
+          "mtp_proposed": 5,
+          "mtp_accepted": 3
+        },
+        "prefix_cache_bytes": 13999200296,
+        "prefix_entries": 5,
+        "kv_spill_bytes": 8587837440,
+        "kv_index_bytes": 1717567488,
+        "kv_staged_bytes": 249980518400,
+        "kv_spill_written_bytes": 8587837440,
+        "thermal_pause_s": 481.606873129,
+        "vram_experts": 2880,
+        "prefix_hits": 1
+      },
+      "guard": {
+        "min_available_mib": 20055,
+        "swap_growth_mib": 0,
+        "peak_cpu": 81.375,
+        "peak_rpm": 1524,
+        "peak": {
+          "edge": 64.0,
+          "junction": 88.0,
+          "mem": 84.0
+        },
+        "error": null,
+        "frames": 51714,
+        "peak_vram_mib": 24547,
+        "elapsed_s": 1322.44,
+        "status": 0
+      }
     }
   ],
   "streamed_decode": {
