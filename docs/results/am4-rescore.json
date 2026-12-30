@@ -1,0 +1,157 @@
+{
+  "model": "NemoChonk MXFP4_MOE with Q8_0 MTP",
+  "hardware": "Ryzen 7 5700X and 283 W RX 7900 XTX",
+  "build": "e3c082f",
+  "history": 245760,
+  "batch": 16384,
+  "kv_spill_gib": 1,
+  "kv_window_blocks": 1,
+  "hot": 128,
+  "profile": "fast",
+  "gpu_experts": true,
+  "protocol": "Unscreened Rust log checkpoint. Each trial includes a fork, the extension, one continuation from its middle, one from its end and three draft proposals. Four runs of each variant in interleaved order. Compare all 786432 logits and three proposals to the first pass bit for bit.",
+  "order": "012210201102",
+  "modes": [
+    "original rescore at 9994977",
+    "two keys per wave",
+    "two keys per wave plus transposed half fragments when scratch permits"
+  ],
+  "samples": {
+    "4096": {
+      "0": [
+        {
+          "wall_s": 1.7795,
+          "cooling_s": 0.3697,
+          "active_s": 1.4098
+        },
+        {
+          "wall_s": 1.8044,
+          "cooling_s": 0.4219,
+          "active_s": 1.3824
+        },
+        {
+          "wall_s": 1.7698,
+          "cooling_s": 0.4069,
+          "active_s": 1.3629
+        },
+        {
+          "wall_s": 1.7589,
+          "cooling_s": 0.3885,
+          "active_s": 1.3704
+        }
+      ],
+      "1": [
+        {
+          "wall_s": 1.7328,
+          "cooling_s": 0.3797,
+          "active_s": 1.3531
+        },
+        {
+          "wall_s": 1.719,
+          "cooling_s": 0.3763,
+          "active_s": 1.3426
+        },
+        {
+          "wall_s": 1.6996,
+          "cooling_s": 0.3658,
+          "active_s": 1.3337
+        },
+        {
+          "wall_s": 1.6913,
+          "cooling_s": 0.3472,
+          "active_s": 1.3441
+        }
+      ],
+      "2": [
+        {
+          "wall_s": 1.6672,
+          "cooling_s": 0.3961,
+          "active_s": 1.2712
+        },
+        {
+          "wall_s": 1.6835,
+          "cooling_s": 0.4149,
+          "active_s": 1.2686
+        },
+        {
+          "wall_s": 1.6531,
+          "cooling_s": 0.3882,
+          "active_s": 1.265
+        },
+        {
+          "wall_s": 1.6649,
+          "cooling_s": 0.4002,
+          "active_s": 1.2646
+        }
+      ]
+    },
+    "16384": {
+      "0": [
+        {
+          "wall_s": 6.4768,
+          "cooling_s": 1.2968,
+          "active_s": 5.18
+        },
+        {
+          "wall_s": 6.5142,
+          "cooling_s": 1.3198,
+          "active_s": 5.1944
+        },
+        {
+          "wall_s": 6.4813,
+          "cooling_s": 1.272,
+          "active_s": 5.2093
+        },
+        {
+          "wall_s": 6.5222,
+          "cooling_s": 1.2997,
+          "active_s": 5.2224
+        }
+      ],
+      "1": [
+        {
+          "wall_s": 6.2359,
+          "cooling_s": 1.2024,
+          "active_s": 5.0335
+        },
+        {
+          "wall_s": 6.2337,
+          "cooling_s": 1.1754,
+          "active_s": 5.0583
+        },
+        {
+          "wall_s": 6.2995,
+          "cooling_s": 1.2448,
+          "active_s": 5.0547
+        },
+        {
+          "wall_s": 6.2878,
+          "cooling_s": 1.2333,
+          "active_s": 5.0545
+        }
+      ],
+      "2": [
+        {
+          "wall_s": 5.9666,
+          "cooling_s": 1.2222,
+          "active_s": 4.7444
+        },
+        {
+          "wall_s": 5.9592,
+          "cooling_s": 1.2044,
+          "active_s": 4.7548
+        },
+        {
+          "wall_s": 5.9931,
+          "cooling_s": 1.2498,
+          "active_s": 4.7433
+        },
+        {
+          "wall_s": 6.0094,
+          "cooling_s": 1.2296,
+          "active_s": 4.7798
+        }
+      ]
+    }
+  }
+}

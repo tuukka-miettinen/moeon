@@ -131,6 +131,22 @@ The `jobs-32k` prompt uses the same server with a 65,536-token context, image su
 
 The six replies on each build had identical text across both builds. A second pair of runs with prior image traffic gave 68.0 and 142.9 tok/s at automatic depth. The replies again matched within and across the pair, but the two starting conditions produced different text. Compare builds with the same request history. The [public draft check](../tools/draft.py) warms the prefix first and reverses the order on alternate rounds to isolate generation.
 
+#### Several conversations branching at once
+
+The [branch test](../tools/branches.py) warmed distinct logs, then started clients together. Each client added text and asked for its own letter and the code from its log. The six batches below ran in order on one fresh server per build. Times include cooling and end at the last completed reply in each batch. Warming the logs is excluded.
+
+| Log length | Added positions in log | Clients | Logs | Share only across the entire batch | Share within groups | Also retain fallback checkpoints |
+|---:|---:|---:|---:|---:|---:|---:|
+| 16,384 | 4,096 | 4 | 2 | 6.27 s | 3.18 s | 3.31 s |
+| 8,192 | 8,192 | 4 | 2 | 10.86 s | 5.59 s | 5.80 s |
+| 16,384 | 2,048 | 8 | 2 | 6.33 s | 1.95 s | 2.00 s |
+| 16,384 | 4,096 | 6 | 3 | 18.49 s | 9.02 s | 4.82 s |
+| 8,192 | 512 | 4 | 2 | 1.06 s | 0.75 s | 0.82 s |
+| 32,768 | 512 | 4 | 1 | 0.70 s | 0.66 s | 0.62 s |
+| **Total** | | **30** | | **43.71 s** | **21.16 s** | **17.37 s** |
+
+All 90 replies were correct. In the six-client batch, the first two builds had evicted one log's checkpoint. Two clients had to start from position zero. The new [cache policy](design.md) retained the first 16,128 positions for every client in that batch. The [individual measurements](results/am4-grouped.json) include cache hits, shared positions and transfer counters. Each cell represents one run. The change to eviction mainly helped the case with missing checkpoints.
+
 #### Concurrent requests with different draft depths
 
 [`draft_batch.py`](../tools/draft_batch.py) runs each coding task alone at depth zero before sending the same prompts together. It rotates depths across clients and checks the text, finish reason, exact prompt cache hit, per-request token counts and the server's aggregate counters. Source lookup is off to isolate neural proposals. An automatic request may generate no proposals while the batch is busy.
@@ -162,6 +178,15 @@ The [paired measurements](results/am4-screen.json) used a checkpoint from a synt
 | 16,384 | 9.520 s | 6.467 s | 32% |
 
 Each comparison matched all 786,432 FP32 logits and three proposals bit for bit. The diagnostic build allowed filtering from 65,536 positions. Every measured extension exceeded the production minimum of 196,608. Separately, [`interrupt --long`](../examples/interrupt.rs) warmed 196,608 positions under the production settings and appended 16,384 more. With 239 interruptions, all 63,438,848 FP32 scores and three proposals matched uninterrupted execution.
+
+For surviving candidates, two halves of one wave can each evaluate a key. On large uninterrupted batches the GPU stores the signed bytes in the temporary projection workspace. That frees space to group each lane's four FP16 values together, avoiding scattered reads when it revisits the candidates.
+
+| New tokens after 245,760 | Original exact rescore | Two keys per wave | Also group the values |
+|---:|---:|---:|---:|
+| 4,096 | 1.775 s | 1.709 s | 1.666 s |
+| 16,384 | 6.498 s | 6.262 s | 5.980 s |
+
+These are [median wall times](results/am4-rescore.json) over four trials per setting in a separate run of the same extension test. All 24 trials matched all logits and proposals. The 16,384-token append took 8% less time with both changes.
 
 #### Scoring cached keys during decode and verification
 

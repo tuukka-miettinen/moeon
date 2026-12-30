@@ -1,0 +1,557 @@
+{
+  "system": "AM4 with 96 GiB DDR4 and RX 7900 XTX, 283 W cap, 84 C junction pacing, fast prefill with Q8_0 MTP",
+  "start": "MOEON_CACHE_MIB=4096 sh examples/am4-xtx.sh --context 131072 --kv-spill 2 --kv-window 1",
+  "test": "On a fresh server, run tools/branches.py with --history, --length, --clients, --histories and --marker from each row, in order without a restart. The two older runs logged cold misses and continued instead of failing.",
+  "timing": "Wall time from releasing the branch clients through their last completed reply. Priming the distinct log histories is excluded.",
+  "runs": [
+    {
+      "revision": "61d7255",
+      "guard": {
+        "min_available_mib": 28769,
+        "swap_growth_mib": 0,
+        "peak_cpu": 72.875,
+        "peak_rpm": 1545,
+        "peak": {
+          "edge": 59.0,
+          "junction": 87.0,
+          "mem": 78.0
+        },
+        "error": null,
+        "frames": 5539,
+        "peak_vram_mib": 24537,
+        "elapsed_s": 141.945,
+        "status": 0
+      },
+      "bursts": [
+        {
+          "history": 16384,
+          "length": 20480,
+          "clients": 4,
+          "histories": 2,
+          "marker": 318402,
+          "elapsed_s": 6.269104988954496,
+          "cache_n": [
+            16128,
+            16128,
+            16128,
+            16128
+          ],
+          "shared_n": [
+            0,
+            0,
+            0,
+            0
+          ],
+          "correct": 4,
+          "thermal_pause_s": 1.29456631,
+          "passes": 6,
+          "kv_spill_written_bytes": 188743680,
+          "kv_staged_bytes": 419430400
+        },
+        {
+          "history": 8192,
+          "length": 16384,
+          "clients": 4,
+          "histories": 2,
+          "marker": 318581,
+          "elapsed_s": 10.85706556000514,
+          "cache_n": [
+            7936,
+            7936,
+            7936,
+            7936
+          ],
+          "shared_n": [
+            0,
+            0,
+            0,
+            0
+          ],
+          "correct": 4,
+          "thermal_pause_s": 2.3264462139999997,
+          "passes": 7,
+          "kv_spill_written_bytes": 377487360,
+          "kv_staged_bytes": 335544320
+        },
+        {
+          "history": 16384,
+          "length": 18432,
+          "clients": 8,
+          "histories": 2,
+          "marker": 318760,
+          "elapsed_s": 6.328483865014277,
+          "cache_n": [
+            16128,
+            16128,
+            16128,
+            16128,
+            16128,
+            16128,
+            16128,
+            16128
+          ],
+          "shared_n": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "correct": 8,
+          "thermal_pause_s": 1.2751255710000002,
+          "passes": 6,
+          "kv_spill_written_bytes": 0,
+          "kv_staged_bytes": 419430400
+        },
+        {
+          "history": 16384,
+          "length": 20480,
+          "clients": 6,
+          "histories": 3,
+          "marker": 318939,
+          "elapsed_s": 18.494395355985034,
+          "cache_n": [
+            0,
+            16128,
+            16128,
+            0,
+            16128,
+            16128
+          ],
+          "shared_n": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "correct": 6,
+          "thermal_pause_s": 3.8412611539999997,
+          "passes": 10,
+          "kv_spill_written_bytes": 566231040,
+          "kv_staged_bytes": 587202560
+        },
+        {
+          "history": 8192,
+          "length": 8704,
+          "clients": 4,
+          "histories": 2,
+          "marker": 319118,
+          "elapsed_s": 1.055341993982438,
+          "cache_n": [
+            7936,
+            7936,
+            7936,
+            7936
+          ],
+          "shared_n": [
+            0,
+            0,
+            0,
+            0
+          ],
+          "correct": 4,
+          "thermal_pause_s": 0.2471130979999998,
+          "passes": 5,
+          "kv_spill_written_bytes": 94371840,
+          "kv_staged_bytes": 0
+        },
+        {
+          "history": 32768,
+          "length": 33280,
+          "clients": 4,
+          "histories": 1,
+          "marker": 319297,
+          "elapsed_s": 0.7023378989542834,
+          "cache_n": [
+            32512,
+            32512,
+            32512,
+            32512
+          ],
+          "shared_n": [
+            755,
+            755,
+            755,
+            755
+          ],
+          "correct": 4,
+          "thermal_pause_s": 0.01746978299999924,
+          "passes": 6,
+          "kv_spill_written_bytes": 0,
+          "kv_staged_bytes": 545259520
+        }
+      ]
+    },
+    {
+      "revision": "2f91fcf",
+      "guard": {
+        "min_available_mib": 29063,
+        "swap_growth_mib": 0,
+        "peak_cpu": 78.25,
+        "peak_rpm": 1539,
+        "peak": {
+          "edge": 59.0,
+          "junction": 86.0,
+          "mem": 78.0
+        },
+        "error": null,
+        "frames": 4696,
+        "peak_vram_mib": 24537,
+        "elapsed_s": 120.399,
+        "status": 0
+      },
+      "bursts": [
+        {
+          "history": 16384,
+          "length": 20480,
+          "clients": 4,
+          "histories": 2,
+          "marker": 318402,
+          "elapsed_s": 3.182220480986871,
+          "cache_n": [
+            16128,
+            16128,
+            16128,
+            16128
+          ],
+          "shared_n": [
+            4339,
+            4339,
+            4339,
+            4339
+          ],
+          "correct": 4,
+          "thermal_pause_s": 0.605547055,
+          "passes": 6,
+          "kv_spill_written_bytes": 94371840,
+          "kv_staged_bytes": 419430400
+        },
+        {
+          "history": 8192,
+          "length": 16384,
+          "clients": 4,
+          "histories": 2,
+          "marker": 318581,
+          "elapsed_s": 5.5905210329801776,
+          "cache_n": [
+            7936,
+            7936,
+            7936,
+            7936
+          ],
+          "shared_n": [
+            8435,
+            8435,
+            8435,
+            8435
+          ],
+          "correct": 4,
+          "thermal_pause_s": 1.1451163639999997,
+          "passes": 7,
+          "kv_spill_written_bytes": 188743680,
+          "kv_staged_bytes": 335544320
+        },
+        {
+          "history": 16384,
+          "length": 18432,
+          "clients": 8,
+          "histories": 2,
+          "marker": 318760,
+          "elapsed_s": 1.9498662740224972,
+          "cache_n": [
+            16128,
+            16128,
+            16128,
+            16128,
+            16128,
+            16128,
+            16128,
+            16128
+          ],
+          "shared_n": [
+            2291,
+            2291,
+            2291,
+            2291,
+            2291,
+            2291,
+            2291,
+            2291
+          ],
+          "correct": 8,
+          "thermal_pause_s": 0.3711831520000004,
+          "passes": 6,
+          "kv_spill_written_bytes": 0,
+          "kv_staged_bytes": 419430400
+        },
+        {
+          "history": 16384,
+          "length": 20480,
+          "clients": 6,
+          "histories": 3,
+          "marker": 318939,
+          "elapsed_s": 9.024263478990179,
+          "cache_n": [
+            0,
+            16128,
+            16128,
+            0,
+            16128,
+            16128
+          ],
+          "shared_n": [
+            20467,
+            4339,
+            4339,
+            20467,
+            4339,
+            4339
+          ],
+          "correct": 6,
+          "thermal_pause_s": 1.9098830860000007,
+          "passes": 10,
+          "kv_spill_written_bytes": 283115520,
+          "kv_staged_bytes": 545259520
+        },
+        {
+          "history": 8192,
+          "length": 8704,
+          "clients": 4,
+          "histories": 2,
+          "marker": 319118,
+          "elapsed_s": 0.7486168500036001,
+          "cache_n": [
+            7936,
+            7936,
+            7936,
+            7936
+          ],
+          "shared_n": [
+            755,
+            755,
+            755,
+            755
+          ],
+          "correct": 4,
+          "thermal_pause_s": 0.09716139400000046,
+          "passes": 6,
+          "kv_spill_written_bytes": 47185920,
+          "kv_staged_bytes": 83886080
+        },
+        {
+          "history": 32768,
+          "length": 33280,
+          "clients": 4,
+          "histories": 1,
+          "marker": 319297,
+          "elapsed_s": 0.6601349039701745,
+          "cache_n": [
+            32512,
+            32512,
+            32512,
+            32512
+          ],
+          "shared_n": [
+            755,
+            755,
+            755,
+            755
+          ],
+          "correct": 4,
+          "thermal_pause_s": 0.02598466699999946,
+          "passes": 6,
+          "kv_spill_written_bytes": 0,
+          "kv_staged_bytes": 545259520
+        }
+      ]
+    },
+    {
+      "revision": "e3c082f",
+      "guard": {
+        "min_available_mib": 29230,
+        "swap_growth_mib": 0,
+        "peak_cpu": 73.0,
+        "peak_rpm": 1526,
+        "peak": {
+          "edge": 60.0,
+          "junction": 86.0,
+          "mem": 78.0
+        },
+        "error": null,
+        "frames": 4598,
+        "peak_vram_mib": 24537,
+        "elapsed_s": 117.825,
+        "status": 0
+      },
+      "bursts": [
+        {
+          "history": 16384,
+          "length": 20480,
+          "clients": 4,
+          "histories": 2,
+          "marker": 318402,
+          "elapsed_s": 3.312678374000825,
+          "cache_n": [
+            16128,
+            16128,
+            16128,
+            16128
+          ],
+          "shared_n": [
+            4339,
+            4339,
+            4339,
+            4339
+          ],
+          "correct": 4,
+          "thermal_pause_s": 0.7295527709999998,
+          "passes": 6,
+          "kv_spill_written_bytes": 94371840,
+          "kv_staged_bytes": 419430400
+        },
+        {
+          "history": 8192,
+          "length": 16384,
+          "clients": 4,
+          "histories": 2,
+          "marker": 318581,
+          "elapsed_s": 5.800014743988868,
+          "cache_n": [
+            7936,
+            7936,
+            7936,
+            7936
+          ],
+          "shared_n": [
+            8435,
+            8435,
+            8435,
+            8435
+          ],
+          "correct": 4,
+          "thermal_pause_s": 1.309897908,
+          "passes": 7,
+          "kv_spill_written_bytes": 188743680,
+          "kv_staged_bytes": 335544320
+        },
+        {
+          "history": 16384,
+          "length": 18432,
+          "clients": 8,
+          "histories": 2,
+          "marker": 318760,
+          "elapsed_s": 1.995375324971974,
+          "cache_n": [
+            16128,
+            16128,
+            16128,
+            16128,
+            16128,
+            16128,
+            16128,
+            16128
+          ],
+          "shared_n": [
+            2291,
+            2291,
+            2291,
+            2291,
+            2291,
+            2291,
+            2291,
+            2291
+          ],
+          "correct": 8,
+          "thermal_pause_s": 0.4158496109999996,
+          "passes": 6,
+          "kv_spill_written_bytes": 188743680,
+          "kv_staged_bytes": 419430400
+        },
+        {
+          "history": 16384,
+          "length": 20480,
+          "clients": 6,
+          "histories": 3,
+          "marker": 318939,
+          "elapsed_s": 4.820824798953254,
+          "cache_n": [
+            16128,
+            16128,
+            16128,
+            16128,
+            16128,
+            16128
+          ],
+          "shared_n": [
+            4339,
+            4339,
+            4339,
+            4339,
+            4339,
+            4339
+          ],
+          "correct": 6,
+          "thermal_pause_s": 1.0226128840000008,
+          "passes": 6,
+          "kv_spill_written_bytes": 377487360,
+          "kv_staged_bytes": 629145600
+        },
+        {
+          "history": 8192,
+          "length": 8704,
+          "clients": 4,
+          "histories": 2,
+          "marker": 319118,
+          "elapsed_s": 0.8180276720086113,
+          "cache_n": [
+            7936,
+            7936,
+            7936,
+            7936
+          ],
+          "shared_n": [
+            755,
+            755,
+            755,
+            755
+          ],
+          "correct": 4,
+          "thermal_pause_s": 0.0999847900000006,
+          "passes": 6,
+          "kv_spill_written_bytes": 94371840,
+          "kv_staged_bytes": 83886080
+        },
+        {
+          "history": 32768,
+          "length": 33280,
+          "clients": 4,
+          "histories": 1,
+          "marker": 319297,
+          "elapsed_s": 0.6200086469762027,
+          "cache_n": [
+            32512,
+            32512,
+            32512,
+            32512
+          ],
+          "shared_n": [
+            755,
+            755,
+            755,
+            755
+          ],
+          "correct": 4,
+          "thermal_pause_s": 0.01745727600000002,
+          "passes": 6,
+          "kv_spill_written_bytes": 47185920,
+          "kv_staged_bytes": 545259520
+        }
+      ]
+    }
+  ]
+}
