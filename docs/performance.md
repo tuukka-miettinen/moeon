@@ -26,6 +26,33 @@ The [vision test](../tools/vision.py) compared a two-image coding reply at MTP d
 
 On four **cached** coding prompts with source lookup disabled, [draft.py](../tools/draft.py) checked depths zero through four and automatic depth. All six responses per prompt had the same content and finish reason. Automatic depth accepted 292 out of 405 proposals. Pooled throughput after the first token was 190.0 tok/s with automatic depth and 113.1 tok/s at depth zero. These short histories exercise different workloads from the fresh 4K and 16K HTTP replays.
 
+### Full-window retrieval and edits
+
+A million-token limit tells you what fits. To test a follow-up turn, [context.py](../tools/context.py) puts a six-digit code 5% of the way into a synthetic job log. It asks for the code, changes only the last instruction and asks for the same code prefixed with `PASS-`. Reasoning is off. Both answers have to match exactly and stop normally.
+
+These [AM4 runs](results/am4-full-window.json) used `6d9dc27`, fast prefill, the Q8_0 draft head and the [long-context launcher settings](setup.md#keeping-older-live-kv-pages-in-ram). We allowed up to 8 GiB of live KV in RAM, kept at least the last 131,072 positions on the GPU and set `MOEON_CACHE_MIB=16384`. The latter limits how much history can be retained across requests. The default 512 MiB cannot retain a full window.
+
+| Input tokens | First text, cold | Cold prefill, tok/s | Positions reused | New positions | First text after edit | Answers correct |
+| ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| 32,768 | 7.92 s | 4,138 | 32,512 | 258 | 309 ms | 2/2 |
+| 196,608 | 69.85 s | 2,815 | 196,352 | 258 | 391 ms | 2/2 |
+| 1,048,320 | 21 min 19 s | 820 | 1,048,064 | 258 | 1,326 ms | 2/2 |
+
+Each length was tested once. At the longest length the server spent 490 seconds pacing for temperature across the two requests. Live pages in RAM peaked at 8,190 MiB and their GPU index used 1,638 MiB. Available system memory stayed above 19 GiB and swap usage did not increase. The edit saved a long prefill because almost the whole prompt matched. Changing the system message or tool definitions near the beginning can lose that reuse. Retrieving one code in a repetitive log does not measure comprehension of a million tokens of source code.
+
+The separate [capacity replay](../tools/replay.py) at `223035d` filled the last position, with 1,048,448 cold prompt tokens and 128 generated tokens. It reached 860 tok/s prefill and 24.8 tok/s decode, including cooling. The reply used its entire allowance on reasoning and returned **no visible answer**. The first token at 20 min 20 s was a reasoning token.
+
+#### Drafting with old KV pages in RAM
+
+The `jobs-32k` prompt uses the same server with a 65,536-token context, image support loaded, a 1 GiB spill budget and a one-block GPU window. The diagnostic ran depths 0, 3 and automatic twice in that order. The first request had 32,279 new tokens. The next five reused the prompt. Each rate below is the mean of two decode rates for 128-token generations, excluding the first token.
+
+| Fresh server | Draft off | Three proposals | Automatic |
+| --- | ---: | ---: | ---: |
+| Read old pages directly, `223035d` | 62.5 tok/s | 80.7 tok/s | 76.4 tok/s |
+| Keep the index and gather selected KV, `42b9ea3` | 95.1 tok/s | 120.8 tok/s | 150.0 tok/s |
+
+The six replies on each build had identical text across both builds. A second pair of runs with prior image traffic gave 68.0 and 142.9 tok/s at automatic depth. The replies again matched within and across the pair, but the two starting conditions produced different text. Compare builds with the same request history. The [public draft check](../tools/draft.py) warms the prefix first and reverses the order on alternate rounds to isolate generation.
+
 ### AM4 prefill and generation
 
 The timings below for `4da23cd` use the arithmetic now selected by `--prefill accurate`. The current default is [fast prefill](setup.md#choosing-a-prefill-profile).
