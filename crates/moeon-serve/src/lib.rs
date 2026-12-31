@@ -28,7 +28,7 @@ use moeon_core::{
 use serde_json::{Value, json};
 use std::{
     convert::Infallible,
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -48,6 +48,7 @@ const MAX_CACHE_MIB: usize =
 #[derive(Clone)]
 struct Shared {
     checkpoint: &'static str,
+    vibe: Option<Arc<str>>,
     queue: mpsc::Sender<Job>,
     tok: Arc<Tokenizer>,
     text: Arc<Mutex<ToolCache>>,
@@ -133,7 +134,7 @@ async fn health(State(a): State<Shared>) -> Response {
         .unwrap_or((a.hot * 28) as u64);
     Json(json!({"status":"ok","engine":"moeon","version":VERSION,
         "precision_profile":a.precision_profile,"vision":a.album.is_some(),
-        "model":"nemochonk","checkpoint":a.checkpoint,"max_ctx":a.context,"slots":a.slots,
+        "model":"nemochonk","checkpoint":a.checkpoint,"vibe":a.vibe.is_some(),"max_ctx":a.context,"slots":a.slots,
         "vram_experts":capacity,"configured_experts":a.hot*28,"total_experts":512*28}))
     .into_response()
 }
@@ -238,11 +239,11 @@ async fn chat(State(a): State<Shared>, Json(body): Json<Value>) -> Response {
 pub async fn serve(
     dir: PathBuf,
     config: Config,
-    host: IpAddr,
-    port: u16,
+    bind: SocketAddr,
     slots: usize,
     cache_mib: usize,
     profile_out: Option<PathBuf>,
+    vibe: Option<String>,
 ) -> Result<()> {
     ensure!(
         (1..=8).contains(&slots) && slots <= config.batch,
@@ -265,9 +266,9 @@ pub async fn serve(
             ensure!(parent.is_dir(), "missing profile output directory");
         }
     }
-    let listener = tokio::net::TcpListener::bind(SocketAddr::new(host, port)).await?;
+    let listener = tokio::net::TcpListener::bind(bind).await?;
     let addr = listener.local_addr()?;
-    if !host.is_loopback() {
+    if !addr.ip().is_loopback() {
         eprintln!("Warning: no authentication. Only expose this endpoint on a trusted network.");
     }
     const CAPACITY: usize = 64;
@@ -310,6 +311,7 @@ pub async fn serve(
         .as_micros() as u64;
     let state = Shared {
         checkpoint,
+        vibe: vibe.map(Arc::from),
         queue,
         status,
         probe: Arc::new(probe),
@@ -323,6 +325,9 @@ pub async fn serve(
         capacity: Arc::new(Semaphore::new(CAPACITY)),
         serial: Arc::new(AtomicU64::new(serial)),
     };
+    if state.vibe.is_some() {
+        eprintln!("Vibe coding instructions enabled for every conversation");
+    }
     let app = Router::new()
         .route("/health", get(health))
         .route("/stats", get(stats))

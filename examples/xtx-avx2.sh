@@ -21,7 +21,15 @@ if [ "${1:-}" = bench ]; then
         --batch "${MOEON_BATCH:-4096}" --hot "${MOEON_HOT:-176}" "$@"
 fi
 
-# Let the CLI choose the default or consume --model from the caller.
-exec "${MOEON_BIN:-target/release/moeon}" serve \
+# Service managers can select the same prompt without changing ExecStart.
+command=serve
+if [ "${1:-}" = vibe ]; then
+    shift
+    command=vibe
+elif [ "${MOEON_VIBE:-0}" = 1 ]; then
+    command=vibe
+fi
+
+exec "${MOEON_BIN:-target/release/moeon}" "$command" \
     --batch "${MOEON_BATCH:-4096}" --hot "${MOEON_HOT:-176}" \
     --cache-mib "${MOEON_CACHE_MIB:-512}" "$@"

@@ -1,3 +1,5 @@
+mod vibe;
+
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use moeon_core::{
@@ -23,45 +25,56 @@ struct KvOptions {
     kv_window: usize,
 }
 
+#[derive(clap::Args)]
+struct ServeArgs {
+    /// Checkpoint name. Defaults to nemochonk (Uncensored).
+    model: Option<String>,
+    /// Equivalent to the positional name, e.g. --model nemochonk-original.
+    #[arg(long = "model", value_name = "NAME", conflicts_with = "model")]
+    selected: Option<String>,
+    #[arg(long)]
+    model_dir: Option<PathBuf>,
+    /// BF16 NemoChonk vision projector. Overrides MOEON_MMPROJ.
+    #[arg(long, value_name = "FILE")]
+    mmproj: Option<PathBuf>,
+    #[arg(long, default_value_t = 8080)]
+    port: u16,
+    #[arg(long, default_value = "127.0.0.1")]
+    host: std::net::IpAddr,
+    #[arg(long, default_value_t = 8)]
+    slots: usize,
+    /// Prefix retention budget in MiB, including shared pages in spill RAM.
+    #[arg(long, default_value_t = 1024)]
+    cache_mib: usize,
+    /// Write observed expert frequencies to a new .eprof file on Ctrl-C.
+    #[arg(long)]
+    profile_out: Option<PathBuf>,
+    #[arg(long, default_value_t = 2048)]
+    batch: usize,
+    #[arg(long, default_value_t = 65536)]
+    context: usize,
+    #[arg(long, default_value_t = 144)]
+    hot: usize,
+    /// Prompt arithmetic. Overrides MOEON_PREFILL (default fast).
+    #[arg(long, value_name = "fast|accurate")]
+    prefill: Option<Prefill>,
+    #[command(flatten)]
+    kv: KvOptions,
+}
+
 #[derive(Subcommand)]
 enum Cmd {
     /// Serve OpenAI-compatible Chat Completions to Pi and Hermes.
     #[command(visible_alias = "start")]
     Serve {
-        /// Checkpoint name. Defaults to nemochonk (Uncensored).
-        model: Option<String>,
-        /// Equivalent to the positional name, e.g. --model nemochonk-original.
-        #[arg(long = "model", value_name = "NAME", conflicts_with = "model")]
-        selected: Option<String>,
-        #[arg(long)]
-        model_dir: Option<PathBuf>,
-        /// BF16 NemoChonk vision projector. Overrides MOEON_MMPROJ.
-        #[arg(long, value_name = "FILE")]
-        mmproj: Option<PathBuf>,
-        #[arg(long, default_value_t = 8080)]
-        port: u16,
-        #[arg(long, default_value = "127.0.0.1")]
-        host: std::net::IpAddr,
-        #[arg(long, default_value_t = 8)]
-        slots: usize,
-        /// Prefix retention budget in MiB, including shared pages in spill RAM.
-        #[arg(long, default_value_t = 1024)]
-        cache_mib: usize,
-        /// Write observed expert frequencies to a new .eprof file on Ctrl-C.
-        #[arg(long)]
-        profile_out: Option<PathBuf>,
-        #[arg(long, default_value_t = 2048)]
-        batch: usize,
-        #[arg(long, default_value_t = 65536)]
-        context: usize,
-        #[arg(long, default_value_t = 144)]
-        hot: usize,
-        /// Prompt arithmetic. Overrides MOEON_PREFILL (default fast).
-        #[arg(long, value_name = "fast|accurate")]
-        prefill: Option<Prefill>,
         #[command(flatten)]
-        kv: KvOptions,
+        options: ServeArgs,
+        /// Append Vibe coding instructions to every NemoChonk system prompt.
+        #[arg(long)]
+        vibe: bool,
     },
+    /// Serve NemoChonk with Vibe coding instructions (about 3,700 extra prompt tokens).
+    Vibe(ServeArgs),
     /// Replay fixed model inputs or verify an isolated layer with --layer.
     Bench {
         model: String,
@@ -142,55 +155,58 @@ fn command(mut args: Vec<std::ffi::OsString>) -> Cli {
         || args
             .get(1)
             .and_then(|a| a.to_str())
-            .is_some_and(|s| s == "--model" || s.starts_with("--model="))
+            .is_some_and(|s| matches!(s, "--model" | "--vibe") || s.starts_with("--model="))
     {
         args.insert(1, "serve".into());
     }
     Cli::parse_from(args)
 }
 
-fn main() -> Result<()> {
-    match command(std::env::args_os().collect()).cmd {
-        Cmd::Serve {
-            model,
-            selected,
-            model_dir,
-            mmproj,
-            host,
-            port,
+fn serve(options: ServeArgs, vibe: bool) -> Result<()> {
+    let ServeArgs {
+        model,
+        selected,
+        model_dir,
+        mmproj,
+        host,
+        port,
+        slots,
+        batch,
+        context,
+        hot,
+        prefill,
+        kv,
+        cache_mib,
+        profile_out,
+    } = options;
+    let model = model.or(selected).unwrap_or_else(|| "nemochonk".into());
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?
+        .block_on(moeon_serve::serve(
+            model_path(&model, model_dir)?,
+            moeon_core::engine::Config {
+                batch,
+                context,
+                hot,
+                prefill,
+                kv_spill: kv.kv_spill,
+                kv_window: kv.kv_window,
+                mmproj: mmproj.or_else(|| std::env::var_os("MOEON_MMPROJ").map(PathBuf::from)),
+            },
+            (host, port).into(),
             slots,
-            batch,
-            context,
-            hot,
-            prefill,
-            kv,
             cache_mib,
             profile_out,
-        } => {
-            let model = model.or(selected).unwrap_or_else(|| "nemochonk".into());
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .build()?
-                .block_on(moeon_serve::serve(
-                    model_path(&model, model_dir)?,
-                    moeon_core::engine::Config {
-                        batch,
-                        context,
-                        hot,
-                        prefill,
-                        kv_spill: kv.kv_spill,
-                        kv_window: kv.kv_window,
-                        mmproj: mmproj
-                            .or_else(|| std::env::var_os("MOEON_MMPROJ").map(PathBuf::from)),
-                    },
-                    host,
-                    port,
-                    slots,
-                    cache_mib,
-                    profile_out,
-                ))?;
-        }
+            vibe.then(vibe::load).transpose()?,
+        ))
+}
+
+fn main() -> Result<()> {
+    match command(std::env::args_os().collect()).cmd {
+        Cmd::Serve { options, vibe } => serve(options, vibe)?,
+        Cmd::Vibe(options) => serve(options, true)?,
         Cmd::Bench {
             model,
             model_dir,
@@ -311,7 +327,10 @@ mod tests {
         ] {
             let original = args.last().unwrap().ends_with("nemochonk-original");
             let Cmd::Serve {
-                model, selected, ..
+                options: ServeArgs {
+                    model, selected, ..
+                },
+                vibe: false,
             } = command(args.into_iter().map(Into::into).collect()).cmd
             else {
                 panic!("expected serve");
@@ -339,14 +358,56 @@ mod tests {
     }
 
     #[test]
+    fn vibe_is_an_opt_in_server_command_for_either_checkpoint() {
+        let parse = |args: &[&str]| command(args.iter().map(Into::into).collect()).cmd;
+        let Cmd::Vibe(options) = parse(&["moeon", "vibe"]) else {
+            panic!("expected vibe");
+        };
+        assert!(options.model.is_none() && options.selected.is_none());
+        let Cmd::Vibe(options) = parse(&[
+            "moeon",
+            "vibe",
+            "--model",
+            "nemochonk-original",
+            "--port",
+            "9090",
+        ]) else {
+            panic!("expected vibe");
+        };
+        assert_eq!(options.selected.as_deref(), Some("nemochonk-original"));
+        assert_eq!(options.port, 9090);
+        for args in [
+            vec!["moeon", "--vibe"],
+            vec!["moeon", "--model", "nemochonk", "--vibe"],
+            vec!["moeon", "serve", "--vibe", "nemochonk-original"],
+        ] {
+            assert!(matches!(parse(&args), Cmd::Serve { vibe: true, .. }));
+        }
+        assert!(Cli::try_parse_from(["moeon", "inspect", "nemochonk", "--vibe"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "moeon",
+                "vibe",
+                "nemochonk",
+                "--model",
+                "nemochonk-original",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
     fn prompt_arithmetic_only_applies_to_whole_model_runs() {
         let parse =
             |command, mode| Cli::try_parse_from(["moeon", command, "nemochonk", "--prefill", mode]);
         assert!(matches!(
             parse("serve", "accurate").unwrap().cmd,
             Cmd::Serve {
-                prefill: Some(Prefill::Accurate),
-                ..
+                options: ServeArgs {
+                    prefill: Some(Prefill::Accurate),
+                    ..
+                },
+                vibe: false,
             }
         ));
         assert!(matches!(

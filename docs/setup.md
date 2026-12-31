@@ -88,10 +88,12 @@ Choose the checkpoint at startup. Run one of these commands with a release binar
 |---|---|
 | `moeon` | Uncensored by default |
 | `moeon --model nemochonk-original` | Original |
+| `moeon vibe` | Uncensored with the [Vibe coding prompt](#vibe-coding-prompt) |
+| `moeon vibe --model nemochonk-original` | Original with Vibe |
 | `moeon serve --model nemochonk-original --port 8081` | Original with custom server options |
 | `moeon inspect nemochonk-original` | Verify the original without starting a server |
 
-Explicit `--model-dir` wins, followed by `MOEON_MODEL` for `nemochonk` or `MOEON_ORIGINAL_MODEL` for `nemochonk-original`. Otherwise the CLI searches `~/opt/models` then `~/models` for the release's directory name. Existing `moeon serve nemochonk` commands remain valid. The binary runs in the foreground. Stop it with Ctrl+C before changing checkpoints. A restart clears the in-memory cache. `GET /health` reports the loaded `checkpoint`. Keep using `nemochonk` as the API model ID.
+Explicit `--model-dir` wins, followed by `MOEON_MODEL` for `nemochonk` or `MOEON_ORIGINAL_MODEL` for `nemochonk-original`. Otherwise the CLI searches `~/opt/models` then `~/models` for the release's directory name. Existing `moeon serve nemochonk` commands remain valid. The binary runs in the foreground. Stop it with Ctrl+C before changing checkpoints or prompts. A restart clears the in-memory cache. `GET /health` reports the loaded `checkpoint` and whether `vibe` is enabled. Keep using `nemochonk` as the API model ID.
 
 For the AM4 settings, run the launcher below. Append `--model nemochonk-original` for the original checkpoint.
 
@@ -123,6 +125,21 @@ curl -fsS http://127.0.0.1:8080/v1/chat/completions \
 Check for `"status":"ok"`, version `0.1.0` and `"precision_profile":"fast"` in the health response. The reply should contain `4` in `choices[0].message.content`. Use `http://127.0.0.1:8080/v1` with model `nemochonk`. See [Pi and Hermes](agents.md) for client configuration and tool checks.
 
 The default context limit is **65,536 tokens per conversation**, including the formatted prompt and reply. Set `--context` up to 1,048,576 to change it. The AM4 launcher's 16,384-token batch is the largest chunk processed at once. Longer prompts use several chunks. At a million tokens (1,048,576), the KV cache alone needs 10 GiB or 11.25 GiB with the draft head. Pages grow on demand and share VRAM with other conversations and experts. As the cache grows the server can release GPU expert slots, which can slow generation.
+
+### Vibe coding prompt
+
+`moeon vibe` starts the server with the coding instructions from [jackjusko’s NemoChonk Vibe template](https://huggingface.co/jackjusko/NemoChonk-Nano-95B-Vibe-Chat-Template/blob/cdcbe37d0a0f58c1f40d553c8aa1a2d9c45959be/chat_template.jinja). The instructions ask the model to keep edits focused, use tools carefully, verify changes and summarize the result. They apply to every conversation on that server. The client still decides which tools to expose and execute.
+
+Use Vibe with a client that provides tools. In a chat without tools, we saw NemoChonk respond to a coding request with a plan and stop. Asking it to paste the source inline produced code. For ordinary chat, start with the standard prompt.
+
+Moeon appends the static guidance once after leading system and developer messages, or creates a system message if none exists. It keeps the native tool and image format and leaves `reasoning_effort` off by default. Review the instructions first if your agent already sets rules for tool use or instruction priority. The two sets of rules can conflict.
+
+The guidance occupies about 3,700 context tokens and can slow down the first reply. Later turns can reuse the prefix. The model weights, API model ID and endpoint stay the same. To return to the standard prompt, stop the foreground process and run `moeon` or `moeon --model nemochonk-original`.
+
+- `moeon vibe --port 8081` accepts the same server options as `moeon serve --vibe --port 8081`.
+- `sh examples/am4-xtx.sh vibe` uses the AM4 launcher. A service using that launcher can set `MOEON_VIBE=1`.
+- The first Vibe start uses `curl` to fetch the pinned 20 KiB template from Hugging Face. Moeon checks it with `sha256sum` on every Vibe start and reads only the text inside `vibe_block`. It never executes Jinja. Standard startup skips the download and cache entirely.
+- For offline use, copy the [pinned template](https://huggingface.co/jackjusko/NemoChonk-Nano-95B-Vibe-Chat-Template/raw/cdcbe37d0a0f58c1f40d553c8aa1a2d9c45959be/chat_template.jinja) to `$XDG_CACHE_HOME/moeon/vibe-cdcbe37d0a0f.jinja` (by default `~/.cache/moeon/vibe-cdcbe37d0a0f.jinja`). If verification fails, remove that file and start Vibe again while online.
 
 ### Keeping inactive prompts in RAM
 

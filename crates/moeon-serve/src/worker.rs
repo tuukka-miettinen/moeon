@@ -130,7 +130,13 @@ impl Job {
         let images = crate::image::collect(b, server.album.as_deref())?;
         let codec = &server.tok;
         let limit = server.context;
-        let p = render_with_images(b, codec, &mut server.text.lock().unwrap(), images)?;
+        let p = render_with_images(
+            b,
+            codec,
+            &mut server.text.lock().unwrap(),
+            images,
+            server.vibe.as_deref(),
+        )?;
         ensure!(
             p.ids.len() < limit,
             "{} prompt tokens exceed the context window of {limit}",

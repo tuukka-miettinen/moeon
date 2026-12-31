@@ -4,6 +4,8 @@
 
 Run `moeon` to serve the default Uncensored checkpoint or `moeon --model nemochonk-original` to serve the [original NemoChonk](docs/setup.md#original-nemochonk). One process serves one checkpoint. Clients use the OpenAI model ID `nemochonk` for both.
 
+For coding sessions, run **`moeon vibe`** or `moeon vibe --model nemochonk-original`. [Vibe](docs/setup.md#vibe-coding-prompt) adds about 3,700 tokens of instructions on using tools, checking edits and reporting results. It uses the same weights and applies to all clients on that server. Plain `moeon` keeps the standard prompt.
+
 [Speed](#speed-on-am4) · [Concurrency & reliability](#concurrency-and-always-on-serving) · [Thermal protection](#built-in-thermal-management) · [Accuracy](#numerical-accuracy) · [Long context](#cached-edits-and-long-context) · [Quick start](#quick-start) · [24/7 service](#running-247-on-linux) · [Design](docs/design.md) · [v0.1.0 preview](CHANGELOG.md)
 
 ## Speed on AM4
@@ -85,7 +87,7 @@ target/release/moeon inspect nemochonk
 sh examples/am4-xtx.sh --port 8080
 ```
 
-For a direct foreground server, run `target/release/moeon` from the checkout. After installing the binary on your PATH, just run `moeon`. The [AM4 launcher](docs/setup.md#start-the-server) applies the benchmark settings and accepts the same `--model` option. The performance figures above use Uncensored.
+For a direct foreground server, run `target/release/moeon` from the checkout. After installing the binary on your PATH, just run `moeon`. The [AM4 launcher](docs/setup.md#start-the-server) applies the benchmark settings and accepts the same `--model` option. Run `sh examples/am4-xtx.sh vibe` for Vibe with those settings. The performance figures above use Uncensored with the standard prompt.
 
 Keep the unauthenticated API on `127.0.0.1`. Verify `/health` (`0.1.0`) and a reply of `4`:
 

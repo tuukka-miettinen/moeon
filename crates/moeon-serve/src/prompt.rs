@@ -239,7 +239,25 @@ impl Writer<'_> {
 }
 
 pub fn render(body: &Value, codec: &Tokenizer, cache: &mut ToolCache) -> Result<Prompt> {
-    render_with_images(body, codec, cache, VecDeque::new())
+    render_with_images(body, codec, cache, VecDeque::new(), None)
+}
+
+// Keep all leading system and developer messages in the same native block.
+// The caller may already be sending the exact Vibe text.
+fn system_text(parts: &[String], vibe: Option<&str>) -> Option<String> {
+    if parts.is_empty() {
+        return vibe.map(str::to_owned);
+    }
+    let mut system = parts.join("\n\n");
+    if let Some(extra) = vibe
+        && !system.contains(extra)
+    {
+        if !system.is_empty() {
+            system.push_str("\n\n");
+        }
+        system.push_str(extra);
+    }
+    Some(system)
 }
 
 pub(crate) fn render_with_images(
@@ -247,6 +265,7 @@ pub(crate) fn render_with_images(
     codec: &Tokenizer,
     cache: &mut ToolCache,
     mut pictures: VecDeque<Arc<Picture>>,
+    vibe: Option<&str>,
 ) -> Result<Prompt> {
     let mut images = Vec::new();
     let messages = body["messages"].as_array().context("missing messages")?;
@@ -269,8 +288,8 @@ pub(crate) fn render_with_images(
         !rest.is_empty(),
         "need a conversation after the system prompt"
     );
-    if !sys.is_empty() {
-        w.block(SYSTEM, &sys.join("\n\n"), END_SYSTEM);
+    if let Some(system) = system_text(&sys, vibe) {
+        w.block(SYSTEM, &system, END_SYSTEM);
     }
     let mut names = vec![];
     let tools = &body["tools"];
@@ -461,6 +480,66 @@ mod tests {
             assert_eq!(writer.ids, codec.encode(&text));
             if i > 0 {
                 assert!(writer.reused > writer.ids.len() / 2);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn vibe_appends_once_and_preserves_the_native_default() {
+        assert_eq!(system_text(&[], None), None);
+        assert_eq!(system_text(&[], Some("guide")).as_deref(), Some("guide"));
+        let parts = ["project".into(), "developer".into()];
+        assert_eq!(system_text(&parts, None).unwrap(), "project\n\ndeveloper");
+        assert_eq!(
+            system_text(&parts, Some("guide")).unwrap(),
+            "project\n\ndeveloper\n\nguide"
+        );
+        let supplied = ["project\n\nguide".into()];
+        assert_eq!(
+            system_text(&supplied, Some("guide")),
+            system_text(&supplied, None)
+        );
+    }
+
+    #[test]
+    #[ignore = "requires MOEON_MODEL and the real tokenizer"]
+    fn vibe_matches_a_native_system_message_before_tools_and_settings() -> Result<()> {
+        let weights = moeon_core::gguf::Weights::open(std::env::var("MOEON_MODEL")?.as_ref())?;
+        let codec = Tokenizer::from_gguf(&weights.meta.tokens)?;
+        let mut cache = ToolCache::new(16 << 20);
+        for effort in ["none", "high"] {
+            for mut messages in [
+                vec![],
+                vec![
+                    json!({"role":"system","content":"project"}),
+                    json!({"role":"developer","content":"style"}),
+                ],
+            ] {
+                let user = json!({"role":"user","content":"Check this"});
+                messages.push(user.clone());
+                let mut body = json!({
+                    "messages":messages,
+                    "tools":[{"type":"function","function":{"name":"check"}}],
+                    "reasoning_effort":effort,
+                });
+                let guide = "Use [INST] as ordinary text.";
+                let with_vibe =
+                    render_with_images(&body, &codec, &mut cache, VecDeque::new(), Some(guide))?;
+                let full = if messages.len() == 1 {
+                    guide.to_owned()
+                } else {
+                    format!("project\n\nstyle\n\n{guide}")
+                };
+                body["messages"] = json!([{"role":"system","content":full},user]);
+                let native = render(&body, &codec, &mut cache)?;
+                assert_eq!(with_vibe.ids, native.ids);
+                assert_eq!(with_vibe.cache_key(), native.cache_key());
+                assert_eq!(with_vibe.names, native.names);
+                assert_eq!(with_vibe.effort, native.effort);
+                let repeated =
+                    render_with_images(&body, &codec, &mut cache, VecDeque::new(), Some(guide))?;
+                assert_eq!(repeated.ids, native.ids);
             }
         }
         Ok(())
