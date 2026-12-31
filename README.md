@@ -10,18 +10,32 @@ For coding sessions, run **`moeon vibe`** or `moeon vibe --model nemochonk-origi
 
 ## Speed on AM4
 
-Moeon v0.1.0 (`538b625`), Pyroclast and llama.cpp b13762 ran on a Ryzen 7 5700X, 96 GiB DDR4-3200 and an RX 7900 XTX capped at 283 W, using the same Uncensored `MXFP4_MOE` weights and [Q8_0 draft head](docs/setup.md#optional-multi-token-prediction) (plus a shared [expert profile](docs/performance.md#build-a-local-expert-profile) on Moeon and Pyroclast).
+[Moeon `39e6861`](docs/results/am4-39e6861-http.json) ran NemoChonk Uncensored `MXFP4_MOE` with the [Q8_0 draft head](docs/setup.md#optional-multi-token-prediction) and a [local expert profile](docs/performance.md#build-a-local-expert-profile) on a Ryzen 7 5700X, 96 GiB DDR4-3200 and an RX 7900 XTX capped at 283 W.
 
-**Best tok/s per column across three rounds** on fresh servers with a cold prompt cache (excluding loading and warmup):
+**Single-client medians in tok/s** across three rounds with 4,096 and 16,360 uncached input tokens. Rates include cooling pauses and exclude model loading.
+
+| Workload | 4K prefill | 4K decode | 16K prefill | 16K decode |
+|---|---:|---:|---:|---:|
+| [Job-log coding replay](docs/performance.md#reproduce-the-128-token-replay), 128-token cap | 5,200 | 170.0 | 5,103 | 173.0 |
+| [Record summaries](docs/performance.md#what-the-client-measured), 512-token cap | 5,075 | 153.4 | 5,109 | 151.0 |
+
+The coding replay exceeded **5,000 prefill and 160 decode tok/s** at both lengths. All six responses used their 128 tokens for reasoning and ended without visible text.
+
+For the 4K record summaries, the median time to the first token was **0.83 s** and the first visible text arrived in **2.49 s**. At 16K those medians were **3.23 s** and **5.66 s**.
+
+### Engine comparison
+
+**Best tok/s in each column across three rounds.** The single-client columns use the record summaries. Eight-client throughput includes prefill. Each burst generated 128 tokens per client.
 
 | Engine | 4K prefill | 4K decode | 16K prefill | 16K decode | 8 clients total |
 |---|---:|---:|---:|---:|---:|
-| Moeon | 5,145 | 157.7 | 5,128 | 156.3 | 303.9 |
-| Moeon (increased precision) | 3,125 | 154.0 | 2,798 | 158.4 | 299.4 |
+| Moeon | 5,132 | 159.4 | 5,144 | 161.5 | 305.1 |
 | Pyroclast 0.6.3 | 4,214 | 131.9 | 4,532 | 126.2 | 179.3 |
-| llama.cpp Vulkan | 1,033 | 44.5 | 1,070 | 46.4 | 53.9 |
+| llama.cpp b13762 Vulkan | 1,033 | 44.5 | 1,070 | 46.4 | 53.9 |
 
-Three-round medians for Moeon were **5,132 / 154.3 tok/s** at 4K (first token **0.82 s**), **5,125 / 155.4 tok/s** at 16K (**3.23 s**) and **298.1 tok/s** across eight clients including prefill, passing **12/12** format and tool-call checks. All engines ran without external cooling pauses. **Moeon managed temperature automatically** (the increased-precision run used a lower hotspot target after two interruptions). See [full medians, latency and llama.cpp template notes](docs/performance.md#engine-comparison-on-am4), [cooling-pause ablation](docs/performance.md#effect-of-cooling-pauses) and [text-only speeds without a draft head](docs/performance.md#http-replay-with-the-new-thermal-defaults).
+Moeon delivered a median **301.2 tok/s** across eight clients and passed **12/12** instruction, retrieval and tool-call checks with automatic cooling enabled.
+
+The [archived Pyroclast and llama.cpp results](docs/results/am4-v010-unpaced.json) used the same hardware, weights, draft head and requests. Pyroclast shared Moeon’s expert profile. See the [comparison method and template differences](docs/performance.md#engine-comparison-on-am4), [cooling measurements](docs/performance.md#effect-of-cooling-pauses) and [text-only results](docs/performance.md#http-replay-with-the-new-thermal-defaults).
 
 ## Concurrency and always-on serving
 
@@ -49,12 +63,11 @@ Reaching a hard stop or stalling in a cooling pause for **30 s** halts the worke
 
 ## Numerical accuracy
 
-Default **Moeon** (`--prefill fast`) applies [scaled Q8](docs/precision.md#scaled-q8-in-the-default-profile) in layers 0–15; **Moeon (increased precision)** (`--prefill accurate`) retains extra prefill residuals across layers 0–19 at ~30–45% lower cold-prefill speed and identical decode speed. Below, each engine is compared against a 64-bit CPU reference (**FP64**) on the same quantized model across **1,536 positions per mode** on [four texts](docs/precision.md#engine-comparison-on-am4) (higher top-1 and lower KL divergence in nats are better):
+Moeon uses [scaled Q8](docs/precision.md#scaled-q8-in-the-default-profile) in layers 0–15 by default. The [four-text evaluation](docs/precision.md#engine-comparison-on-am4) compared each engine with an **FP64 CPU reference** on the same quantized model at **1,536 positions per mode**. Higher top-1 agreement and lower KL divergence in nats indicate a closer match.
 
 | Engine | Prefill top-1 | Prefill KL | Decode top-1 | Decode KL |
 |---|---:|---:|---:|---:|
 | Moeon | 99.48% | 0.000288 | 99.67% | 0.000227 |
-| Moeon (increased precision) | 99.93% | 0.000008 | 100.00% | 0.000057 |
 | Pyroclast 0.6.3 | 99.41% | 0.000524 | 99.22% | 0.000448 |
 | llama.cpp · Vulkan, FP16 KV | 97.98% | 0.001621 | 98.76% | 0.000970 |
 | llama.cpp · CPU, FP16 KV | 98.89% | 0.001249 | 98.37% | 0.001249 |
@@ -102,7 +115,7 @@ curl -fsS http://127.0.0.1:8080/v1/chat/completions \
 
 Connect [Pi or Hermes](docs/agents.md#recommended-setup-for-a-247-pi-and-hermes-server) to `http://127.0.0.1:8080/v1` (model `nemochonk`), or run `python3 tools/demo.py`.
 - **Full benchmark speed:** Load the [Q8_0 MTP draft head](docs/setup.md#optional-multi-token-prediction) (`MOEON_MTP`) and an optional [local expert profile](docs/performance.md#build-a-local-expert-profile) (`MOEON_EXPERT_PROFILE`).
-- **Options:** `--prefill accurate` for [increased precision](docs/setup.md#choosing-a-prefill-profile); `--mmproj <file>` for [screenshots](docs/setup.md#image-input).
+- To send [screenshots](docs/setup.md#image-input), pass `--mmproj <file>` at startup.
 
 ### Running 24/7 on Linux
 
