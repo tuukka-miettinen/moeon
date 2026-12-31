@@ -97,14 +97,13 @@ DEVICE void store_params(Args a,u32 row,const float (&acc)[Rows][Batch]){
     }else a.at(4)[t*72+i]=sigmoid(selected);
 }
 
-// Read an activation stripe once for several output rows. Each
+// Accumulate an activation stripe once for several output rows. Each
 // accumulator keeps the same lane mapping and operation order as pack8.
-template<int Batch,int Steps,int Rows=2,int Spacing=8,bool WriteStreams=false,bool ReadNext=false,int DraftNorm=0,bool Params=false>
-DEVICE void q8_rows(Args a, u32 row=gx()*(8*Rows)+wave_id()){
-    const u32 width=a.n[0],stride=a.n[2];
+template<int Batch,int Steps,int Rows=2,int Spacing=8>
+DEVICE void q8_accum(Args a, u32 row, float (&acc)[Rows][Batch]){
+    const u32 width=a.n[0];
     const u32 first=gy()*Batch, lane=tid()&31, q=(lane&7)*4;
     const u32 blocks=width/32;
-    float acc[Rows][Batch]={};
     for(u32 base=lane>>3;base<blocks;base+=4*Steps){
         #pragma unroll
         for(int p=0;p<Steps;p++){
@@ -133,6 +132,11 @@ DEVICE void q8_rows(Args a, u32 row=gx()*(8*Rows)+wave_id()){
             }
         }
     }
+}
+template<int Batch,int Rows=2,int Spacing=8,bool WriteStreams=false,bool ReadNext=false,int DraftNorm=0,bool Params=false>
+DEVICE void q8_finish(Args a, u32 row, float (&acc)[Rows][Batch]){
+    const u32 stride=a.n[2];
+    const u32 first=gy()*Batch, lane=tid()&31;
     if constexpr(Params){
         store_params<Batch,Rows>(a,row,acc);
     }else if constexpr(WriteStreams){
@@ -193,38 +197,76 @@ DEVICE void q8_rows(Args a, u32 row=gx()*(8*Rows)+wave_id()){
             __builtin_amdgcn_fence(__ATOMIC_ACQUIRE,"agent");
             if(tid()==0)__scoped_atomic_store_n(a.at<u32>(9),0u,__ATOMIC_RELEASE,__MEMORY_SCOPE_DEVICE);
             const auto rn=a.at(7);
-            SHARED float parts[Batch][8];
             const u32 w=wave_id(), t0=tid();
             float rnv[12];
             #pragma unroll
             for(int k=0;k<12;k++)rnv[k]=rn[k*256+t0];
-            float v[Batch][12];
-            float sums[Batch]={};
-            #pragma unroll
-            for(u32 tok=0;tok<Batch;tok++){
-                const auto mixed=a.at(10)+HIDDEN*tok;
+            if constexpr(Batch<=4){
+                SHARED float parts[Batch][8];
+                float v[Batch][12];
+                float sums[Batch]={};
                 #pragma unroll
-                for(int k=0;k<12;k++){
-                    u32 idx=k*256+t0;
-                    float h=mixed[idx];
-                    v[tok][k]=h;
-                    sums[tok]=fma(h,h,sums[tok]);
+                for(u32 tok=0;tok<Batch;tok++){
+                    const auto mixed=a.at(10)+HIDDEN*tok;
+                    #pragma unroll
+                    for(int k=0;k<12;k++){
+                        u32 idx=k*256+t0;
+                        float h=mixed[idx];
+                        v[tok][k]=h;
+                        sums[tok]=fma(h,h,sums[tok]);
+                    }
                 }
-            }
-            #pragma unroll
-            for(u32 tok=0;tok<Batch;tok++){
-                float psum=reduce32(sums[tok]);
-                if(!lane)parts[tok][w]=psum;
-            }
-            sync_lds();
-            #pragma unroll
-            for(u32 tok=0;tok<Batch;tok++){
-                float total=reduce32(lane<8?parts[tok][lane]:0.f);
-                float inv=invsqrt(total/HIDDEN+1e-5f);
-                auto dst=a.at(8)+tok*HIDDEN;
                 #pragma unroll
-                for(int k=0;k<12;k++){
-                    dst[k*256+t0]=v[tok][k]*inv*rnv[k];
+                for(u32 tok=0;tok<Batch;tok++){
+                    float psum=reduce32(sums[tok]);
+                    if(!lane)parts[tok][w]=psum;
+                }
+                sync_lds();
+                #pragma unroll
+                for(u32 tok=0;tok<Batch;tok++){
+                    float total=reduce32(lane<8?parts[tok][lane]:0.f);
+                    float inv=invsqrt(total/HIDDEN+1e-5f);
+                    auto dst=a.at(8)+tok*HIDDEN;
+                    #pragma unroll
+                    for(int k=0;k<12;k++){
+                        dst[k*256+t0]=v[tok][k]*inv*rnv[k];
+                    }
+                }
+            }else{
+                SHARED float parts[2][8];
+                #pragma unroll 1
+                for(u32 tok0=0;tok0<Batch;tok0+=2){
+                    const u32 rem=Batch-tok0<2?Batch-tok0:2;
+                    float v[2][12], sums[2]={};
+                    #pragma unroll
+                    for(u32 u=0;u<2;u++){
+                        if(u<rem){
+                            const auto mixed=a.at(10)+HIDDEN*(tok0+u);
+                            #pragma unroll
+                            for(int k=0;k<12;k++){
+                                float h=mixed[k*256+t0];
+                                v[u][k]=h;
+                                sums[u]=fma(h,h,sums[u]);
+                            }
+                        }
+                    }
+                    #pragma unroll
+                    for(u32 u=0;u<2;u++){
+                        float psum=reduce32(sums[u]);
+                        if(!lane)parts[u][w]=psum;
+                    }
+                    sync_lds();
+                    #pragma unroll
+                    for(u32 u=0;u<2;u++){
+                        if(u<rem){
+                            float total=reduce32(lane<8?parts[u][lane]:0.f);
+                            float inv=invsqrt(total/HIDDEN+1e-5f);
+                            auto dst=a.at(8)+(tok0+u)*HIDDEN;
+                            #pragma unroll
+                            for(int k=0;k<12;k++)dst[k*256+t0]=v[u][k]*inv*rnv[k];
+                        }
+                    }
+                    if(tok0+2<Batch)sync_lds();
                 }
             }
         }
@@ -312,11 +354,26 @@ DEVICE void q8_rows(Args a, u32 row=gx()*(8*Rows)+wave_id()){
         }
     }
 }
+// Read an activation stripe once for several output rows.
+template<int Batch,int Steps,int Rows=2,int Spacing=8,bool WriteStreams=false,bool ReadNext=false,int DraftNorm=0,bool Params=false>
+DEVICE void q8_rows(Args a, u32 row=gx()*(8*Rows)+wave_id()){
+    float acc[Rows][Batch]={};
+    q8_accum<Batch,Steps,Rows,Spacing>(a,row,acc);
+    q8_finish<Batch,Rows,Spacing,WriteStreams,ReadNext,DraftNorm,Params>(a,row,acc);
+}
 // The dispatcher supplies whole pairs of eight rows. Only the last
 // group of the eight-token path can have fewer inputs than its width.
+// Share the epilogue across Steps=4 and Steps=2 to keep code object compact.
 template<int Batch,bool WriteStreams=false,bool ReadNext=false,int DraftNorm=0> DEVICE void paired_q8(Args a){
-    if(Batch<=4 && !(a.n[0]%512))q8_rows<Batch,4,2,8,WriteStreams,ReadNext,DraftNorm>(a);
-    else q8_rows<Batch,2,2,8,WriteStreams,ReadNext,DraftNorm>(a);
+    const u32 row=gx()*16+wave_id();
+    float acc[2][Batch]={};
+    if constexpr(Batch<=4){
+        if(!(a.n[0]%512))q8_accum<Batch,4,2,8>(a,row,acc);
+        else q8_accum<Batch,2,2,8>(a,row,acc);
+    }else{
+        q8_accum<Batch,2,2,8>(a,row,acc);
+    }
+    q8_finish<Batch,2,8,WriteStreams,ReadNext,DraftNorm,false>(a,row,acc);
 }
 KERNEL WG256 void duo1(Args a){paired_q8<1>(a);}
 KERNEL WG256 void duo2(Args a){paired_q8<2>(a);}
@@ -332,11 +389,19 @@ KERNEL WG256 void duo_write1(Args a){paired_q8<1,true>(a);}
 KERNEL WG256 void duo_write2(Args a){paired_q8<2,true>(a);}
 KERNEL WG256 void duo_write3(Args a){paired_q8<3,true>(a);}
 KERNEL WG256 void duo_write4(Args a){paired_q8<4,true>(a);}
+KERNEL WG256 void duo_write5(Args a){paired_q8<5,true>(a);}
+KERNEL WG256 void duo_write6(Args a){paired_q8<6,true>(a);}
+KERNEL WG256 void duo_write7(Args a){paired_q8<7,true>(a);}
+KERNEL WG256 void duo_write8(Args a){paired_q8<8,true>(a);}
 // Fused Q8 projection + residual stream update + last-WG read_streams for next sublayer.
 KERNEL WG256 void duo_wr1(Args a){paired_q8<1,true,true>(a);}
 KERNEL WG256 void duo_wr2(Args a){paired_q8<2,true,true>(a);}
 KERNEL WG256 void duo_wr3(Args a){paired_q8<3,true,true>(a);}
 KERNEL WG256 void duo_wr4(Args a){paired_q8<4,true,true>(a);}
+KERNEL WG256 void duo_wr5(Args a){paired_q8<5,true,true>(a);}
+KERNEL WG256 void duo_wr6(Args a){paired_q8<6,true,true>(a);}
+KERNEL WG256 void duo_wr7(Args a){paired_q8<7,true,true>(a);}
+KERNEL WG256 void duo_wr8(Args a){paired_q8<8,true,true>(a);}
 // Fused Q8 projection + last-WG draft_norm (head.eh -> attn, head.out -> shortcut, head.expand -> head).
 KERNEL WG256 void duo_dnorm1(Args a){paired_q8<1,false,false,1>(a);}
 KERNEL WG256 void duo_dnorm2(Args a){paired_q8<2,false,false,1>(a);}

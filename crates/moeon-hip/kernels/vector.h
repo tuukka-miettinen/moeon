@@ -184,8 +184,8 @@ DEVICE void expert_rows(Args a,u32 pos,u32 stripe){
         }
     }
 }
-// Target passes share the inputs across eight rows. The draft's
-// ten-expert projection retains four outputs and full unrolling.
+// Target and draft projections share each input across eight output rows.
+// Keep the four-row kernel for the vector and paired-expert comparisons.
 KERNEL WG256 void single_up(Args a){expert_rows<true,8,1,1>(a,gy(),gx());}
 KERNEL WG256 void single_up4(Args a){expert_rows<true,4,3,1>(a,gy(),gx());}
 // Fused draft down projection + last-WG rank-ordered combine.

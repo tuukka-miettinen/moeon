@@ -1315,7 +1315,7 @@ impl Engine {
                 pass.tick("embed")?;
             }
             let last_layer = self.model.blocks.len();
-            let can_fuse_decode = hook.is_none() && self.use_tiles && count <= 4;
+            let can_fuse_decode = hook.is_none() && self.use_tiles && count <= 8;
             let can_fuse_prefill = self.use_tiles && count >= 320 && count <= b.safe_y_rows();
             let can_fuse_next = can_fuse_decode || can_fuse_prefill;
             // Fused reads are valid only until we yield. On resume a nested
@@ -2266,9 +2266,12 @@ impl Pass<'_> {
         add: u64,
         next_read: Option<NextRead>,
     ) -> Result<ReadState> {
-        if self.use_tiles && self.count <= 4 && width.is_multiple_of(256) {
+        if self.use_tiles && self.count <= 8 && width.is_multiple_of(256) {
             if let Some(NextRead::Single(nr)) = next_read {
-                const KEYS: [&str; 4] = ["duo_wr1", "duo_wr2", "duo_wr3", "duo_wr4"];
+                const KEYS: [&str; 8] = [
+                    "duo_wr1", "duo_wr2", "duo_wr3", "duo_wr4", "duo_wr5", "duo_wr6", "duo_wr7",
+                    "duo_wr8",
+                ];
                 // Normalized output may alias the projection input. Store
                 // the intermediate read in y until every wave has finished.
                 // For the routed expansion each lane consumes its own addend
@@ -2296,7 +2299,16 @@ impl Pass<'_> {
                 )?;
                 return Ok(ReadState::Single);
             }
-            const KEYS: [&str; 4] = ["duo_write1", "duo_write2", "duo_write3", "duo_write4"];
+            const KEYS: [&str; 8] = [
+                "duo_write1",
+                "duo_write2",
+                "duo_write3",
+                "duo_write4",
+                "duo_write5",
+                "duo_write6",
+                "duo_write7",
+                "duo_write8",
+            ];
             self.run(
                 KEYS[self.count - 1],
                 D / 16,
@@ -3674,7 +3686,7 @@ impl Pass<'_> {
             } else {
                 self.scratch.dense_rows
             };
-            let fuse_dense = ffn.routed.is_none() && self.use_tiles && self.count <= 4;
+            let fuse_dense = ffn.routed.is_none() && self.use_tiles && self.count <= 8;
             let mut dense_read_done = ReadState::None;
             for start in (0..self.count).step_by(stripe) {
                 let rows = stripe.min(self.count - start);
@@ -3900,7 +3912,7 @@ impl Pass<'_> {
                 next_ready = self.combine_experts(r, &plan, &ffn.write, next_read)?;
                 self.tick("routed_ffn")?;
             } else {
-                if !(self.use_tiles && self.count <= 4 && !self.ffn_panels()) {
+                if !(self.use_tiles && self.count <= 8 && !self.ffn_panels()) {
                     next_ready = self.write_next(&ffn.write, 0, next_read)?;
                 }
                 self.tick("dense")?;

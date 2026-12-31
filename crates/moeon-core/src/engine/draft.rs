@@ -512,11 +512,11 @@ impl Pass<'_> {
         self.mat(&head.shared_down, self.scratch.temp, y, 4096, D)?;
         self.run(
             if self.use_tiles {
-                "single_up4"
+                "single_up"
             } else {
                 "fast_up"
             },
-            if self.use_tiles { 128 } else { 512 },
+            if self.use_tiles { 64 } else { 512 },
             n * 10,
             &[tasks, b.latent.addr(), self.scratch.experts.raw],
             &[],

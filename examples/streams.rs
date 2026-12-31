@@ -57,7 +57,7 @@ fn main() -> Result<()> {
         (12288, "blk.0.ffn_down.weight"),
     ] {
         let w = d.upload(w.checked(matrix, Kind::Q8, &[width, D])?)?;
-        for rows in 1..=4usize {
+        for rows in 1..=8usize {
             let mut random = |n| (0..n).map(|_| value()).collect::<Vec<_>>();
             let data = random(3 * rows * D);
             let before = d.upload(&data)?;
@@ -72,7 +72,16 @@ fn main() -> Result<()> {
             // allocation holds both the original width and the result.
             unsafe {
                 d.run(
-                    ["duo_write1", "duo_write2", "duo_write3", "duo_write4"][rows - 1],
+                    [
+                        "duo_write1",
+                        "duo_write2",
+                        "duo_write3",
+                        "duo_write4",
+                        "duo_write5",
+                        "duo_write6",
+                        "duo_write7",
+                        "duo_write8",
+                    ][rows - 1],
                     [(D / 16) as u32, 1, 1],
                     256,
                     Launch::args(
@@ -97,7 +106,10 @@ fn main() -> Result<()> {
                     ),
                 )?;
                 d.run(
-                    ["duo_wr1", "duo_wr2", "duo_wr3", "duo_wr4"][rows - 1],
+                    [
+                        "duo_wr1", "duo_wr2", "duo_wr3", "duo_wr4", "duo_wr5", "duo_wr6",
+                        "duo_wr7", "duo_wr8",
+                    ][rows - 1],
                     [(D / 16) as u32, 1, 1],
                     256,
                     Launch::args(
