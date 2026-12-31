@@ -114,6 +114,7 @@ fn main() -> Result<()> {
     let x = dev.allocate(input.len() * 4)?;
     let dst = dev.allocate(n * LATENT * 4)?;
     let scratch = dev.allocate(n * LATENT * 8 * 4)?;
+    let flags = dev.upload(&[0_u32; 1024])?;
     let mut reference = vec![0f32; n * LATENT];
     let mut out = reference.clone();
     for pct in [0, 1, 16, 50, 100] {
@@ -125,11 +126,12 @@ fn main() -> Result<()> {
             };
         }
 
-        // One active high bit, then exactly eight active lanes, then
-        // one beyond a full group. Keep the dense case for WMMA below.
+        // Include bit 31 and both sides of each read-ahead boundary.
+        // Packets 64 apart should often exhaust their masks separately.
         if pct == 16 {
+            let counts = [0, 1, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32];
             for (i, v) in input[..EXPANDED].iter_mut().enumerate() {
-                let count = [1, 8, 9][(i / 32) % 3];
+                let count = counts[(i / 32) % counts.len()];
                 *v = if i % 32 >= 32 - count { 0.25 } else { 0.0 };
             }
         }
@@ -165,6 +167,42 @@ fn main() -> Result<()> {
                 ensure!(out.iter().all(|v| v.is_finite()));
                 reference.copy_from_slice(&out);
                 continue;
+            }
+
+            if split {
+                // Compare every fused result with the separate reduction.
+                // The first descriptors write the last ranks in reverse order.
+                for jobs in [170, 1, 25, 80] {
+                    monitor.pace(&dev, true)?;
+                    let start = (n - jobs) * LATENT;
+                    let mut fused = vec![f32::NAN; jobs * LATENT];
+                    dst.write(4 * start, &fused)?;
+                    // SAFETY: jobs <= n. Each job uses eight partials per
+                    // output and six counters, at most 1,020 of 1,024.
+                    unsafe {
+                        dev.run(
+                            "column_parts_sum",
+                            [48, jobs as u32, 1],
+                            256,
+                            Launch::args(
+                                &[list, x.addr(), scratch.addr(), dst.addr(), flags.addr()],
+                                &[],
+                            ),
+                        )?;
+                    }
+                    dev.sync()?;
+                    dst.read(4 * start, &mut fused)?;
+                    ensure!(
+                        fused
+                            .iter()
+                            .zip(&out[start..])
+                            .all(|(a, b)| a.to_bits() == b.to_bits()),
+                        "fused sum changed at {pct}% active with {jobs} jobs"
+                    );
+                    let mut counters = [0_u32; 1024];
+                    flags.read(0, &mut counters)?;
+                    ensure!(counters == [0; 1024], "fused sum left stale counters");
+                }
             }
 
             let mut first = 0;

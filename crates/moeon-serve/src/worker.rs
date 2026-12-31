@@ -546,6 +546,7 @@ impl Queue {
             "prefix_hits":self.hits,"prefix_captures":self.captures,"requests":self.admissions,"speculation":self.spec,"mtp":model.has_draft(),"mtp_vocab":model.draft_vocabulary(),"mtp_adaptive":adaptive_enabled(),"traffic":model.traffic,
             "fan_rpm":model.monitor.rpm,"peak_fan_rpm":model.monitor.peak_rpm,"sensors":model.monitor.sensors(),"cpu_sensor":model.monitor.cpu,"thermal_pause_s":model.monitor.paused.as_secs_f64(),
             "sessions":self.active.iter().map(Lane::status).chain(self.held.iter().cloned()).collect::<Vec<_>>()});
+        s["thermal_pause_by_trigger_s"] = json!(model.monitor.pause_seconds);
         s["vision"] = model.image_format().is_some().into();
         s["image_projections"] = self.image_projections.into();
         s["kv_spill_gib"] = model.config().kv_spill.into();

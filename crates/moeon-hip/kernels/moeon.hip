@@ -9,6 +9,7 @@ using f16 = _Float16;
 #define KERNEL extern "C" __attribute__((global))
 #define SHARED __attribute__((shared))
 #define GLOBAL __attribute__((address_space(1)))
+#define WG1024 __attribute__((amdgpu_flat_work_group_size(1024,1024)))
 #define WG256 __attribute__((amdgpu_flat_work_group_size(256,256)))
 #define WG128 __attribute__((amdgpu_flat_work_group_size(128,128)))
 #define WG32 __attribute__((amdgpu_flat_work_group_size(32,32)))

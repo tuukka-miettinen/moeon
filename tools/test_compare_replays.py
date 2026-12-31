@@ -1,7 +1,7 @@
 """The HTTP timing comparison must reject mismatched or incomplete work."""
 import unittest
 
-from compare_replays import check
+from compare_replays import check, totals
 
 
 def fixture():
@@ -17,6 +17,22 @@ def fixture():
 
 
 class CompareReplaysTest(unittest.TestCase):
+    def test_wall_includes_gaps_but_energy_counts_only_active_bursts(self):
+        rows = [dict(elapsed_s=duration, wall_end_s=end, thermal_pause_s=0.25,
+                     usage={"thermal_pause_by_trigger_s": {"mem": 0.25}},
+                     requests=[dict(generated=count)],
+                     gpu=dict(samples=50, joules=power * duration,
+                              mean=dict(watts=power, mem_c=temp), peak=dict(mem_c=temp + 1)))
+                for duration, end, count, power, temp in [(3, 3, 50, 180, 78), (1, 5, 10, 260, 82)]]
+        values = totals(rows)
+        self.assertEqual(values["combined_tps"], 12)
+        self.assertEqual(values["pause_mem_s"], 0.5)
+        self.assertEqual(values["gpu_watts"], 200)
+        self.assertAlmostEqual(values["gpu_j_per_token"], 800 / 60)
+        self.assertEqual(values["gpu_mem_c"], 79)
+        self.assertEqual(values["peak_mem_c"], 83)
+        self.assertEqual(totals(fixture()["measurements"]), {})
+
     def test_pairs_by_client_and_ignores_timing(self):
         candidate = fixture()
         batch = candidate["measurements"][0]

@@ -1734,7 +1734,7 @@ impl Pass<'_> {
                 | "staged_pairs" => 128,
                 "index_reset" | "routes_wave" => 32,
                 "index_sample" | "index_certify" | "index_prefix" => 1024,
-                k if k.starts_with("index_cached") => 1024,
+                k if k.starts_with("index_cached") || k.starts_with("index_shard") => 1024,
                 _ => 256,
             };
             self.d.run(
@@ -3955,6 +3955,8 @@ fn index_selector(queries: usize, visible: usize) -> &'static str {
         18433..=24576 => "index_cached24",
         24577..=32768 => "index_cached32",
         32769..=65536 => "index_cached64",
+        65537..=98304 => "index_cached96",
+        98305..=131072 => "index_cached128",
         _ if queries <= 64 => "index_bank32",
         _ => "index_bank8",
     }
@@ -4091,7 +4093,7 @@ mod tests {
     fn cached_index_covers_the_last_visible_key() {
         for queries in [1, 16, 64, 65, 4096] {
             let mut first = 2049;
-            for items in [4, 5, 8, 12, 16, 18, 24, 32, 64] {
+            for items in [4, 5, 8, 12, 16, 18, 24, 32, 64, 96, 128] {
                 let last = 1024 * items;
                 let cached = format!("index_cached{items}");
                 let name = if queries > 64 && last <= 8192 {
@@ -4105,8 +4107,8 @@ mod tests {
                 first = last + 1;
             }
         }
-        assert_eq!(index_selector(64, 65537), "index_bank32");
-        assert_eq!(index_selector(65, 65537), "index_bank8");
+        assert_eq!(index_selector(64, 131073), "index_bank32");
+        assert_eq!(index_selector(65, 131073), "index_bank8");
     }
 
     #[test]

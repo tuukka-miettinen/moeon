@@ -14,7 +14,7 @@ DEVICE f4 unpack_col_levels(u32 code){
     }
     return v;
 }
-template<int Parts,int Step,bool FuseSum=false> DEVICE void stripe_sum(Args a){
+template<int Parts,int Step> DEVICE void stripe_sum(Args a){
     constexpr int Ahead=8;
     const int lane=tid()&31,wave=wave_id(), stripe=gx()/Parts, part=gx()%Parts;
     const auto job=a.at<Task>(0)[gy()];
@@ -73,28 +73,6 @@ template<int Parts,int Step,bool FuseSum=false> DEVICE void stripe_sum(Args a){
         for(int k=0;k<8;k++)out+=tile[k*32+i][side];
         a.at(2)[((Parts==1?job.output:gy())*Parts+part)*768+stripe*128+first]=out;
     }
-    if constexpr(FuseSum){
-        __builtin_amdgcn_fence(__ATOMIC_RELEASE,"agent");
-        sync();
-        SHARED u32 is_last;
-        const u32 slot=gy()*6+(u32)stripe;
-        if(tid()==0){
-            u32 old=__scoped_atomic_fetch_add(a.at<u32>(4)+slot,1u,__ATOMIC_ACQ_REL,__MEMORY_SCOPE_DEVICE);
-            is_last=(old+1u==(u32)Parts)?1u:0u;
-        }
-        sync();
-        if(!is_last)return;
-        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE,"agent");
-        if(tid()==0)__scoped_atomic_store_n(a.at<u32>(4)+slot,0u,__ATOMIC_RELEASE,__MEMORY_SCOPE_DEVICE);
-        if(tid()<128){
-            const u32 col=(u32)stripe*128+tid();
-            const float GLOBAL* data=a.at(2)+gy()*768*Parts+col;
-            float result=0;
-            #pragma unroll
-            for(int j=0;j<Parts;j++)result+=data[768*j];
-            a.at(3)[job.output*768+col]=result;
-        }
-    }
 }
 template<int Parts> DEVICE void stripe_reduce(Args a){
     const int idx=gx()*256+tid();
@@ -106,8 +84,106 @@ template<int Parts> DEVICE void stripe_reduce(Args a){
 }
 KERNEL WG256 void column_down(Args a){stripe_sum<1,2>(a);}
 KERNEL WG256 void column_parts(Args a){stripe_sum<8,2>(a);}
-KERNEL WG256 void column_parts_sum(Args a){stripe_sum<8,2,true>(a);}
 KERNEL WG256 void column_sum(Args a){stripe_reduce<8>(a);}
+
+// Short batches split each output stripe across eight workgroups. Each
+// wave therefore owns exactly two distant packets. Issue reads from both
+// active masks before consuming either. Keep their FP32 dots independent
+// and apply the scales in the same order as stripe_sum<8,2>.
+KERNEL WG256 void column_parts_sum(Args a){
+    constexpr int Parts=8, Ahead=4;
+    const int lane=tid()&31, stripe=gx()/Parts, part=gx()%Parts;
+    const int first=part*8+wave_id();
+    const auto job=a.at<Task>(0)[gy()];
+    const auto weights=global_ptr<const u8>(job.down)+stripe*128*128*17;
+    const auto values=a.at(1)+gy()*4096;
+    const int row0=16*(lane/4)+2*(lane&3);
+    u32 active[2],scales[2];
+    float val[2];
+    f4 dots[2]={};
+    #pragma unroll
+    for(int p=0;p<2;p++){
+        const int i=first+64*p;
+        const auto w=weights+i*128*17;
+        val[p]=values[i*32+lane];
+        active[p]=__builtin_amdgcn_ballot_w32(val[p]!=0.f);
+        const auto s0=*reinterpret_cast<const u16 GLOBAL*>(w+row0);
+        const auto s1=*reinterpret_cast<const u16 GLOBAL*>(w+row0+8);
+        scales[p]=s0|((u32)s1<<16);
+    }
+    #pragma unroll 1
+    while(active[0]|active[1]){
+        u32 code[2][Ahead],index[2][Ahead],take[2];
+        #pragma unroll
+        for(int p=0;p<2;p++){
+            const auto cols=weights+(first+64*p)*128*17+128;
+            take[p]=__builtin_popcount(active[p]);
+            #pragma unroll
+            for(int j=0;j<Ahead;j++){
+                if(!active[p])break;
+                const u32 k=__builtin_ctz(active[p]);
+                index[p][j]=k;
+                code[p][j]=reinterpret_cast<const u16 GLOBAL*>(cols+64*k)[lane];
+                active[p]&=active[p]-1;
+            }
+        }
+        #pragma unroll
+        for(int p=0;p<2;p++){
+            #pragma unroll
+            for(int j=0;j<Ahead;j++){
+                if(j<take[p]){
+                    const u32 word=code[p][j];
+                    const f4 f=unpack_levels(word|(word<<12));
+                    const float v=__builtin_bit_cast(float,__builtin_amdgcn_readlane(__builtin_bit_cast(int,val[p]),index[p][j]));
+                    #pragma unroll
+                    for(int r=0;r<4;r++)dots[p][r]=fma(f[r],v,dots[p][r]);
+                }
+            }
+        }
+    }
+
+    f4 sum={};
+    #pragma unroll
+    for(int p=0;p<2;p++){
+        #pragma unroll
+        for(int r=0;r<4;r++)sum[r]=fma(dots[p][r],mxscale((scales[p]>>(8*r))&255),sum[r]);
+    }
+    // A single wave reduces four adjacent components at once. Preserve
+    // this order in scratch and restore the row permutation only once.
+    SHARED f4 tile[256];
+    tile[tid()]=sum;
+    sync_lds();
+    if(tid()<32){
+        f4 row={};
+        #pragma unroll
+        for(int k=0;k<8;k++)row+=tile[k*32+lane];
+        a.at<f4>(2)[(gy()*Parts+part)*192+stripe*32+lane]=row;
+    }
+
+    // Publish the partials before electing the last group. Six counters
+    // per job fit in the 1,024-word buffer for up to 170 jobs.
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE,"agent");
+    sync();
+    SHARED u32 is_last;
+    const u32 slot=gy()*6+(u32)stripe;
+    if(tid()==0){
+        u32 old=__scoped_atomic_fetch_add(a.at<u32>(4)+slot,1u,__ATOMIC_ACQ_REL,__MEMORY_SCOPE_DEVICE);
+        is_last=(old+1u==(u32)Parts)?1u:0u;
+    }
+    sync();
+    if(!is_last)return;
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE,"agent");
+    if(tid()==0)__scoped_atomic_store_n(a.at<u32>(4)+slot,0u,__ATOMIC_RELEASE,__MEMORY_SCOPE_DEVICE);
+    if(tid()<128){
+        const u32 q=tid()>>2, side=tid()&3;
+        const u32 row=16*(q/4)+2*(q&3)+(side&1)+8*(side>>1);
+        const auto data=a.at(2)+gy()*768*Parts+stripe*128+tid();
+        float result=0;
+        #pragma unroll
+        for(int j=0;j<Parts;j++)result+=data[768*j];
+        a.at(3)[job.output*768+stripe*128+row]=result;
+    }
+}
 
 // Four waves share 128 output rows, or 64 when processing two panels.
 // One lane per row loads a word from each of four consecutive columns.

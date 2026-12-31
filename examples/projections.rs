@@ -1,8 +1,96 @@
-//! Check all six short GDP projections against independent Q8 kernels.
+//! Check short GDP, MQA and FFN projections against independent Q8 kernels.
 use anyhow::{Result, ensure};
-use moeon_core::{gguf::Weights, thermal::Monitor};
-use moeon_hip::{Device, Launch};
+use moeon_core::{
+    gguf::{Kind, Weights},
+    thermal::Monitor,
+};
+use moeon_hip::{Buffer, Device, Launch};
 use std::time::Instant;
+
+fn check_short(dev: &Device, w: &Weights, x: &Buffer, monitor: &mut Monitor) -> Result<()> {
+    let matrix = |name, width, height| {
+        dev.upload(w.checked(&format!("blk.3.{name}.weight"), Kind::Q8, &[width, height])?)
+    };
+    let q = matrix("attn_q", 3072, 4096)?;
+    let k = matrix("attn_k", 3072, 256)?;
+    let v = matrix("attn_v", 3072, 256)?;
+    let idx = matrix("indexer.attn_k", 3072, 128)?;
+    let proj = matrix("indexer.proj", 3072, 4)?;
+    let up = matrix("ffn_up_shexp", 3072, 4096)?;
+    let down = matrix("ffn_down_shexp", 4096, 3072)?;
+    let keys = [
+        ("mqa_proj1", "q8_r1_1", "duo1"),
+        ("mqa_proj2", "q8_r1_2", "duo2"),
+        ("mqa_proj3", "q8_r1_3", "duo3"),
+        ("mqa_proj4", "q8_r1_4", "duo4"),
+    ];
+    for (i, (mqa, expand, reduce)) in keys.into_iter().enumerate() {
+        let rows = i + 1;
+        let words = rows * (4740 + 4096 + 3072);
+        let reference = dev.allocate(4 * words)?;
+        let actual = dev.allocate(4 * words)?;
+        let at = |offset: usize| actual.addr() + (4 * rows * offset) as u64;
+        monitor.pace(dev, true)?;
+        ensure!(x.size() >= 4 * rows * 4096);
+        // SAFETY: Each output has a disjoint region of rows * height
+        // words. The same random input supplies both FFN widths.
+        unsafe {
+            dev.stream.zero(actual.addr(), actual.size())?;
+            dev.run(
+                mqa,
+                [593, 1, 1],
+                256,
+                Launch::args(
+                    &[
+                        q.addr(),
+                        x.addr(),
+                        k.addr(),
+                        v.addr(),
+                        idx.addr(),
+                        proj.addr(),
+                        at(0),
+                        at(4096),
+                        at(4352),
+                        at(4608),
+                        at(4736),
+                    ],
+                    &[4, 0, 0, 0, rows as u32],
+                ),
+            )?;
+            let mut offset = 0;
+            for (matrix, width, height, activation) in [
+                (&q, 3072, 4096, 0),
+                (&k, 3072, 256, 0),
+                (&v, 3072, 256, 0),
+                (&idx, 3072, 128, 0),
+                (&proj, 3072, 4, 0),
+                (&up, 3072, 4096, 1),
+                (&down, 4096, 3072, 0),
+            ] {
+                let shape = [width, height, height, activation, rows as u32];
+                let args = |p| Launch::args(&[matrix.addr(), x.addr(), p], &shape);
+                let dst = reference.addr() + (4 * rows * offset) as u64;
+                dev.run("mat8", [height.div_ceil(8), rows as u32, 1], 256, args(dst))?;
+                if activation != 0 {
+                    dev.run(expand, [height / 8, 1, 1], 256, args(at(offset)))?;
+                } else if width == 4096 {
+                    dev.run(reduce, [height / 16, 1, 1], 256, args(at(offset)))?;
+                }
+                offset += height as usize;
+            }
+        }
+        dev.sync()?;
+        let mut a = vec![0u32; words];
+        let mut b = a.clone();
+        actual.read(0, &mut a)?;
+        reference.read(0, &mut b)?;
+        if let Some(pos) = a.iter().zip(b).position(|(&a, b)| a != b) {
+            anyhow::bail!("short projections differ at word {pos}, {rows} rows");
+        }
+        println!("MQA and shared FFN match {words} words at {rows} rows");
+    }
+    Ok(())
+}
 
 fn main() -> Result<()> {
     let w = Weights::open(std::env::var("MOEON_MODEL")?.as_ref())?;
@@ -38,6 +126,7 @@ fn main() -> Result<()> {
             })
             .collect::<Vec<_>>(),
     )?;
+    check_short(&dev, &w, &x, &mut monitor)?;
     let y = dev.allocate(16 * OUT * 4)?;
     args.push(x.addr());
     for rows in 1usize..=16 {

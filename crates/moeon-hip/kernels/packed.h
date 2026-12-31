@@ -99,7 +99,7 @@ DEVICE void store_params(Args a,u32 row,const float (&acc)[Rows][Batch]){
 
 // Accumulate an activation stripe once for several output rows. Each
 // accumulator keeps the same lane mapping and operation order as pack8.
-template<int Batch,int Steps,int Rows=2,int Spacing=8>
+template<int Batch,int Steps,int Rows=2,int Spacing=8,bool StreamWeights=false>
 DEVICE void q8_accum(Args a, u32 row, float (&acc)[Rows][Batch]){
     const u32 width=a.n[0];
     const u32 first=gy()*Batch, lane=tid()&31, q=(lane&7)*4;
@@ -113,8 +113,18 @@ DEVICE void q8_accum(Args a, u32 row, float (&acc)[Rows][Batch]){
             for(int r=0;r<Rows;r++){
                 u32 i=row+Spacing*r;
                 const auto block=a.at<u8>(0)+(i*blocks+b)*34;
-                const u32 code=load4(block+2+q);
-                scales[r]=(float)*reinterpret_cast<const f16 GLOBAL*>(block);
+                const auto scale=reinterpret_cast<const f16 GLOBAL*>(block);
+                u32 code;
+                if constexpr(StreamWeights){
+                    // A 34-byte Q8 block need not be word-aligned.
+                    using Bytes=u8 __attribute__((ext_vector_type(4),aligned(1),may_alias));
+                    const auto p=reinterpret_cast<const Bytes GLOBAL*>(block+2+q);
+                    code=__builtin_bit_cast(u32,__builtin_nontemporal_load(p));
+                    scales[r]=(float)__builtin_nontemporal_load(scale);
+                }else{
+                    code=load4(block+2+q);
+                    scales[r]=(float)*scale;
+                }
                 #pragma unroll
                 for(int l=0;l<4;l++)levels[r][l]=(float)(signed char)(code>>(8*l));
             }
@@ -355,11 +365,11 @@ DEVICE void q8_finish(Args a, u32 row, float (&acc)[Rows][Batch]){
     }
 }
 // Read an activation stripe once for several output rows.
-template<int Batch,int Steps,int Rows=2,int Spacing=8,bool WriteStreams=false,bool ReadNext=false,int DraftNorm=0,bool Params=false>
+template<int Batch,int Steps,int Rows=2,int Spacing=8,bool StreamWeights=false,bool Params=false>
 DEVICE void q8_rows(Args a, u32 row=gx()*(8*Rows)+wave_id()){
     float acc[Rows][Batch]={};
-    q8_accum<Batch,Steps,Rows,Spacing>(a,row,acc);
-    q8_finish<Batch,Rows,Spacing,WriteStreams,ReadNext,DraftNorm,Params>(a,row,acc);
+    q8_accum<Batch,Steps,Rows,Spacing,StreamWeights>(a,row,acc);
+    q8_finish<Batch,Rows,Spacing,false,false,0,Params>(a,row,acc);
 }
 // The dispatcher supplies whole pairs of eight rows. Only the last
 // group of the eight-token path can have fewer inputs than its width.
@@ -368,7 +378,11 @@ template<int Batch,bool WriteStreams=false,bool ReadNext=false,int DraftNorm=0> 
     const u32 row=gx()*16+wave_id();
     float acc[2][Batch]={};
     if constexpr(Batch<=4){
-        if(!(a.n[0]%512))q8_accum<Batch,4,2,8>(a,row,acc);
+        // The shared FFN down and MQA output both stream 4,096
+        // weights per row. Keep two packets in flight on these paths.
+        if(!DraftNorm && (!WriteStreams || ReadNext) && a.n[0]==4096)
+            q8_accum<Batch,2,2,8,true>(a,row,acc);
+        else if(!(a.n[0]%512))q8_accum<Batch,4,2,8>(a,row,acc);
         else q8_accum<Batch,2,2,8>(a,row,acc);
     }else{
         q8_accum<Batch,2,2,8>(a,row,acc);
@@ -632,10 +646,10 @@ KERNEL WG256 void center_mquery3(Args a){center_mquery_impl<3>(a);}
 KERNEL WG256 void center_mquery4(Args a){center_mquery_impl<4>(a);}
 
 // Single-row-per-wave Q8 decode for tall matrices (height >= 4096, width % 1024 == 0 or % 768 == 0).
-KERNEL WG256 void q8_r1_1(Args a){q8_rows<1,8,1,1>(a,gx()*8+wave_id());}
-KERNEL WG256 void q8_r1_2(Args a){q8_rows<2,4,1,1>(a,gx()*8+wave_id());}
-KERNEL WG256 void q8_r1_3(Args a){q8_rows<3,4,1,1>(a,gx()*8+wave_id());}
-KERNEL WG256 void q8_r1_4(Args a){q8_rows<4,8,1,1>(a,gx()*8+wave_id());}
+KERNEL WG256 void q8_r1_1(Args a){q8_rows<1,8,1,1,true>(a);}
+KERNEL WG256 void q8_r1_2(Args a){q8_rows<2,4,1,1,true>(a);}
+KERNEL WG256 void q8_r1_3(Args a){q8_rows<3,4,1,1,true>(a);}
+KERNEL WG256 void q8_r1_4(Args a){q8_rows<4,4,1,1,true>(a);}
 
 // Four workgroups cover alpha (24 outputs) and beta (72) together.
 // A wave computes 3 outputs for each of 9 tokens. Its first 27 lanes
@@ -646,7 +660,7 @@ KERNEL WG256 void prefill_params(Args a){
     const u32 row=((alpha?0:gx()-1)*8+wave_id())*Rows;
     if(!alpha)a.p[0]=a.p[3];
     a.n[0]=HIDDEN;
-    q8_rows<Batch,2,Rows,1,false,false,0,true>(a,row);
+    q8_rows<Batch,2,Rows,1,false,true>(a,row);
 }
 
 // Twelve tokens share each packet. Four rows per wave cover the
@@ -790,8 +804,8 @@ template<int Batch> DEVICE void mqa_fused(Args a){
     }
     a.p[0]=w; a.p[2]=dst;
     a.n[0]=3072; a.n[1]=height; a.n[2]=height; a.n[3]=0;
-    constexpr int Steps=Batch<=2?6:(Batch<=4?4:2);
-    q8_rows<Batch,Steps,Rows,1>(a,row);
+    constexpr int Steps=Batch==1?8:(Batch==2?6:(Batch<=4?4:2));
+    q8_rows<Batch,Steps,Rows,1,(Batch<=3)>(a,row);
 }
 KERNEL WG256 void mqa_proj1(Args a){mqa_fused<1>(a);}
 KERNEL WG256 void mqa_proj2(Args a){mqa_fused<2>(a);}

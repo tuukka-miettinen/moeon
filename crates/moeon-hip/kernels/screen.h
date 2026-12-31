@@ -217,7 +217,7 @@ template<bool Sample> DEVICE void estimate_bounds(Args a){
 
 KERNEL WG128 void index_probe(Args a){estimate_bounds<true>(a);}
 KERNEL WG128 void index_bounds(Args a){estimate_bounds<false>(a);}
-KERNEL __attribute__((amdgpu_flat_work_group_size(1024,1024))) void index_sample(Args a){
+KERNEL WG1024 void index_sample(Args a){
     SHARED u32 count[8][256],prefix,remaining,sums[32];
     const u32 t=gx(), col=tid()%256, part=tid()/256;
     auto w=filter_scratch(a,t);
@@ -261,7 +261,7 @@ KERNEL __attribute__((amdgpu_flat_work_group_size(1024,1024))) void index_sample
 }
 // Four groups of 256 columns cover up to 32 blocks of 32K
 // positions. Each worker sums at most eight four-word masks.
-KERNEL __attribute__((amdgpu_flat_work_group_size(1024,1024))) void index_prefix(Args a){
+KERNEL WG1024 void index_prefix(Args a){
     u32 t=gx(), blocks=a.n[6]/32768;
     auto w=filter_scratch(a,t);
     SHARED u32 sums[32],partial[4][256],offsets[256];
@@ -378,12 +378,12 @@ KERNEL WG128 void index_rescore_quads(Args a){rescore_index<true>(a);}
 
 // Certify that no excluded key can beat or tie the exact 2048th.
 // Include every possible tie in the compact row before selection.
-KERNEL __attribute__((amdgpu_flat_work_group_size(1024,1024))) void index_certify(Args a){
+KERNEL WG1024 void index_certify(Args a){
     auto w=filter_scratch(a,gx());
     u32 n=w.row->count;
     if(n>FILTER_CAP||n<2048)return;
     auto dst=a.at<u32>(9)+2048*(a.n[4]+gx());
-    u32 threshold=rank_cached<FILTER_ITEMS,true>(n,w.scores,dst,w.ids);
+    u32 threshold=rank_cached<FILTER_ITEMS,8,IndexOrder::Filtered>(n,w.scores,dst,w.ids);
     if(!tid())w.row->certified=w.row->cutoff!=0 && threshold>w.row->cutoff;
 }
 

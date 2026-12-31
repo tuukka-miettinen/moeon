@@ -9,11 +9,17 @@ use moeon_core::thermal::Monitor;
 use moeon_hip::{Device, Launch};
 use std::time::Instant;
 
+const SHARDS: usize = 8;
+
 fn main() -> Result<()> {
     let dev = Device::open()?;
     let mut monitor = Monitor::new(&dev.info.pci)?;
     check_current(&dev)?;
     check_cutoff(&dev)?;
+    check_padded_ties(&dev, "index_cached64", 32768, 65536)?;
+    check_padded_ties(&dev, "index_cached96", 65536, 98304)?;
+    check_padded_ties(&dev, "index_cached128", 98304, 131072)?;
+    check_shards(&dev)?;
     let mut seed = 417u32;
     let mut rng = || {
         seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -90,9 +96,16 @@ fn main() -> Result<()> {
         (1, 65536, false),
         (3, 65536, true),
         (2, 65537, false),
+        (3, 98304, true),
+        (3, 98305, false),
         (8, 131071, false),
         (1, LEN, false),
         (3, LEN, true),
+        (3, LEN + 1, false),
+        (33, LEN + 1, false),
+        (3, 262144, true),
+        (3, 262145, false),
+        (3, 524288, true),
         (3, 524289, false),
         (3, 1048575, true),
         (1, 1048576, false),
@@ -132,8 +145,7 @@ fn main() -> Result<()> {
         let packed_keys = dev.allocate(4 * len * 128)?;
         let current = dev.allocate(4 * count * 128)?;
         let dst = dev.allocate(4 * 2048 * count)?;
-        let parts = len.div_ceil(32 * 256);
-        let aux = dev.allocate(4 * count * (2 + 256 * parts))?;
+        let aux = dev.allocate(4 * count * SHARDS * 2048)?;
         let mut times = std::collections::BTreeMap::<&str, Vec<u128>>::new();
 
         let mut reference = vec![];
@@ -166,8 +178,8 @@ fn main() -> Result<()> {
                 ("index_verify_live", 16, 8),
             ]);
         }
-        if count <= 32 {
-            variants.push(("index_long", 0, 1));
+        if len > LEN {
+            variants.push(("index_shard", 0, 1));
         }
         if let Some((_, name)) = [
             (4096, "index_cached4"),
@@ -179,6 +191,8 @@ fn main() -> Result<()> {
             (24576, "index_cached24"),
             (32768, "index_cached32"),
             (65536, "index_cached64"),
+            (98304, "index_cached96"),
+            (131072, "index_cached128"),
         ]
         .into_iter()
         .find(|&(capacity, _)| len <= capacity)
@@ -196,7 +210,7 @@ fn main() -> Result<()> {
                 monitor.pace(&dev, large)?;
                 let grid = len.div_ceil(8 * cols);
                 let launch = || unsafe {
-                    if key == "index_long" {
+                    if key == "index_shard" {
                         let ptrs = [
                             seq.addr(),
                             rows.addr(),
@@ -204,22 +218,7 @@ fn main() -> Result<()> {
                             dst.addr(),
                             aux.addr(),
                         ];
-                        let split = [parts as u32, count as u32, 1];
-                        let merge = [count as u32, 1, 1];
-                        for byte in 0..4 {
-                            let dims = [len as u32, parts as u32, byte];
-                            dev.run("index_long_bins", split, 256, Launch::args(&ptrs, &dims))?;
-                            dev.run(
-                                "index_long_threshold",
-                                merge,
-                                256,
-                                Launch::args(&ptrs, &dims),
-                            )?;
-                        }
-                        let dims = [len as u32, parts as u32];
-                        dev.run("index_long_counts", split, 256, Launch::args(&ptrs, &dims))?;
-                        dev.run("index_long_offsets", merge, 256, Launch::args(&ptrs, &dims))?;
-                        dev.run("index_long_emit", split, 256, Launch::args(&ptrs, &dims))
+                        run_shards(&dev, &ptrs, count, len)
                     } else if key.starts_with("index_packed") {
                         // Include packing all visible keys and queries.
                         // This example uses one sequence with shuffled pages.
@@ -394,6 +393,82 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+// SAFETY: Each causal row must fit the given stride. The final two
+// buffers have room for 2,048 and SHARDS * 2,048 positions per row.
+unsafe fn run_shards(dev: &Device, ptrs: &[u64; 5], count: usize, stride: usize) -> Result<()> {
+    let name = match stride {
+        ..=262144 => "index_shard32",
+        262145..=524288 => "index_shard64",
+        _ => "index_shard128",
+    };
+    let args = Launch::args(ptrs, &[stride as u32]);
+    unsafe {
+        dev.run(name, [SHARDS as u32, count as u32, 1], 1024, args)?;
+        dev.run("index_shard_merge", [count as u32, 1, 1], 1024, args)
+    }
+}
+
+// Combine dense, direct and sharded rows. Use a CPU order statistic
+// so the reference shares neither the radix scan nor the merge.
+fn check_shards(dev: &Device) -> Result<()> {
+    const STRIDE: usize = 1 << 20;
+    let lengths = [
+        2048, 2049, 16383, 16384, 16385, 65537, 131073, 262145, 524289, STRIDE,
+    ];
+    let count = lengths.len();
+    let mut keys = vec![u32::MAX; STRIDE * count];
+    let mut expected = vec![u32::MAX; 2048 * count];
+    for (t, n) in lengths.into_iter().enumerate() {
+        if n <= 2048 {
+            continue;
+        }
+        let live = &mut keys[t * STRIDE..][..n];
+        for (j, v) in live.iter_mut().enumerate() {
+            *v = match n {
+                STRIDE | 16385 => 0,
+                // Concentrate all strict winners in the last shard.
+                65537 => u32::from(j % 256 >= 224 && j / 256 < 64 && j != 224),
+                // The global cutoff falls strictly above some local
+                // cutoffs and equals others, with many ties in both.
+                262145 => u32::from(j % 256 < 64 || j % 199 == 0),
+                _ => (j as u32).wrapping_mul(0x9e37_79b9) >> (t % 3 * 12),
+            };
+        }
+        let cutoff = *live.to_vec().select_nth_unstable(n - 2048).1;
+        let order = (0..256).flat_map(|lane| (lane..n).step_by(256));
+        let picks = order
+            .clone()
+            .filter(|&j| live[j] > cutoff)
+            .chain(order.filter(|&j| live[j] == cutoff));
+        for (out, j) in expected[t * 2048..][..2048].iter_mut().zip(picks) {
+            *out = j as u32;
+        }
+    }
+    let seq = dev.upload(&lengths.map(|n| [0u64, 0, 1 << 32, (n - 1) as u64]))?;
+    let rows = dev.upload(&(0..count as u32).map(|i| [i, 0]).collect::<Vec<_>>())?;
+    let scores = dev.upload(&keys)?;
+    let mut actual = vec![u32::MAX; expected.len()];
+    let dst = dev.upload(&actual)?;
+    let aux = dev.allocate(4 * count * SHARDS * 2048)?;
+    let ptrs = [
+        seq.addr(),
+        rows.addr(),
+        scores.addr(),
+        dst.addr(),
+        aux.addr(),
+    ];
+    // SAFETY: Each sequence has one row backed by STRIDE scores and
+    // independent destination and temporary position arrays.
+    unsafe { run_shards(dev, &ptrs, count, STRIDE)? };
+    dev.sync()?;
+    dst.read(0, &mut actual)?;
+    for (t, n) in lengths.into_iter().enumerate() {
+        let r = t * 2048..(t + 1) * 2048;
+        ensure!(actual[r.clone()] == expected[r], "wrong shard order at {n}");
+    }
+    Ok(())
+}
+
 // Make the 2,048th key unique on each successive byte. Position zero
 // has nonzero low bytes and must follow every higher key in the output.
 fn check_cutoff(dev: &Device) -> Result<()> {
@@ -432,6 +507,58 @@ fn check_cutoff(dev: &Device) -> Result<()> {
     for (i, row) in result.as_chunks::<2048>().0.iter().enumerate() {
         ensure!(row.as_slice() == expected, "wrong cutoff order at byte {i}");
     }
+    Ok(())
+}
+
+// The zero padding used by the selector can itself tie the cutoff.
+// Cover partial mask words, 2,047 strict winners and an all-equal
+// row long enough for the prefix of ties to exceed 16 bits.
+fn check_padded_ties(dev: &Device, name: &'static str, prev: usize, stride: usize) -> Result<()> {
+    let lengths = [prev + 1, prev + 8537, stride - 1, stride];
+    let mut keys = vec![u32::MAX; stride * lengths.len()];
+    let mut expected = Vec::new();
+    for (i, n) in lengths.into_iter().enumerate() {
+        let live = &mut keys[i * stride..][..n];
+        live.fill(0);
+        if n == stride - 1 {
+            for v in live.iter_mut().rev().step_by(17).take(2047) {
+                *v = 1;
+            }
+        } else if n < stride {
+            for v in live.iter_mut().rev().step_by(97) {
+                *v = 1;
+            }
+        }
+        // All ones beat the cutoff. Fill the remaining slots with
+        // live zeros, preserving lane order within each group.
+        let order = (0..256).flat_map(|lane| (lane..n).step_by(256));
+        let picks = order
+            .clone()
+            .filter(|&j| live[j] == 1)
+            .chain(order.filter(|&j| live[j] == 0));
+        expected.extend(picks.take(2048).map(|j| j as u32));
+    }
+    let seq = dev.upload(&lengths.map(|n| [0u64, 0, 1 << 32, (n - 1) as u64]))?;
+    let rows = dev.upload(&[[0u32, 0], [1, 0], [2, 0], [3, 0]])?;
+    let scores = dev.upload(&keys)?;
+    let mut actual = vec![u32::MAX; expected.len()];
+    let dst = dev.upload(&actual)?;
+    // SAFETY: Each row has a padded stride, a valid sequence and
+    // an independent destination for exactly 2048 positions.
+    unsafe {
+        dev.run(
+            name,
+            [lengths.len() as u32, 1, 1],
+            1024,
+            Launch::args(
+                &[seq.addr(), rows.addr(), scores.addr(), dst.addr()],
+                &[stride as u32],
+            ),
+        )?;
+    }
+    dev.sync()?;
+    dst.read(0, &mut actual)?;
+    ensure!(actual == expected, "{name} wrong zero-cutoff order");
     Ok(())
 }
 

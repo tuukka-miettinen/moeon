@@ -39,6 +39,7 @@ pub struct Sensor {
 }
 
 const DEFAULT_JUNCTION_C: u8 = 90;
+const DEFAULT_VRAM_C: u8 = 83;
 
 /// Effective hotspot pause thresholds at the last fan reading, and the
 /// independent stop temperature for every monitored GPU sensor.
@@ -46,6 +47,7 @@ const DEFAULT_JUNCTION_C: u8 = 90;
 pub struct GpuPacing {
     junction_c: f32,
     prefill_junction_c: f32,
+    vram_c: f32,
     stop_c: f32,
     /// Extra prefill checkpoints are enabled when the hotspot needs them.
     adaptive: bool,
@@ -98,6 +100,30 @@ impl CpuPacing {
     }
 }
 
+/// Attribute each pause once, to the reading that initiated it. A different
+/// sensor can keep the card parked while waiting for the resume thresholds.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct PauseSeconds {
+    junction: f64,
+    mem: f64,
+    edge: f64,
+    other_gpu: f64,
+    cpu: f64,
+    multiple: f64,
+    quiet: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Trigger {
+    Junction,
+    Memory,
+    Edge,
+    OtherGpu,
+    Cpu,
+    Multiple,
+    Quiet,
+}
+
 #[derive(Clone)]
 pub struct Monitor {
     sensors: Vec<Sensor>,
@@ -105,26 +131,38 @@ pub struct Monitor {
     cpu_pacing: CpuPacing,
     last_read: Instant,
     pub paused: Duration,
+    pub pause_seconds: PauseSeconds,
     quiet: bool,
     adaptive: bool,
     junction_c: f32,
+    vram_c: f32,
     fan: PathBuf,
     pub rpm: u32,
     pub peak_rpm: u32,
     resumed: Instant,
 }
-fn junction_target(setting: Option<&str>) -> Result<f32> {
+fn gpu_target(name: &str, setting: Option<&str>, maximum: u8) -> Result<f32> {
     let Some(value) = setting else {
-        return Ok(f32::from(DEFAULT_JUNCTION_C));
+        return Ok(f32::from(maximum));
     };
     let c = value
         .parse::<u8>()
-        .context("MOEON_JUNCTION_C needs an integer in Celsius")?;
+        .with_context(|| format!("{name} needs an integer in Celsius"))?;
     ensure!(
-        (65..=DEFAULT_JUNCTION_C).contains(&c),
-        "MOEON_JUNCTION_C needs a value from 65 to {DEFAULT_JUNCTION_C}"
+        (65..=maximum).contains(&c),
+        "{name} needs a value from 65 to {maximum}"
     );
     Ok(f32::from(c))
+}
+fn junction_target(setting: Option<&str>) -> Result<f32> {
+    gpu_target("MOEON_JUNCTION_C", setting, DEFAULT_JUNCTION_C)
+}
+fn vram_target(setting: Option<&str>, sensors: &[Sensor]) -> Result<f32> {
+    ensure!(
+        setting.is_none() || sensors.iter().any(|s| s.name == "mem"),
+        "MOEON_VRAM_C requires the GPU memory temperature sensor"
+    );
+    gpu_target("MOEON_VRAM_C", setting, DEFAULT_VRAM_C)
 }
 impl Monitor {
     pub fn new(pci: &str) -> Result<Self> {
@@ -168,12 +206,14 @@ impl Monitor {
             None
         };
         let junction_c = junction_target(std::env::var("MOEON_JUNCTION_C").ok().as_deref())?;
+        let vram_c = vram_target(std::env::var("MOEON_VRAM_C").ok().as_deref(), &sensors)?;
         let cpu_pacing =
             CpuPacing::new(quiet, std::env::var("MOEON_CPU_TARGET_C").ok().as_deref())?;
         let mut monitor = Self {
             quiet,
             adaptive: std::env::var("MOEON_ADAPTIVE_PACING").as_deref() == Ok("1"),
             junction_c,
+            vram_c,
             cpu,
             cpu_pacing,
             fan,
@@ -183,6 +223,7 @@ impl Monitor {
             sensors,
             last_read: Instant::now(),
             paused: Duration::ZERO,
+            pause_seconds: PauseSeconds::default(),
         };
         monitor.read()?;
         Ok(monitor)
@@ -219,6 +260,11 @@ impl Monitor {
         GpuPacing {
             junction_c,
             prefill_junction_c,
+            vram_c: if self.quiet {
+                self.vram_c.min(72.)
+            } else {
+                self.vram_c
+            },
             stop_c: 95.,
             adaptive: self.adaptive && !self.quiet && !moeon_hip::FP32,
         }
@@ -269,24 +315,51 @@ impl Monitor {
         self.pace(d, false)
     }
     fn should_pause(&self, large: bool, margin: f32) -> bool {
+        self.trigger(large, margin).is_some()
+    }
+    fn trigger(&self, large: bool, margin: f32) -> Option<Trigger> {
         let gpu = self.gpu_pacing();
         let cpu_limit = if margin > 0. {
             self.cpu_pacing.resume_below_c
         } else {
             self.cpu_pacing.target_c
         };
-        self.cpu.as_ref().is_some_and(|s| s.current_c >= cpu_limit)
-            || self.sensors.iter().any(|s| {
-                let threshold = match s.name.as_str() {
-                    "junction" if large => gpu.prefill_junction_c,
-                    "junction" => gpu.junction_c,
-                    "edge" if self.quiet => 57.,
-                    "mem" if self.quiet => 72.,
-                    "mem" => 83.,
-                    _ => 76.,
-                };
-                s.current_c >= threshold - margin
-            })
+        let mut cause = self
+            .cpu
+            .as_ref()
+            .filter(|s| s.current_c >= cpu_limit)
+            .map(|_| Trigger::Cpu);
+        for s in &self.sensors {
+            let (threshold, sensor) = match s.name.as_str() {
+                "junction" if large => (gpu.prefill_junction_c, Trigger::Junction),
+                "junction" => (gpu.junction_c, Trigger::Junction),
+                "edge" => (if self.quiet { 57. } else { 76. }, Trigger::Edge),
+                "mem" => (gpu.vram_c, Trigger::Memory),
+                _ => (76., Trigger::OtherGpu),
+            };
+            if s.current_c >= threshold - margin {
+                if cause.is_some() {
+                    return Some(Trigger::Multiple);
+                }
+                cause = Some(sensor);
+            }
+        }
+        cause
+    }
+
+    fn record_pause(&mut self, trigger: Trigger, elapsed: Duration) {
+        self.paused += elapsed;
+        let s = &mut self.pause_seconds;
+        let bucket = match trigger {
+            Trigger::Junction => &mut s.junction,
+            Trigger::Memory => &mut s.mem,
+            Trigger::Edge => &mut s.edge,
+            Trigger::OtherGpu => &mut s.other_gpu,
+            Trigger::Cpu => &mut s.cpu,
+            Trigger::Multiple => &mut s.multiple,
+            Trigger::Quiet => &mut s.quiet,
+        };
+        *bucket += elapsed.as_secs_f64();
     }
     // Increase cooling gradually near any thermal limit. The
     // separate RPM term keeps a warm heatsink from oscillating between
@@ -362,15 +435,15 @@ impl Monitor {
             if pause >= Duration::from_micros(150) {
                 thread::sleep(pause);
             }
-            self.paused += before.elapsed();
+            self.record_pause(Trigger::Quiet, before.elapsed());
             self.resumed = Instant::now();
             if pause >= Duration::from_millis(5) {
                 self.read()?;
             }
         }
-        if !self.should_pause(large, 0.) {
+        let Some(trigger) = self.trigger(large, 0.) else {
             return Ok(());
-        }
+        };
         d.sync()?;
         let start = Instant::now();
         self.read()?;
@@ -382,7 +455,7 @@ impl Monitor {
             thread::sleep(Duration::from_millis(4));
             self.read()?;
         }
-        self.paused += start.elapsed();
+        self.record_pause(trigger, start.elapsed());
         self.resumed = Instant::now();
         Ok(())
     }
@@ -425,6 +498,7 @@ mod tests {
             adaptive: false,
             cpu_pacing: CpuPacing::new(quiet, target).unwrap(),
             junction_c: junction_target(None).unwrap(),
+            vram_c: f32::from(DEFAULT_VRAM_C),
             sensors: vec![
                 sensor("junction", 59.),
                 sensor("mem", 60.),
@@ -437,6 +511,35 @@ mod tests {
             rpm: 0,
             peak_rpm: 0,
             paused: Duration::ZERO,
+            pause_seconds: PauseSeconds::default(),
+        }
+    }
+
+    #[test]
+    fn vram_target_can_only_lower_the_memory_limits() {
+        let mut m = monitor(false, None);
+        assert_eq!(vram_target(None, &[]).unwrap(), 83.);
+        assert!(vram_target(Some("80"), &m.sensors[..1]).is_err());
+        for bad in ["64", "84", "95", "80.5", "-1", "", "invalid"] {
+            assert!(vram_target(Some(bad), &m.sensors).is_err());
+        }
+        for c in 65_u8..=83 {
+            m.vram_c = vram_target(Some(&c.to_string()), &m.sensors).unwrap();
+            for quiet in [false, true] {
+                m.quiet = quiet;
+                let target = f32::from(if quiet { c.min(72) } else { c });
+                assert_eq!(m.gpu_pacing().vram_c, target);
+                assert_eq!(m.gpu_pacing().stop_c, 95.);
+                for large in [false, true] {
+                    m.sensors[1].current_c = target;
+                    assert!(m.should_pause(large, 0.));
+                    m.sensors[1].current_c = target - 1.;
+                    assert!(!m.should_pause(large, 0.));
+                    assert!(m.should_pause(large, 1.));
+                    m.sensors[1].current_c -= 0.125;
+                    assert!(!m.should_pause(large, 1.));
+                }
+            }
         }
     }
 
@@ -588,6 +691,51 @@ mod tests {
         assert!(m.should_pause(false, 1.));
         m.sensors[0].current_c = 82.;
         assert!(!m.should_pause(false, 1.));
+    }
+
+    #[test]
+    fn pause_time_is_counted_once_even_when_two_limits_are_reached() {
+        let mut m = monitor(false, Some("85"));
+        m.rpm = 1000;
+        m.sensors[0].current_c = 86.;
+        assert_eq!(m.trigger(false, 0.), None);
+        assert_eq!(m.trigger(true, 0.), Some(Trigger::Junction));
+        m.sensors[1].current_c = 83.;
+        assert_eq!(m.trigger(false, 0.), Some(Trigger::Memory));
+        assert_eq!(m.trigger(true, 0.), Some(Trigger::Multiple));
+        m.record_pause(m.trigger(true, 0.).unwrap(), Duration::from_secs(2));
+        m.record_pause(m.trigger(false, 0.).unwrap(), Duration::from_millis(500));
+        m.cpu = Some(sensor("cpu", 85.));
+        assert_eq!(m.trigger(false, 0.), Some(Trigger::Multiple));
+        m.sensors[1].current_c = 81.;
+        assert_eq!(m.trigger(false, 0.), Some(Trigger::Cpu));
+        m.record_pause(Trigger::Cpu, Duration::from_secs(1));
+        m.record_pause(Trigger::Quiet, Duration::from_secs(3));
+        assert_eq!(m.paused, Duration::from_millis(6500));
+        let s = &m.pause_seconds;
+        assert_eq!((s.multiple, s.mem, s.cpu, s.quiet), (2., 0.5, 1., 3.));
+        assert_eq!((s.junction, s.edge, s.other_gpu), (0., 0., 0.));
+    }
+
+    #[test]
+    fn edge_memory_and_unknown_gpu_sensors_keep_their_own_limits() {
+        for quiet in [false, true] {
+            let mut m = monitor(quiet, None);
+            m.sensors.push(sensor("temp4", 55.));
+            for (index, threshold, trigger) in [
+                (1, if quiet { 72. } else { 83. }, Trigger::Memory),
+                (2, if quiet { 57. } else { 76. }, Trigger::Edge),
+                (3, 76., Trigger::OtherGpu),
+            ] {
+                for margin in [0., 1.] {
+                    m.sensors[index].current_c = threshold - margin;
+                    assert_eq!(m.trigger(false, margin), Some(trigger));
+                    m.sensors[index].current_c -= 0.125;
+                    assert_eq!(m.trigger(true, margin), None);
+                }
+                m.sensors[index].current_c = 50.;
+            }
+        }
     }
 
     #[test]

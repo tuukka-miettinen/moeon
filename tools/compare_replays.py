@@ -5,7 +5,8 @@ import json
 import re
 from pathlib import Path
 
-from replay import CASES, summarize
+import replay_gpu
+from replay import CASES, summarize, sustained
 
 DIGESTS = ("request_sha256", "sha256", "answer_sha256")
 
@@ -56,6 +57,42 @@ def check(before, after):
     return count
 
 
+def totals(rows):
+    """Recompute wall rate and energy from the matched bursts."""
+    result = {}
+    if "wall_end_s" in rows[-1]:
+        wall = sustained(rows)
+        for key in ("combined_tps", "wall_s", "thermal_pause_s"):
+            result[key] = wall[key]
+        for key, seconds in wall.get("thermal_pause_by_trigger_s", {}).items():
+            result[f"pause_{key}_s"] = seconds
+    if all("gpu" in r for r in rows):
+        gpu = replay_gpu.total(rows)
+        result.update(gpu_watts=gpu["mean"]["watts"], gpu_j_per_token=gpu["joules_per_token"])
+        for key, peak in gpu["peak"].items():
+            result["gpu_" + key] = gpu["mean"][key]
+            result["peak_" + key] = peak
+        if "busy_pct" in gpu["mean"]:
+            result["gpu_busy_pct"] = gpu["mean"]["busy_pct"]
+        if "busy_95" in gpu:
+            load = gpu["busy_95"]
+            result["busy95_s"] = load["seconds"]
+            for key, value in load["mean"].items():
+                if key != "busy_pct":
+                    result["busy95_" + key] = value
+    return result
+
+
+def compare_row(case, key, x, y):
+    if x is None or y is None:
+        return
+    if key.endswith("_c"):
+        delta = f"{y - x:+.1f} °C"
+    else:
+        delta = f"{y / x - 1:+.1%}" if x else "–"
+    print(f"{case:<10} {key:<18} {x:12.3f} {y:12.3f} {delta:>9}")
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("baseline", type=Path)
@@ -66,6 +103,7 @@ def main():
         count = check(*reports)
         cases = reports[0]["options"]["cases"]
         a, b = [summarize(r["measurements"], cases) for r in reports]
+        first, second = [totals(r["measurements"]) for r in reports]
     except (OSError, KeyError, ValueError, TypeError) as err:
         p.error(str(err))
     print(f"Matched {count} requests and reply digests. Check logits separately with precision quick.")
@@ -73,12 +111,13 @@ def main():
     for case in a:
         for key in ("first_ms", "visible_ms", "prefill_tps", "active_prefill_tps", "decode_tps",
                     "active_decode_tps", "tokens_per_pass", "decode_pass_ms", "combined_tps",
-                    "thermal_pause_s"):
-            x, y = a[case].get(key), b[case].get(key)
-            if x is None or y is None:
-                continue
-            delta = f"{y / x - 1:+.1%}" if x else "–"
-            print(f"{case:<10} {key:<18} {x:12.3f} {y:12.3f} {delta:>9}")
+                    "p99_gap_ms", "max_gap_ms", "thermal_pause_s",
+                    "gpu_watts", "gpu_j_per_token", "gpu_edge_c", "gpu_junction_c", "gpu_mem_c"):
+            compare_row(case, key, a[case].get(key), b[case].get(key))
+    if first and second:
+        print(f"{'case':<10} {'whole replay':<18} {'baseline':>12} {'candidate':>12} {'change':>9}")
+        for key, value in first.items():
+            compare_row("all", key, value, second.get(key))
 
 
 if __name__ == "__main__":

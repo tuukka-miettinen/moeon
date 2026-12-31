@@ -25,7 +25,10 @@ template<int Batch> DEVICE void project_gdp(Args a){
     // At four inputs, unroll three steps for two outputs instead of six
     // for one. Each lane still visits all 24 stripes in the same order.
     constexpr int Steps=Batch<=2?8:(Batch==3?6:(Batch==4?3:2));
-    q8_rows<Batch,Steps,Rows,1>(a,row);
+    // At draft verification widths, hint that the weights are read
+    // once. The much smaller activation vectors are reused by every row.
+    constexpr bool StreamWeights=Batch==2 || Batch==3;
+    q8_rows<Batch,Steps,Rows,1,StreamWeights>(a,row);
 }
 KERNEL WG256 void gdp1(Args a){project_gdp<1>(a);}
 KERNEL WG256 void gdp2(Args a){project_gdp<2>(a);}

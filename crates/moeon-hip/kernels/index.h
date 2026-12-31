@@ -216,102 +216,6 @@ KERNEL void index_banks(Args a){choose_parallel<8>(a);}
 KERNEL void index_bank8(Args a){choose_parallel<8,8>(a);}
 KERNEL void index_bank32(Args a){choose_parallel<8,32>(a);}
 
-// Narrow the exact score threshold across independent parts of one query.
-// Use [threshold, needed, parts * 256 words] per query. Each
-// workgroup covers 32 strides of 256 scores. At most 4,096 scores
-// can belong to a given lane across all parts of a 1M-token row.
-// Packed 16-bit counts and per-lane scans therefore preserve the
-// exact order of index_choose even if every score is equal.
-template<int Stage> DEVICE void index_parts(Args a){
-    constexpr int Depth=32;
-    SHARED u32 counts[8][256];
-    const u32 t=gy(), g=gx(), col=tid(), length=a.n[0], pieces=a.n[1];
-    const Row r=a.at<Row>(1)[t];
-    const auto s=a.at<Sequence>(0)[r.sequence];
-    const u32 n=s.history+r.offset+1;
-    const auto keys=a.at<u32>(2)+(u64)t*length;
-    auto dst=a.at<u32>(3)+(u64)t*2048;
-    auto aux=a.at<u32>(4)+(u64)t*(2+pieces*256);
-    auto local=aux+2+256*g;
-    const u32 first=col+g*256*Depth;
-    if(n<=2048)return;
-    const u32 round=a.n[2];
-    const u32 threshold=(Stage==0&&round==0)?0:aux[0];
-    if constexpr(Stage==0){
-        #pragma unroll
-        for(int bank=0;bank<8;bank++)counts[bank][col]=0;
-        sync_lds();
-    }
-    const u32 shift=24-8*round;
-    const u32 mask=round==0?0:~0u<<(32-8*round);
-    u32 better=0,equal=0;
-    if constexpr(Stage==2){
-        const u32 off=local[col];
-        better=off&65535;equal=off>>16;
-    }
-    #pragma unroll
-    for(int i=0;i<Depth;i++){
-        const u32 j=first+i*256;
-        if(j>=n)continue;
-        const u32 v=keys[j];
-        if constexpr(Stage==0){
-            if((v&mask)==threshold)__atomic_fetch_add(counts[wave_id()]+((v>>shift)&255),1u,__ATOMIC_RELAXED);
-        }else if constexpr(Stage==1){
-            better+=v>threshold;equal+=v==threshold;
-        }else{
-            if(v>threshold)dst[better++]=j;
-            else if(v==threshold && equal<2048)dst[equal++]=j;
-        }
-    }
-    if constexpr(Stage==0){
-        sync_lds();
-        u32 total=0;
-        #pragma unroll
-        for(int i=0;i<8;i++)total+=counts[i][col];
-        local[col]=total;
-    }else if constexpr(Stage==1)local[col]=better|(equal<<16);
-}
-template<bool Offsets> DEVICE void index_merge(Args a){
-    SHARED u32 sums[8],ties[8];
-    const u32 t=gx(), pieces=a.n[1], round=a.n[2], col=tid();
-    const Row r=a.at<Row>(1)[t];
-    const auto s=a.at<Sequence>(0)[r.sequence];
-    if(s.history+r.offset+1<=2048)return;
-    auto aux=a.at<u32>(4)+(u64)t*(2+pieces*256);
-    auto p=aux+2+(Offsets?col:255-col);
-    const u32 need=(!Offsets && round==0)?2048:aux[1];
-    u32 total=0;
-    #pragma unroll 8
-    for(u32 g=0;g<pieces;g++)total+=p[256*g];
-    if constexpr(!Offsets){
-        const u32 threshold=round==0?0:aux[0];
-        // All waves must finish reading the old global header.
-        sync();
-        u32 before=earlier(total,sums);
-        if(before<need && before+total>=need){
-            aux[0]=threshold|((255-col)<<(24-8*round));
-            aux[1]=need-before;
-        }
-    }else{
-        // Scan across lanes, then within each lane in part order.
-        u32 base=earlier(total&65535,sums);
-        u32 tie=2048-need+earlier(total>>16,ties);
-        #pragma unroll 8
-        for(u32 g=0;g<pieces;g++){
-            const u32 here=p[256*g];
-            p[256*g]=base|((tie<2048?tie:2048)<<16);
-            base+=here&65535;
-            tie+=here>>16;
-        }
-    }
-}
-
-KERNEL WG256 void index_long_bins(Args a){index_parts<0>(a);}
-KERNEL WG256 void index_long_threshold(Args a){index_merge<false>(a);}
-KERNEL WG256 void index_long_counts(Args a){index_parts<1>(a);}
-KERNEL WG256 void index_long_offsets(Args a){index_merge<true>(a);}
-KERNEL WG256 void index_long_emit(Args a){index_parts<2>(a);}
-
 // Exclusive prefix over 256 columns. DPP shifts stay within each group
 // of 16 lanes. Lane 15 supplies the carry to the upper half of the wave.
 // Only the first 8 waves publish totals. During emission all four sets
@@ -333,31 +237,41 @@ DEVICE u32 cached_prefix(u32 input,u32* sums){
     return out;
 }
 
-// Keep one query in registers for all four radix passes and emission.
-// Split each reference lane's strided walk into four consecutive pieces.
-// The score stride can be larger than the live range of this stripe.
-// For a prefiltered row, keys are already arranged in reference
-// visitation order, transposed into 256-wide stripes. Return the
-// threshold as well as the positions so the caller can check omissions.
-template<int Items,bool Filtered=false,int Banks=8>
+enum class IndexOrder { Full, Filtered, Shard, Merge };
+constexpr u32 INDEX_SHARDS=8;
+constexpr u32 SHARD_KEYS=INDEX_SHARDS*2048;
+
+// Keep a row or one shard in registers through all four radix passes.
+// Full scores use the reference lane order (j%256, j/256). The filter
+// has already transposed scores into that order. A merge reads positions
+// in shard order and looks up their scores in the original row.
+template<int Items,int Banks,IndexOrder Order=IndexOrder::Full>
 DEVICE u32 rank_cached(u32 n,const u32 GLOBAL* keys,u32 GLOBAL* dst,
                        const u32 GLOBAL* ids=nullptr){
-    static_assert(Items<=64);
+    static_assert(Items<=128);
     static_assert(Banks==8 || Banks==16 || Banks==32);
+    constexpr bool Shard=Order==IndexOrder::Shard, Merge=Order==IndexOrder::Merge;
+    static_assert(!Merge || Items*1024==SHARD_KEYS);
+    constexpr bool Indirect=Order==IndexOrder::Filtered || Merge;
     // Nearby ordered scores often share their leading byte. Give adjacent
     // lanes separate histograms and offset each row by a word in LDS.
-    // The shortest and filtered variants retain the smaller histogram.
+    // The filtered path retains the smaller histogram.
     constexpr bool striped=Banks>8;
     SHARED u32 count[Banks][256+striped], prefix, remaining, matches, sums[8];
     const u32 bucket=striped?tid()%Banks:(tid()/32)%Banks;
     const u32 col=tid()%256, part=tid()/256;
-    const u32 first=col+256*part*Items;
-    const u32 rank=Filtered?(col*4+part)*Items:first;
-    constexpr u32 step=Filtered?1:256;
+    // Each shard owns 32 consecutive reference lanes. All 32 threads
+    // of a wave read adjacent keys from the same step of those lanes.
+    constexpr u32 Cols=256/INDEX_SHARDS;
+    const u32 first=Shard ? gx()*Cols+col%Cols+256*(part+4*(col/Cols))*Items
+                          : col+256*part*Items;
+    const u32 rank=Indirect?(col*4+part)*Items:first;
+    constexpr u32 step=Indirect?1:256;
     u32 v[Items];
     #pragma unroll
     for(int i=0;i<Items;i++){
-        v[i]=rank+step*i<n?keys[first+256*i]:0;
+        if constexpr(Merge)v[i]=keys[ids[rank+i]];
+        else v[i]=rank+step*i<n?keys[first+256*i]:0;
     }
     if(!tid()){prefix=0;remaining=2048;}
     u32 mask=0;
@@ -367,9 +281,13 @@ DEVICE u32 rank_cached(u32 n,const u32 GLOBAL* keys,u32 GLOBAL* dst,
         for(int bank=0;bank<Banks;bank+=4)count[part+bank][col]=0;
         sync_lds();
         u32 seek=prefix, need=remaining;
+        // The row has at least 2048 unsigned keys. Padding with zeros
+        // cannot raise the cutoff or change the count above it. Skip
+        // padding in the filtered path to avoid contending on one bin
+        // when only a small fraction of its fixed capacity is live.
         #pragma unroll
         for(int i=0;i<Items;i++){
-            if((v[i]&mask)==seek && rank+step*i<n)
+            if((v[i]&mask)==seek && (!Indirect || rank+step*i<n))
                 __atomic_fetch_add(count[bucket]+((v[i]>>shift)&255),1u,__ATOMIC_RELAXED);
         }
         sync_lds();
@@ -382,44 +300,77 @@ DEVICE u32 rank_cached(u32 n,const u32 GLOBAL* keys,u32 GLOBAL* dst,
         if(higher<need && higher+total>=need){
             prefix=seek|(bin<<shift);
             remaining=need-higher;
-            if constexpr(!Filtered)matches=total;
+            if constexpr(!Indirect)matches=total;
         }
         mask|=255u<<shift;
         sync_lds();
         // A unique prefix identifies the cutoff key. No lower byte can
         // change its rank. The filtered path must return the full score
         // to certify omitted keys, so it always finishes all four bytes.
-        if constexpr(!Filtered)if(shift && matches==1)break;
+        if constexpr(!Indirect)if(shift && matches==1)break;
     }
-    // At most 2,047 keys beat the threshold. An exclusive prefix for
-    // any live key has at most 65,535 ties, even on an all-equal row.
+    // Keep two masks across the scan instead of all the keys. A zero
+    // sentinel cannot win, but it can tie, so mask out padded ties.
     u32 threshold=prefix,counts=0;
+    constexpr int Chunks=(Items+31)/32;
+    u32 above[Chunks]={},same[Chunks]={};
     #pragma unroll
     for(int i=0;i<Items;i++){
-        if constexpr(!Filtered)v[i]&=mask;
-        counts+=(v[i]>threshold)+((v[i]==threshold && rank+step*i<n)<<16);
+        u32 value=v[i]&mask, bit=1u<<(i&31);
+        if(value>threshold)above[i/32]|=bit;
+        if(value==threshold)same[i/32]|=bit;
+    }
+    // At most 2,047 keys beat the threshold, so their count fits in
+    // the low 11 bits throughout the scan. Use the high 21 for ties,
+    // including all 131,072 keys when a full row is equal.
+    constexpr u32 TieShift=11;
+    #pragma unroll
+    for(int i=0;i<Chunks;i++){
+        u32 start=rank+step*i*32;
+        u32 live=start<n?(n-1-start)/step+1:0;
+        same[i]&=live>=32?~0u:((1u<<(live&31))-1);
+        counts+=__builtin_popcount(above[i])+(__builtin_popcount(same[i])<<TieShift);
     }
     count[part][col]=counts;
     sync_lds();
+    // Transpose just the counts for a shard. Scan all the pieces of
+    // one reference lane before advancing to the next reference lane.
+    const u32 mapped=Shard?(col%INDEX_SHARDS)*Cols+col/INDEX_SHARDS:col;
     u32 total=0,local=0;
     #pragma unroll
     for(int i=0;i<4;i++){
-        u32 c=count[i][col];
-        total+=c;
-        if(i<part)local+=c;
+        total+=count[i][mapped];
+        if(i<part)local+=count[i][col];
     }
-    u32 before=cached_prefix(total,sums)+local;
-    u32 base=before&65535, tie=2048-remaining+(before>>16);
+    u32 before=cached_prefix(total,sums);
+    if constexpr(Shard){
+        // cached_prefix has a barrier after consuming the old counts.
+        if(!part)count[0][mapped]=before;
+        sync_lds();
+        before=count[0][col];
+    }
+    before+=local;
+    u32 base=before&((1u<<TieShift)-1), tie=2048-remaining+(before>>TieShift);
+    // Walk the set bits in the original visitation order. Strict
+    // winners and ties occupy disjoint ranges of the output.
     #pragma unroll
-    for(int i=0;i<Items;i++){
-        u32 j=rank+step*i;
-        if(v[i]>threshold)dst[base++]=Filtered?ids[j]:j;
-        else if(v[i]==threshold && tie<2048 && j<n)dst[tie++]=Filtered?ids[j]:j;
+    for(int i=0;i<Chunks;i++){
+        u32 start=rank+step*i*32;
+        while(above[i]){
+            u32 j=start+step*__builtin_ctz(above[i]);
+            dst[base++]=Indirect?ids[j]:j;
+            above[i]&=above[i]-1;
+        }
+        while(same[i] && tie<2048){
+            u32 j=start+step*__builtin_ctz(same[i]);
+            dst[tie++]=Indirect?ids[j]:j;
+            same[i]&=same[i]-1;
+        }
     }
     return threshold;
 }
 
-template<int Items,int Banks=8> DEVICE void choose_cached(Args a){
+template<int Items,int Banks> DEVICE void choose_cached(Args a){
     const u32 t=gx();
     Row r=a.at<Row>(1)[t];
     Sequence s=a.at<Sequence>(0)[r.sequence];
@@ -427,26 +378,51 @@ template<int Items,int Banks=8> DEVICE void choose_cached(Args a){
     if(n<=2048)return;
     const auto keys=a.at<u32>(2)+t*a.n[0];
     auto dst=a.at<u32>(3)+2048*t;
-    rank_cached<Items,false,Banks>(n,keys,dst);
+    rank_cached<Items,Banks>(n,keys,dst);
 }
-KERNEL __attribute__((amdgpu_flat_work_group_size(1024,1024)))
-void index_cached4(Args a){choose_cached<4>(a);}
-KERNEL __attribute__((amdgpu_flat_work_group_size(1024,1024)))
-void index_cached5(Args a){choose_cached<5,16>(a);}
-KERNEL __attribute__((amdgpu_flat_work_group_size(1024,1024)))
-void index_cached8(Args a){choose_cached<8,16>(a);}
-KERNEL __attribute__((amdgpu_flat_work_group_size(1024,1024)))
-void index_cached12(Args a){choose_cached<12,16>(a);}
-KERNEL __attribute__((amdgpu_flat_work_group_size(1024,1024)))
-void index_cached16(Args a){choose_cached<16,16>(a);}
-KERNEL __attribute__((amdgpu_flat_work_group_size(1024,1024)))
-void index_cached18(Args a){choose_cached<18,16>(a);}
-KERNEL __attribute__((amdgpu_flat_work_group_size(1024,1024)))
-void index_cached24(Args a){choose_cached<24,16>(a);}
-KERNEL __attribute__((amdgpu_flat_work_group_size(1024,1024)))
-void index_cached32(Args a){choose_cached<32,32>(a);}
-KERNEL __attribute__((amdgpu_flat_work_group_size(1024,1024)))
-void index_cached64(Args a){choose_cached<64,32>(a);}
+KERNEL WG1024 void index_cached4(Args a){choose_cached<4,16>(a);}
+KERNEL WG1024 void index_cached5(Args a){choose_cached<5,16>(a);}
+KERNEL WG1024 void index_cached8(Args a){choose_cached<8,16>(a);}
+KERNEL WG1024 void index_cached12(Args a){choose_cached<12,16>(a);}
+KERNEL WG1024 void index_cached16(Args a){choose_cached<16,16>(a);}
+KERNEL WG1024 void index_cached18(Args a){choose_cached<18,16>(a);}
+KERNEL WG1024 void index_cached24(Args a){choose_cached<24,16>(a);}
+KERNEL WG1024 void index_cached32(Args a){choose_cached<32,32>(a);}
+KERNEL WG1024 void index_cached64(Args a){choose_cached<64,32>(a);}
+KERNEL WG1024 void index_cached96(Args a){choose_cached<96,32>(a);}
+KERNEL WG1024 void index_cached128(Args a){choose_cached<128,32>(a);}
+
+// The global cutoff is at least every shard's cutoff. All global
+// winners survive, and each shard keeps enough of its earliest ties.
+// For either group (above or equal to the global cutoff), the surviving
+// positions within a shard are already in reference order.
+template<int Items> DEVICE void select_shard(Args a){
+    const u32 t=gy();
+    Row r=a.at<Row>(1)[t];
+    Sequence s=a.at<Sequence>(0)[r.sequence];
+    const u32 n=s.history+r.offset+1;
+    // At this length even the shortest shard has 2,048 real keys.
+    if(n<SHARD_KEYS)return;
+    auto keys=a.at<u32>(2)+(u64)t*a.n[0];
+    auto dst=a.at<u32>(4)+(t*INDEX_SHARDS+gx())*2048;
+    rank_cached<Items,32,IndexOrder::Shard>(n,keys,dst);
+}
+KERNEL WG1024 void index_shard32(Args a){select_shard<32>(a);}
+KERNEL WG1024 void index_shard64(Args a){select_shard<64>(a);}
+KERNEL WG1024 void index_shard128(Args a){select_shard<128>(a);}
+KERNEL WG1024 void index_shard_merge(Args a){
+    const u32 t=gx();
+    Row r=a.at<Row>(1)[t];
+    Sequence s=a.at<Sequence>(0)[r.sequence];
+    const u32 n=s.history+r.offset+1;
+    if(n<=2048)return;
+    auto keys=a.at<u32>(2)+(u64)t*a.n[0];
+    auto dst=a.at<u32>(3)+t*2048;
+    // A mixed batch can also contain short rows with no shard output.
+    constexpr int Items=SHARD_KEYS/1024;
+    if(n<SHARD_KEYS)rank_cached<Items,16>(n,keys,dst);
+    else rank_cached<Items,16,IndexOrder::Merge>(SHARD_KEYS,keys,dst,a.at<u32>(4)+t*SHARD_KEYS);
+}
 
 // Adjacent queries in one sequence read the same historical index
 // keys. Keep the four heads and the original FP32 accumulation order.
@@ -705,10 +681,10 @@ template<bool Compact> DEVICE void packed_scores(Args a){
                     values[p]=fma(__builtin_fmaxf(z,0.f),gate[h],values[p]);
                 }
             }
-            if(!lane) {
-                #pragma unroll
-                for(int p=0;p<Keys;p++)if(j+p<start+r)a.at<u32>(3)[t*a.n[2]+j+p]=ordered(values[p]);
-            }
+            // Each lane holds the same reduced scores. Write adjacent
+            // keys together, including a partial final group.
+            if(lane<Keys && j+lane<start+r)
+                a.at<u32>(3)[t*a.n[2]+j+lane]=ordered(values[lane]);
         }
     }
 }

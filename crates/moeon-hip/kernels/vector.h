@@ -74,6 +74,26 @@ KERNEL void merge_host(Args a){
     a.at<f4>(1)[slot*192+tid()]=src[gx()*192+tid()];
 }
 
+// Reduce N dots in the same XOR order as reduce32. Each exchange gives
+// the two halves of the wave different rows to keep. After log2(N)
+// exchanges each lane needs only one sum. The remaining exchanges
+// finish that row within a group of 32/N lanes.
+template<int N,int Mask=16> DEVICE float reduce_expert_rows(float* v,u32 lane){
+    if constexpr(Mask==0)return v[0];
+    else if constexpr(N==1){
+        v[0]+=partner<Mask>(v[0]);
+        return reduce_expert_rows<1,Mask/2>(v,lane);
+    }else{
+        const bool right=(lane&Mask)!=0;
+        #pragma unroll
+        for(int r=0;r<N/2;r++){
+            float mine=right?v[r+N/2]:v[r], other=right?v[r]:v[r+N/2];
+            v[r]=mine+partner<Mask>(other);
+        }
+        return reduce_expert_rows<N/2,Mask/2>(v,lane);
+    }
+}
+
 // A wave handles one or two tokens for the same expert. Reuse its
 // unpacked weights and keep independent accumulators per token.
 template<bool Up,int Rows,int Steps,int Tokens,bool FuseCombine=false>
@@ -126,19 +146,19 @@ DEVICE void expert_rows(Args a,u32 pos,u32 stripe){
         }
     }
     if constexpr(Up && Rows==8){
-        // The XOR reduction broadcasts each result to the wave. Assign
-        // one lane per output so the nonlinearities run in parallel.
-        static_assert(Rows*Tokens<=32);
-        float y=0;
+        constexpr int N=Rows*Tokens, stride=32/N;
+        static_assert(N<=32 && (N&(N-1))==0);
+        float v[N];
         #pragma unroll
         for(int t=0;t<Tokens;t++){
             #pragma unroll
-            for(int r=0;r<Rows;r++){
-                float v=reduce32(total[r][t]);
-                if(lane==t*Rows+r)y=v;
-            }
+            for(int r=0;r<Rows;r++)v[t*Rows+r]=total[r][t];
         }
-        if(lane<Rows*Tokens)a.at(2)[(pos+lane/Rows)*height+first+lane%Rows]=square_relu(y);
+        const float y=reduce_expert_rows<N>(v,lane);
+        if(lane%stride==0){
+            const u32 i=lane/stride;
+            a.at(2)[(u64)(pos+i/Rows)*height+first+i%Rows]=square_relu(y);
+        }
     }else{
         #pragma unroll
         for(int t=0;t<Tokens;t++){

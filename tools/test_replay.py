@@ -12,6 +12,35 @@ from replay import (CASES, DEFAULT_CASES, EXPECTED, cooling_rates, draft_metrics
 
 
 class DigestTest(unittest.TestCase):
+    def test_sustained_coding_prompt_is_stable_and_opt_in(self):
+        self.assertIn("queue", CASES)
+        self.assertNotIn("queue", DEFAULT_CASES)
+        self.assertEqual(EXPECTED["queue"], 262)
+        body = prompt("queue", 68074500)
+        self.assertEqual(hashlib.sha256(body.encode()).hexdigest(),
+                         "ba10d5400ba8c5cf923deb67687ad1408a0df3ad7cf326af71bcd720e742a106")
+        self.assertNotEqual(body, prompt("queue", 68074501))
+
+    @patch("replay.time.monotonic", side_effect=[10, 11, 12, 12.25, 12.375, 12.75, 13])
+    @patch("replay.urllib.request.urlopen")
+    def test_gaps_measure_only_successive_content_events(self, urlopen, clock):
+        args = Namespace(base="http://example.invalid", tokens=8192, mtp_depth=None, no_lookup=False)
+        events = [
+            {"choices": [{"delta": {"role": "assistant"}}]},
+            {"choices": [{"delta": {"reasoning_content": "plan", "content": "a"}}]},
+            {"choices": [{"delta": {"content": "b"}}]},
+            {"choices": [{"delta": {"content": "c"}}]},
+            {"choices": [{"delta": {}, "finish_reason": "stop"}],
+             "timings": dict(prompt_n=262, cache_n=0, predicted_n=4, prompt_ms=20, predicted_ms=15)},
+        ]
+        lines = [b"data: " + json.dumps(event).encode() for event in events]
+        urlopen.return_value = io.BytesIO(b"\n".join(lines + [b"data: [DONE]"]))
+        row = measure(args, "queue", 7, 0, threading.Barrier(1))
+        body = json.loads(urlopen.call_args.args[0].data)
+        self.assertEqual((body["reasoning_effort"], body["max_tokens"]), ("none", 8192))
+        self.assertEqual(row["first_ms"], 2000)
+        self.assertEqual((row["p99_gap_ms"], row["max_gap_ms"]), (250, 250))
+
     def test_long_context_is_opt_in_and_cannot_reuse_a_shorter_marker(self):
         self.assertIn("1m", CASES)
         self.assertNotIn("1m", DEFAULT_CASES)
@@ -100,6 +129,23 @@ class SeriesTest(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["wall_end_s"], 7)
 
+    @patch("replay.time.monotonic", side_effect=[100, 103, 108])
+    @patch("replay.replay")
+    def test_fixed_queue_reports_wall_rate_and_complete_trigger_totals(self, replay, clock):
+        self.args.duration_s, self.args.rounds, self.args.cases = None, 2, ["queue"]
+        key = "thermal_pause_by_trigger_s"
+        replay.side_effect = [
+            dict(requests=[dict(generated=count, cached=0)], thermal_pause_s=hold + 0.25,
+                 usage={key: dict(junction=hold, mem=0.25)})
+            for count, hold in [(230, 0), (410, 1)]
+        ]
+        rows = run_series(self.args, None)
+        summary = sustained(rows)
+        self.assertEqual(summary["combined_tps"], 80)
+        self.assertEqual(summary[key], dict(junction=1, mem=0.5))
+        del rows[-1]["usage"][key]["mem"]
+        self.assertNotIn(key, sustained(rows))
+
     @patch("replay.replay", return_value=dict(requests=[dict(cached=1)]))
     def test_duration_rejects_reused_prefix(self, replay):
         with self.assertRaisesRegex(ValueError, "reused a prefix"):
@@ -118,6 +164,24 @@ class SeriesTest(unittest.TestCase):
 
 
 class UsageTest(unittest.TestCase):
+    def test_prefix_usage_reports_deltas_and_current_bytes(self):
+        before = dict(host_prefix_stores=3, host_prefix_hits=1, host_prefix_bytes=10)
+        after = dict(host_prefix_stores=5, host_prefix_hits=2, host_prefix_bytes=8,
+                     prefix_cache_bytes=15)
+        result = usage(before, after)
+        self.assertEqual(result["host_prefix_stores"], 2)
+        self.assertEqual(result["host_prefix_hits"], 1)
+        self.assertEqual(result["host_prefix_bytes"], 8)
+        self.assertEqual(result["prefix_cache_bytes"], 15)
+
+    def test_cooling_deltas_only_use_available_monotonic_counters(self):
+        key = "thermal_pause_by_trigger_s"
+        before = {key: dict(cpu=1, mem=0.25, junction=2)}
+        after = {key: dict(cpu=1, mem=0.75, junction=1, quiet=3)}
+        self.assertEqual(usage(before, after)[key], dict(cpu=0, mem=0.5))
+        self.assertNotIn(key, usage({}, after))
+        self.assertNotIn(key, usage(before, {}))
+
     def test_usage_counts_deltas_and_keeps_current_limits(self):
         old = dict(process_cpu_s=2.5, expert_bytes=200, vram_experts=42)
         new = dict(process_cpu_s=3.25, expert_bytes=800, vram_experts=38, busy_cache=True,

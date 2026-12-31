@@ -39,9 +39,9 @@ struct Packed {
     key_words: usize,
 }
 
-const PART: usize = 32 * 256;
 const LONG: usize = 128 * 1024;
-const MAX_SPLIT: usize = 24;
+const SHARDS: usize = 8;
+const SHARD_WORDS: usize = SHARDS * 2048;
 pub(super) const GATHER_WORDS: usize = 2048 * 512 * moeon_hip::KV_BYTES / 4;
 
 // An edit can touch far fewer bytes than a full layer of host pages.
@@ -64,8 +64,17 @@ fn cached_scores(rows: usize, time: usize, single: bool) -> (&'static str, usize
     }
 }
 
-fn part_words(time: usize) -> usize {
-    2 + time.div_ceil(PART) * 256
+fn selection_words(time: usize) -> usize {
+    time + if time > LONG { SHARD_WORDS } else { 0 }
+}
+
+fn shard_kernel(visible: usize) -> &'static str {
+    debug_assert!((LONG + 1..=crate::state::MAX_CONTEXT).contains(&visible));
+    match visible {
+        ..=262144 => "index_shard32",
+        262145..=524288 => "index_shard64",
+        _ => "index_shard128",
+    }
 }
 
 impl Pass<'_> {
@@ -171,7 +180,7 @@ impl Pass<'_> {
         let needed = 64 * history; // 128 FP16 values per position
         let (keys, key_words) = if x + (4 * needed) as u64 <= self.scratch.mqa.q {
             (x, 0)
-        } else if needed + 10 * (self.time + part_words(self.time)) <= words {
+        } else if needed + 10 * selection_words(self.time) <= words {
             // Short follow-ups leave space in the score arena even when
             // x is much too small for a long history. Keep one full tile
             // of ten queries and its selection workspace free.
@@ -295,15 +304,17 @@ impl Pass<'_> {
                 &[m.index, self.count, self.time],
             )?;
         }
-        // Score scratch also holds the histogram and lane offsets for
-        // parallel selection. A small workspace can always fall back to
-        // the single-group selector, even for one full-context row.
-        let mut stripe = words / self.time;
+        // The score arena also holds the positions from each shard.
+        // With space for only the scores of a single query, fall back
+        // to the single-group selector below.
+        anyhow::ensure!(words >= self.time, "sparse row exceeds score workspace");
+        let mut stripe = if self.use_tiles {
+            (words / selection_words(self.time)).max(1)
+        } else {
+            words / self.time
+        };
         if self.b.quiet_wait {
             stripe = stripe.min((64 << 20) / self.time);
-        }
-        if self.use_tiles && self.time >= LONG && stripe.min(self.count) <= MAX_SPLIT {
-            stripe = stripe.min((words / (self.time + part_words(self.time))).max(1));
         }
         if packed.is_some() && self.time >= LONG && stripe < self.count && stripe >= 10 {
             stripe -= stripe % 10;
@@ -383,23 +394,13 @@ impl Pass<'_> {
                 self.pace(true)?;
             }
             let top = search.top + offset(2048);
-            if self.use_tiles
-                && visible >= LONG
-                && n <= MAX_SPLIT
-                && n * (self.time + part_words(visible)) <= words
-            {
-                let parts = visible.div_ceil(PART);
+            // Stripes early in a long prompt can still fit a whole
+            // causal row into one workgroup without any scratch IDs.
+            if self.use_tiles && visible > LONG && n * selection_words(self.time) <= words {
                 let aux = scores + (4 * n * self.time) as u64;
                 let ptrs = [self.tables.seq, rows, scores, top, aux];
-                for byte in 0..4 {
-                    let dims = [self.time, parts, byte];
-                    self.run("index_long_bins", parts, n, &ptrs, &dims)?;
-                    self.run("index_long_threshold", n, 1, &ptrs, &dims)?;
-                }
-                let dims = [self.time, parts];
-                self.run("index_long_counts", parts, n, &ptrs, &dims)?;
-                self.run("index_long_offsets", n, 1, &ptrs, &dims)?;
-                self.run("index_long_emit", parts, n, &ptrs, &dims)?;
+                self.run(shard_kernel(visible), SHARDS, n, &ptrs, &[self.time])?;
+                self.run("index_shard_merge", n, 1, &ptrs, &[self.time])?;
             } else {
                 self.run(
                     if self.use_tiles {
@@ -479,6 +480,21 @@ mod tests {
     }
 
     #[test]
+    fn long_rows_reserve_one_list_per_shard() {
+        assert_eq!(selection_words(LONG), LONG);
+        let mut first = LONG + 1;
+        for items in [32, 64, 128] {
+            let last = SHARDS * 1024 * items;
+            for visible in [first, last - 1, last] {
+                assert_eq!(shard_kernel(visible), format!("index_shard{items}"));
+                assert_eq!(selection_words(visible), visible + 8 * 2048);
+            }
+            first = last + 1;
+        }
+        assert_eq!(first - 1, crate::state::MAX_CONTEXT);
+    }
+
+    #[test]
     fn stripe_interrupts_only_need_storage_for_very_long_searches() {
         use crate::state::MAX_CONTEXT;
         assert!(!long_search(16_384, 16_384));
@@ -506,7 +522,7 @@ mod tests {
         let n = 258;
         let arena = Scratch::new(0, Scratch::bytes(4096, context), n);
         let words = arena.mqa.prefill_space(n).score_words;
-        assert!(64 * (context - n) + 10 * (context + part_words(context)) <= words);
+        assert!(64 * (context - n) + 10 * selection_words(context) <= words);
         assert!(prefer_gather(n, words, 2912));
     }
 

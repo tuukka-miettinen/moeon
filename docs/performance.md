@@ -1,9 +1,10 @@
 # Performance on AM4
 
-Moeon v0.1.0 was tested on a Ryzen 7 5700X, 96 GiB DDR4-3200 and a 24 GiB RX 7900 XTX capped at 283 W. All rates below include any time spent cooling. Model loading is excluded.
+Moeon v0.1.0 was tested on a Ryzen 7 5700X, 96 GiB DDR4-3200 and a 24 GiB RX 7900 XTX capped at 283 W. Rates include time spent cooling unless marked active. Model loading is excluded.
 
 | Question | Measurement |
 |---|---|
+| How does NemoChonk handle extended generation and longer prompts at lower temperature targets? | [Coding and long prompts](#nemochonk-with-lower-temperature-targets) |
 | How fast is the standard AM4 setup with and without a draft head? | [128-token HTTP replay](#http-replay-with-the-new-thermal-defaults) |
 | How do other engines handle identical requests? | [Cross-engine test with up to 512 output tokens](#engine-comparison-on-am4) |
 | What do automatic cooling pauses cost? | [Same prompts with pauses on and off](#effect-of-cooling-pauses) |
@@ -13,6 +14,64 @@ Moeon v0.1.0 was tested on a Ryzen 7 5700X, 96 GiB DDR4-3200 and a 24 GiB RX 790
 | How can a change be measured locally? | [AM4 settings](#am4-profile) and [repeatable HTTP measurements](#repeatable-http-measurements) |
 
 A **cold prompt** reused zero cached tokens. A server can be warm while processing a cold prompt. First token includes reasoning. First text measures when the client received the first visible part of the answer.
+
+## NemoChonk with lower temperature targets
+
+The [31 December measurements](results/am4-nemochonk-thermal.json) compare an instrumented baseline based on `45c0e0f` with revised [sparse selection](design.md#what-fits-where), MXFP4 expert kernels and short Q8 projections. Both used the same thermal counters. These measurements used lower targets than the [standard launcher](setup.md#thermal-management). A target starts cooling. Temperature can rise further before outstanding GPU work finishes.
+
+### Long prompts
+
+The [job-log test](#long-context-generation) took **419.2 seconds across four requests, down from 445.5**. All four 512-token answer hashes matched. The first line contained the correct code each time. Each build started on a fresh server with the hotspot set to 81 °C, the memory target at 83 °C and adaptive prefill pacing enabled. Each prompt reused zero tokens. The optimized build ran first.
+
+| Input tokens | First text, s before → after | Decode, tok/s before → after | Cooling, s before → after | GPU energy, kJ before → after |
+|---:|---:|---:|---:|---:|
+| 65,536 | 20.96 → 19.84 | 137.3 → 148.9 | 6.41 → 6.16 | 5.27 → 5.19 |
+| 131,072 | 45.04 → 43.16 | 134.1 → 147.5 | 11.96 → 12.18 | 10.55 → 10.53 |
+| 262,144 | 100.99 → 95.19 | 86.9 → 97.5 | 28.86 → 27.75 | 21.62 → 21.40 |
+| 523,776 | 257.34 → 241.34 | 65.6 → 68.0 | 96.53 → 90.62 | 42.79 → 40.94 |
+
+Across the four requests, estimated GPU energy fell 2.7% even as average GPU power rose from 180 to 186 W. The average hotspot stayed at 76.8 °C. The independent monitor recorded peaks of 85 → 86 °C at the hotspot and 84 → 82 °C at memory. Each length was tested once per build. Cooling time varies with starting temperatures and fan speed.
+
+The tests used the [AM4 profile](#am4-profile), `fast` prefill, a local expert profile, the Q8_0 draft head, vision support, eight slots and 4,872 initial resident experts. After [setting the model paths](setup.md), set `MOEON_EXPERT_PROFILE` to the same local profile for both builds. Set `MOEON_BIN` to the executable you want to test. Start each build separately with the GPU free.
+
+```sh
+MOEON_JUNCTION_C=81 MOEON_VRAM_C=83 MOEON_ADAPTIVE_PACING=1 MOEON_CACHE_MIB=8192 \
+  sh examples/am4-xtx.sh --context 524288 --kv-spill 4 --kv-window 32
+```
+
+At 83 °C with the same adaptive pacing, six [cold replays](#repeatable-http-measurements) per length gave median decode speeds of 154.6 → 158.6 tok/s at 4K and 160.5 → 171.9 at 16K. All 54 single- and multi-client responses matched, as did 12 cached edits. Both builds completed the two-client tool workflow. Across three eight-client bursts, total output divided by total burst time rose from 253.2 to 257.8 tok/s.
+
+### Sustained coding and cooling
+
+The [queue replay](#repeatable-http-measurements) ran on 3 fresh servers per build. Each server generated 49,152 tokens across six back-to-back responses. There was no prompt reuse. All request and response hashes, expert counters and draft acceptance counts matched. At equal targets, overall throughput changed by **-2.0%**. Active decode was 0.5% faster, while cooling took 10.2 seconds longer per series. The observed ranges of wall throughput overlap.
+
+| Build and triggers | Series | Wall tok/s | Range | Active decode tok/s | Cooling s/series | GPU W | GPU J/output |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Baseline 83/83 | 3 | 115.3 | 113.4–117.9 | 177.9 | 148.0 | 190.9 | 1.656 |
+| Optimized 83/83 | 3 | 112.9 | 111.8–114.2 | 178.7 | 158.3 | 185.2 | 1.640 |
+| Optimized 83/82 | 1 | 112.6 | – | 179.4 | 160.6 | 182.0 | 1.617 |
+| Optimized 80/83 | 1 | 110.7 | – | 175.1 | 161.1 | 177.5 | 1.603 |
+
+Trigger pairs give hotspot / memory in °C. Each lower setting was tested once. The repeated comparison used the order baseline, optimized, optimized, baseline, baseline, optimized. Wall speed uses total output divided by total series time. GPU means and energy cover the requests. Active decode excludes the first generated token and recorded decode pauses. See the [complete measurements](results/am4-nemochonk-thermal.json) for the per-request rates, temperatures and cooling triggers.
+
+At 83/83 on the optimized build, the sixth answer took 35.1 seconds longer than the first on average (56.4 → 91.5 s). Cooling accounted for 31.1 seconds of the difference (89%). On the baseline it accounted for 29.7 of 33.5 seconds. The first baseline series began with memory at 62 °C. The other five series at 83/83 began at 64 °C.
+
+**For long logs**, the optimized build reduced wait time with `MOEON_JUNCTION_C=81`, `MOEON_VRAM_C=83` and `MOEON_ADAPTIVE_PACING=1`.
+
+**For sustained coding**, I would try 80/83 to keep the hotspot down. Relative to the optimized 83/83 runs, it gave up 1.9% of throughput, used 2.3% less GPU energy per token and lowered the peak hotspot from 85 to 83 °C. For a smaller speed cost, 83/82 gave up 0.3% of throughput and cut the time at or above 84 °C memory from 4.87% to 0.58%. Peak memory was 84 °C at every setting. Each lower setting was tested once and started with memory 2 °C cooler than the optimized 83/83 runs.
+
+For this test, leave adaptive prefill pacing off. Start the server as above with the chosen `MOEON_JUNCTION_C` and `MOEON_VRAM_C` settings. Run the client on the same host, adjusting the card number as needed.
+
+```sh
+python3 tools/replay.py --cases queue --tokens 8192 --rounds 6 --clients 1 \
+  --run 68074500 --require-cold --pause 0 --gpu-card 1 > queue.json
+```
+
+### Checking the kernel changes
+
+In fixed-state tests, mean active time per verification pass fell 2.6% over 4,200 pairs at 4K–131K and 4.4% over 1,728 pairs above 131K through 524K. These tests reserve different amounts of GPU memory to keep the history on the device. For elapsed time including cooling, the 95% resampling intervals for time saved include zero in both tests. A separate server comparison matched 8,951 decode steps from six HTTP requests with the kernel order reversed on the second run. Mean step time fell from 14.42 to 14.24 ms active and 19.08 to 18.64 ms including cooling.
+
+Both [prefill profiles](setup.md#choosing-a-prefill-profile) matched 40,108,032 reference logits each. An interrupted append to a 196,608-token history matched 63,438,848 FP32 scores across 239 interruptions. See the [results](results/am4-nemochonk-thermal.json) for the batch widths, replay settings, GPU-only checks and timing intervals.
 
 ## HTTP replay with the new thermal defaults
 
@@ -140,6 +199,16 @@ Each evaluated target row adds ten counts to every routed layer. This includes f
 
 ## Long conversations and images
 
+### Long-context generation
+
+Use the following test on a fresh server with at least 524,288 positions. Each job log includes a six-digit code 5% of the way through. The model must put the code on the first line and then write a Python parser. The check verifies the input length and the first line. It hashes the visible response and does not execute or assess the parser.
+
+```sh
+python3 tools/context.py --lengths 65536 131072 262144 523776 --code-tokens 512 --marker 672432 --gpu-card 1 > long.json
+```
+
+Replace `1` with the local AMD GPU's card number or omit `--gpu-card` for a remote server. Confirm `timing.cache_n` is zero when comparing cold runs. Each record includes time to first text, decode speed, cooling time and the [optional GPU measurements](#repeatable-http-measurements) under `timing.gpu`. With `--edit`, these measurements cover only the initial generation. The top-level pause and usage counters include both turns.
+
 ### Full-window retrieval and edits
 
 A million-token limit tells you what fits. To test a follow-up turn, [context.py](../tools/context.py) puts a six-digit code 5% of the way into a synthetic job log. It asks for the code, changes only the last instruction and asks for the same code prefixed with `PASS-`. Reasoning is off. Both answers have to match exactly and stop normally.
@@ -194,6 +263,8 @@ python3 tools/compare_replays.py results/before.json results/after.json
 
 The [comparison](../tools/compare_replays.py) checks the initial model, precision profile, context and slot counts. It pairs each round by case and client. It rejects missing requests, cache hits, different token counts or finish reasons, and changes to any of three digests covering the request body, combined output and visible answer. A mismatch in concurrent runs can come from different scheduling. Investigate it with a fixed replay. Matching streamed text still leaves the [bitwise score and draft checks](optimizations.md#between-optimizations) to run.
 
+For fixed `queue` runs the whole-replay table includes the sustained wall rate and cooling totals. With `--gpu-card`, it also reports power and temperatures weighted by burst duration, peak temperatures and total GPU joules divided by generated tokens. Temperature changes are absolute differences in °C.
+
 For decode, read `tokens_per_pass` alongside `decode_pass_ms`. The first counts output tokens after the first token per target pass, including accepted guesses. The second divides elapsed decode time by the number of passes. It includes drafting, verification, scheduling and cooling. A one-token reply has no decode pass. The report keeps the full `speculation` counts for each request and the draft settings in `usage`. When those counters are missing from older reports, the comparison omits the corresponding rates.
 
 To measure ten minutes of continuous demand, run the following command on a fresh server. Each burst starts eight requests together and waits for every stream to finish. The next burst starts without a deliberate pause.
@@ -202,7 +273,23 @@ To measure ten minutes of continuous demand, run the following command on a fres
 python3 tools/replay.py --duration-s 600 --clients 8 --tokens 128 --run 70639210 --require-cold > sustained.json
 ```
 
-`--duration-s` selects only the `clients` case. It stops submitting bursts at the deadline and lets the last one finish. The `sustained.combined_tps` field divides actual generated tokens by the full elapsed time, including prompt processing, cooling, synchronization and stats requests. The median of the individual bursts can differ from this rate.
+`--duration-s` defaults to `clients`. Use `--cases queue` for repeated single-client coding tasks. The replay stops submitting work at the deadline and lets the last burst finish. The `sustained.combined_tps` field divides actual generated tokens by the full elapsed time, including prompt processing, cooling, synchronization and stats requests. The median of the individual bursts can differ from this rate.
+
+For a fixed comparison of sustained generation, run the same six tasks against each fresh server. Each asks for a Python and SQLite project with tests. The client hashes the output without executing it.
+
+```sh
+python3 tools/replay.py --cases queue --tokens 8192 --rounds 6 --pause 0 --run 68074500 --require-cold > queue.json
+```
+
+Running `queue` on its own also produces a `sustained` summary for fixed rounds. The wall rate includes any pauses requested between rounds. When every burst reports the same set of cooling triggers, `sustained.thermal_pause_by_trigger_s` totals the seconds for each trigger.
+
+When running the client on the server host, add `--gpu-card 1` for `/sys/class/drm/card1`. Replace `1` with the inference GPU's card number. The client reads the local amdgpu `power1_average`, edge, junction and memory sensors about every 50 ms. Sampling is off by default. It always measures the client machine, even when `--base` points to a remote server.
+
+The `gpu` object in each burst and at the top level reports time-weighted averages, sampled temperature peaks and estimated GPU energy. It covers the first request start through the last response in each burst, including input and cooling. Overlapping clients share one interval. The summary excludes gaps between bursts. `joules_per_token` divides this energy by all generated tokens, so compare workloads with similar input and output lengths. Short requests can have very few samples. The sensor measures GPU power only and individual readings can exceed the configured power cap.
+
+When the driver exposes `gpu_busy_percent`, `gpu.mean.busy_pct` reports average GPU utilization. If any samples reach 95% utilization, `gpu.busy_95` reports how long those samples account for and the mean power and temperatures during that time.
+
+Check `p99_gap_ms` and `max_gap_ms` for interruptions during a reply. They measure time between received chunks containing reasoning or visible text, excluding time to the first chunk. A chunk can include several tokens. Each case summary takes the median of the per-request values. Compare [cooling by trigger](setup.md#measuring-cooling-time) with the prefix cache sizes, `host_prefix_hits`, `host_prefix_stores` and `vram_experts` in `usage`. Moving a checkpoint to system RAM can preserve space for expert weights during later tasks.
 
 | Case | Input tokens | Work |
 | --- | ---: | --- |
@@ -211,6 +298,7 @@ python3 tools/replay.py --duration-s 600 --clients 8 --tokens 128 --run 70639210
 | `4k` | 4,096 | Parse a job log, aggregate rows and write a test |
 | `16k` | 16,360 | Repeat with a longer log |
 | `clients` | Varies | Up to eight independent programming tasks released together |
+| `queue` | 262 | Generate a task queue implementation in one long response (opt in) |
 | `1m` | 1,048,448 | Opt in with `--context 1048576` and leave 128 positions for output |
 
 The code request asks for one token. The short and log tests use low reasoning effort. `first_ms` includes the queue, prompt processing and time to the first text or reasoning delta. `visible_ms` is null if the reply contains no visible text. Use `--mtp-depth 0 --no-lookup` to measure direct decoding on a server with the draft head loaded.

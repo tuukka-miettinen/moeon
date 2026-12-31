@@ -17,10 +17,37 @@ import threading
 import time
 import urllib.request
 
+if __package__:
+    from . import replay_gpu
+else:
+    import replay_gpu
+
 DEFAULT_CASES = ("short", "code", "4k", "16k", "clients")
-# Keep the long run opt-in. The formatted prompt leaves 128 tokens for a reply.
-CASES = DEFAULT_CASES + ("1m",)
-EXPECTED = {"short": 44, "code": 1058, "4k": 4096, "16k": 16360, "1m": 1048576 - 128}
+# Both the long input and the sustained code generation case are opt-in.
+CASES = DEFAULT_CASES + ("1m", "queue")
+EXPECTED = {"short": 44, "code": 1058, "4k": 4096, "16k": 16360, "1m": 1048576 - 128,
+            "queue": 262}
+
+QUEUE = (
+    "Implement a production-quality, self-contained Python 3.12 standard-library task queue with "
+    "a SQLite backing store, including the code, tests, and CLI. We need a working small project "
+    "from scratch."
+    "\n1. Show all the files as complete source code, no ellipses or omissions. Use type hints and "
+    "docstrings. Include a schema migration, data classes, transactions, renewable leases, "
+    "priority with FIFO ties, idempotent enqueue and acknowledgement, retries with exponential "
+    "backoff and jitter, and a dead letter queue. Make the clock injectable for deterministic "
+    "testing."
+    "\n2. Implement concurrent workers, a graceful shutdown path with signal handling, structured "
+    "logging and a statistics endpoint using the standard library. Explain failure recovery, "
+    "lease loss and duplicate processing with concrete examples."
+    "\n3. Include a complete argparse interface and executable examples for every subcommand. Each "
+    "path must handle errors."
+    "\n4. Write a full unittest suite with at least thirty distinct test cases. Include "
+    "transactions failing midway, worker races with multiple database connections, expired "
+    "leases, a process restart, and a fake clock. Test CLI and statistics output too."
+    "\n5. Conclude with a README and a worked example of two workers processing a backlog with "
+    "failures. Give complete code and explanations in one response."
+)
 
 TASKS = (
     "Implement an iterator over neighboring items in Python. Include type hints and tests.",
@@ -36,6 +63,8 @@ TASKS = (
 
 def prompt(case, run, index=0):
     """Fixed-width run and client IDs avoid accidentally replaying a cached tail."""
+    if case == "queue":
+        return f"Run {run:08d}.\n" + QUEUE
     # All log prompts start with the same 311 records. Use distinct
     # markers so a longer request cannot restore a shorter checkpoint.
     tag = {"16k": 16, "1m": 99}.get(case, index)
@@ -105,7 +134,7 @@ def measure(args, case, run, index, gate):
     body = dict(
         model="nemochonk", temperature=0, seed=index + 1,
         messages=[{"role": "user", "content": prompt(case, run, index)}],
-        reasoning_effort="none" if case in ("clients", "code") else "low",
+        reasoning_effort="none" if case in ("clients", "code", "queue") else "low",
         max_tokens=1 if case == "code" else args.tokens,
         stream=True, stream_options={"include_usage": True},
     )
@@ -121,6 +150,8 @@ def measure(args, case, run, index, gate):
     # reasoning can leave that digest unchanged but alter the visible reply.
     answer = hashlib.sha256()
     visible = first = finish = timing = None
+    previous = None
+    gaps = []
     done = False
     gate.wait(timeout=20)
     start = time.monotonic()
@@ -140,6 +171,10 @@ def measure(args, case, run, index, gate):
                 now = time.monotonic()
                 delta = choice.get("delta") or {}
                 finish = choice.get("finish_reason") or finish
+                if delta.get("reasoning_content") or delta.get("content"):
+                    if previous is not None:
+                        gaps.append((now-previous)*1000)
+                    previous = now
                 for field in ("reasoning_content", "content"):
                     text = delta.get(field)
                     if text:
@@ -156,10 +191,13 @@ def measure(args, case, run, index, gate):
     if case in EXPECTED and fresh + cached != EXPECTED[case]:
         raise RuntimeError(f"prompt length changed for {case}: {fresh + cached}")
     count = timing["predicted_n"]
+    gaps.sort()
     return dict(
         client=index, start=start, end=end,
         first_ms=(first-start)*1000 if first else None,
         visible_ms=(visible-start)*1000 if visible else None,
+        p99_gap_ms=gaps[math.ceil(0.99*len(gaps))-1] if gaps else None,
+        max_gap_ms=gaps[-1] if gaps else None,
         total_ms=(end-start)*1000, finish=finish, generated=count,
         fresh=fresh, cached=cached,
         prefill_tps=per_second(fresh, timing["prompt_ms"]),
@@ -173,12 +211,18 @@ def measure(args, case, run, index, gate):
 def usage(before, after):
     """Report one idle-to-idle interval. Older servers lack some counters."""
     result = {}
-    for key in ("process_cpu_s", "expert_bytes", "kv_spill_written_bytes", "kv_staged_bytes"):
+    pauses = "thermal_pause_by_trigger_s"
+    if pauses in before and pauses in after:
+        result[pauses] = {k: v - before[pauses][k] for k, v in after[pauses].items()
+                          if k in before[pauses] and v >= before[pauses][k]}
+    for key in ("process_cpu_s", "expert_bytes", "kv_spill_written_bytes", "kv_staged_bytes",
+                "host_prefix_hits", "host_prefix_stores"):
         a, b = before.get(key), after.get(key)
         result[key] = b - a if a is not None and b is not None and b >= a else None
     for key in ("cpu_workers", "bulk_cpu_workers", "prefill_cpu_rows", "long_prefill_cpu_rows",
                 "mtp", "mtp_vocab", "mtp_adaptive",
                 "busy_cache", "vram_experts", "workspace_experts", "cpu_pacing", "gpu_pacing",
+                "prefix_cache_bytes", "host_prefix_bytes",
                 "kv_spill_gib", "kv_window", "kv_spill_bytes", "kv_index_bytes"):
         result[key] = after.get(key)
     return result
@@ -188,7 +232,8 @@ def replay(args, pool, case, run):
     clients = args.clients if case == "clients" else 1
     gate = threading.Barrier(clients)
     before = idle(args.base)
-    rows = list(pool.map(lambda i: measure(args, case, run, i, gate), range(clients)))
+    with replay_gpu.sample(args.gpu_card) as readings:
+        rows = list(pool.map(lambda i: measure(args, case, run, i, gate), range(clients)))
     after = idle(args.base)
     start = min(r["start"] for r in rows)
     seconds = max(r["end"] for r in rows) - start
@@ -205,6 +250,8 @@ def replay(args, pool, case, run):
                   thermal_pause_s=after.get("thermal_pause_s", 0) - before.get("thermal_pause_s", 0),
                   traffic=delta, usage=usage(before, after), peak_fan_rpm=after.get("peak_fan_rpm"),
                   sensors=after.get("sensors"), cpu=after.get("cpu_sensor"))
+    if readings:
+        report["gpu"] = replay_gpu.summarize(readings, start, start + seconds, count)
     started = f"{last:.1f} ms" if last is not None else "unavailable"
     cached = sum(r["cached"] for r in rows)
     print(f"{run} {case} first {started}, {count} tokens, {cached} cached, "
@@ -221,6 +268,11 @@ def summarize(rows, cases):
         for key in ("process_cpu_s", "expert_bytes"):
             values = [r["usage"][key] for r in runs]
             group[key] = statistics.median(values) if None not in values else None
+        if all("gpu" in r for r in runs):
+            for key in ("watts", "edge_c", "junction_c", "mem_c"):
+                group["gpu_" + key] = statistics.median(r["gpu"]["mean"][key] for r in runs)
+            values = [r["gpu"]["joules_per_token"] for r in runs]
+            group["gpu_j_per_token"] = statistics.median(values) if None not in values else None
         starts = [r["last_start_ms"] for r in runs if r["last_start_ms"] is not None]
         group["last_start_ms"] = statistics.median(starts) if starts else None
         requests = [r for batch in runs for r in batch["requests"]]
@@ -229,6 +281,8 @@ def summarize(rows, cases):
             fields += ["prefill_pause_ms", "decode_pause_ms", "active_prefill_tps", "active_decode_tps"]
         if requests and all("tokens_per_pass" in r for r in requests):
             fields += ["tokens_per_pass", "decode_pass_ms"]
+        if requests and all("p99_gap_ms" in r for r in requests):
+            fields += ["p99_gap_ms", "max_gap_ms"]
         for k in fields:
             values = [r[k] for r in requests if r[k] is not None]
             group[k] = statistics.median(values) if values else None
@@ -264,10 +318,10 @@ def run_series(args, pool):
                 raise ValueError(f"{case} reused a prefix. Pick a new run ID or start a fresh server.")
             rows.append(result)
         i += 1
-        if args.duration_s is not None:
+        if args.duration_s is not None or args.cases == ["queue"]:
             elapsed = time.monotonic() - start
             rows[-1]["wall_end_s"] = elapsed
-            if elapsed >= args.duration_s:
+            if args.duration_s is not None and elapsed >= args.duration_s:
                 break
     return rows
 
@@ -276,20 +330,28 @@ def sustained(rows):
     seconds = rows[-1]["wall_end_s"]
     requests = [r for batch in rows for r in batch["requests"]]
     tokens = sum(r["generated"] for r in requests)
-    return dict(bursts=len(rows), requests=len(requests), generated=tokens,
-                wall_s=seconds, combined_tps=tokens/seconds,
-                thermal_pause_s=sum(r["thermal_pause_s"] for r in rows))
+    result = dict(bursts=len(rows), requests=len(requests), generated=tokens,
+                  wall_s=seconds, combined_tps=tokens/seconds,
+                  thermal_pause_s=sum(r["thermal_pause_s"] for r in rows))
+    key = "thermal_pause_by_trigger_s"
+    parts = [r.get("usage", {}).get(key, {}) for r in rows]
+    if parts[0] and all(p.keys() == parts[0].keys() for p in parts):
+        result[key] = {k: sum(p[k] for p in parts) for k in parts[0]}
+    return result
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", default="http://127.0.0.1:8080")
+    parser.add_argument("--gpu-card", type=int, metavar="N",
+                        help="sample power and temperatures of local /sys/class/drm/cardN")
     parser.add_argument("--cases", choices=CASES, nargs="+",
-                        help="1m requires --context 1048576 and is excluded by default")
+                        help="optional cases include 1m (needs --context 1048576) and "
+                             "queue (single-client coding, try --tokens 8192)")
     length = parser.add_mutually_exclusive_group()
     length.add_argument("--rounds", type=int)
     length.add_argument("--duration-s", type=int,
-                        help="run back-to-back client bursts for this many seconds, finishing the last burst")
+                        help="repeat clients or queue for this many seconds, finishing the last burst")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--require-cold", action="store_true",
                       help="fail if any request restores a cached prefix")
@@ -302,10 +364,12 @@ def main():
     parser.add_argument("--no-lookup", action="store_true")
     parser.add_argument("--pause", type=float)
     args = parser.parse_args()
+    if args.gpu_card is not None and args.gpu_card < 0:
+        parser.error("--gpu-card needs a nonnegative card number")
     if args.duration_s is not None:
-        if args.duration_s <= 0 or args.cases not in (None, ["clients"]) or args.pause:
-            parser.error("--duration-s needs positive seconds, only the clients case and zero pause")
-        args.cases, args.pause = ["clients"], 0
+        if args.duration_s <= 0 or args.cases not in (None, ["clients"], ["queue"]) or args.pause:
+            parser.error("--duration-s needs positive seconds, either clients or queue and zero pause")
+        args.cases, args.pause = args.cases or ["clients"], 0
     else:
         args.cases = args.cases or DEFAULT_CASES
         args.rounds = 1 if args.rounds is None else args.rounds
@@ -324,14 +388,18 @@ def main():
         parser.error("the 1m prompt leaves space for at most 128 output tokens")
     opts = vars(args).copy()
     opts.pop("base")
+    if args.gpu_card is None:
+        opts.pop("gpu_card")
     with concurrent.futures.ThreadPoolExecutor(args.clients) as pool:
         try:
             rows = run_series(args, pool)
-        except ValueError as exc:
+        except (ValueError, OSError) as exc:
             parser.error(str(exc))
     report = dict(engine=health, options=opts, medians=summarize(rows, args.cases),
                   measurements=rows)
-    if args.duration_s is not None:
+    if args.gpu_card is not None:
+        report["gpu"] = replay_gpu.total(rows)
+    if "wall_end_s" in rows[-1]:
         report["sustained"] = sustained(rows)
     json.dump(report, sys.stdout, indent=2, allow_nan=False)
     print()

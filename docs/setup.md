@@ -79,6 +79,16 @@ Check for `"status":"ok"`, version `0.1.0` and `"precision_profile":"fast"` in t
 
 The default context limit is **65,536 tokens per conversation**, including the formatted prompt and reply. Set `--context` up to 1,048,576 to change it. The AM4 launcher's 16,384-token batch is the largest chunk processed at once. Longer prompts use several chunks. At a million tokens (1,048,576), the KV cache alone needs 10 GiB or 11.25 GiB with the draft head. Pages grow on demand and share VRAM with other conversations and experts. As the cache grows the server can release GPU expert slots, which can slow generation.
 
+### Keeping inactive prompts in RAM
+
+The GPU prefix cache retains up to 24 checkpoints within `MOEON_CACHE_MIB`. To keep more experts in VRAM while reusing older prompts, leave the GPU cache small and add an optional second tier with `MOEON_HOST_CACHE_MIB`. It can hold up to 64 checkpoints and accepts 0–8,192 MiB of pinned system RAM. The default is zero. Allow enough free RAM for the model, live KV spill and this extra cache.
+
+```sh
+MOEON_CACHE_MIB=512 MOEON_HOST_CACHE_MIB=7680 sh examples/am4-xtx.sh
+```
+
+The server saves displaced checkpoints or entries too large for the GPU cache to this tier when space permits. A hit can require copying pages back over PCIe. Check `prefix_cache_bytes`, `host_prefix_bytes`, `host_prefix_hits`, `host_prefix_stores` and `vram_experts` in `/stats`. Changing expert residency can change which jobs run on the CPU and affect generated text. [Live KV spill](#keeping-older-live-kv-pages-in-ram) has its own budget.
+
 ### Optional multi-token prediction
 
 For speculative decoding, download the [Unsloth Q8_0 draft head](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF/blob/230bd63684ec5070de38c6feecec8ce2767de429/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf) outside the shard directory. Its SHA-256 is `634a6f417421b99bc16e02e1844e55b352406de3adbbd84e4df6fbb536ba69ce`. Set this before launching the server. Keep `MOEON_MODEL` pointed at the original shards.
@@ -232,7 +242,9 @@ During large prefills, Moeon limits queued GPU work between checks and starts co
 
 **Optional adaptive pacing.** Start with `MOEON_ADAPTIVE_PACING=1 sh examples/am4-xtx.sh` to add checkpoints in batches over 2,048 rows. They begin 6 °C below the prefill threshold and also apply when the fan reading is zero or unavailable. Cooling and stop thresholds stay the same. The option is off by default and has no effect in quiet mode or an FP32 build. In `/stats`, `gpu_pacing.adaptive` reports whether the option is enabled. See the [stress test](handoff.md#adaptive-thermal-pacing) for the throughput cost.
 
-You can lower either target at startup. `MOEON_JUNCTION_C` accepts whole degrees from 65 to 90 °C. For targets below 90 °C, large prefills pause 3 °C below the target with the fans running. For example, the [full-window check](#retaining-a-million-token-conversation) used `MOEON_JUNCTION_C=82`, which starts cooling at 79 °C during large prefills with the fans running. `MOEON_CPU_TARGET_C` accepts values from 60 to 85 °C.
+You can lower the targets at startup. `MOEON_JUNCTION_C` accepts whole degrees from 65 to 90 °C. For targets below 90 °C, large prefills pause 3 °C below the target with the fans running. For example, the [full-window check](#retaining-a-million-token-conversation) used `MOEON_JUNCTION_C=82`, which starts cooling at 79 °C during large prefills with the fans running. `MOEON_CPU_TARGET_C` accepts values from 60 to 85 °C.
+
+`MOEON_VRAM_C` accepts whole degrees from 65 to 83 °C and requires the GPU sensor labeled `mem`. The default is 83 °C. Quiet mode caps this target at 72 °C. Memory must cool below the target minus 1 °C before work resumes. Check the sensor's resolution when tuning this value. On a card reporting even degrees, lowering the target from 83 to 82 °C starts cooling at 82 instead of 84 °C. Both settings resume at 80 °C or lower.
 
 For quieter operation, `MOEON_QUIET=1` selects [lower thresholds](performance.md#quiet-operation) and adds rest periods based on current temperatures and fan speed.
 
@@ -246,9 +258,11 @@ Run this in another terminal while the server is running.
 curl -fsS http://127.0.0.1:8080/stats
 ```
 
-`gpu_pacing.junction_c` and `gpu_pacing.prefill_junction_c` show the effective hotspot thresholds at the last fan reading. `gpu_pacing.stop_c` applies to every monitored GPU sensor. `cpu_pacing` shows the CPU thresholds when CPU monitoring is enabled.
+`gpu_pacing.junction_c` and `gpu_pacing.prefill_junction_c` show the effective hotspot thresholds at the last fan reading. `gpu_pacing.vram_c` gives the memory threshold. `gpu_pacing.stop_c` applies to every monitored GPU sensor. `cpu_pacing` shows the CPU thresholds when CPU monitoring is enabled.
 
 Look for `sensors` and `cpu_sensor` (current and peak temperatures), `fan_rpm`, `peak_fan_rpm` and `thermal_pause_s` (cumulative seconds). For a single response, `timings.prompt_pause_ms` measures cooling up to the first token and `timings.predicted_pause_ms` measures cooling afterward. Concurrent requests can share a pause. For a batch, compare `thermal_pause_s` before and after the batch.
+
+`thermal_pause_by_trigger_s` counts each pause once. The initial reading determines its category (`junction`, `mem`, `edge`, `other_gpu` or `cpu`). Simultaneous triggers go in `multiple`. A second sensor can keep the engine waiting after the initial trigger cools. The separate `quiet` counter measures proportional rest periods. [HTTP replay](../tools/replay.py) reports the change in each counter from the start to the end of a batch under `usage`.
 
 ## Troubleshooting
 
