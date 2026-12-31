@@ -312,17 +312,44 @@ KERNEL WG256 void index_long_counts(Args a){index_parts<1>(a);}
 KERNEL WG256 void index_long_offsets(Args a){index_merge<true>(a);}
 KERNEL WG256 void index_long_emit(Args a){index_parts<2>(a);}
 
+// Exclusive prefix over 256 columns. DPP shifts stay within each group
+// of 16 lanes. Lane 15 supplies the carry to the upper half of the wave.
+// Only the first 8 waves publish totals. During emission all four sets
+// of 256 threads have the same column counts and can reuse those totals.
+DEVICE u32 cached_prefix(u32 input,u32* sums){
+    const u32 lane=tid()%32, wave=tid()/32;
+    u32 value=input;
+    value+=__builtin_amdgcn_update_dpp(0,(int)value,0x111,15,15,true);
+    value+=__builtin_amdgcn_update_dpp(0,(int)value,0x112,15,15,true);
+    value+=__builtin_amdgcn_update_dpp(0,(int)value,0x114,15,15,true);
+    value+=__builtin_amdgcn_update_dpp(0,(int)value,0x118,15,15,true);
+    u32 carry=__builtin_amdgcn_readlane(value,15);
+    if(lane>=16)value+=carry;
+    if(lane==31 && wave<8)sums[wave]=value;
+    sync_lds();
+    u32 out=value-input;
+    #pragma unroll
+    for(u32 i=0;i<8;i++)if(i<wave%8)out+=sums[i];
+    return out;
+}
+
 // Keep one query in registers for all four radix passes and emission.
 // Split each reference lane's strided walk into four consecutive pieces.
 // The score stride can be larger than the live range of this stripe.
 // For a prefiltered row, keys are already arranged in reference
 // visitation order, transposed into 256-wide stripes. Return the
 // threshold as well as the positions so the caller can check omissions.
-template<int Items,bool Filtered=false>
+template<int Items,bool Filtered=false,int Banks=8>
 DEVICE u32 rank_cached(u32 n,const u32 GLOBAL* keys,u32 GLOBAL* dst,
                        const u32 GLOBAL* ids=nullptr){
     static_assert(Items<=64);
-    SHARED u32 count[8][256], prefix, remaining, sums[32], offset[256];
+    static_assert(Banks==8 || Banks==16 || Banks==32);
+    // Nearby ordered scores often share their leading byte. Give adjacent
+    // lanes separate histograms and offset each row by a word in LDS.
+    // The shortest and filtered variants retain the smaller histogram.
+    constexpr bool striped=Banks>8;
+    SHARED u32 count[Banks][256+striped], prefix, remaining, matches, sums[8];
+    const u32 bucket=striped?tid()%Banks:(tid()/32)%Banks;
     const u32 col=tid()%256, part=tid()/256;
     const u32 first=col+256*part*Items;
     const u32 rank=Filtered?(col*4+part)*Items:first;
@@ -336,33 +363,40 @@ DEVICE u32 rank_cached(u32 n,const u32 GLOBAL* keys,u32 GLOBAL* dst,
     u32 mask=0;
     #pragma unroll 1
     for(int shift=24;shift>=0;shift-=8){
-        count[part][col]=count[part+4][col]=0;
+        #pragma unroll
+        for(int bank=0;bank<Banks;bank+=4)count[part+bank][col]=0;
         sync_lds();
         u32 seek=prefix, need=remaining;
         #pragma unroll
         for(int i=0;i<Items;i++){
             if((v[i]&mask)==seek && rank+step*i<n)
-                __atomic_fetch_add(count[(tid()/32)%8]+((v[i]>>shift)&255),1u,__ATOMIC_RELAXED);
+                __atomic_fetch_add(count[bucket]+((v[i]>>shift)&255),1u,__ATOMIC_RELAXED);
         }
         sync_lds();
         u32 bin=255-col,total=0;
         if(!part){
             #pragma unroll
-            for(int bank=0;bank<8;bank++)total+=count[bank][bin];
+            for(int bank=0;bank<Banks;bank++)total+=count[bank][bin];
         }
-        u32 higher=earlier(total,sums);
+        u32 higher=cached_prefix(total,sums);
         if(higher<need && higher+total>=need){
             prefix=seek|(bin<<shift);
             remaining=need-higher;
+            if constexpr(!Filtered)matches=total;
         }
         mask|=255u<<shift;
         sync_lds();
+        // A unique prefix identifies the cutoff key. No lower byte can
+        // change its rank. The filtered path must return the full score
+        // to certify omitted keys, so it always finishes all four bytes.
+        if constexpr(!Filtered)if(shift && matches==1)break;
     }
     // At most 2,047 keys beat the threshold. An exclusive prefix for
     // any live key has at most 65,535 ties, even on an all-equal row.
     u32 threshold=prefix,counts=0;
     #pragma unroll
     for(int i=0;i<Items;i++){
+        if constexpr(!Filtered)v[i]&=mask;
         counts+=(v[i]>threshold)+((v[i]==threshold && rank+step*i<n)<<16);
     }
     count[part][col]=counts;
@@ -374,10 +408,7 @@ DEVICE u32 rank_cached(u32 n,const u32 GLOBAL* keys,u32 GLOBAL* dst,
         total+=c;
         if(i<part)local+=c;
     }
-    u32 previous=earlier(total,sums);
-    if(!part)offset[col]=previous;
-    sync_lds();
-    u32 before=offset[col]+local;
+    u32 before=cached_prefix(total,sums)+local;
     u32 base=before&65535, tie=2048-remaining+(before>>16);
     #pragma unroll
     for(int i=0;i<Items;i++){
@@ -388,7 +419,7 @@ DEVICE u32 rank_cached(u32 n,const u32 GLOBAL* keys,u32 GLOBAL* dst,
     return threshold;
 }
 
-template<int Items> DEVICE void choose_cached(Args a){
+template<int Items,int Banks=8> DEVICE void choose_cached(Args a){
     const u32 t=gx();
     Row r=a.at<Row>(1)[t];
     Sequence s=a.at<Sequence>(0)[r.sequence];
@@ -396,18 +427,26 @@ template<int Items> DEVICE void choose_cached(Args a){
     if(n<=2048)return;
     const auto keys=a.at<u32>(2)+t*a.n[0];
     auto dst=a.at<u32>(3)+2048*t;
-    rank_cached<Items>(n,keys,dst);
+    rank_cached<Items,false,Banks>(n,keys,dst);
 }
 KERNEL __attribute__((amdgpu_flat_work_group_size(1024,1024)))
 void index_cached4(Args a){choose_cached<4>(a);}
 KERNEL __attribute__((amdgpu_flat_work_group_size(1024,1024)))
-void index_cached8(Args a){choose_cached<8>(a);}
+void index_cached5(Args a){choose_cached<5,16>(a);}
 KERNEL __attribute__((amdgpu_flat_work_group_size(1024,1024)))
-void index_cached18(Args a){choose_cached<18>(a);}
+void index_cached8(Args a){choose_cached<8,16>(a);}
 KERNEL __attribute__((amdgpu_flat_work_group_size(1024,1024)))
-void index_cached32(Args a){choose_cached<32>(a);}
+void index_cached12(Args a){choose_cached<12,16>(a);}
 KERNEL __attribute__((amdgpu_flat_work_group_size(1024,1024)))
-void index_cached64(Args a){choose_cached<64>(a);}
+void index_cached16(Args a){choose_cached<16,16>(a);}
+KERNEL __attribute__((amdgpu_flat_work_group_size(1024,1024)))
+void index_cached18(Args a){choose_cached<18,16>(a);}
+KERNEL __attribute__((amdgpu_flat_work_group_size(1024,1024)))
+void index_cached24(Args a){choose_cached<24,16>(a);}
+KERNEL __attribute__((amdgpu_flat_work_group_size(1024,1024)))
+void index_cached32(Args a){choose_cached<32,32>(a);}
+KERNEL __attribute__((amdgpu_flat_work_group_size(1024,1024)))
+void index_cached64(Args a){choose_cached<64,32>(a);}
 
 // Adjacent queries in one sequence read the same historical index
 // keys. Keep the four heads and the original FP32 accumulation order.

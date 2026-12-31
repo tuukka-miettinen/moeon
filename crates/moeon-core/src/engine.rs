@@ -3940,16 +3940,21 @@ fn all_finite(row: &[f32]) -> bool {
         < f32::INFINITY.to_bits()
 }
 
-// A cached workgroup holds 1,024 scores per item. At high query counts
-// the smaller streaming workgroup wins on short rows.
+// A cached workgroup holds 1,024 scores per item. Limit unused registers
+// on short histories. For many short queries a smaller workgroup can run
+// more rows at once without storing the scores in registers.
 fn index_selector(queries: usize, visible: usize) -> &'static str {
     match visible {
         ..=8192 if queries > 64 => "index_bank8",
         0..=4096 => "index_cached4",
-        4097..=8192 => "index_cached8",
-        8193..=18432 => "index_cached18",
-        18433..=32768 => "index_cached32",
-        32769..=65536 if queries <= 64 => "index_cached64",
+        4097..=5120 => "index_cached5",
+        5121..=8192 => "index_cached8",
+        8193..=12288 => "index_cached12",
+        12289..=16384 => "index_cached16",
+        16385..=18432 => "index_cached18",
+        18433..=24576 => "index_cached24",
+        24577..=32768 => "index_cached32",
+        32769..=65536 => "index_cached64",
         _ if queries <= 64 => "index_bank32",
         _ => "index_bank8",
     }
@@ -4085,21 +4090,23 @@ mod tests {
     #[test]
     fn cached_index_covers_the_last_visible_key() {
         for queries in [1, 16, 64, 65, 4096] {
-            for items in [4, 8, 18, 32, 64] {
-                for visible in [1024 * items - 1, 1024 * items, 1024 * items + 1] {
-                    let name = index_selector(queries, visible);
-                    if let Some(size) = name.strip_prefix("index_cached") {
-                        let capacity = size.parse::<usize>().unwrap() * 1024;
-                        assert!(visible <= capacity && capacity <= 65536);
-                    } else if queries <= 64 {
-                        assert_eq!(name, "index_bank32");
-                        assert!(visible > 65536);
-                    } else {
-                        assert_eq!(name, "index_bank8");
-                    }
+            let mut first = 2049;
+            for items in [4, 5, 8, 12, 16, 18, 24, 32, 64] {
+                let last = 1024 * items;
+                let cached = format!("index_cached{items}");
+                let name = if queries > 64 && last <= 8192 {
+                    "index_bank8"
+                } else {
+                    &cached
+                };
+                for visible in [first, last - 1, last] {
+                    assert_eq!(index_selector(queries, visible), name);
                 }
+                first = last + 1;
             }
         }
+        assert_eq!(index_selector(64, 65537), "index_bank32");
+        assert_eq!(index_selector(65, 65537), "index_bank8");
     }
 
     #[test]

@@ -13,6 +13,7 @@ fn main() -> Result<()> {
     let dev = Device::open()?;
     let mut monitor = Monitor::new(&dev.info.pci)?;
     check_current(&dev)?;
+    check_cutoff(&dev)?;
     let mut seed = 417u32;
     let mut rng = || {
         seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -67,15 +68,25 @@ fn main() -> Result<()> {
         (319, 16360, true),
         (501, 16513, false),
         (3, 4096, false),
+        (3, 4097, true),
         (3, 4168, false),
+        (2, 5120, false),
+        (2, 5121, true),
         (8, 8192, false),
         (2, 8193, true),
+        (3, 12288, false),
+        (2, 12289, true),
         (1, 16384, false),
         (3, 16381, false),
+        (3, 16385, true),
         (3, 16730, false),
         (2, 18432, false),
         (3, 18433, true),
+        (3, 24576, false),
+        (64, 24577, true),
+        (65, 24577, false),
         (3, 32769, false),
+        (65, 32769, true),
         (1, 65536, false),
         (3, 65536, true),
         (2, 65537, false),
@@ -160,8 +171,12 @@ fn main() -> Result<()> {
         }
         if let Some((_, name)) = [
             (4096, "index_cached4"),
+            (5120, "index_cached5"),
             (8192, "index_cached8"),
+            (12288, "index_cached12"),
+            (16384, "index_cached16"),
             (18432, "index_cached18"),
+            (24576, "index_cached24"),
             (32768, "index_cached32"),
             (65536, "index_cached64"),
         ]
@@ -375,6 +390,47 @@ fn main() -> Result<()> {
             ));
         }
         println!("{count}x{len} ties={tied} match, µs {}", results.join(" "));
+    }
+    Ok(())
+}
+
+// Make the 2,048th key unique on each successive byte. Position zero
+// has nonzero low bytes and must follow every higher key in the output.
+fn check_cutoff(dev: &Device) -> Result<()> {
+    const STRIDE: usize = 4112;
+    let seq = dev.upload(&[0u64, 0, 4 << 32, 4096])?;
+    let rows = dev.upload(&[[0u32, 0], [0, 1], [0, 2], [0, 3]])?;
+    let mut keys = vec![u32::MAX; 4 * STRIDE];
+    let cutoff = 0x8080_8080;
+    for (i, row) in keys.as_chunks_mut::<STRIDE>().0.iter_mut().enumerate() {
+        let step = 1 << (24 - 8 * i);
+        row[0] = cutoff;
+        row[1..2048].fill(cutoff + step);
+        row[2048..4097 + i].fill(cutoff - step);
+    }
+    let scores = dev.upload(&keys)?;
+    let mut result = vec![u32::MAX; 4 * 2048];
+    let dst = dev.upload(&result)?;
+    // SAFETY: Each causal row fits the padded stride and has a full
+    // output slice. Cached selection reads no page data.
+    unsafe {
+        dev.run(
+            "index_cached5",
+            [4, 1, 1],
+            1024,
+            Launch::args(
+                &[seq.addr(), rows.addr(), scores.addr(), dst.addr()],
+                &[STRIDE as u32],
+            ),
+        )?;
+    }
+    dev.sync()?;
+    dst.read(0, &mut result)?;
+    let mut expected: Vec<u32> = (1..2048).collect();
+    expected.sort_by_key(|j| j % 256);
+    expected.push(0);
+    for (i, row) in result.as_chunks::<2048>().0.iter().enumerate() {
+        ensure!(row.as_slice() == expected, "wrong cutoff order at byte {i}");
     }
     Ok(())
 }
