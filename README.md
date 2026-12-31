@@ -2,6 +2,8 @@
 
 **Moeon is an always-on Linux inference server in Rust for concurrent coding agents on AMD hardware.** It runs the 49.7 GiB [NemoChonk Nano 95B A7B](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) ([Uncensored `MXFP4_MOE` GGUF](docs/setup.md#get-the-model)) checkpoint on one 24 GiB Radeon RX 7900 XTX (`gfx1100`) by splitting routed experts and older KV pages between VRAM and system RAM. [Pi and Hermes](docs/agents.md) can share the server, stream replies, call tools, send screenshots and reuse conversation history up to **1,048,576 tokens**.
 
+Run `moeon` to serve the default Uncensored checkpoint or `moeon --model nemochonk-original` to serve the [original NemoChonk](docs/setup.md#original-nemochonk). One process serves one checkpoint. Clients use the OpenAI model ID `nemochonk` for both.
+
 [Speed](#speed-on-am4) · [Concurrency & reliability](#concurrency-and-always-on-serving) · [Thermal protection](#built-in-thermal-management) · [Accuracy](#numerical-accuracy) · [Long context](#cached-edits-and-long-context) · [Quick start](#quick-start) · [24/7 service](#running-247-on-linux) · [Design](docs/design.md) · [v0.1.0 preview](CHANGELOG.md)
 
 ## Speed on AM4
@@ -82,6 +84,8 @@ target/release/moeon devices --check
 target/release/moeon inspect nemochonk
 sh examples/am4-xtx.sh --port 8080
 ```
+
+For a direct foreground server, run `target/release/moeon` from the checkout. After installing the binary on your PATH, just run `moeon`. The [AM4 launcher](docs/setup.md#start-the-server) applies the benchmark settings and accepts the same `--model` option. The performance figures above use Uncensored.
 
 Keep the unauthenticated API on `127.0.0.1`. Verify `/health` (`0.1.0`) and a reply of `4`:
 

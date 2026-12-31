@@ -47,6 +47,7 @@ const MAX_CACHE_MIB: usize =
     (WINDOW_BYTES + WINDOW_BYTES / 5 + STATE_BYTES).next_power_of_two() >> 20;
 #[derive(Clone)]
 struct Shared {
+    checkpoint: &'static str,
     queue: mpsc::Sender<Job>,
     tok: Arc<Tokenizer>,
     text: Arc<Mutex<ToolCache>>,
@@ -132,7 +133,7 @@ async fn health(State(a): State<Shared>) -> Response {
         .unwrap_or((a.hot * 28) as u64);
     Json(json!({"status":"ok","engine":"moeon","version":VERSION,
         "precision_profile":a.precision_profile,"vision":a.album.is_some(),
-        "model":"nemochonk","max_ctx":a.context,"slots":a.slots,
+        "model":"nemochonk","checkpoint":a.checkpoint,"max_ctx":a.context,"slots":a.slots,
         "vram_experts":capacity,"configured_experts":a.hot*28,"total_experts":512*28}))
     .into_response()
 }
@@ -293,13 +294,14 @@ pub async fn serve(
                     engine.monitor.clone(),
                     engine.precision_profile(),
                     engine.image_format(),
+                    engine.checkpoint,
                 )));
                 let result = Worker::new(engine, slots, cache_mib << 20, host_mib << 20, shared)
                     .run(rx, profile_out.as_deref());
                 let _ = end.send(());
                 result
             })?;
-    let (tok, probe, precision_profile, format) = loaded
+    let (tok, probe, precision_profile, format, checkpoint) = loaded
         .await
         .context("GPU worker stopped during startup")??;
     let serial = SystemTime::now()
@@ -307,6 +309,7 @@ pub async fn serve(
         .unwrap_or_default()
         .as_micros() as u64;
     let state = Shared {
+        checkpoint,
         queue,
         status,
         probe: Arc::new(probe),
@@ -329,7 +332,7 @@ pub async fn serve(
         .layer(DefaultBodyLimit::max(16 << 20))
         .with_state(state);
     eprintln!(
-        "moeon {VERSION} · nemochonk · {precision_profile} · {slots} slots · http://{addr}/v1"
+        "moeon {VERSION} · {checkpoint} · {precision_profile} · {slots} slots · http://{addr}/v1"
     );
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {

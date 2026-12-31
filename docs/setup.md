@@ -7,7 +7,7 @@ Extract the source archive or use a checkout of the version you want to test. Ru
 - Linux x86-64, a 24 GiB RX 7900 XTX (gfx1100) visible to HIP, and at least 50 GiB of available host RAM. The AM4 profile uses AVX2, FMA and F16C. The test machine has a Ryzen 7 5700X and 96 GiB of DDR4-3200.
 - Access to `/dev/kfd`, the GPU render node, AMD GPU temperature sensors and the Ryzen `k10temp` sensor.
 - Rust 1.90 or later with Cargo, HIP, and Clang and LLD with AMDGPU support. A fresh v0.1.0 source export built successfully with both Rust 1.90.0 and 1.99.1 on Ubuntu 26.04.1 with HIP 7.1 and Clang/LLD 21.1.8. The performance measurements use Rust 1.99.1. If detection fails, set `MOEON_CLANG`, `MOEON_LLD` and `MOEON_HIP` to the compiler, linker and `libamdhip64` library paths.
-- Both GGUF shards of **NemoChonk Nano 95B A7B Preview Uncensored MXFP4_MOE**. The download takes about 50 GiB on disk, separate from the RAM requirement. Keep other GGUFs outside the shard directory.
+- Both GGUF shards of **NemoChonk Nano 95B A7B Preview MXFP4_MOE**, either the default Uncensored release or the [original](#original-nemochonk). A standalone download takes about 50 GiB on disk, separate from the RAM requirement. Keep other GGUFs outside the shard directory.
 - The download and HTTP examples use `curl` and `sha256sum`. The optional demo and test scripts use the Python standard library. The tests ran on Python 3.14.4. Use Python 3.10 or later for replay comparisons.
 
 ## Get the model
@@ -36,6 +36,38 @@ manifest="$PWD/docs/nemochonk.sha256"
 (cd "$MOEON_MODEL" && sha256sum -c "$manifest")
 ```
 
+### Original NemoChonk
+
+The [original AtomicChat MXFP4_MOE pair](https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-GGUF/tree/2124c7d6cc46cd6d864b9b4816c8ddd9e735d923/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE) is a GGUF conversion of [Mistral's Nano 95B A7B Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview). Use one of the following installations.
+
+**If you already have the pinned Uncensored pair**, keep it and save about 49 GiB with the compact installer. Run this once with `MOEON_MODEL` pointing to the existing pair and a new destination directory.
+
+```sh
+export MOEON_ORIGINAL_MODEL="$HOME/models/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE"
+python3 tools/nemochonk_original.py "$MOEON_MODEL" "$MOEON_ORIGINAL_MODEL"
+```
+
+The installer reads the original headers and 100 Q8 output projections over HTTPS, and checks the full SHA-256 of both logical shards of each release. The other 948 tensors are byte-identical. The compact directory adds about 832 MiB and references the base through its `shared` symlink. Keep the Uncensored pair in place. The projection file alone is incomplete. Use the full download if you need to move the original independently.
+
+**For a standalone installation**, use an empty directory and verify both checksums before loading.
+
+```sh
+name=NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE
+export MOEON_ORIGINAL_MODEL="$HOME/models/$name"
+mkdir -p "$MOEON_ORIGINAL_MODEL"
+repo=https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-GGUF
+rev=2124c7d6cc46cd6d864b9b4816c8ddd9e735d923
+for part in 00001 00002
+do
+    file="$name-$part-of-00002.gguf"
+    curl -fL --retry 3 -C - -o "$MOEON_ORIGINAL_MODEL/$file" "$repo/resolve/$rev/$name/$file"
+done
+manifest="$PWD/docs/nemochonk-original.sha256"
+(cd "$MOEON_ORIGINAL_MODEL" && sha256sum -c "$manifest")
+```
+
+The two releases work with the same [Q8_0 draft head](#optional-multi-token-prediction) and [BF16 vision projector](#image-input).
+
 ## Build and verify
 
 ```sh
@@ -49,6 +81,19 @@ cargo run --release --locked --example smoke -- --long
 The smoke test checks generation, packed sessions, prefix restoration and retrieval beyond 2,048 tokens. For CPU tests after fetching the locked dependencies, run `MOEON_CPU_ONLY=1 cargo test --workspace --locked --offline`.
 
 ## Start the server
+
+Choose the checkpoint at startup. Run one of these commands with a release binary on your PATH, or use `target/release/moeon` from the checkout.
+
+| Command | Checkpoint |
+|---|---|
+| `moeon` | Uncensored by default |
+| `moeon --model nemochonk-original` | Original |
+| `moeon serve --model nemochonk-original --port 8081` | Original with custom server options |
+| `moeon inspect nemochonk-original` | Verify the original without starting a server |
+
+Explicit `--model-dir` wins, followed by `MOEON_MODEL` for `nemochonk` or `MOEON_ORIGINAL_MODEL` for `nemochonk-original`. Otherwise the CLI searches `~/opt/models` then `~/models` for the release's directory name. Existing `moeon serve nemochonk` commands remain valid. The binary runs in the foreground. Stop it with Ctrl+C before changing checkpoints. A restart clears the in-memory cache. `GET /health` reports the loaded `checkpoint`. Keep using `nemochonk` as the API model ID.
+
+For the AM4 settings, run the launcher below. Append `--model nemochonk-original` for the original checkpoint.
 
 ```sh
 sh examples/am4-xtx.sh --port 8080

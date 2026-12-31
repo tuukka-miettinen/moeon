@@ -155,6 +155,8 @@ struct Spare {
 }
 
 pub struct Engine {
+    /// Checkpoint selected at startup. The OpenAI client model ID stays stable.
+    pub checkpoint: &'static str,
     instance: std::rc::Rc<()>,
     pub(crate) dev: Device,
     model: Model,
@@ -504,6 +506,11 @@ impl Engine {
         config.check()?;
         config.resolve_prefill(std::env::var_os("MOEON_PREFILL"))?;
         let mut w = Weights::open(dir)?;
+        let checkpoint = if w.is_original() {
+            "nemochonk-original"
+        } else {
+            "nemochonk"
+        };
         let tokenizer = Arc::new(Tokenizer::from_gguf(&w.meta.tokens)?);
         if let Ok(info) = std::fs::read_to_string("/proc/meminfo")
             && let Some(n) = info
@@ -600,6 +607,7 @@ impl Engine {
             dev.free()? as f64 / 1073741824.
         );
         Ok(Self {
+            checkpoint,
             instance: std::rc::Rc::new(()),
             projector,
             spill: (config.kv_spill > 0)

@@ -8,6 +8,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod original;
+
 const MAX_STRING: usize = 4 << 20;
 const MAX_ARRAY: usize = 1 << 20;
 
@@ -265,6 +267,13 @@ pub struct Weights {
 impl Weights {
     /// Keep the GGUFs immutable for the lifetime of the process.
     pub fn open(dir: &Path) -> Result<Self> {
+        if dir.join(original::PROJECTIONS).try_exists()? {
+            return Self::open_original(dir);
+        }
+        Self::open_pair(dir)
+    }
+
+    fn open_pair(dir: &Path) -> Result<Self> {
         let mut paths = Vec::<PathBuf>::new();
         for entry in dir
             .read_dir()

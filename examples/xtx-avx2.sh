@@ -21,6 +21,7 @@ if [ "${1:-}" = bench ]; then
         --batch "${MOEON_BATCH:-4096}" --hot "${MOEON_HOT:-176}" "$@"
 fi
 
-exec "${MOEON_BIN:-target/release/moeon}" serve nemochonk \
+# Let the CLI choose the default or consume --model from the caller.
+exec "${MOEON_BIN:-target/release/moeon}" serve \
     --batch "${MOEON_BATCH:-4096}" --hot "${MOEON_HOT:-176}" \
     --cache-mib "${MOEON_CACHE_MIB:-512}" "$@"

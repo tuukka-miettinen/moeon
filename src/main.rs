@@ -26,8 +26,13 @@ struct KvOptions {
 #[derive(Subcommand)]
 enum Cmd {
     /// Serve OpenAI-compatible Chat Completions to Pi and Hermes.
+    #[command(visible_alias = "start")]
     Serve {
-        model: String,
+        /// Checkpoint name. Defaults to nemochonk (Uncensored).
+        model: Option<String>,
+        /// Equivalent to the positional name, e.g. --model nemochonk-original.
+        #[arg(long = "model", value_name = "NAME", conflicts_with = "model")]
+        selected: Option<String>,
         #[arg(long)]
         model_dir: Option<PathBuf>,
         /// BF16 NemoChonk vision projector. Overrides MOEON_MMPROJ.
@@ -101,16 +106,54 @@ enum Cmd {
 }
 
 fn model_path(model: &str, explicit: Option<PathBuf>) -> Result<PathBuf> {
-    ensure!(model == "nemochonk", "the supported model is nemochonk");
-    explicit
-        .or_else(|| std::env::var_os("MOEON_MODEL").map(PathBuf::from))
-        .context("set MOEON_MODEL or pass --model-dir pointing to the two GGUF shards")
+    let (var, folder) = match model {
+        "nemochonk" => (
+            "MOEON_MODEL",
+            "NemoChonk-Nano-95B-A7B-Preview-Uncensored-MXFP4_MOE",
+        ),
+        "nemochonk-original" => (
+            "MOEON_ORIGINAL_MODEL",
+            "NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE",
+        ),
+        _ => anyhow::bail!("expected nemochonk or nemochonk-original, got {model}"),
+    };
+    let path = explicit
+        .or_else(|| std::env::var_os(var).map(PathBuf::from))
+        .or_else(|| {
+            let home = PathBuf::from(std::env::var_os("HOME")?);
+            ["opt/models", "models"]
+                .into_iter()
+                .map(|p| home.join(p).join(folder))
+                .find(|p| p.is_dir())
+        })
+        .with_context(|| format!("set {var} or pass --model-dir for {model}"))?;
+    if model == "nemochonk-original" {
+        ensure!(
+            Weights::open(&path)?.is_original(),
+            "nemochonk-original requires the original Nano 95B A7B Preview MXFP4_MOE checkpoint"
+        );
+    }
+    Ok(path)
+}
+
+// Keep the low-level subcommands while allowing a direct server launch.
+fn command(mut args: Vec<std::ffi::OsString>) -> Cli {
+    if args.len() == 1
+        || args
+            .get(1)
+            .and_then(|a| a.to_str())
+            .is_some_and(|s| s == "--model" || s.starts_with("--model="))
+    {
+        args.insert(1, "serve".into());
+    }
+    Cli::parse_from(args)
 }
 
 fn main() -> Result<()> {
-    match Cli::parse().cmd {
+    match command(std::env::args_os().collect()).cmd {
         Cmd::Serve {
             model,
+            selected,
             model_dir,
             mmproj,
             host,
@@ -124,6 +167,7 @@ fn main() -> Result<()> {
             cache_mib,
             profile_out,
         } => {
+            let model = model.or(selected).unwrap_or_else(|| "nemochonk".into());
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
@@ -224,7 +268,7 @@ fn main() -> Result<()> {
                 .map(|t| t.size)
                 .sum::<usize>();
             println!(
-                "{}\n2 shards, {} tensors, {:.2} GiB total, {:.2} GiB MXFP4\n28 routed layers, 10 of 512 experts per token, {} tokens in vocabulary",
+                "{}\n2 shards, {} tensors, {:.2} GiB mapped, {:.2} GiB MXFP4\n28 routed layers, 10 of 512 experts per token, {} tokens in vocabulary",
                 w.meta
                     .text
                     .get("general.name")
@@ -252,6 +296,47 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_defaults_and_explicit_models() {
+        for args in [
+            vec!["moeon"],
+            vec!["moeon", "serve"],
+            vec!["moeon", "start"],
+            vec!["moeon", "serve", "nemochonk"],
+            vec!["moeon", "serve", "--model", "nemochonk-original"],
+            vec!["moeon", "start", "nemochonk-original"],
+            vec!["moeon", "--model", "nemochonk-original"],
+            vec!["moeon", "--model=nemochonk-original"],
+        ] {
+            let original = args.last().unwrap().ends_with("nemochonk-original");
+            let Cmd::Serve {
+                model, selected, ..
+            } = command(args.into_iter().map(Into::into).collect()).cmd
+            else {
+                panic!("expected serve");
+            };
+            assert_eq!(
+                model.or(selected).as_deref().unwrap_or("nemochonk"),
+                if original {
+                    "nemochonk-original"
+                } else {
+                    "nemochonk"
+                }
+            );
+        }
+        assert!(
+            Cli::try_parse_from([
+                "moeon",
+                "serve",
+                "nemochonk",
+                "--model",
+                "nemochonk-original"
+            ])
+            .is_err()
+        );
+        assert!(model_path("unknown", Some(".".into())).is_err());
+    }
 
     #[test]
     fn prompt_arithmetic_only_applies_to_whole_model_runs() {
