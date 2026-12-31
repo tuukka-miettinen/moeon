@@ -121,7 +121,7 @@ WantedBy=multi-user.target
 
 ## Development
 
-Moeon started as an MIT implementation when [Pyroclast](https://github.com/AlienTekOrigin/Pyroclast) used a non-commercial license and considered a CLA 1.0 setup allowing the creator to sell commercial licenses. Since Pyroclast switched to MIT—and Moeon adapts its MIT-licensed Pixtral vision preprocessing ([notice](third_party/Pyroclast-LICENSE))—this repository stays focused on **AM4/DDR4 and headless, thermally managed 24/7 Linux home servers** on a single RX 7900 XTX.
+Moeon started as an MIT-licensed implementation when [Pyroclast](https://github.com/AlienTekOrigin/Pyroclast) used a non-commercial license and was considering a closed commercial license. Pyroclast has since switched to MIT, and Moeon adapts its Pixtral vision preprocessing ([notice](third_party/Pyroclast-LICENSE)). Today, this repository stays focused on **AM4/DDR4 and headless, thermally managed 24/7 Linux home servers** on a single RX 7900 XTX.
 
 With inputs, settings and expert placement fixed, speed changes must reproduce every FP32 logit, greedy choice and draft proposal in [each profile’s replay](docs/optimizations.md#between-optimizations). Numerical corrections require [>= 99% top-1 agreement, mean KL <= 0.0005 nats and a paired loss check](docs/precision.md#accuracy-requirements). Validated on `gfx1100` + NemoChonk `MXFP4_MOE`; see the [AM4 handoff](docs/handoff.md) and [v0.1.0 limits](CHANGELOG.md#limits).
 
