@@ -40,6 +40,9 @@ fn pool_sizes(physical: Option<usize>, available: usize) -> (usize, usize) {
 
 pub(super) fn workers() -> (usize, usize) {
     let available = std::thread::available_parallelism().map_or(1, usize::from);
+    if cfg!(windows) {
+        return pool_sizes(None, available);
+    }
     let physical = fs::read_to_string("/proc/thread-self/status")
         .ok()
         .and_then(|status| {

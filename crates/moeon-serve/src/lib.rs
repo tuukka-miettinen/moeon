@@ -82,6 +82,20 @@ fn refresh(old: &mut Value, now: &Value) {
 // Read the same sysfs files even when the inference worker is asleep.
 // Keep the peaks observed by the worker during and between requests.
 fn refresh_sensors(status: &mut Value, mut probe: Monitor) {
+    status["thermal_monitoring"] = json!(probe.monitored());
+    if !probe.monitored() {
+        status["sensors"] = json!([]);
+        for field in [
+            "fan_rpm",
+            "peak_fan_rpm",
+            "gpu_pacing",
+            "cpu_pacing",
+            "cpu_sensor",
+        ] {
+            status[field] = Value::Null;
+        }
+        return;
+    }
     if let Err(e) = probe.read() {
         status["sensor_error"] = json!(e.to_string());
         return;
@@ -134,7 +148,7 @@ async fn health(State(a): State<Shared>) -> Response {
         .as_u64()
         .unwrap_or((a.hot * 28) as u64);
     Json(json!({"status":"ok","engine":"moeon","version":VERSION,
-        "precision_profile":a.precision_profile,"vision":a.album.is_some(),
+        "precision_profile":a.precision_profile,"vision":a.album.is_some(),"thermal_monitoring":a.probe.monitored(),
         "model":"nemochonk","checkpoint":a.checkpoint,"vibe":a.vibe.is_some(),"max_ctx":a.context,"slots":a.slots,
         "vram_experts":capacity,"configured_experts":a.hot*28,"total_experts":512*28}))
     .into_response()
@@ -368,6 +382,20 @@ pub async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn no_sensor_readings_are_invented_on_windows() {
+        let mut status = json!({"active": 3, "fan_rpm": 0, "peak_fan_rpm": 0});
+        refresh_sensors(&mut status, Monitor::new("").unwrap());
+        assert_eq!(status["active"], 3);
+        assert_eq!(status["thermal_monitoring"], false);
+        assert_eq!(status["sensors"], json!([]));
+        assert!(status["gpu_pacing"].is_null());
+        assert!(status["fan_rpm"].is_null());
+        assert!(status["peak_fan_rpm"].is_null());
+        assert!(status.get("sensor_error").is_none());
+    }
+
     #[test]
     fn idle_refresh_keeps_the_recorded_peak() {
         let mut v = json!({"name":"junction","current_c":66.0,"peak_c":70.0});

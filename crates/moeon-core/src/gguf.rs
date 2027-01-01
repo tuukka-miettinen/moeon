@@ -309,6 +309,7 @@ pub struct Weights {
     pub tensors: BTreeMap<String, Tensor>,
     files: Vec<Mmap>,
     shards: Vec<File>,
+    #[cfg(target_os = "linux")]
     copied: std::collections::VecDeque<(usize, usize, usize)>,
 }
 
@@ -460,6 +461,7 @@ impl Weights {
         Ok(Self {
             files,
             shards,
+            #[cfg(target_os = "linux")]
             copied: Default::default(),
             tensors,
             meta,
@@ -479,6 +481,7 @@ impl Weights {
         Ok(Self {
             files: vec![file],
             shards: vec![handle],
+            #[cfg(target_os = "linux")]
             copied: Default::default(),
             meta: h.meta,
             tensors,

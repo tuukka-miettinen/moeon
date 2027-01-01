@@ -134,6 +134,10 @@ impl Config {
             "invalid context length"
         );
         ensure!(self.hot <= 192, "too many resident experts");
+        ensure!(
+            !cfg!(windows) || self.kv_spill == 0,
+            "KV spill is unavailable on Windows. Omit --kv-spill"
+        );
         ensure!(self.kv_spill <= usize::MAX >> 30, "KV spill size overflow");
         ensure!(
             (1..=MAX_CONTEXT / SPILL_BLOCK).contains(&self.kv_window),
@@ -521,16 +525,11 @@ impl Engine {
             "nemochonk"
         };
         let tokenizer = Arc::new(Tokenizer::from_gguf(&w.meta.tokens)?);
-        if let Ok(info) = std::fs::read_to_string("/proc/meminfo")
-            && let Some(n) = info
-                .lines()
-                .find(|s| s.starts_with("MemAvailable:"))
-                .and_then(|s| s.split_ascii_whitespace().nth(1))
-                .and_then(|n| n.parse::<u64>().ok())
-        {
+        if let Some(available) = crate::memory::available_ram() {
             ensure!(
-                n >= 50 * 1024 * 1024,
-                "need at least 50 GiB available system RAM for the expert banks"
+                available >= 50 << 30,
+                "need at least 50 GiB available system RAM for the expert banks, {:.1} GiB available",
+                available as f64 / 1073741824.
             );
         }
         let dev = Device::open()?;
@@ -4106,6 +4105,14 @@ fn index_selector(queries: usize, visible: usize) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_keeps_live_kv_on_the_gpu() {
+        let mut config = Config::default();
+        config.check().unwrap();
+        config.kv_spill = 1;
+        assert_eq!(config.check().is_err(), cfg!(windows));
+    }
 
     #[test]
     fn prefill_defaults_to_fast_and_explicit_choice_takes_precedence() -> Result<()> {

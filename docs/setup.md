@@ -1,6 +1,6 @@
 # Set up Moeon on AM4
 
-This guide covers both NemoChonk checkpoints. For the experimental Qwen4 35B A3B server, see [Qwen4 setup and usage](qwen4.md).
+This Linux guide covers both NemoChonk checkpoints. For PowerShell, see [Windows 11 setup and limitations](../README.md#windows-11). For the experimental Qwen4 35B A3B server, see [Qwen4 setup and usage](qwen4.md).
 
 Extract the source archive or use a checkout of the version you want to test. Run the [quick start](../README.md#quick-start) from that directory with an idle RX 7900 XTX. Run the server, smoke test and standalone benchmarks one at a time.
 

@@ -7,8 +7,10 @@ use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
     env,
-    ffi::{CStr, CString, c_char, c_int, c_void},
-    fmt, ptr,
+    ffi::{CStr, CString, OsString, c_char, c_int, c_void},
+    fmt,
+    path::{Path, PathBuf},
+    ptr,
     rc::Rc,
 };
 
@@ -22,32 +24,78 @@ type Code = c_int;
 type Addr = u64;
 static HSACO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gfx1100.hsaco"));
 
-macro_rules! runtime {
-    ($($name:ident($($arg:ty),*) $(-> $ret:ty)?;)*)=>{
-        #[allow(non_snake_case)]
-        struct Runtime{
-            $($name:unsafe extern "C" fn($($arg),*) $(-> $ret)?,)*
-            _lib:Library,
+fn runtime_paths(specified: Option<OsString>, sdk: Option<OsString>) -> Vec<PathBuf> {
+    if let Some(path) = specified {
+        return vec![path.into()];
+    }
+    if cfg!(windows) {
+        let name = "amdhip64_7.dll";
+        let mut paths = vec![PathBuf::from(name)];
+        if let Some(root) = sdk.map(PathBuf::from).filter(|p| p.is_absolute()) {
+            paths.push(root.join("bin").join(name));
         }
-        impl Runtime{
-            fn load()->Result<Rc<Self>>{
-                let specified=env::var("MOEON_HIP").ok();
-                let mut errors=vec![];
-                let names=if let Some(path)=specified.as_deref(){vec![path]}else{vec!["libamdhip64.so.7","libamdhip64.so"]};
-                for path in names{
-                    // SAFETY: bind the public C ABI of the system HIP runtime.
-                    // Keep the library alive until its last resource is freed.
-                    unsafe {
-                        let lib=match Library::new(path){Ok(x)=>x,Err(e)=>{errors.push(e.to_string());continue;}};
-                        let driver=Self{
-                            $($name:*lib.get(concat!(stringify!($name),"\0").as_bytes())?,)*
-                            _lib:lib,
-                        };
-                        driver.check((driver.hipInit)(0),"hipInit")?;
-                        return Ok(Rc::new(driver));
-                    }
+        paths
+    } else {
+        vec!["libamdhip64.so.7".into(), "libamdhip64.so".into()]
+    }
+}
+
+unsafe fn open_runtime(path: &Path) -> Result<Library, libloading::Error> {
+    #[cfg(windows)]
+    {
+        use libloading::os::windows::{
+            self, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
+        };
+        // Avoid searching the caller's working directory. When given an
+        // absolute DLL, also resolve its companion libraries alongside it.
+        let mut flags = LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
+        if path.is_absolute() {
+            flags |= LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR;
+        }
+        unsafe { windows::Library::load_with_flags(path, flags).map(Into::into) }
+    }
+    #[cfg(not(windows))]
+    unsafe {
+        Library::new(path)
+    }
+}
+
+fn load_library() -> Result<(Library, PathBuf)> {
+    let mut errors = Vec::new();
+    for path in runtime_paths(env::var_os("MOEON_HIP"), env::var_os("HIP_PATH")) {
+        // SAFETY: trust the installed HIP runtime or the operator's override.
+        match unsafe { open_runtime(&path) } {
+            Ok(lib) => return Ok((lib, path)),
+            Err(e) => errors.push(format!("{}: {:#}", path.display(), anyhow::Error::from(e))),
+        }
+    }
+    bail!(
+        "cannot load HIP (set MOEON_HIP if needed): {}",
+        errors.join(", ")
+    )
+}
+
+macro_rules! runtime {
+    ($($name:ident($($arg:ty),*) $(-> $ret:ty)?;)*) => {
+        #[allow(non_snake_case)]
+        struct Runtime {
+            $($name: unsafe extern "C" fn($($arg),*) $(-> $ret)?,)*
+            _lib: Library,
+        }
+        impl Runtime {
+            fn load() -> Result<Rc<Self>> {
+                let (lib, path) = load_library()?;
+                // SAFETY: bind the public C ABI of the system HIP runtime.
+                // Keep the library alive until its last resource is freed.
+                unsafe {
+                    let driver = Self {
+                        $($name: *lib.get(concat!(stringify!($name), "\0").as_bytes())
+                            .with_context(|| format!("{} missing {}", path.display(), stringify!($name)))?,)*
+                        _lib: lib,
+                    };
+                    driver.check((driver.hipInit)(0), "hipInit")?;
+                    Ok(Rc::new(driver))
                 }
-                bail!("cannot load HIP (set MOEON_HIP if needed): {}",errors.join(", "))
             }
         }
     }
@@ -136,10 +184,14 @@ impl Runtime {
                 (self.hipDeviceGetName)(name.as_mut_ptr(), 255, i),
                 "GPU name",
             )?;
-            self.check(
-                (self.hipDeviceGetPCIBusId)(pci.as_mut_ptr(), 63, i),
-                "PCI address",
-            )?;
+            // Linux needs the address to locate the correct hwmon sensors.
+            // On Windows it is only a device-list detail.
+            let status = (self.hipDeviceGetPCIBusId)(pci.as_mut_ptr(), 63, i);
+            if cfg!(windows) && status != 0 {
+                pci.fill(0);
+            } else {
+                self.check(status, "PCI address")?;
+            }
             self.check((self.hipDeviceTotalMem)(&mut bytes, i), "GPU memory")?;
             Ok(Info {
                 index: i,
@@ -164,6 +216,9 @@ impl Info {
     /// Linux reports the currently negotiated link. Power management
     /// can reduce its speed while the GPU is idle.
     pub fn pcie_link(&self) -> Option<(String, u32)> {
+        if cfg!(windows) {
+            return None;
+        }
         let device = std::path::Path::new("/sys/bus/pci/devices").join(&self.pci);
         let speed = std::fs::read_to_string(device.join("current_link_speed")).ok()?;
         let width = std::fs::read_to_string(device.join("current_link_width")).ok()?;
@@ -175,12 +230,15 @@ impl fmt::Display for Info {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{}  {}  {:.1} GiB  {}",
+            "{}  {}  {:.1} GiB",
             self.index,
             self.name,
             self.bytes as f64 / 1073741824.,
-            self.pci
-        )
+        )?;
+        if !self.pci.is_empty() {
+            write!(f, "  {}", self.pci)?;
+        }
+        Ok(())
     }
 }
 
@@ -346,13 +404,15 @@ impl Device {
             info,
         })
     }
+    /// Space available to the model. The Windows HIP estimate only accounts
+    /// for our process. Leave room for the desktop and driver on a 24 GiB XTX.
     pub fn free(&self) -> Result<usize> {
         let (mut free, mut total) = (0, 0);
         self.rt.check(
             unsafe { (self.rt.hipMemGetInfo)(&mut free, &mut total) },
             "VRAM availability",
         )?;
-        Ok(free)
+        Ok(free.saturating_sub(if cfg!(windows) { 2 << 30 } else { 0 }))
     }
     pub fn allocate(&self, bytes: usize) -> Result<Buffer> {
         ensure!(bytes > 0, "empty device allocation");
@@ -396,10 +456,12 @@ impl Device {
     pub fn mapped(&self, bytes: usize) -> Result<Host> {
         ensure!(bytes > 0, "empty host allocation");
         let mut cpu = ptr::null_mut();
-        self.rt.check(
-            unsafe { (self.rt.hipHostMalloc)(&mut cpu, bytes, 2) },
-            "allocate pinned RAM",
-        )?;
+        self.rt
+            .check(
+                unsafe { (self.rt.hipHostMalloc)(&mut cpu, bytes, 2) },
+                "allocate pinned RAM",
+            )
+            .with_context(|| format!("requesting {bytes} bytes of pinned RAM"))?;
         let mut h = Host {
             rt: self.rt.clone(),
             cpu,
@@ -421,10 +483,12 @@ impl Device {
         let cpu = backing.as_mut_ptr().cast();
         // SAFETY: the mapping is exclusively owned by Host through
         // hipHostUnregister, including if mapping the GPU address fails.
-        self.rt.check(
-            unsafe { (self.rt.hipHostRegister)(cpu, bytes, 2) },
-            "register host RAM",
-        )?;
+        self.rt
+            .check(
+                unsafe { (self.rt.hipHostRegister)(cpu, bytes, 2) },
+                "register host RAM",
+            )
+            .with_context(|| format!("registering {bytes} bytes of host RAM"))?;
         let mut h = Host {
             rt: self.rt.clone(),
             cpu,
@@ -541,6 +605,40 @@ impl Device {
         ensure!(
             dst.iter().zip(data).all(|(&y, x)| y == x * 2. + 1.),
             "gfx1100 round trip mismatch"
+        );
+        Ok(())
+    }
+
+    /// Exercise both kinds of GPU-visible host storage without a checkpoint.
+    /// Model weights use registered pages and prediction buffers use mapped RAM.
+    #[cfg(windows)]
+    pub fn check_host_memory(&self) -> Result<()> {
+        let data: Vec<f32> = (0..1024).map(|i| i as f32).collect();
+        let mut input = self.registered(4096)?;
+        let mut output = self.mapped(4096)?;
+        // SAFETY: private mappings of 1024 floats, initialized before the
+        // launch and kept alive without CPU access until the stream drains.
+        unsafe {
+            input
+                .as_bytes_mut()
+                .copy_from_slice(bytemuck::cast_slice(&data));
+            output.as_bytes_mut().fill(0);
+            self.run(
+                "smoke",
+                [4, 1, 1],
+                256,
+                Launch::args(&[input.addr(), output.addr()], &[1024]),
+            )?;
+        }
+        self.sync()?;
+        // SAFETY: the kernel finished writing this entire buffer.
+        let bytes = unsafe { output.as_bytes_mut() };
+        ensure!(
+            bytes
+                .chunks_exact(4)
+                .zip(data)
+                .all(|(y, x)| y == (x * 2. + 1.).to_ne_bytes()),
+            "gfx1100 mapped host memory round trip mismatch"
         );
         Ok(())
     }
@@ -784,6 +882,30 @@ fn group_layout<const N: usize>(sizes: [usize; N]) -> Result<([usize; N], usize)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hip_override_takes_priority_over_platform_defaults() {
+        let path = PathBuf::from("custom HIP").join("local-runtime");
+        assert_eq!(
+            runtime_paths(Some(path.clone().into_os_string()), Some("other".into())),
+            [path]
+        );
+        let paths = runtime_paths(None, None);
+        if cfg!(windows) {
+            assert_eq!(paths, [PathBuf::from("amdhip64_7.dll")]);
+            let sdk = PathBuf::from(r"C:\Program Files\AMD\ROCm\7.2");
+            let paths = runtime_paths(None, Some(sdk.clone().into_os_string()));
+            assert_eq!(paths[1], sdk.join("bin").join("amdhip64_7.dll"));
+        } else {
+            assert_eq!(
+                paths,
+                [
+                    PathBuf::from("libamdhip64.so.7"),
+                    PathBuf::from("libamdhip64.so")
+                ]
+            );
+        }
+    }
 
     #[test]
     fn grouped_weights_are_aligned_disjoint_and_bounded() {

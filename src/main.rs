@@ -1,3 +1,4 @@
+#[cfg(not(windows))]
 mod vibe;
 
 use anyhow::{Context, Result, ensure};
@@ -19,10 +20,12 @@ struct Cli {
 #[derive(clap::Args)]
 struct KvOptions {
     /// Host RAM budget in GiB for older live KV pages, shared across slots.
-    #[arg(long, default_value_t = 0, value_name = "GIB")]
+    #[cfg_attr(not(windows), arg(long, default_value_t = 0, value_name = "GIB"))]
+    #[cfg_attr(windows, arg(skip))]
     kv_spill: usize,
     /// Recent 4096-token blocks kept on the GPU per chat when spilling.
-    #[arg(long, default_value_t = 8, value_name = "BLOCKS")]
+    #[cfg_attr(not(windows), arg(long, default_value_t = 8, value_name = "BLOCKS"))]
+    #[cfg_attr(windows, arg(skip = 8usize))]
     kv_window: usize,
 }
 
@@ -99,10 +102,12 @@ enum Cmd {
         #[command(flatten)]
         options: ServeArgs,
         /// Append Vibe coding instructions to every NemoChonk system prompt.
-        #[arg(long)]
+        #[cfg_attr(not(windows), arg(long))]
+        #[cfg_attr(windows, arg(skip))]
         vibe: bool,
     },
     /// Serve NemoChonk with Vibe coding instructions (about 3,700 extra prompt tokens).
+    #[cfg(not(windows))]
     Vibe(ServeArgs),
     /// Replay fixed model inputs or verify an isolated layer with --layer.
     Bench {
@@ -148,7 +153,8 @@ enum Cmd {
 }
 
 fn installed_model(folder: &str) -> Option<PathBuf> {
-    let home = PathBuf::from(std::env::var_os("HOME")?);
+    let variable = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    let home = PathBuf::from(std::env::var_os(variable)?);
     ["opt/models", "models"]
         .into_iter()
         .map(|p| home.join(p).join(folder))
@@ -294,8 +300,34 @@ fn serve(options: ServeArgs, vibe: bool) -> Result<()> {
         slots.unwrap_or(8),
         cache_mib,
         profile_out,
+        #[cfg(not(windows))]
         vibe.then(vibe::load).transpose()?,
+        #[cfg(windows)]
+        None,
     ))
+}
+
+// A token can end halfway through a UTF-8 character. The Windows console
+// decodes each write separately. Pipes and files must keep the original bytes.
+fn token_output(
+    mut out: impl std::io::Write,
+    console: bool,
+) -> impl FnMut(Option<&[u8]>) -> std::io::Result<()> {
+    let mut pending = Vec::new();
+    move |token| {
+        if console {
+            pending.extend_from_slice(token.unwrap_or_default());
+            let ready = match std::str::from_utf8(&pending) {
+                Err(e) if token.is_some() && e.error_len().is_none() => e.valid_up_to(),
+                _ => pending.len(),
+            };
+            out.write_all(String::from_utf8_lossy(&pending[..ready]).as_bytes())?;
+            pending.drain(..ready);
+        } else if let Some(bytes) = token {
+            out.write_all(bytes)?;
+        }
+        out.flush()
+    }
 }
 
 fn main() -> Result<()> {
@@ -310,7 +342,7 @@ fn main() -> Result<()> {
             show_tokens,
             no_mtp,
         } => {
-            use std::io::Write;
+            use std::io::IsTerminal;
             let family = Family::from_name(&model).context("run expects qwen4-35b-a3b")?;
             let cp = Checkpoint::open(&flash_path(family, model_dir)?, family)?;
             let tok = &cp.tokenizer;
@@ -343,7 +375,8 @@ fn main() -> Result<()> {
             };
             let mut generated = Vec::new();
             let mut thinking = think;
-            let mut out = std::io::stdout().lock();
+            let console = cfg!(windows) && std::io::stdout().is_terminal();
+            let mut emit = token_output(std::io::stdout().lock(), console);
             let times = session.generate(
                 &ids,
                 opts,
@@ -361,11 +394,11 @@ fn main() -> Result<()> {
                     if id == flash::END_THINK {
                         thinking = false;
                     }
-                    out.write_all(tok.bytes(id))?;
-                    out.flush()?;
+                    emit(Some(tok.bytes(id)))?;
                     Ok((id, true))
                 },
             )?;
+            emit(None)?;
             if show_tokens {
                 eprintln!("output {generated:?}");
             }
@@ -382,6 +415,7 @@ fn main() -> Result<()> {
             );
         }
         Cmd::Serve { options, vibe } => serve(options, vibe)?,
+        #[cfg(not(windows))]
         Cmd::Vibe(options) => serve(options, true)?,
         Cmd::Bench {
             model,
@@ -432,6 +466,11 @@ fn main() -> Result<()> {
                 let dev = moeon_hip::Device::open()?;
                 dev.check()?;
                 println!("gfx1100 kernel and memory round trip passed");
+                #[cfg(windows)]
+                {
+                    dev.check_host_memory()?;
+                    println!("GPU reads and writes to pinned host RAM passed");
+                }
             }
         }
         Cmd::Inspect {
@@ -497,6 +536,24 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_console_joins_split_characters_and_redirects_preserve_bytes() {
+        for console in [false, true] {
+            let mut bytes = Vec::new();
+            let mut emit = token_output(&mut bytes, console);
+            emit(Some(b"a\xf0\x9f")).unwrap();
+            emit(Some(b"\x9a")).unwrap();
+            emit(Some(b"\x80\xe2")).unwrap();
+            emit(None).unwrap();
+            drop(emit);
+            if console {
+                assert_eq!(bytes, "a🚀�".as_bytes());
+            } else {
+                assert_eq!(bytes, b"a\xf0\x9f\x9a\x80\xe2");
+            }
+        }
+    }
 
     #[test]
     fn startup_defaults_and_explicit_models() {
@@ -587,6 +644,19 @@ mod tests {
         assert!(run(&["--hot", "128"]).is_err());
     }
     #[test]
+    #[cfg(windows)]
+    fn windows_rejects_vibe_and_live_spill_before_model_lookup() {
+        assert!(Cli::try_parse_from(["moeon", "vibe"]).is_err());
+        assert!(Cli::try_parse_from(["moeon", "serve", "--vibe"]).is_err());
+        for cmd in ["serve", "bench"] {
+            for flag in ["--kv-spill", "--kv-window"] {
+                assert!(Cli::try_parse_from(["moeon", cmd, "nemochonk", flag, "1"]).is_err());
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(not(windows))]
     fn vibe_is_an_opt_in_server_command_for_either_checkpoint() {
         let parse = |args: &[&str]| command(args.iter().map(Into::into).collect()).cmd;
         let Cmd::Vibe(options) = parse(&["moeon", "vibe"]) else {

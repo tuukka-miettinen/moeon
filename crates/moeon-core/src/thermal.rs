@@ -1,5 +1,5 @@
-//! Read-only AMD Linux temperature guard. Never set fan speed or power limits.
-//! Use the PCI address returned by HIP so card enumeration order does not matter.
+//! Read-only AMD temperature guard. Linux looks up hwmon by HIP PCI address.
+//! Windows keeps the prefill fences but has no sensor-based control.
 use anyhow::{Context, Result, ensure};
 use moeon_hip::Device;
 use serde::Serialize;
@@ -27,6 +27,29 @@ pub fn process_cpu_seconds() -> Option<f64> {
 #[cfg(not(target_os = "linux"))]
 pub fn process_cpu_seconds() -> Option<f64> {
     None
+}
+
+// Never silently accept a request for thermal protection we can't provide.
+// In particular, keep a missing or failed Linux sensor a hard error.
+#[cfg(windows)]
+fn windows_thermal_settings() -> Result<()> {
+    for key in ["MOEON_CPU_PACING", "MOEON_QUIET", "MOEON_ADAPTIVE_PACING"] {
+        ensure!(
+            std::env::var(key).as_deref() != Ok("1"),
+            "{key}=1 requires Linux thermal monitoring. Unset {key} on Windows"
+        );
+    }
+    for key in ["MOEON_CPU_TARGET_C", "MOEON_JUNCTION_C", "MOEON_VRAM_C"] {
+        ensure!(
+            std::env::var_os(key).is_none(),
+            "{key} requires Linux thermal monitoring. Unset {key} on Windows"
+        );
+    }
+    static NOTICE: std::sync::Once = std::sync::Once::new();
+    NOTICE.call_once(|| {
+        eprintln!("Windows: Moeon thermal monitoring, cooling pauses and temperature stops are unavailable.");
+    });
+    Ok(())
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -136,7 +159,7 @@ pub struct Monitor {
     adaptive: bool,
     junction_c: f32,
     vram_c: f32,
-    fan: PathBuf,
+    fan: Option<PathBuf>,
     pub rpm: u32,
     pub peak_rpm: u32,
     resumed: Instant,
@@ -165,7 +188,13 @@ fn vram_target(setting: Option<&str>, sensors: &[Sensor]) -> Result<f32> {
     gpu_target("MOEON_VRAM_C", setting, DEFAULT_VRAM_C)
 }
 impl Monitor {
-    pub fn new(pci: &str) -> Result<Self> {
+    #[cfg(windows)]
+    fn gpu_sensors(_pci: &str) -> Result<Vec<Sensor>> {
+        windows_thermal_settings()?;
+        Ok(Vec::new())
+    }
+    #[cfg(not(windows))]
+    fn gpu_sensors(pci: &str) -> Result<Vec<Sensor>> {
         let dir = PathBuf::from("/sys/bus/pci/devices")
             .join(pci)
             .join("hwmon");
@@ -194,7 +223,11 @@ impl Monitor {
             sensors.iter().any(|s| s.name == "junction"),
             "GPU hotspot reading required"
         );
-        let fan = sensors[0].path.with_file_name("fan1_input");
+        Ok(sensors)
+    }
+    pub fn new(pci: &str) -> Result<Self> {
+        let sensors = Self::gpu_sensors(pci)?;
+        let fan = sensors.first().map(|s| s.path.with_file_name("fan1_input"));
         let quiet = std::env::var("MOEON_QUIET").as_deref() == Ok("1");
         // Ryzen systems normally expose Tctl as k10temp/temp1_input.
         // Leave quiet mode usable on hosts without this driver.
@@ -229,6 +262,9 @@ impl Monitor {
         Ok(monitor)
     }
     fn cpu_sensor() -> Option<Sensor> {
+        if cfg!(windows) {
+            return None;
+        }
         let sys = fs::read_dir("/sys/class/hwmon").ok()?;
         sys.flatten().find_map(|dir| {
             let p = dir.path();
@@ -245,7 +281,13 @@ impl Monitor {
     pub fn sensors(&self) -> &[Sensor] {
         &self.sensors
     }
-    pub fn gpu_pacing(&self) -> GpuPacing {
+    pub fn monitored(&self) -> bool {
+        !self.sensors.is_empty()
+    }
+    pub fn gpu_pacing(&self) -> Option<GpuPacing> {
+        self.monitored().then(|| self.limits())
+    }
+    fn limits(&self) -> GpuPacing {
         // Keep the existing 3 °C margin for lower targets. Longer dispatches
         // need extra headroom at the new 90 °C default.
         let prefill = (self.junction_c - 3.).min(86.);
@@ -273,7 +315,7 @@ impl Monitor {
     /// intervals between fences. Tighten the queue while the fans start
     /// or the last hotspot reading is close to the effective limit.
     pub(crate) fn extra_prefill_checks(&self) -> bool {
-        let gpu = self.gpu_pacing();
+        let gpu = self.limits();
         gpu.adaptive
             && (self.rpm == 0
                 || self
@@ -289,7 +331,7 @@ impl Monitor {
     }
     pub fn read(&mut self) -> Result<f32> {
         let mut high = 0f32;
-        let gpu = self.gpu_pacing();
+        let gpu = self.limits();
         for sensor in &mut self.sensors {
             let v = fs::read_to_string(&sensor.path)?.trim().parse::<i32>()? as f32 / 1000.;
             gpu.check(&sensor.name, v)?;
@@ -303,8 +345,10 @@ impl Monitor {
             s.current_c = v;
             s.peak_c = s.peak_c.max(v);
         }
-        self.rpm = fs::read_to_string(&self.fan)
-            .ok()
+        self.rpm = self
+            .fan
+            .as_ref()
+            .and_then(|path| fs::read_to_string(path).ok())
             .and_then(|s| s.trim().parse().ok())
             .unwrap_or_default();
         self.peak_rpm = self.peak_rpm.max(self.rpm);
@@ -318,7 +362,7 @@ impl Monitor {
         self.trigger(large, margin).is_some()
     }
     fn trigger(&self, large: bool, margin: f32) -> Option<Trigger> {
-        let gpu = self.gpu_pacing();
+        let gpu = self.limits();
         let cpu_limit = if margin > 0. {
             self.cpu_pacing.resume_below_c
         } else {
@@ -404,7 +448,7 @@ impl Monitor {
     }
 
     fn must_drain_prefill(&self) -> bool {
-        self.quiet || moeon_hip::FP32 || self.rpm == 0
+        self.quiet || moeon_hip::FP32 || (self.monitored() && self.rpm == 0)
     }
 
     /// The host can enqueue a full layer before a sensor reading expires.
@@ -421,7 +465,7 @@ impl Monitor {
         } else if self.quiet {
             d.sync()?;
         }
-        if !self.sample_due(large, Instant::now()) {
+        if !self.monitored() || !self.sample_due(large, Instant::now()) {
             return Ok(());
         }
         self.read()?;
@@ -507,11 +551,32 @@ mod tests {
             cpu: None,
             last_read: Instant::now(),
             resumed: Instant::now(),
-            fan: PathBuf::new(),
+            fan: None,
             rpm: 0,
             peak_rpm: 0,
             paused: Duration::ZERO,
             pause_seconds: PauseSeconds::default(),
+        }
+    }
+
+    #[test]
+    fn no_sensors_means_no_thermal_limits_or_fan_startup_wait() {
+        let mut m = monitor(false, None);
+        m.sensors.clear();
+        assert!(!m.monitored());
+        assert!(m.gpu_pacing().is_none());
+        assert!(m.cpu_pacing().is_none());
+        assert!(!m.extra_prefill_checks());
+        assert_eq!(m.must_drain_prefill(), moeon_hip::FP32);
+    }
+
+    #[test]
+    fn platform_sensor_policy() {
+        let m = Monitor::new("moeon-missing-device");
+        if cfg!(windows) {
+            assert!(!m.unwrap().monitored());
+        } else {
+            assert!(m.is_err());
         }
     }
 
@@ -528,8 +593,8 @@ mod tests {
             for quiet in [false, true] {
                 m.quiet = quiet;
                 let target = f32::from(if quiet { c.min(72) } else { c });
-                assert_eq!(m.gpu_pacing().vram_c, target);
-                assert_eq!(m.gpu_pacing().stop_c, 95.);
+                assert_eq!(m.gpu_pacing().unwrap().vram_c, target);
+                assert_eq!(m.gpu_pacing().unwrap().stop_c, 95.);
                 for large in [false, true] {
                     m.sensors[1].current_c = target;
                     assert!(m.should_pause(large, 0.));
@@ -560,11 +625,11 @@ mod tests {
             m.sensors[0].current_c = prefill;
             assert!(m.should_pause(true, 0.));
             assert!(!m.should_pause(false, 0.));
-            assert_eq!(m.gpu_pacing().stop_c, 95.);
+            assert_eq!(m.gpu_pacing().unwrap().stop_c, 95.);
         }
         m.quiet = true;
         m.rpm = 0;
-        assert!(!m.gpu_pacing().adaptive);
+        assert!(!m.gpu_pacing().unwrap().adaptive);
         assert!(!m.extra_prefill_checks());
         assert!(m.must_drain_prefill());
     }
@@ -601,7 +666,7 @@ mod tests {
             let mut m = monitor(quiet, Some("85"));
             for rpm in [0, 800] {
                 m.rpm = rpm;
-                let gpu = m.gpu_pacing();
+                let gpu = m.gpu_pacing().unwrap();
                 for sensor in &m.sensors {
                     assert!(gpu.check(&sensor.name, 90.).is_ok());
                     assert!(gpu.check(&sensor.name, 94.999).is_ok());

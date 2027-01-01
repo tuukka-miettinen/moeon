@@ -1,6 +1,6 @@
 # Qwen4 35B A3B on an RX 7900 XTX
 
-Start one local server with `moeon --model qwen4`. The client model ID is `qwen4-35b-a3b`. This experimental backend handles one active request at a time on Linux. It needs the GPU to itself. Stop other inference processes before starting it.
+Start one local server with `moeon --model qwen4`. The client model ID is `qwen4-35b-a3b`. This experimental backend handles one active request at a time. It needs the GPU to itself. Stop other inference processes before starting it. The commands below target Linux. For PowerShell, see [Windows 11 setup and limitations](../README.md#windows-11).
 
 ## Build and weights
 

@@ -152,11 +152,13 @@ async fn chat(State(state): State<Arc<Shared>>, Json(body): Json<Value>) -> Resp
 
 async fn health(State(s): State<Arc<Shared>>) -> Json<Value> {
     let mtp = s.backend.mtp;
-    Json(
-        json!({"status":"ok","engine":"moeon","version":VERSION,"model":s.family.name(),
+    let mut status = json!({"status":"ok","engine":"moeon","version":VERSION,"model":s.family.name(),
         "backend":"hip","vision":s.vision,"mtp":mtp,"context":s.context,"slots":1,
-        "busy":s.busy.load(Ordering::Acquire),"queued":s.send.max_capacity()-s.send.capacity()}),
-    )
+        "busy":s.busy.load(Ordering::Acquire),"queued":s.send.max_capacity()-s.send.capacity()});
+    if cfg!(windows) {
+        status["thermal_monitoring"] = json!(false);
+    }
+    Json(status)
 }
 async fn models(State(s): State<Arc<Shared>>) -> Json<Value> {
     Json(

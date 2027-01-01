@@ -1,12 +1,12 @@
 ![Moeon](docs/figures/moeon-angular.svg)
 
-**Moeon is a Linux inference server written in Rust for coding agents on a single 24 GiB Radeon RX 7900 XTX.** It runs [NemoChonk Nano 95B A7B](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) and, new in [v0.3.0](CHANGELOG.md), [Qwen4 35B A3B](docs/qwen4.md). Both support streamed replies, tool calls and screenshots with a vision projector.
+**Moeon is a Rust inference server for coding agents on a single 24 GiB Radeon RX 7900 XTX.** It runs [NemoChonk Nano 95B A7B](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) and, new in [v0.3.0](CHANGELOG.md), [Qwen4 35B A3B](docs/qwen4.md). Both support streamed replies, tool calls and screenshots with a vision projector. Linux is the benchmarked platform. [Windows 11 support is experimental](#windows-11).
 
-[Quick start](#quick-start) · [NemoChonk performance](#speed-on-am4) · [Qwen4 performance](docs/qwen4.md#measured-performance) · [Concurrency](#concurrency-and-always-on-serving) · [Thermal management](#built-in-thermal-management) · [Accuracy](#numerical-accuracy) · [Long context](#cached-edits-and-long-context) · [24/7 service](#running-247-on-linux) · [Design](docs/design.md)
+[Linux quick start](#quick-start) · [Windows 11](#windows-11) · [NemoChonk performance](#speed-on-am4) · [Qwen4 performance](docs/qwen4.md#measured-performance) · [Concurrency](#concurrency-and-always-on-serving) · [Thermal management](#built-in-thermal-management) · [Accuracy](#numerical-accuracy) · [Long context](#cached-edits-and-long-context) · [24/7 service](#running-247-on-linux) · [Design](docs/design.md)
 
 ## Choose a model
 
-After [building Moeon](docs/setup.md#build-and-verify) and downloading the weights, run one command. Each process serves one checkpoint at `http://127.0.0.1:8080/v1` by default. If `MOEON_MODEL` points to another checkpoint, pass `--model-dir` with the directory for the model you want.
+After building Moeon on [Linux](docs/setup.md#build-and-verify) or [Windows](#windows-11) and downloading the weights, run one command. Each process serves one checkpoint at `http://127.0.0.1:8080/v1` by default. If `MOEON_MODEL` points to another checkpoint, pass `--model-dir` with the directory for the model you want.
 
 | Model and weights | Start the server | API model ID | Active requests |
 |---|---|---|---:|
@@ -14,7 +14,7 @@ After [building Moeon](docs/setup.md#build-and-verify) and downloading the weigh
 | [Original NemoChonk](docs/setup.md#original-nemochonk) · MXFP4_MOE | `moeon --model nemochonk-original` | `nemochonk` | Up to 8 |
 | [Qwen4 35B A3B](docs/qwen4.md#build-and-weights) · UD-Q4_K_XL (experimental) | `moeon --model qwen4` | `qwen4-35b-a3b` | 1 |
 
-**NemoChonk** runs a 49.7 GiB Uncensored checkpoint by splitting routed experts and older KV pages between VRAM and system RAM. The [AM4 launcher](docs/setup.md#start-the-server) enables [lossless packing of expert scales](docs/optimizations.md#placement-and-cpu-work), saving 896 MiB of pinned system RAM on both tested checkpoints. [Pi and Hermes](docs/agents.md) can share the server and reuse conversation history up to **1,048,576 tokens** with [KV spill enabled](docs/setup.md#retaining-a-million-token-conversation). Run `moeon vibe` or `moeon vibe --model nemochonk-original` to add about 3,700 tokens of [Vibe coding instructions](docs/setup.md#vibe-coding-prompt) for every client.
+**NemoChonk** runs a 49.7 GiB Uncensored checkpoint by splitting routed experts between VRAM and system RAM. On Linux, the [AM4 launcher](docs/setup.md#start-the-server) enables [lossless packing of expert scales](docs/optimizations.md#placement-and-cpu-work), saving 896 MiB of pinned system RAM on both tested checkpoints. [Pi and Hermes](docs/agents.md) can share the server and reuse conversation history up to **1,048,576 tokens** with [KV spill enabled](docs/setup.md#retaining-a-million-token-conversation). Linux users can run `moeon vibe` or `moeon vibe --model nemochonk-original` to add about 3,700 tokens of [Vibe coding instructions](docs/setup.md#vibe-coding-prompt) for every client.
 
 **Qwen4** uses its embedded draft head and can reuse the previous prompt when you continue a conversation. With one client and the tested UD-Q4_K_XL weights, it decoded at a median **236 tok/s** after 5,551 input tokens and **228 tok/s** after 22,196. The [Qwen4 guide](docs/qwen4.md) includes the verified weight hashes, BF16 projector setup and [benchmarks against Pyroclast and llama.cpp](docs/qwen4.md#measured-performance). The sections below cover NemoChonk.
 
@@ -70,7 +70,7 @@ These [decode rates](docs/results/am4-sampled-drafting.json) include cooling. Al
 
 ## Built-in thermal management
 
-The AM4 launcher monitors AMD GPU sensors, fan speed and Ryzen `k10temp`, bounding queued GPU work during large prefills. Inference pauses when any sensor hits its threshold and resumes once **all** sensors cool below resume limits:
+On Linux, the AM4 launcher monitors AMD GPU sensors, fan speed and Ryzen `k10temp`, bounding queued GPU work during large prefills. Inference pauses when any sensor hits its threshold and resumes once **all** sensors cool below resume limits.
 
 | Sensor (AM4 defaults, fans running) | Pause at | Resume below | Hard stop |
 |---|---:|---:|---:|
@@ -101,7 +101,7 @@ On a [separate 12-text validation](docs/precision.md#scaled-q8-in-the-default-pr
 
 ## Cached edits and long context
 
-Default context is **65,536 tokens** (including reply). Raise `--context` up to **1,048,576**, [spill older KV blocks to pinned RAM](docs/setup.md#keeping-older-live-kv-pages-in-ram) (`--kv-spill`) and [enlarge the prefix cache](docs/setup.md#retaining-a-million-token-conversation) (`MOEON_CACHE_MIB`) to retain full-window edits:
+Default context is **65,536 tokens** (including reply). On Linux, raise `--context` up to **1,048,576**, [spill older KV blocks to pinned RAM](docs/setup.md#keeping-older-live-kv-pages-in-ram) (`--kv-spill`) and [enlarge the prefix cache](docs/setup.md#retaining-a-million-token-conversation) (`MOEON_CACHE_MIB`) to retain full-window edits.
 
 | Time to first visible text | New prompt | Edited last question | Tokens reused |
 |---|---:|---:|---:|
@@ -114,9 +114,9 @@ Restarts, evictions or edits near the start of the prompt require re-reading fro
 
 ## Quick start
 
-For Qwen4, follow the [Qwen4 quick start](docs/qwen4.md#build-and-weights). Use the direct `moeon --model qwen4` command because Qwen4 manages expert placement and batching automatically.
+These commands are for Linux. For PowerShell, see [Windows 11](#windows-11). For Qwen4 on Linux, follow the [Qwen4 quick start](docs/qwen4.md#build-and-weights). Use the direct `moeon --model qwen4` command because Qwen4 manages expert placement and batching automatically.
 
-NemoChonk requires Linux x86-64 (AVX2/FMA/F16C), a dedicated 24 GiB RX 7900 XTX (`gfx1100`), **50+ GiB free RAM**, Rust 1.90+, HIP, Clang and LLD. Check [system requirements](docs/setup.md#requirements) and [download and verify the two `MXFP4_MOE` shards](docs/setup.md#get-the-model).
+For NemoChonk on Linux, use x86-64 (AVX2/FMA/F16C), a dedicated 24 GiB RX 7900 XTX (`gfx1100`), **50+ GiB free RAM**, Rust 1.90+, HIP, Clang and LLD. Check [system requirements](docs/setup.md#requirements) and [download and verify the two `MXFP4_MOE` shards](docs/setup.md#get-the-model).
 
 ```sh
 export MOEON_MODEL="$HOME/models/nemochonk-mxfp4"
@@ -165,6 +165,61 @@ LimitMEMLOCK=infinity
 [Install]
 WantedBy=multi-user.target
 ```
+
+## Windows 11
+
+Moeon has an experimental x64 port for Windows 11. **Radeon inference on a physical Windows machine is still unverified.** The performance figures above are from Linux.
+
+To build from source, install Rust 1.90+ for `x86_64-pc-windows-msvc` and Visual Studio Build Tools with **Desktop development with C++** and the Windows SDK. Run the PowerShell commands below from the repository root. Replace the example model paths with your own.
+
+### Radeon RX 7900 XTX
+
+Use an x64 CPU with AVX2, FMA and F16C, a 24 GiB RX 7900 XTX as HIP device 0, the AMD graphics driver and the [Windows HIP SDK 7.x](https://rocm.docs.amd.com/projects/install-on-windows/en/docs-7.2/install/install.html). Set `HIP_PATH` to the SDK root if the installer left it unset.
+
+```powershell
+if (-not $env:HIP_PATH) { $env:HIP_PATH = 'C:\Program Files\AMD\ROCm\7.2' }
+Remove-Item Env:MOEON_CPU_ONLY -ErrorAction SilentlyContinue
+cargo build --release --locked
+.\target\release\moeon.exe devices --check
+```
+
+The build finds Clang and LLD under `HIP_PATH` or on `PATH` and embeds the `gfx1100` kernels in the executable. Set `MOEON_CLANG` and `MOEON_LLD` to the full executable paths if needed. At runtime Moeon looks for `amdhip64_7.dll` beside the executable, in the Windows system directory or in `$env:HIP_PATH\bin`. Set `MOEON_HIP` to the full DLL path to override discovery.
+
+Wait for both checks to pass. They run a GPU kernel and test GPU access to small buffers in pinned system RAM. A full model needs much larger allocations. For NemoChonk, put both [MXFP4_MOE shards](docs/setup.md#get-the-model) in one directory, verify the [NemoChonk hashes](docs/nemochonk.sha256) and start with at least **50 GiB of available system RAM**.
+
+```powershell
+$env:MOEON_MODEL = 'D:\models\nemochonk-mxfp4'
+.\target\release\moeon.exe inspect nemochonk
+.\target\release\moeon.exe serve nemochonk --slots 1 --context 8192 --hot 128
+```
+
+For Qwen4, follow the [weight instructions](docs/qwen4.md#build-and-weights) and run `.\target\release\moeon.exe serve qwen4 --model-dir 'D:\models\Qwen4-35B-A3B-GGUF\UD-Q4_K_XL' --context 8192`. Allow roughly 23 GiB of pinned RAM plus overhead. Close other GPU workloads. Moeon subtracts 2 GiB from the [HIP free VRAM estimate](https://rocm.docs.amd.com/projects/HIP/en/docs-7.2.2/doxygen/html/group___memory.html) for the Windows desktop and driver. Lowering NemoChonk’s `--hot` reduces VRAM use. It still needs the expert weights in system RAM.
+
+### Check the server
+
+Keep the unauthenticated API on loopback. In a second PowerShell window, check for `status = ok`, `thermal_monitoring = False` and a reply of `4`. Stop the server with Ctrl+C.
+
+```powershell
+$api = 'http://127.0.0.1:8080'
+$health = Invoke-RestMethod "$api/health"
+$health
+$body = @{
+    model = $health.model
+    messages = @(@{ role = 'user'; content = 'What is 2+2? Reply with only the number.' })
+    reasoning_effort = 'none'
+    temperature = 0
+    max_tokens = 16
+} | ConvertTo-Json -Depth 5
+$reply = Invoke-RestMethod -Uri "$api/v1/chat/completions" -Method Post -ContentType 'application/json' -Body $body
+$reply.choices[0].message.content
+```
+
+### Windows differences
+
+- `--model-dir` takes precedence over `MOEON_MODEL` (`MOEON_ORIGINAL_MODEL` for the original NemoChonk). Otherwise Moeon looks for the model’s standard folder under `$env:USERPROFILE\opt\models`, then `$env:USERPROFILE\models`.
+- **Moeon cannot read temperatures or fan speed on Windows.** GPU work stays bounded during large prefills. There are no sensor-based pauses or thermal stops. Use the driver and hardware controls for cooling. Leave `MOEON_QUIET`, `MOEON_ADAPTIVE_PACING`, `MOEON_CPU_PACING`, `MOEON_CPU_TARGET_C`, `MOEON_JUNCTION_C` and `MOEON_VRAM_C` unset.
+- Windows reports `thermal_monitoring = False` in `/health` and `/stats`. PCIe link speed and process CPU time are also unavailable.
+- The Linux AM4 launcher, Vibe prompt and live KV spill (`--kv-spill`, `--kv-window`) are unavailable. NemoChonk still caches prefixes and keeps live KV pages in VRAM.
 
 ## Development
 
