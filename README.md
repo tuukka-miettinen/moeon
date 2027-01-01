@@ -20,6 +20,11 @@ After [building Moeon](docs/setup.md#build-and-verify) and downloading the weigh
 
 ## Speed on AM4
 
+<picture>
+  <source media="(max-width: 700px)" srcset="docs/figures/performance-mobile.svg">
+  <img src="docs/figures/performance.svg" alt="Moeon v0.3.0 on the RX 7900 XTX. Median prefill and decode rates, time to first token for NemoChonk and Qwen4, and combined throughput for eight NemoChonk clients.">
+</picture>
+
 [Moeon v0.3.0](docs/results/am4-v030-defaults.json) ran NemoChonk Uncensored `MXFP4_MOE` with the [Q8_0 draft head](docs/setup.md#optional-multi-token-prediction) and a [local expert profile](docs/performance.md#build-a-local-expert-profile) on a Ryzen 7 5700X, 96 GiB DDR4-3200 and an RX 7900 XTX capped at 283 W. The service and benchmarks share the [AM4 hotspot thresholds](#built-in-thermal-management) of **86 °C for large prefills and 90 °C for decode** with the fans running. Rates include [cooling pauses](docs/performance.md#time-spent-cooling) and exclude model loading.
 
 **Single-client medians in tok/s** across three rounds of greedy decoding with 4,096 and 16,360 uncached input tokens.
