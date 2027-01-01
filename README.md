@@ -16,7 +16,7 @@ After [building Moeon](docs/setup.md#build-and-verify) and downloading the weigh
 
 **NemoChonk** runs a 49.7 GiB Uncensored checkpoint by splitting routed experts and older KV pages between VRAM and system RAM. The [AM4 launcher](docs/setup.md#start-the-server) enables [lossless packing of expert scales](docs/optimizations.md#placement-and-cpu-work), saving 896 MiB of pinned system RAM on both tested checkpoints. [Pi and Hermes](docs/agents.md) can share the server and reuse conversation history up to **1,048,576 tokens** with [KV spill enabled](docs/setup.md#retaining-a-million-token-conversation). Run `moeon vibe` or `moeon vibe --model nemochonk-original` to add about 3,700 tokens of [Vibe coding instructions](docs/setup.md#vibe-coding-prompt) for every client.
 
-**Qwen4** uses its embedded draft head and can reuse the previous prompt when you continue a conversation. With one client and the tested UD-Q4_K_XL weights, it decoded at a median **236 tok/s** after 5,551 input tokens and **213 tok/s** after 22,196. The [Qwen4 guide](docs/qwen4.md) includes the verified weight hashes, BF16 projector setup and [benchmarks against Pyroclast and llama.cpp](docs/qwen4.md#measured-performance). The sections below cover NemoChonk.
+**Qwen4** uses its embedded draft head and can reuse the previous prompt when you continue a conversation. With one client and the tested UD-Q4_K_XL weights, it decoded at a median **236 tok/s** after 5,551 input tokens and **228 tok/s** after 22,196. The [Qwen4 guide](docs/qwen4.md) includes the verified weight hashes, BF16 projector setup and [benchmarks against Pyroclast and llama.cpp](docs/qwen4.md#measured-performance). The sections below cover NemoChonk.
 
 ## Speed on AM4
 
