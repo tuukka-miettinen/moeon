@@ -7,8 +7,7 @@ use anyhow::{Context, Result, ensure};
 use history::History;
 use moeon_cache::{Boundary, Lookup, boundaries};
 use moeon_core::{
-    engine::Scores,
-    engine::{BetweenLayers, Engine, Input, MAX_PROPOSALS},
+    engine::{BetweenLayers, Engine, Input, MAX_PROPOSALS, Scores, Trial},
     state::{MAX_SEQUENCES, PAGE, PAGE_BYTES_WITH_DRAFT, STATE_BYTES, State},
     token::CALL,
     token::{END_RESULT, END_TOOLS, INST, Tokenizer},
@@ -262,6 +261,7 @@ impl Lane {
         &mut self,
         tokenizer: &Tokenizer,
         logits: &Scores,
+        trial: Option<&Trial<'_>>,
         row: usize,
         paused: Duration,
     ) -> Result<()> {
@@ -271,7 +271,7 @@ impl Lane {
         if row == 0 && self.first.is_some() {
             self.decode_passes += 1;
         }
-        let token = self.job.decoder.sample(logits)?;
+        let token = self.job.decoder.sample(logits, trial.map(|t| (t, row)))?;
         self.job.prompt.push(token);
         let chunk = self.job.decoder.accept(token, tokenizer)?;
         self.emit(chunk)?;
@@ -612,7 +612,7 @@ impl Queue {
             done: false,
         };
         if let Some(logits) = logits {
-            lane.advance(&model.tokenizer, &logits, 0, model.monitor.paused)?;
+            lane.advance(&model.tokenizer, &logits, None, 0, model.monitor.paused)?;
         }
         self.active.push(lane);
         Ok(())
@@ -765,9 +765,6 @@ impl Queue {
                 inputs[i].extend_from_slice(&row[..keep]);
             }
         }
-        if budget == spare {
-            return Ok(false);
-        }
         // A matched CALL can move a lane into a tool-name mask halfway
         // through a trial. A mismatched CALL already ends that trial.
         let greedy = self
@@ -775,6 +772,26 @@ impl Queue {
             .iter()
             .zip(&inputs)
             .all(|(lane, ids)| lane.job.decoder.compact() && !ids[1..].contains(&CALL));
+        // The widest requested window is safe for every sampled lane.
+        // Each decoder reapplies its own mask and exact cutoff. Mixed
+        // greedy/sampled batches and tool-name masks keep dense rows.
+        let window = self
+            .active
+            .iter()
+            .zip(&inputs)
+            .try_fold(0_f32, |offset, (lane, ids)| {
+                if ids[1..].contains(&CALL) {
+                    return None;
+                }
+                Some(offset.min(lane.job.decoder.sample_window()?))
+            });
+        // Sampled decoders can use bounded logits even when no draft
+        // was requested or no lookup matched. Such a pass has exactly
+        // one pending token per lane and no verification statistics.
+        let proposed = budget < spare;
+        if !proposed && window.is_none() {
+            return Ok(false);
+        }
         let tok = model.tokenizer.clone();
         let mut batch = self
             .active
@@ -786,10 +803,14 @@ impl Queue {
                 predict: true,
             })
             .collect::<Vec<_>>();
-        let trials = model.verify_scores(&mut batch, greedy)?;
+        let trials = if let Some(offset) = window {
+            model.verify_filtered(&mut batch, offset)?
+        } else {
+            model.verify_scores(&mut batch, greedy)?
+        };
         // The global counter counts each verification batch once. A
         // request only counts batches that verified its own proposals.
-        self.spec.passes += 1;
+        self.spec.passes += u64::from(proposed);
         self.steps += 1;
         self.max_packed = self.max_packed.max(n);
         for (((lane, trial), ids), neural) in self
@@ -810,7 +831,7 @@ impl Queue {
                 keep = row + 1;
                 // Draw only from the ordinary target distribution. On a
                 // disagreement the freshly sampled token becomes pending.
-                if let Err(e) = lane.advance(&tok, logits, row, trial.thermal_pause) {
+                if let Err(e) = lane.advance(&tok, logits, Some(&trial), row, trial.thermal_pause) {
                     lane.job.error(&e.to_string());
                     lane.done = true;
                     break;
@@ -1176,7 +1197,8 @@ impl Queue {
                 lane.marks.remove(0);
             }
             if let Some(logits) = prediction
-                && let Err(e) = lane.advance(&model.tokenizer, &logits, 0, model.monitor.paused)
+                && let Err(e) =
+                    lane.advance(&model.tokenizer, &logits, None, 0, model.monitor.paused)
             {
                 lane.job.error(&e.to_string());
                 lane.done = true;

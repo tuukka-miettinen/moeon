@@ -4,6 +4,8 @@ mod host;
 mod index;
 mod scratch;
 mod screen;
+mod shortlist;
+pub use shortlist::Shortlist;
 mod spill;
 mod tables;
 mod trace;
@@ -172,12 +174,12 @@ pub struct Engine {
 /// Maximum extra target rows in one verification pass over all lanes.
 pub const MAX_PROPOSALS: usize = 8;
 
-/// Full logits for sampling, or the exact best text token together with
-/// the first 64 control scores for unconstrained greedy text generation.
+/// Target logits. Prompt scores stay dense for reuse with other sampling settings.
 #[derive(Clone)]
 pub enum Scores {
     All(Vec<f32>),
     Greedy(Box<[f32; 66]>),
+    Filtered(Box<Shortlist>),
 }
 impl Scores {
     pub fn all(&self) -> Option<&[f32]> {
@@ -190,6 +192,7 @@ impl Scores {
         match self {
             Self::All(v) => v.len() * 4,
             Self::Greedy(_) => 66 * 4,
+            Self::Filtered(s) => size_of::<Shortlist>() + s.text.capacity() * 8,
         }
     }
     /// Ties prefer the first allowed control token and then the smallest
@@ -223,13 +226,20 @@ pub struct Trial<'e> {
     /// finished. All trials in the same batch observe the same value.
     pub thermal_pause: std::time::Duration,
     dev: &'e Device,
-    undo: &'e Buffer,
+    undo: Option<&'e Buffer>,
+    dense: &'e Buffer,
+    first: usize,
     start: usize,
     identity: std::rc::Rc<()>,
     end: usize,
     count: usize,
 }
 impl Trial<'_> {
+    /// Recover a row when a bounded shortlist cannot prove an exact draw.
+    pub fn dense(&self, row: usize) -> Result<Vec<f32>> {
+        ensure!(row < self.count, "invalid trial row");
+        shortlist::download(self.dense, self.first + row)
+    }
     /// Keep a nonempty prefix of the inputs including the pending token.
     /// On a mismatch at proposal i (zero based), keep i+1 inputs.
     pub fn commit(self, state: &mut State, keep: usize) -> Result<()> {
@@ -239,9 +249,10 @@ impl Trial<'_> {
         );
         ensure!((1..=self.count).contains(&keep), "invalid accepted prefix");
         if keep != self.count {
+            let undo = self.undo.context("missing rollback records")?;
             let offset = (self.start + keep - 1) * STATE_BYTES;
             ensure!(
-                offset + STATE_BYTES <= self.undo.size(),
+                offset + STATE_BYTES <= undo.size(),
                 "invalid rollback record"
             );
             // SAFETY: this trial uniquely identifies the destination. The source
@@ -249,7 +260,7 @@ impl Trial<'_> {
             unsafe {
                 self.dev.stream.copy(
                     state.memory.addr(),
-                    self.undo.addr() + offset as u64,
+                    undo.addr() + offset as u64,
                     STATE_BYTES,
                 )?;
             }
@@ -329,11 +340,9 @@ impl Work {
             },
             tables: d.allocate(Tables::capacity(c))?,
             tables_host: d.mapped(Tables::capacity(c))?,
-            // Target and draft run serially. Both return small predictions
-            // through this mapping after synchronizing the compute stream.
-            predictions: d.mapped(
-                (66 * 4 * (MAX_SEQUENCES + MAX_PROPOSALS)).max(8 * MAX_SEQUENCES * MAX_PROPOSALS),
-            )?,
+            // The serial target and draft share a mapping sized for the
+            // largest set of bounded sampling rows.
+            predictions: d.mapped(shortlist::BYTES)?,
             workspace: Workspace::new(streams.addr(), c),
             streams,
             arena: d.allocate(Scratch::bytes(c.batch, c.context))?,
@@ -856,7 +865,8 @@ pub struct Input<'a> {
 
 enum Output<'a> {
     Last,
-    Verify,
+    Sample(f32),
+    Verify(Option<f32>),
     Prompt {
         from: usize,
         emit: &'a mut dyn FnMut(&[f32]) -> Result<()>,
@@ -1056,6 +1066,29 @@ impl Engine {
         batch: &mut [Input<'_>],
         greedy: bool,
     ) -> Result<Vec<Trial<'_>>> {
+        self.verify_rows(batch, greedy, None)
+    }
+
+    /// Retain the controls and a bounded set of text scores within the
+    /// requested logit window. Call Trial::dense for any incomplete draw.
+    pub fn verify_filtered(
+        &mut self,
+        batch: &mut [Input<'_>],
+        offset: f32,
+    ) -> Result<Vec<Trial<'_>>> {
+        ensure!(
+            offset.is_finite() && offset <= 0.,
+            "invalid shortlist window"
+        );
+        self.verify_rows(batch, false, Some(offset))
+    }
+
+    fn verify_rows(
+        &mut self,
+        batch: &mut [Input<'_>],
+        greedy: bool,
+        offset: Option<f32>,
+    ) -> Result<Vec<Trial<'_>>> {
         ensure!(
             !batch.is_empty() && batch.len() <= MAX_SEQUENCES,
             "invalid lanes"
@@ -1069,19 +1102,29 @@ impl Engine {
             extra += input.ids.len() - 1;
         }
         ensure!(extra <= MAX_PROPOSALS, "too many verification rows");
-        self.ensure_undo()?;
+        let output = if let (0, Some(window)) = (extra, offset) {
+            // Plain decode. There are no speculative rows to roll back.
+            Output::Sample(window)
+        } else {
+            self.ensure_undo()?;
+            Output::Verify(offset)
+        };
         let mut logits = self
-            .execute(batch, Output::Verify, greedy, &[], None, &[])?
+            .execute(batch, output, greedy, &[], None, &[])?
             .into_iter();
         let mut start = 0;
         let mut trials = Vec::with_capacity(batch.len());
-        for item in batch {
+        for (lane, item) in batch.iter().enumerate() {
             let count = item.ids.len();
             trials.push(Trial {
                 logits: logits.by_ref().take(count).collect(),
                 thermal_pause: self.monitor.paused,
                 dev: &self.dev,
-                undo: self.buf.undo.as_ref().unwrap(),
+                undo: self.buf.undo.as_ref(),
+                dense: &self.buf.logits,
+                // Undo records omit one pending token per lane. Logits
+                // include every input, including that pending token.
+                first: start + lane,
                 start,
                 identity: item.state.identity.clone(),
                 end: item.state.seen,
@@ -1102,7 +1145,12 @@ impl Engine {
         mut hook: Option<&mut dyn BetweenLayers>,
         embeddings: &[Embedding<'_>],
     ) -> Result<Vec<Scores>> {
-        let verify = matches!(output, Output::Verify);
+        let verify = matches!(output, Output::Verify(_));
+        let offset = match output {
+            Output::Verify(v) => v,
+            Output::Sample(v) => Some(v),
+            _ => None,
+        };
         ensure!(
             !batch.is_empty() && batch.len() <= MAX_SEQUENCES,
             "invalid number of sequences"
@@ -1493,7 +1541,9 @@ impl Engine {
                 pass.project_head(&self.model, head_x, last.len(), VOCAB)?;
             }
             let compact = greedy && !last.is_empty();
-            if compact {
+            if let Some(window) = offset {
+                pass.shortlist(last.len(), window, &b.logits, &b.predictions)?;
+            } else if compact {
                 if pass.use_tiles && last.len() <= 1024 {
                     pass.run(
                         "text_max_compact",
@@ -1538,7 +1588,13 @@ impl Engine {
             d.sync()?;
             pass.host_mark("output_wait", end);
             let mut predictions = vec![];
-            if compact {
+            if offset.is_some() {
+                for i in 0..last.len() {
+                    // SAFETY: sample_export wrote this row and the stream
+                    // has completed. Draft KV uses a separate workspace.
+                    predictions.push(unsafe { shortlist::read(&b.predictions, i)? });
+                }
+            } else if compact {
                 // SAFETY: compact_scores wrote all 66 words per requested
                 // row and the stream has completed. The mapping holds up to
                 // MAX_SEQUENCES + MAX_PROPOSALS rows. No draft can overlap.
@@ -1556,10 +1612,7 @@ impl Engine {
                 }
             } else {
                 for i in 0..last.len() {
-                    let mut logits = vec![0f32; VOCAB];
-                    b.logits.read(4 * VOCAB * i, &mut logits)?;
-                    ensure!(all_finite(&logits), "non-finite output logits");
-                    predictions.push(Scores::All(logits));
+                    predictions.push(Scores::All(shortlist::download(&b.logits, i)?));
                 }
             }
             if let Some((start, idle, traffic)) = trace_start {
@@ -3165,7 +3218,7 @@ impl Pass<'_> {
         for (w, wave) in plan.waves.iter().take(2).enumerate() {
             for run in &wave.copies {
                 // SAFETY: every run is made up of consecutive in-bounds
-                // expert pairs. Both allocations live through this pass.
+                // expert weights. Both allocations live through this pass.
                 unsafe {
                     b.transfer.copy(run.dst, run.src, run.bytes)?;
                 }

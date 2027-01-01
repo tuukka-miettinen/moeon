@@ -1,7 +1,7 @@
 //! Deterministic greedy selection, or seeded top-k / nucleus sampling.
 //! Sampling state belongs to one request, independent of lane order.
 use anyhow::{Context, Result, ensure};
-use moeon_core::token::TEXT;
+use moeon_core::{engine::Shortlist, token::TEXT};
 use serde_json::Value;
 
 pub struct Sampler {
@@ -74,18 +74,12 @@ impl Sampler {
         }
 
         let t = self.temperature;
-        let filter = best + t * self.min_p.max(1e-12).ln();
-        // The largest normalized weight is 1. In descending order every
-        // later addition starts at a mass >= 1. A contribution strictly
-        // below half the spacing at 1 cannot change that f32 sum. Check
-        // the next representable score below the candidate boundary too.
-        let mut cutoff = filter;
-        if scores.len() >= 1024 {
-            let gate = best - 17. * t;
-            if gate > filter && ((gate.next_down() - best) / t).exp() < f32::EPSILON * 0.5 {
-                cutoff = gate;
-            }
-        }
+        let filter = best + self.filter_offset();
+        let cutoff = if scores.len() >= 1024 {
+            self.cutoff(best, filter)
+        } else {
+            filter
+        };
 
         let sample = self.random();
         let mut sorted = Vec::with_capacity(256);
@@ -108,12 +102,7 @@ impl Sampler {
                 continue;
             }
             let complete = threshold == filter || (self.top_k != 0 && sorted.len() >= self.top_k);
-            if self.top_k > 0 && self.top_k < sorted.len() {
-                sorted.select_nth_unstable(self.top_k);
-                sorted.truncate(self.top_k);
-            }
-            sorted.sort_unstable();
-            if let Some(id) = self.draw(&mut sorted, best, sample) {
+            if let Some(id) = self.rank_and_draw(&mut sorted, best, sample) {
                 return id;
             }
             if complete {
@@ -123,6 +112,71 @@ impl Sampler {
             // Retry with the entire filtered tail and the same random draw.
             threshold = filter;
         }
+    }
+
+    fn filter_offset(&self) -> f32 {
+        self.temperature * self.min_p.max(1e-12).ln()
+    }
+
+    pub fn window(&self) -> f32 {
+        self.filter_offset().max(-17. * self.temperature)
+    }
+
+    fn cutoff(&self, best: f32, filter: f32) -> f32 {
+        // In descending order every addition after the first starts at
+        // mass >= 1. Check that the next lower score contributes strictly
+        // less than half the spacing at 1, even after f32 rounding.
+        let t = self.temperature;
+        let gate = best - 17. * t;
+        if gate > filter && ((gate.next_down() - best) / t).exp() < f32::EPSILON * 0.5 {
+            gate
+        } else {
+            filter
+        }
+    }
+
+    /// The device sees only the best text token. An allowed control can
+    /// raise the actual cutoff. Reapply the same CPU mask and arithmetic
+    /// as pick(), and never consume a random draw on a retry.
+    pub fn pick_filtered(&mut self, row: &Shortlist, text: bool, allowed: &[u32]) -> Option<u32> {
+        if self.greedy() || allowed.iter().any(|&id| id >= 64) {
+            return None;
+        }
+        if !text {
+            return Some(self.pick(&row.controls, false, allowed));
+        }
+        if row.text.is_empty() {
+            return None;
+        }
+        let controls = allowed.iter().map(|&id| (id, row.controls[id as usize]));
+        let best = controls.clone().fold(row.best, |m, (_, v)| m.max(v));
+        let cutoff = self.cutoff(best, best + self.filter_offset());
+        if cutoff < row.floor {
+            return None;
+        }
+        let mut sorted = Vec::with_capacity(row.text.len() + allowed.len());
+        sorted.extend(
+            controls
+                .chain(row.text.iter().copied())
+                .filter(|&(_, v)| v >= cutoff)
+                .map(|(id, v)| Candidate::new(id, v)),
+        );
+        let old = self.rng;
+        let sample = self.random();
+        let choice = self.rank_and_draw(&mut sorted, best, sample);
+        if choice.is_none() {
+            self.rng = old;
+        }
+        choice
+    }
+
+    fn rank_and_draw(&self, sorted: &mut Vec<Candidate>, best: f32, sample: f32) -> Option<u32> {
+        if self.top_k > 0 && self.top_k < sorted.len() {
+            sorted.select_nth_unstable(self.top_k);
+            sorted.truncate(self.top_k);
+        }
+        sorted.sort_unstable();
+        self.draw(sorted, best, sample)
     }
 
     fn draw(&self, sorted: &mut [Candidate], best: f32, sample: f32) -> Option<u32> {
@@ -319,6 +373,109 @@ mod tests {
                 assert_eq!(fast.rng, reference.rng);
             }
         }
+    }
+
+    fn shortlist(scores: &[f32], sampler: &Sampler) -> Shortlist {
+        let best = peak(&scores[TEXT as usize..]);
+        let floor = best + sampler.window();
+        let text = scores
+            .iter()
+            .enumerate()
+            .skip(TEXT as usize)
+            .rev()
+            .filter(|&(_, &s)| s >= floor)
+            .map(|(i, &s)| (i as u32, s))
+            .collect();
+        Shortlist {
+            controls: scores[..64].try_into().unwrap(),
+            best,
+            floor,
+            text,
+        }
+    }
+
+    #[test]
+    fn bounded_sampling_matches_dense_scores_and_rng() {
+        for b in [
+            json!({"temperature":0.01}),
+            json!({"temperature":0.7,"min_p":0.05,"top_p":0.85}),
+            json!({"temperature":1.0,"top_k":5,"top_p":0.9}),
+            json!({"temperature":1.0,"top_k":40}),
+            json!({"temperature":1.0,"min_p":1.0}),
+            json!({"temperature":2.0,"top_p":0.99}),
+        ] {
+            let mut dense = Sampler::parse(&b).unwrap();
+            let mut compact = Sampler::parse(&b).unwrap();
+            let mut seen = 0;
+            let controls = [17, 0, 3];
+            for i in 0..50 {
+                let mut v = (0..8192u32)
+                    .map(|k| {
+                        -((k.wrapping_mul(123456789u32.wrapping_add(i * 10945)) >> 17) as f32)
+                            * 0.001
+                    })
+                    .collect::<Vec<_>>();
+                v[123] = 1000.;
+                v[17] = if i % 3 == 0 { 3. } else { -18. };
+                v[1000] = -0.;
+                v[1269] = 0.;
+                v[0] = -0.;
+                v[2011] = compact.window().next_down();
+                v[2012] = compact.window().next_up();
+                let text = i % 5 != 0;
+                let expected = dense.pick(&v, text, &controls);
+                let list = shortlist(&v, &compact);
+                let old = compact.rng;
+                let got = if let Some(token) = compact.pick_filtered(&list, text, &controls) {
+                    seen += 1;
+                    token
+                } else {
+                    assert_eq!(compact.rng, old);
+                    compact.pick(&v, text, &controls)
+                };
+                assert_eq!(expected, got, "{b} shape {i}");
+                assert_eq!(compact.rng, dense.rng);
+            }
+            assert!(seen >= 48);
+        }
+    }
+
+    #[test]
+    fn incomplete_shortlists_fall_back_without_advancing_rng() {
+        let mut sampler = Sampler::parse(&json!({"temperature":1.0,"seed":340})).unwrap();
+        let mut v = vec![-10.; 4123];
+        v[1001] = 1.;
+        let mut row = shortlist(&v, &sampler);
+        let seed = sampler.rng;
+        row.floor = row.floor.next_up();
+        assert!(sampler.pick_filtered(&row, true, &[2]).is_none());
+        row.text.clear();
+        row.floor = -20.;
+        assert!(sampler.pick_filtered(&row, true, &[2]).is_none());
+        assert!(sampler.pick_filtered(&row, false, &[1551]).is_none());
+        assert_eq!(seed, sampler.rng);
+    }
+
+    #[test]
+    fn rounded_residual_can_select_an_omitted_token() {
+        // Each of the 128 small additions rounds up to one ulp. A draw
+        // close to one can therefore run past all the retained weights,
+        // even though the remaining terms cannot increase the sum.
+        let settings = json!({"temperature":1.0, "seed":91199});
+        let mut sampler = Sampler::parse(&settings).unwrap();
+        let mut reference = Sampler::parse(&settings).unwrap();
+        let start = TEXT as usize;
+        let mut v = vec![-17.5; start + 2048];
+        v[start] = 0.;
+        v[start + 1..start + 129].fill(-16.6);
+        let row = shortlist(&v, &sampler);
+        assert_eq!(row.text.len(), 129);
+        assert!(sampler.pick_filtered(&row, true, &[]).is_none());
+        assert_eq!(sampler.rng, reference.rng);
+        let expected = full(&mut reference, &v, true, &[]);
+        assert!(expected >= TEXT + 129);
+        assert_eq!(sampler.pick(&v, true, &[]), expected);
+        assert_eq!(sampler.rng, reference.rng);
     }
 
     #[test]

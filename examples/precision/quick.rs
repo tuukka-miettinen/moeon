@@ -145,7 +145,7 @@ impl Start {
         phase.wall += self.time.elapsed();
         phase.paused += engine.monitor.paused - self.paused;
         phase.jobs += engine.traffic.cpu_jobs - self.traffic.cpu_jobs;
-        phase.copies += engine.traffic.pairs_copied - self.traffic.pairs_copied;
+        phase.copies += engine.traffic.transfers() - self.traffic.transfers();
     }
 }
 

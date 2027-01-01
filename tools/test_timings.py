@@ -32,6 +32,15 @@ class TimingsTest(unittest.TestCase):
         self.assertEqual(got["full_log"]["target_passes"], 4)
         self.assertEqual(got["full_log"]["draft_intervals_ms"]["head"], 0.1)
 
+    def test_partial_expert_copies_and_old_traces(self):
+        old = records()
+        new = [old[0].replace('"pairs_copied": 2', '"pairs_copied": 1, "up_only_copied": 1, "down_only_copied": 1'), old[1]]
+        counts = summarize(old + new, 1, 4)["traffic"]
+        self.assertEqual(counts["up_only_copied"], 1)
+        self.assertEqual(counts["down_only_copied"], 1)
+        self.assertEqual(counts["pairs_copied"], 3)
+        self.assertEqual(counts["expert_bytes"], 13369344)
+
     def test_bad_trace(self):
         for lines in ([], records()[:1], records()[1:], records()[:1] * 2,
                       [records()[0], records(2)[1]], ["trace target 1 null"],

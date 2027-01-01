@@ -5,7 +5,10 @@ use crate::{
     sample::Sampler,
 };
 use anyhow::{Context, Result, bail, ensure};
-use moeon_core::{engine::Scores, token::*};
+use moeon_core::{
+    engine::{Scores, Trial},
+    token::*,
+};
 use serde_json::{Value, json};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -296,7 +299,10 @@ impl Decoder {
     pub fn compact(&self) -> bool {
         self.sampler.greedy() && self.mode != Mode::Name
     }
-    pub fn sample(&mut self, logits: &Scores) -> Result<u32> {
+    pub fn sample_window(&self) -> Option<f32> {
+        (!self.sampler.greedy() && self.mode != Mode::Name).then(|| self.sampler.window())
+    }
+    pub fn sample(&mut self, logits: &Scores, backup: Option<(&Trial<'_>, usize)>) -> Result<u32> {
         let mut controls = vec![];
         let text = match self.mode {
             Mode::Thinking => {
@@ -333,6 +339,13 @@ impl Decoder {
         };
         match logits {
             Scores::All(row) => Ok(self.sampler.pick(row, text, &controls)),
+            Scores::Filtered(row) => {
+                if let Some(token) = self.sampler.pick_filtered(row, text, &controls) {
+                    return Ok(token);
+                }
+                let (trial, i) = backup.context("missing dense trial")?;
+                Ok(self.sampler.pick(&trial.dense(i)?, text, &controls))
+            }
             Scores::Greedy(_) => {
                 ensure!(self.compact(), "dense scores needed for this sampler");
                 logits.greedy(text, &controls)

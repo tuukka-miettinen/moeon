@@ -65,6 +65,7 @@ def summarize(lines, low, high):
             if not isinstance(cpu["verify"], bool):
                 raise ValueError("invalid verification flag")
             verified += int(cpu["verify"])
+            add(traffic, {k: cpu.get(k, 0) for k in ("up_only_copied", "down_only_copied")})
             add(traffic, {k: cpu[k] for k in (
                 "routed", "resident", "cpu_jobs", "promotions", "pairs_copied", "expert_bytes")})
         except (KeyError, ValueError, TypeError, OverflowError) as error:

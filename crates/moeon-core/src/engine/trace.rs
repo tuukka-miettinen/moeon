@@ -54,6 +54,8 @@ impl Pass<'_> {
             "cpu_jobs": after.cpu_jobs - initial.cpu_jobs,
             "promotions": after.promotions - initial.promotions,
             "pairs_copied": copies,
+            "up_only_copied": after.up_only_copied - initial.up_only_copied,
+            "down_only_copied": after.down_only_copied - initial.down_only_copied,
             "expert_bytes": after.expert_bytes() - initial.expert_bytes(),
         });
         eprintln!("host target {} {metrics}", self.count);

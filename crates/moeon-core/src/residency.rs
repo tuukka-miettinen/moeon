@@ -35,15 +35,22 @@ pub struct Traffic {
     pub routed: u64,
     pub resident: u64,
     pub pairs_copied: u64,
+    pub up_only_copied: u64,
+    pub down_only_copied: u64,
     pub cpu_jobs: u64,
     pub promotions: u64,
 }
 
 impl Traffic {
-    /// Full expert pairs copied from host memory, excluding activations
-    /// and the host's own reads for CPU jobs.
+    pub fn transfers(self) -> u64 {
+        self.pairs_copied + self.up_only_copied + self.down_only_copied
+    }
+
+    /// Explicit expert DMA only. Excludes GPU reads of sparse columns
+    /// in mapped memory, activations and CPU workers' reads.
     pub fn expert_bytes(self) -> u64 {
         self.pairs_copied * PAIR as u64
+            + (self.up_only_copied + self.down_only_copied) * PLANE as u64
     }
 }
 
@@ -356,6 +363,9 @@ pub(crate) struct HostBudget {
 }
 pub(crate) struct Bank {
     raw: Host,
+    // Key by expert, not by physical slot. Borrowed slots can move
+    // when the KV cache grows. Only set bits for current owners matter.
+    down_pending: [bool; EXPERTS],
     // Host and device use the same second projection layout.
     pub(crate) columns: bool,
     hot: Vec<Buffer>,
@@ -367,7 +377,7 @@ pub(crate) struct Bank {
     session: Option<Box<Session>>,
     pub(crate) observed: Option<Histogram>,
 }
-// A PCIe miss fetches both projections. Keep each pair contiguous, even
+// Most transfers fetch both projections. Keep each pair contiguous, even
 // when several threads are packing disjoint ranges of the same layer.
 fn pack_pairs(dst: &mut [u8], up: &[u8], down: &[u8], columns: bool) -> Result<()> {
     for ((pair, a), b) in dst
@@ -472,6 +482,7 @@ impl<'a> BankLoader<'a> {
             temporary: Vec::new(),
             shared: 0,
             policy: Policy::new(capacity),
+            down_pending: [false; EXPERTS],
             session: None,
             observed: None,
         })
@@ -498,6 +509,7 @@ impl Bank {
         }
         for (slot, &id) in order.iter().take(self.policy.owner.len()).enumerate() {
             self.policy.slot[id] = slot;
+            self.down_pending[id] = false;
             self.policy.owner[slot] = id;
             let src = self.raw.addr() + (PAIR * id) as u64;
             let dst = self.locate(slot);
@@ -618,7 +630,7 @@ impl Bank {
         if let Some(obs) = &mut self.observed {
             obs.record(&counts, n);
         }
-        let mut addresses = [0u64; EXPERTS];
+        let mut addresses = [Projection::default(); EXPERTS];
         let mut staging = 0usize;
         let mut wave_copies: Vec<Vec<Transfer>> = Vec::new();
         let mut wave_of = [0usize; EXPERTS];
@@ -633,14 +645,28 @@ impl Bank {
                 continue;
             }
             let slot = self.policy.slot[id];
-            if slot != EMPTY {
-                addresses[id] = self.locate(slot);
-                traffic.resident += u64::from(count);
-                continue;
-            }
-            let (dest, w_idx) = if let Some(index) = self.policy.admit(id, &counts) {
+            let short = self.columns && !multi_wave && !tile && count == 1;
+            let (dest, w_idx, part) = if slot != EMPTY {
+                let dest = self.locate(slot);
+                if !std::mem::take(&mut self.down_pending[id]) {
+                    addresses[id] = Projection::pair(dest);
+                    traffic.resident += u64::from(count);
+                    continue;
+                }
+                // A second use earns a complete resident pair. Respect
+                // the transfer fence before dispatching this job.
+                (dest, 0usize, Part::Down)
+            } else if let Some(index) = self.policy.admit(id, &counts) {
                 traffic.promotions += 1;
-                (self.locate(index), 0usize)
+                // Two fresh routes have weight 16. Frequently reused
+                // experts should get a contiguous transfer right away.
+                let defer = short && self.policy.score[id] <= 16;
+                self.down_pending[id] = defer;
+                (
+                    self.locate(index),
+                    0usize,
+                    if defer { Part::Up } else { Part::Pair },
+                )
             } else if budget > 0
                 && (Policy::host_ok(n, count, tile)
                     || (self.columns && !tile && n <= 8 && count == 2))
@@ -654,12 +680,15 @@ impl Bank {
                 ensure!(staging < cold.capacity(), "expert staging budget exceeded");
                 let p = cold.addr(staging);
                 staging += 1;
-                (p, 0usize)
+                // For a one-use sparse expert only the up projection is
+                // dense. The GPU can fetch active down columns directly
+                // from the immutable, mapped bank in their usual layout.
+                (p, 0usize, if short { Part::Up } else { Part::Pair })
             } else {
                 let w = staging / half;
                 let phys = (w & 1) * half + (staging % half);
                 staging += 1;
-                (cold.addr(phys), w)
+                (cold.addr(phys), w, Part::Pair)
             };
             let base = self.raw.addr() + (PAIR * id) as u64;
             wave_of[id] = w_idx + 1;
@@ -667,22 +696,19 @@ impl Bank {
                 wave_copies.resize_with(w_idx + 1, Vec::new);
             }
             let copies = &mut wave_copies[w_idx];
+            let (copy, weights) = part.transfer(dest, base, traffic);
+            addresses[id] = weights;
             if let Some(last) = copies.last_mut()
-                && (dest >= cold.base.addr() && dest < cold.base.addr() + cold.base.size() as u64)
+                && copy.dst >= cold.base.addr()
+                && copy.dst < cold.base.addr() + cold.base.size() as u64
                 && last.dst >= cold.base.addr()
-                && dest == last.dst + last.bytes as u64
-                && base == last.src + last.bytes as u64
+                && copy.dst == last.dst + last.bytes as u64
+                && copy.src == last.src + last.bytes as u64
             {
-                last.bytes += PAIR;
+                last.bytes += copy.bytes;
             } else {
-                copies.push(Transfer {
-                    dst: dest,
-                    src: base,
-                    bytes: PAIR,
-                });
+                copies.push(copy);
             }
-            traffic.pairs_copied += 1;
-            addresses[id] = dest;
         }
         traffic.routed += ids.len() as u64;
         Ok(Plan::arrange(
@@ -785,7 +811,57 @@ pub(super) fn share_workspace<'a>(
     }
 }
 
-/// An adjacent run of whole expert pairs in both host and device memory.
+/// Per-expert addresses, kept together when the planner reorders jobs.
+/// A zero up address denotes a CPU job.
+#[derive(Clone, Copy, Default)]
+struct Projection {
+    up: u64,
+    down: u64,
+}
+
+impl Projection {
+    fn pair(up: u64) -> Self {
+        Self {
+            up,
+            down: up + PLANE as u64,
+        }
+    }
+}
+
+enum Part {
+    Pair,
+    Up,
+    Down,
+}
+impl Part {
+    fn transfer(self, dst: u64, src: u64, traffic: &mut Traffic) -> (Transfer, Projection) {
+        let mut weights = Projection::pair(dst);
+        let mut copy = Transfer {
+            dst,
+            src,
+            bytes: PLANE,
+        };
+        match self {
+            Self::Pair => {
+                traffic.pairs_copied += 1;
+                copy.bytes = PAIR;
+            }
+            Self::Up => {
+                traffic.up_only_copied += 1;
+                weights.down = src + PLANE as u64;
+            }
+            Self::Down => {
+                traffic.down_only_copied += 1;
+                copy.src += PLANE as u64;
+                copy.dst += PLANE as u64;
+            }
+        }
+        (copy, weights)
+    }
+}
+
+/// Adjacent expert weights in both host and device memory. A run may
+/// start or end at a projection boundary within an expert pair.
 pub(crate) struct Transfer {
     pub dst: u64,
     pub src: u64,
@@ -820,7 +896,7 @@ impl Plan {
     fn arrange(
         ids: &[usize],
         counts: &[u16; EXPERTS],
-        addresses: &[u64; EXPERTS],
+        addresses: &[Projection; EXPERTS],
         weights: Vec<f32>,
         tile: bool,
         wave_of: &[usize; EXPERTS],
@@ -828,12 +904,8 @@ impl Plan {
     ) -> Self {
         let num_waves = wave_copies.len();
         let record = |i: usize, id: usize| {
-            let up = addresses[id];
-            [
-                up,
-                up + PLANE as u64,
-                ((i as u64) << 32) | (i / SELECT) as u64,
-            ]
+            let Projection { up, down } = addresses[id];
+            [up, down, ((i as u64) << 32) | (i / SELECT) as u64]
         };
         let pair = |jobs: &mut [[u64; 3]]| {
             if ids.len() <= SELECT || jobs.len() < 4 {
@@ -874,7 +946,7 @@ impl Plan {
                 let start = jobs.len();
                 for (i, &id) in ids.iter().enumerate() {
                     if wave_of[id] == w {
-                        if addresses[id] == 0 {
+                        if addresses[id].up == 0 {
                             host.push(moeon_router::host::Job {
                                 expert: id,
                                 output: i,
@@ -922,7 +994,7 @@ impl Plan {
         let mut wave_singles_end = vec![0usize; num_waves];
         for w in 0..=num_waves {
             for id in 0..EXPERTS {
-                if wave_of[id] == w && counts[id] != 0 && addresses[id] != 0 {
+                if wave_of[id] == w && counts[id] != 0 && addresses[id].up != 0 {
                     first[id] = singles;
                     let spare = usize::from(counts[id]) % 16;
                     if spare < 6 {
@@ -944,7 +1016,7 @@ impl Plan {
         let mut wave_groups_end = vec![0usize; num_waves];
         for w in 0..=num_waves {
             for id in 0..EXPERTS {
-                if wave_of[id] == w && counts[id] != 0 && addresses[id] != 0 {
+                if wave_of[id] == w && counts[id] != 0 && addresses[id].up != 0 {
                     let count = counts[id];
                     bulk[id] = cursor;
                     let end = cursor + usize::from(count) - tails[id];
@@ -964,7 +1036,7 @@ impl Plan {
         let mut host = Vec::with_capacity(ids.len() - cursor);
         let mut jobs = vec![[0u64; 3]; cursor];
         for (i, &id) in ids.iter().enumerate() {
-            if addresses[id] == 0 {
+            if addresses[id].up == 0 {
                 debug_assert!((1..=12).contains(&counts[id]));
                 host.push(moeon_router::host::Job {
                     expert: id,
@@ -1243,6 +1315,77 @@ mod tests {
         assert_eq!([requests[0].next(), requests[1].next()], [EXPERTS, EXPERTS]);
     }
     #[test]
+    fn deferred_down_fills_only_the_missing_projection() {
+        let src = 0x1_0000_0000;
+        let dst = 0x2_0000_0000;
+        let mut traffic = Traffic::default();
+        let (a, first) = Part::Up.transfer(dst, src, &mut traffic);
+        let (b, next) = Part::Down.transfer(dst, src, &mut traffic);
+        assert_eq!((a.dst, a.src, a.bytes), (dst, src, PLANE));
+        assert_eq!((first.up, first.down), (a.dst, b.src));
+        assert_eq!(
+            (b.dst, b.src, b.bytes),
+            (dst + PLANE as u64, src + PLANE as u64, PLANE)
+        );
+        assert_eq!((next.up, next.down), (dst, b.dst));
+        assert_eq!(traffic.transfers(), 2);
+        assert_eq!(traffic.expert_bytes(), PAIR as u64);
+    }
+
+    #[test]
+    fn mapped_down_survives_pair_sort_and_borrowed_slots_are_complete() {
+        let ids = [
+            3, 1, 0, 4, 2, 1, 5, 6, 7, 8, 2, 9, 10, 11, 12, 13, 14, 15, 16, 17,
+        ];
+        let mut counts = [0; EXPERTS];
+        for &id in &ids {
+            counts[id] += 1;
+        }
+        let mut addresses = [Projection::default(); EXPERTS];
+        let mut wave = [0; EXPERTS];
+        let mut traffic = Traffic::default();
+        let host = 0x1_0000_0000u64;
+        let staging = 0x2_0000_0000u64;
+        let borrowed = staging + (80 * PAIR) as u64;
+        for i in 1..=4 {
+            wave[i] = 1;
+            let src = host + (i * PAIR) as u64;
+            let dst = if i == 4 {
+                borrowed
+            } else {
+                staging + (i * PAIR) as u64
+            };
+            let part = if i == 3 { Part::Up } else { Part::Pair };
+            addresses[i] = part.transfer(dst, src, &mut traffic).1;
+        }
+        let plan = Plan::arrange(
+            &ids,
+            &counts,
+            &addresses,
+            vec![1.; ids.len()],
+            false,
+            &wave,
+            vec![vec![]],
+        );
+        assert_eq!(plan.host.len(), 14);
+        assert_eq!(plan.waves[0].pairs, 2);
+        for [up, down, rank] in plan.jobs {
+            let id = ids[(rank >> 32) as usize];
+            if id == 3 {
+                assert_eq!(up, staging + (3 * PAIR) as u64);
+                assert_eq!(down, host + (3 * PAIR + PLANE) as u64);
+            } else {
+                if id == 4 {
+                    assert_eq!(up, borrowed);
+                }
+                assert_eq!(down, up + PLANE as u64);
+            }
+        }
+        assert_eq!(traffic.transfers(), 4);
+        assert_eq!(traffic.expert_bytes(), (3 * PAIR + PLANE) as u64);
+    }
+
+    #[test]
     fn multi_wave_arrangement_partitions_cold_experts_cleanly() {
         let mut counts = [0u16; EXPERTS];
         counts[..84].fill(16);
@@ -1257,7 +1400,7 @@ mod tests {
         let p = Plan::arrange(
             &ids,
             &counts,
-            &addresses,
+            &addresses.map(Projection::pair),
             vec![1.; ids.len()],
             true,
             &wave_of,
@@ -1311,7 +1454,7 @@ mod tests {
         let p = Plan::arrange(
             &ids,
             &counts,
-            &addresses,
+            &addresses.map(Projection::pair),
             vec![1.; 10],
             false,
             &wave_of,
@@ -1394,7 +1537,7 @@ mod tests {
         let p = Plan::arrange(
             &ids,
             &counts,
-            &addresses,
+            &addresses.map(Projection::pair),
             vec![1.; ids.len()],
             true,
             &wave_of,
@@ -1493,7 +1636,7 @@ mod tests {
         let p = Plan::arrange(
             &ids,
             &counts,
-            &addresses,
+            &addresses.map(Projection::pair),
             vec![],
             true,
             &wave_of,
@@ -1555,7 +1698,7 @@ mod tests {
                 let p = Plan::arrange(
                     &ids,
                     &counts,
-                    &addresses,
+                    &addresses.map(Projection::pair),
                     weights.clone(),
                     tiled,
                     &wave_of,

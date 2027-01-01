@@ -122,6 +122,68 @@ fn full_batch(engine: &mut Engine, prefix: &State, ids: &[u32]) -> Result<()> {
     println!("full verification batch matched dense scores");
     Ok(())
 }
+// Mix lane lengths so the dense fallback uses output offsets rather than
+// undo offsets. Check a narrow window and a deliberately overflowing one.
+fn filtered_batch(engine: &mut Engine, prefix: &State, ids: &[u32]) -> Result<()> {
+    for window in [-10.0, -1.0e10] {
+        let mut states = (0..MAX_SEQUENCES)
+            .map(|_| engine.snapshot(prefix))
+            .collect::<Result<Vec<_>>>()?;
+        let mut lanes = states
+            .iter_mut()
+            .enumerate()
+            .map(|(i, state)| Input {
+                state,
+                ids: &ids[i..i + 1 + 2 * (i % 2)],
+                predict: true,
+            })
+            .collect::<Vec<_>>();
+        let trials = engine.verify_filtered(&mut lanes, window)?;
+        ensure!(trials.len() == MAX_SEQUENCES);
+        for (i, t) in trials.iter().enumerate() {
+            ensure!(t.logits.len() == 1 + 2 * (i % 2));
+            ensure!(t.dense(t.logits.len()).is_err());
+            for (j, scores) in t.logits.iter().enumerate() {
+                let Scores::Filtered(row) = scores else {
+                    anyhow::bail!("missing sampling shortlist")
+                };
+                let full = t.dense(j)?;
+                let best = full[TEXT as usize..]
+                    .iter()
+                    .copied()
+                    .fold(f32::NEG_INFINITY, f32::max);
+                ensure!(
+                    row.controls == full[..64] && row.best == best && row.floor == best + window,
+                    "sampling bounds changed"
+                );
+                if window < -1.0e9 {
+                    ensure!(row.text.is_empty(), "shortlist should report overflow");
+                } else {
+                    let expected = full
+                        .iter()
+                        .enumerate()
+                        .skip(TEXT as usize)
+                        .filter(|&(_, &s)| s >= row.floor)
+                        .map(|(id, &s)| (id as u32, s.to_bits()))
+                        .collect::<Vec<_>>();
+                    let mut got = row
+                        .text
+                        .iter()
+                        .map(|&(id, v)| (id, v.to_bits()))
+                        .collect::<Vec<_>>();
+                    got.sort_unstable();
+                    ensure!(got == expected, "shortlist mismatch lane {i}, row {j}");
+                }
+            }
+        }
+        for (i, t) in trials.into_iter().enumerate() {
+            t.commit(&mut states[i], 1)?;
+        }
+    }
+    println!("full sampling batch matched dense scores, including overflow");
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let mut engine = Engine::open(std::env::var("MOEON_MODEL")?.as_ref(), Default::default())?;
     let mut ids = vec![BOS];
@@ -134,6 +196,7 @@ fn main() -> Result<()> {
     run(&mut engine, &mut left, &ids[..254])?;
     run(&mut engine, &mut right, &ids[..2046])?;
     full_batch(&mut engine, &left, &ids[51..])?;
+    filtered_batch(&mut engine, &left, &ids[51..])?;
     let mut refs = [vec![], vec![]];
     let mut guesses = [vec![], vec![]];
     let mut follow = [vec![], vec![]];

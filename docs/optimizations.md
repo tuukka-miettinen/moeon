@@ -80,6 +80,8 @@ The [AM4 launcher](../examples/am4-xtx.sh) inherits options from the [AVX2 launc
 | [Sparse expert projections](../crates/moeon-hip/kernels/columns.h) | `MOEON_SPARSE_EXPERTS=1` packs MXFP4 down projections by column. CPU and GPU vector paths can skip exact zeros. Larger groups use matrix instructions. |
 | [Weight transfers](../crates/moeon-core/src/engine.rs) | The GGUF stays on disk while the packed expert weights occupy about 44.62 GiB of host RAM. One HIP stream stages missing weights while another computes. The CPU can compute selected misses in parallel. HIP events order the transfers. |
 
+For a single route through a sparse expert, the GPU can copy the up projection and read only active down columns directly from pinned RAM. This applies to temporary slots and newly promoted experts with low usage scores. A second use of a promoted expert copies the missing down projection before the job runs. Multi-wave and tiled transfers still load complete pairs.
+
 ## GPU work and model precision
 
 The [HIP kernels](../crates/moeon-hip/kernels) target gfx1100. Large batches use RDNA 3 wave matrix multiply-accumulate instructions (WMMA). Smaller batches use wave32 vector kernels.
@@ -95,13 +97,16 @@ The [HIP kernels](../crates/moeon-hip/kernels) target gfx1100. Large batches use
 
 ## Coding agents
 
+- [Sampled decoding](../crates/moeon-core/src/engine/shortlist.rs) can return the 64 control scores and up to 16,384 text scores within the sampler's cutoff. The CPU still applies the request's mask, sorting, probability calculations and random draw. If the list overflows or the draw needs an omitted score, the sampler reads the full row with the same random state. Mixed greedy and sampled batches, tool-name selection and reusable prompt scores keep the full rows.
 - [Drafting and prompt lookup](agents.md#checking-speculative-output) let the target verify several tokens in one pass. [Source lookup](../crates/moeon-cache/src/lookup.rs) can recognize decoded and JSON-escaped file contents. Matches stop at source boundaries.
 - [Prefix checkpoints](design.md#from-a-request-to-a-token) retain both recurrent state and attention pages. [KV spill](setup.md#keeping-older-live-kv-pages-in-ram) and storage for inactive checkpoints use separate RAM budgets.
 - [Up to eight live sessions](agents.md#protocol) can share a pass. The scheduler can suspend long prompts between layers to advance another conversation.
 
 ## Verify on your workload
 
-Use `GET /stats` before and after a run on an otherwise idle server. Subtract the starting values of `traffic.resident` and `traffic.routed` from their ending values. Divide the first difference by the second to get the resident fraction when the denominator is nonzero. A repeated route can reuse the same transfer within a pass. Consequently `traffic.pairs_copied` counts transferred expert pairs and can be much smaller than the number of missed routes.
+Use `GET /stats` before and after a run on an otherwise idle server. Subtract the starting values of `traffic.resident` and `traffic.routed` from their ending values. Divide the first difference by the second to get the fraction of routes served entirely from resident weights when the denominator is nonzero.
+
+Several routes can share one transfer. `traffic.pairs_copied` counts complete pairs. `traffic.up_only_copied` and `traffic.down_only_copied` count individual projections. The top-level `expert_bytes` includes all three kinds of explicit copies. It excludes direct GPU reads from mapped RAM, activations and CPU reads. Use hardware counters to measure total PCIe traffic.
 
 Use [the two-agent check](agents.md#client-and-workflow-checks) for tool correctness. Use [the streaming benchmark](performance.md#repeatable-http-measurements) for first-token latency and throughput. Different prompts and cooling settings can move both numbers.
 
