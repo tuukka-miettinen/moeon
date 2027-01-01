@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.3.0
+
+- Serve [Qwen4 35B A3B](docs/qwen4.md) with `moeon --model qwen4` and the Unsloth UD-Q4_K_XL weights. This experimental backend handles one active request at a time. It supports the embedded draft head, prompt reuse, streamed replies, tool calls and image input with the BF16 projector. Clients use `qwen4-35b-a3b`.
+- [NemoChonk](docs/optimizations.md) stores expert scales losslessly in a smaller format where possible. With the AM4 launcher, both tested MXFP4_MOE checkpoints save 896 MiB of pinned system RAM. Grouping GPU allocations and packing experts more tightly also leave more VRAM for conversation state and experts.
+- Long NemoChonk prompts overlap expert transfers with work on weights already in VRAM. Short decode batches can compute routing scores and attention inputs together. Sparse routes can read only the active columns of a missing down projection on first use.
+- Eligible sampled requests transfer fewer scores to the CPU. The CPU still applies the sampling rules and random draw, with full scores available for retries.
+
+The default server remains NemoChonk Uncensored. [Build from source](docs/setup.md#build-and-verify) on Linux with a 24 GiB RX 7900 XTX. Download the [NemoChonk](docs/setup.md#get-the-model) or [Qwen4](docs/qwen4.md#build-and-weights) weights separately.
+
 ## v0.2.0
 
 - Start the server with `moeon`. The default is Uncensored. Use `moeon --model nemochonk-original` for [original NemoChonk](docs/setup.md#original-nemochonk). Both checkpoints use the API model ID `nemochonk`.

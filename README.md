@@ -1,43 +1,49 @@
 ![Moeon](docs/figures/moeon-angular.svg)
 
-**Moeon is an always-on Linux inference server in Rust for concurrent coding agents on AMD hardware.** It runs the 49.7 GiB [NemoChonk Nano 95B A7B](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) ([Uncensored `MXFP4_MOE` GGUF](docs/setup.md#get-the-model)) checkpoint on one 24 GiB Radeon RX 7900 XTX (`gfx1100`) by splitting routed experts and older KV pages between VRAM and system RAM. [Pi and Hermes](docs/agents.md) can share the server, stream replies, call tools, send screenshots and reuse conversation history up to **1,048,576 tokens**.
+**Moeon is a Linux inference server written in Rust for coding agents on a single 24 GiB Radeon RX 7900 XTX.** It runs [NemoChonk Nano 95B A7B](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) and, new in [v0.3.0](CHANGELOG.md), [Qwen4 35B A3B](docs/qwen4.md). Both support streamed replies, tool calls and screenshots with a vision projector.
 
-Run `moeon` to serve the default Uncensored checkpoint or `moeon --model nemochonk-original` to serve the [original NemoChonk](docs/setup.md#original-nemochonk). One process serves one checkpoint. Clients use the OpenAI model ID `nemochonk` for both.
+[Quick start](#quick-start) · [NemoChonk performance](#speed-on-am4) · [Qwen4 performance](docs/qwen4.md#measured-performance) · [Concurrency](#concurrency-and-always-on-serving) · [Thermal management](#built-in-thermal-management) · [Accuracy](#numerical-accuracy) · [Long context](#cached-edits-and-long-context) · [24/7 service](#running-247-on-linux) · [Design](docs/design.md)
 
-For coding sessions, run **`moeon vibe`** or `moeon vibe --model nemochonk-original`. [Vibe](docs/setup.md#vibe-coding-prompt) adds about 3,700 tokens of instructions on using tools, checking edits and reporting results. It uses the same weights and applies to all clients on that server. Plain `moeon` keeps the standard prompt.
+## Choose a model
 
-[Speed](#speed-on-am4) · [Concurrency & reliability](#concurrency-and-always-on-serving) · [Thermal protection](#built-in-thermal-management) · [Accuracy](#numerical-accuracy) · [Long context](#cached-edits-and-long-context) · [Quick start](#quick-start) · [24/7 service](#running-247-on-linux) · [Design](docs/design.md) · [v0.2.0](CHANGELOG.md)
+After [building Moeon](docs/setup.md#build-and-verify) and downloading the weights, run one command. Each process serves one checkpoint at `http://127.0.0.1:8080/v1` by default. If `MOEON_MODEL` points to another checkpoint, pass `--model-dir` with the directory for the model you want.
 
-Run **`moeon --model qwen4`** for the experimental [Qwen4 35B A3B server](docs/qwen4.md) on the RX 7900 XTX. It supports Unsloth UD-Q4_K_XL, the embedded draft head, function calls, streaming and screenshots with the BF16 projector. Use the model ID `qwen4-35b-a3b`. See the [Qwen4 benchmarks](docs/qwen4.md#measured-performance) for results against Pyroclast and llama.cpp. The following tables cover NemoChonk.
+| Model and weights | Start the server | API model ID | Active requests |
+|---|---|---|---:|
+| [NemoChonk Uncensored](docs/setup.md#get-the-model) · MXFP4_MOE | `moeon` | `nemochonk` | Up to 8 |
+| [Original NemoChonk](docs/setup.md#original-nemochonk) · MXFP4_MOE | `moeon --model nemochonk-original` | `nemochonk` | Up to 8 |
+| [Qwen4 35B A3B](docs/qwen4.md#build-and-weights) · UD-Q4_K_XL (experimental) | `moeon --model qwen4` | `qwen4-35b-a3b` | 1 |
+
+**NemoChonk** runs a 49.7 GiB Uncensored checkpoint by splitting routed experts and older KV pages between VRAM and system RAM. The [AM4 launcher](docs/setup.md#start-the-server) enables [lossless packing of expert scales](docs/optimizations.md#placement-and-cpu-work), saving 896 MiB of pinned system RAM on both tested checkpoints. [Pi and Hermes](docs/agents.md) can share the server and reuse conversation history up to **1,048,576 tokens** with [KV spill enabled](docs/setup.md#retaining-a-million-token-conversation). Run `moeon vibe` or `moeon vibe --model nemochonk-original` to add about 3,700 tokens of [Vibe coding instructions](docs/setup.md#vibe-coding-prompt) for every client.
+
+**Qwen4** uses its embedded draft head and can reuse the previous prompt when you continue a conversation. With one client and the tested UD-Q4_K_XL weights, it decoded at a median **236 tok/s** after 5,551 input tokens and **213 tok/s** after 22,196. The [Qwen4 guide](docs/qwen4.md) includes the verified weight hashes, BF16 projector setup and [benchmarks against Pyroclast and llama.cpp](docs/qwen4.md#measured-performance). The sections below cover NemoChonk.
 
 ## Speed on AM4
 
-[Moeon `39e6861`](docs/results/am4-39e6861-http.json) ran NemoChonk Uncensored `MXFP4_MOE` with the [Q8_0 draft head](docs/setup.md#optional-multi-token-prediction) and a [local expert profile](docs/performance.md#build-a-local-expert-profile) on a Ryzen 7 5700X, 96 GiB DDR4-3200 and an RX 7900 XTX capped at 283 W.
+[Moeon v0.3.0](docs/results/am4-v030-http.json) ran NemoChonk Uncensored `MXFP4_MOE` with the [Q8_0 draft head](docs/setup.md#optional-multi-token-prediction) and a [local expert profile](docs/performance.md#build-a-local-expert-profile) on a Ryzen 7 5700X, 96 GiB DDR4-3200 and an RX 7900 XTX capped at 283 W. These tests used an 80 °C hotspot target (`MOEON_JUNCTION_C=80`). The [previous README run](docs/results/am4-39e6861-http.json) used 90 °C. Rates include [cooling pauses](docs/performance.md#time-spent-cooling) and exclude model loading.
 
-**Single-client medians in tok/s** across three rounds of greedy decoding with 4,096 and 16,360 uncached input tokens. Rates include cooling pauses and exclude model loading.
+**Single-client medians in tok/s** across three rounds of greedy decoding with 4,096 and 16,360 uncached input tokens.
 
 | Workload | 4K prefill | 4K decode | 16K prefill | 16K decode |
 |---|---:|---:|---:|---:|
-| [Job-log coding replay](docs/performance.md#reproduce-the-128-token-replay), 128-token cap | 5,200 | 170.0 | 5,103 | 173.0 |
-| [Record summaries](docs/performance.md#what-the-client-measured), 512-token cap | 5,075 | 153.4 | 5,109 | 151.0 |
+| [Job-log coding replay](docs/performance.md#reproduce-the-128-token-replay), 128-token cap | 3,654 | 151.6 | 3,543 | 147.0 |
+| [Record summaries](docs/performance.md#what-the-client-measured), 512-token cap | 3,855 | 153.4 | 3,716 | 125.2 |
 
-The coding replay exceeded **5,000 prefill and 160 decode tok/s** at both lengths. All six responses used their 128 tokens for reasoning and ended without visible text.
-
-For the 4K record summaries, the median time to the first token was **0.83 s** and the first visible text arrived in **2.49 s**. At 16K those medians were **3.23 s** and **5.66 s**.
+All six coding replays spent their 128 output tokens on reasoning and returned no visible text. The record summaries reached the first token in **1.09 s** at 4K and **4.44 s** at 16K. Median time to the first visible text was **2.52 s** and **7.04 s** respectively.
 
 ### Engine comparison
 
-**Best tok/s in each column across three rounds.** The single-client columns use the record summaries. Eight-client throughput includes prefill. Each burst generated 128 tokens per client.
+**Best tok/s in each column across three rounds.** The single-client columns use the 512-token record summaries. Eight-client throughput includes prefill. Each burst generated 128 tokens per client.
 
 | Engine | 4K prefill | 4K decode | 16K prefill | 16K decode | 8 clients total |
 |---|---:|---:|---:|---:|---:|
-| Moeon | 5,132 | 159.4 | 5,144 | 161.5 | 305.1 |
+| Moeon v0.3.0 | 3,885 | 163.0 | 3,741 | 128.1 | 312.9 |
 | Pyroclast 0.6.3 | 4,214 | 131.9 | 4,532 | 126.2 | 179.3 |
 | llama.cpp b13762 Vulkan | 1,033 | 44.5 | 1,070 | 46.4 | 53.9 |
 
-Moeon delivered a median **301.2 tok/s** across eight clients and passed **12/12** instruction, retrieval and tool-call checks with automatic cooling enabled.
+Moeon delivered a median **293.4 tok/s** across eight clients and passed **12/12** instruction, retrieval and tool-call checks.
 
-The [archived Pyroclast and llama.cpp results](docs/results/am4-v010-unpaced.json) used the same hardware, weights, draft head and requests. Pyroclast shared Moeon’s expert profile. See the [comparison method and template differences](docs/performance.md#engine-comparison-on-am4), [cooling measurements](docs/performance.md#effect-of-cooling-pauses) and [text-only results](docs/performance.md#http-replay-with-the-new-thermal-defaults).
+The [archived Pyroclast and llama.cpp results](docs/results/am4-v010-unpaced.json) used the same hardware, weights, draft head and requests. Pyroclast shared Moeon’s expert profile. The engines differ in chat templates and cooling settings. See the [v0.3.0 comparison at matched temperature targets](docs/performance.md#nemochonk-in-v030), [benchmark method](docs/performance.md#engine-comparison-on-am4) and [cooling measurements](docs/performance.md#effect-of-cooling-pauses).
 
 ### Sampling with a fixed seed
 
@@ -103,7 +109,9 @@ Restarts, evictions or edits near the start of the prompt require re-reading fro
 
 ## Quick start
 
-Requires Linux x86-64 (AVX2/FMA/F16C), a dedicated 24 GiB RX 7900 XTX (`gfx1100`), **50+ GiB free RAM**, Rust 1.90+, HIP, Clang and LLD. Check [system requirements](docs/setup.md#requirements) and [download/verify the two `MXFP4_MOE` shards](docs/setup.md#get-the-model):
+For Qwen4, follow the [Qwen4 quick start](docs/qwen4.md#build-and-weights). Use the direct `moeon --model qwen4` command because Qwen4 manages expert placement and batching automatically.
+
+NemoChonk requires Linux x86-64 (AVX2/FMA/F16C), a dedicated 24 GiB RX 7900 XTX (`gfx1100`), **50+ GiB free RAM**, Rust 1.90+, HIP, Clang and LLD. Check [system requirements](docs/setup.md#requirements) and [download and verify the two `MXFP4_MOE` shards](docs/setup.md#get-the-model).
 
 ```sh
 export MOEON_MODEL="$HOME/models/nemochonk-mxfp4"
@@ -113,9 +121,9 @@ target/release/moeon inspect nemochonk
 sh examples/am4-xtx.sh --port 8080
 ```
 
-For a direct foreground server, run `target/release/moeon` from the checkout. After installing the binary on your PATH, just run `moeon`. The [AM4 launcher](docs/setup.md#start-the-server) applies the benchmark settings and accepts the same `--model` option. Run `sh examples/am4-xtx.sh vibe` for Vibe with those settings. The performance figures above use Uncensored with the standard prompt.
+For a direct foreground server, run `target/release/moeon` from the checkout. After installing the binary on your PATH, just run `moeon`. The [AM4 launcher](docs/setup.md#start-the-server) applies the NemoChonk tuning settings and accepts `--model nemochonk-original`. Run `sh examples/am4-xtx.sh vibe` for Vibe with those settings. The NemoChonk benchmarks use Uncensored with the standard prompt.
 
-Keep the unauthenticated API on `127.0.0.1`. Check that `/health` reports `0.2.0` and that the server replies with `4`.
+Keep the unauthenticated API on `127.0.0.1`. Check that `/health` reports `0.3.0` and that the server replies with `4`.
 
 ```sh
 curl -fsS http://127.0.0.1:8080/health

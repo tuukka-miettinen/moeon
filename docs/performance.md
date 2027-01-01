@@ -4,6 +4,7 @@ These measurements identify the tested revisions and workloads. The test system 
 
 | Question | Measurement |
 |---|---|
+| What changed in v0.3.0? | [NemoChonk at the same cooling targets](#nemochonk-in-v030) and [Qwen4 with UD-Q4_K_XL](qwen4.md#measured-performance) |
 | How does NemoChonk handle extended generation and longer prompts at lower temperature targets? | [Coding and long prompts](#nemochonk-with-lower-temperature-targets) |
 | Does adaptive drafting help when sampling with a seed? | [Seeded coding prompts](#adaptive-drafting-for-sampled-replies) |
 | How fast is the standard AM4 setup with and without a draft head? | [128-token HTTP replay](#http-replay-with-the-new-thermal-defaults) |
@@ -15,6 +16,40 @@ These measurements identify the tested revisions and workloads. The test system 
 | How can a change be measured locally? | [AM4 settings](#am4-profile) and [repeatable HTTP measurements](#repeatable-http-measurements) |
 
 A **cold prompt** reused zero cached tokens. A server can be warm while processing a cold prompt. First token includes reasoning. First text measures when the client received the first visible part of the answer.
+
+## NemoChonk in v0.3.0
+
+The [v0.3.0 HTTP runs](results/am4-v030-http.json) compare [`f162ed9`](https://github.com/tuukka-miettinen/moeon/commit/f162ed90641b5992525d3f178a187d75fe68ad6c), the last NemoChonk update before Qwen4, with this release. Each row used a fresh process, the [AM4 launcher](setup.md#start-the-server), fast prefill, a local expert profile and the Q8_0 draft head. The text-only server started with 4,872 expert slots, eight client slots, a 65,536-token context and 512 MiB of prefix cache.
+
+**Median tok/s across three rounds** with the same prompts and cooling settings. Both versions ran with `MOEON_JUNCTION_C=80` and `MOEON_VRAM_C=83`. The GPU hotspot peaked at 83 °C across the two v0.3.0 runs. The [previous README results](results/am4-39e6861-http.json) used a 90 °C hotspot target for the fast profile.
+
+| Build and task | 4K prefill | 4K decode | 16K prefill | 16K decode | 8 clients total |
+|---|---:|---:|---:|---:|---:|
+| `f162ed9` · coding replay | 3,721 | 162.6 | 3,607 | 148.3 | — |
+| v0.3.0 · coding replay | 3,654 | 151.6 | 3,543 | 147.0 | — |
+| `f162ed9` · record summaries | 3,878 | 141.7 | 3,625 | 125.7 | 296.2 |
+| v0.3.0 · record summaries | 3,855 | 153.4 | 3,716 | 125.2 | 293.4 |
+
+The [coding replay](#reproduce-the-128-token-replay) allows 128 output tokens. The [record summaries](#what-the-client-measured) allow 512. The eight-client bursts use 128 tokens per request. Each timed single-client prompt was uncached. Between builds, 0 of 6 coding replies and 41 of 50 responses in the full comparison matched in content, length and finish reason. The new build passed 12 of 12 instruction, retrieval and tool checks. With only three rounds, small speed differences can reflect normal variation.
+
+[Compact expert storage and grouped GPU uploads](optimizations.md#placement-and-cpu-work) leave more memory for the active workload. Changing which experts fit on the GPU can change the order of floating-point operations. For a numerical check, replay the same token IDs with expert placement fixed. The fast and accurate prefill and decode captures each matched all 384 × 262,144 FP32 scores against the previous build.
+
+The two builds started with the same expert budget. At the end of the coding replay, v0.3.0 still had 4,823 permanent slots in VRAM, compared with 4,640 on the earlier build. All six responses reached the 128-token cap during reasoning. To check whether placement explained the differences, we repeated the six prompts with `--hot 150`. Both versions kept all 4,200 permanent slots and reported the same routing and draft counts. All six reply hashes matched. Expert weight copies fell from 122.71 GiB to 120.27 GiB.
+
+During the 50-request comparison, v0.3.0 copied 169,982 compact up projections. At 64 KiB saved per copy, that reduced the amount sent by 10.37 GiB for those same transfers. The server recorded 494.46 GiB of explicit expert weight copies in total. This counter excludes direct GPU reads from mapped RAM and CPU reads.
+
+### Time spent cooling
+
+For 16K record summaries on v0.3.0, the median pause was 1.11 s during prefill and 0.71 s during decode. The table below subtracts the reported cooling pauses from each request before computing its rates. It still includes work such as memory transfers and synchronization. Use the first table for elapsed speeds.
+
+**Median active tok/s with cooling pauses excluded**
+
+| Build and task | 4K prefill | 4K decode | 16K prefill | 16K decode |
+|---|---:|---:|---:|---:|
+| `f162ed9` · coding replay | 4,939 | 170.3 | 4,787 | 170.2 |
+| v0.3.0 · coding replay | 5,115 | 174.1 | 4,863 | 175.1 |
+| `f162ed9` · record summaries | 5,140 | 152.0 | 4,849 | 147.8 |
+| v0.3.0 · record summaries | 5,221 | 160.9 | 4,988 | 152.3 |
 
 ## NemoChonk with lower temperature targets
 
