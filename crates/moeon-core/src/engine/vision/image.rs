@@ -27,14 +27,60 @@ impl Patches {
     }
 }
 
-fn grid(w: usize, h: usize) -> (usize, usize) {
-    let factor = (w.max(h) as f64 / EDGE as f64).max(1.);
-    let cells = |n| {
-        ((n as f64 / factor).round_ties_even() as usize)
-            .max(1)
-            .div_ceil(CELL)
-    };
-    (cells(w), cells(h))
+/// Oriented source dimensions and the Pixtral grid to sample from them.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ImageGrid {
+    width: usize,
+    height: usize,
+    cols: usize,
+    rows: usize,
+}
+
+impl ImageGrid {
+    pub fn new(width: usize, height: usize) -> Self {
+        Self::at_edge(width, height, EDGE)
+    }
+
+    fn at_edge(width: usize, height: usize, edge: usize) -> Self {
+        let factor = (width.max(height) as f64 / edge as f64).max(1.);
+        let cells = |n| {
+            ((n as f64 / factor).round_ties_even() as usize)
+                .max(1)
+                .div_ceil(CELL)
+        };
+        Self {
+            width,
+            height,
+            cols: cells(width),
+            rows: cells(height),
+        }
+    }
+
+    /// Include row breaks and the final text token.
+    pub fn positions(self) -> usize {
+        self.rows * (self.cols + 1)
+    }
+
+    /// Find the largest scale that fits, before resampling the original pixels.
+    pub fn fit(self, budget: usize) -> Result<Self> {
+        ensure!(
+            budget >= 2,
+            "need two positions for an image and its end marker"
+        );
+        if self.positions() <= budget {
+            return Ok(self);
+        }
+        let (mut lo, mut hi) = (1, EDGE);
+        while hi - lo > 1 {
+            let mid = (lo + hi) / 2;
+            if Self::at_edge(self.width, self.height, mid).positions() <= budget {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        Ok(Self::at_edge(self.width, self.height, lo))
+    }
 }
 
 struct Filter {
@@ -69,13 +115,23 @@ impl ImageFormat {
     /// Packed, oriented RGB8, row major. Each output patch has three
     /// consecutive planes, each 14 by 14, matching v.patch_embd.weight.
     pub fn patches(&self, rgb: &[u8], width: usize, height: usize) -> Result<Patches> {
+        self.patches_for(rgb, ImageGrid::new(width, height))
+    }
+
+    /// Sample directly from the oriented RGB8 source into a planned grid.
+    pub fn patches_for(&self, rgb: &[u8], grid: ImageGrid) -> Result<Patches> {
+        let ImageGrid {
+            width,
+            height,
+            cols,
+            rows,
+        } = grid;
         ensure!(
             width > 0
                 && height > 0
                 && width.checked_mul(height).and_then(|n| n.checked_mul(3)) == Some(rgb.len()),
             "invalid RGB buffer"
         );
-        let (cols, rows) = grid(width, height);
         let (w, h) = (cols * CELL, rows * CELL);
         let x_filter = filters(width, w);
         let y_filter = filters(height, h);
@@ -121,6 +177,10 @@ mod tests {
 
     #[test]
     fn geometry_includes_row_breaks_and_caps_the_long_edge() {
+        let grid = |w, h| {
+            let g = ImageGrid::new(w, h);
+            (g.cols, g.rows)
+        };
         assert_eq!(grid(1, 1), (1, 1));
         assert_eq!(grid(28, 29), (1, 2));
         assert_eq!(grid(1920, 1080), (55, 31));
@@ -129,6 +189,47 @@ mod tests {
         assert!(RGB.patches(&[], 0, 1).is_err());
         assert!(RGB.patches(&[], usize::MAX, 3).is_err());
         assert_eq!(RGB.patches(&[0; 28 * 29 * 3], 28, 29).unwrap().tokens(), 3);
+    }
+
+    #[test]
+    fn fitted_grid_counts_breaks_and_end_before_sampling() -> Result<()> {
+        let square = ImageGrid::new(1540, 1540);
+        assert_eq!(square.positions(), 3080);
+        assert_eq!(square.fit(3080)?, square);
+        let four = square.fit(8192 / 4)?;
+        assert_eq!((four.cols, four.rows, four.positions()), (44, 44, 1980));
+        assert!(square.fit(1).is_err());
+        let grid = ImageGrid::new(112, 56).fit(3)?;
+        assert_eq!((grid.cols, grid.rows), (2, 1));
+        let p = RGB.patches_for(&vec![128; 112 * 56 * 3], grid)?;
+        assert_eq!(p.tokens() + 1, grid.positions());
+        assert!(RGB.patches_for(&[128; 3], grid).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn fitting_preserves_the_largest_supported_scale() -> Result<()> {
+        for (w, h) in [
+            (1, 16384),
+            (1540, 1),
+            (28, 29),
+            (1920, 1080),
+            (641, 1397),
+            (4096, 4096),
+        ] {
+            let full = ImageGrid::new(w, h);
+            for budget in [2, 3, 10, 64, 512, 1000, 2048, 3080] {
+                let fit = full.fit(budget)?;
+                assert!(fit.positions() <= budget);
+                let best = (1..=EDGE)
+                    .rev()
+                    .map(|edge| ImageGrid::at_edge(w, h, edge))
+                    .find(|g| g.positions() <= budget)
+                    .unwrap();
+                assert_eq!(fit, best);
+            }
+        }
+        Ok(())
     }
 
     #[test]

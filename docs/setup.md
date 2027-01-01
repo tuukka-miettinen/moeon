@@ -187,11 +187,13 @@ with urllib.request.urlopen(req) as response:
 PY
 ```
 
-Use inline PNG, JPEG or WebP data. The server never fetches a remote URL or opens a client-supplied filename. Each file can contain up to 10 MiB of compressed data and 16,777,216 pixels, with at most 16,384 pixels per side. The whole JSON body must fit in 16 MiB. A request can contain up to 16 images and 8,192 image positions, including end markers. The longest side is scaled down to at most 1,540 pixels. A square image at this limit takes 3,080 positions including row breaks and the end marker.
+Use inline PNG, JPEG or WebP data. The server never fetches a remote URL or opens a client-supplied filename. Each file can contain up to 10 MiB of compressed data and 16,777,216 pixels, with at most 16,384 pixels per side. The whole JSON body must fit in 16 MiB and can include up to 16 images across all user and tool messages.
+
+Moeon scales the longest side down to at most 1,540 pixels. A square image at this limit takes 3,080 positions including row breaks and the end marker. If the combined images would exceed 8,192 positions, Moeon keeps small images at their usual size and shares the remaining budget among the larger images. Four 1,540-pixel squares use 7,920 positions together. All four stay in order. Send a crop separately if you need to read fine print.
 
 The response includes these positions in `usage.prompt_tokens` and reports them separately in `usage.prompt_tokens_details.image_tokens`. For streaming, set `stream_options.include_usage` to true.
 
-Run `python3 tools/vision.py --full` on an idle server with at least two slots and prefix caching. It checks inline input validation, picture identity, repeated prompts, simultaneous requests and the largest image grid. With the optional MTP head it also compares a two-picture response at draft depths zero and three.
+Run `python3 tools/vision.py --full` on an idle server with at least two slots, prefix caching and a context of at least 8,192 tokens. It checks inline input validation, picture identity, repeated prompts, simultaneous requests, the largest image grid and a follow-up after four large images in a tool result. With the optional MTP head it also compares a two-picture response at draft depths zero and three.
 
 To check image input after a long [cached log](#keeping-older-live-kv-pages-in-ram), launch with the projector, MTP head and enough cache for the history. Run `python3 tools/vision.py --history 32768 --marker 418023` on a fresh server. The test puts a code near the beginning, appends red and blue pictures one at a time and requires both the correct color and the code in each answer. It repeats both prompts with the draft setting reversed and checks for exact reuse. If you already ran the 5% retrieval test below on an image-enabled server, use `--history 1048320 --marker 418023 --reuse-history` to check the same log.
 

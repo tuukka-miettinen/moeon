@@ -5,8 +5,8 @@ use base64::{
     Engine as _,
     engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
 };
-use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
-use moeon_core::engine::{BetweenLayers, Embedding, Engine, ImageFormat, Patches};
+use image::{DynamicImage, ImageDecoder, ImageReader, Limits, metadata::Orientation};
+use moeon_core::engine::{BetweenLayers, Embedding, Engine, ImageFormat, ImageGrid, Patches};
 use serde_json::Value;
 use std::{
     collections::VecDeque,
@@ -85,7 +85,7 @@ fn bytes(part: &Value) -> Result<(Vec<u8>, image::ImageFormat)> {
     Ok((raw, format))
 }
 
-fn decode(data: &[u8], kind: image::ImageFormat, format: ImageFormat) -> Result<Patches> {
+fn decoder(data: &[u8], kind: image::ImageFormat) -> Result<(impl ImageDecoder + '_, Orientation)> {
     let mut reader = ImageReader::with_format(Cursor::new(data), kind);
     let mut limits = Limits::default();
     limits.max_image_width = Some(16384);
@@ -101,10 +101,34 @@ fn decode(data: &[u8], kind: image::ImageFormat, format: ImageFormat) -> Result<
         "image exceeds 16 megapixels"
     );
     let orientation = decoder.orientation().context("invalid image orientation")?;
+    Ok((decoder, orientation))
+}
+
+fn oriented_grid((w, h): (u32, u32), orientation: Orientation) -> ImageGrid {
+    use Orientation::*;
+    let (w, h) = match orientation {
+        Rotate90 | Rotate270 | Rotate90FlipH | Rotate270FlipH => (h, w),
+        _ => (w, h),
+    };
+    ImageGrid::new(w as usize, h as usize)
+}
+
+struct Input {
+    raw: Vec<u8>,
+    kind: image::ImageFormat,
+    native: ImageGrid,
+}
+
+fn decode(input: &Input, grid: ImageGrid, format: ImageFormat) -> Result<Patches> {
+    let (decoder, orientation) = decoder(&input.raw, input.kind)?;
     let mut pixels = DynamicImage::from_decoder(decoder).context("cannot decode image")?;
     pixels.apply_orientation(orientation);
     let w = pixels.width() as usize;
     let h = pixels.height() as usize;
+    ensure!(
+        ImageGrid::new(w, h) == input.native,
+        "image dimensions changed during decode"
+    );
     let rgb = if pixels.color().has_alpha() {
         let rgba = pixels.into_rgba8();
         let mut out = Vec::with_capacity(w * h * 3);
@@ -118,7 +142,7 @@ fn decode(data: &[u8], kind: image::ImageFormat, format: ImageFormat) -> Result<
     } else {
         pixels.into_rgb8().into_raw()
     };
-    format.patches(&rgb, w, h)
+    format.patches_for(&rgb, grid)
 }
 
 pub(crate) struct Picture {
@@ -198,7 +222,8 @@ impl Placement {
 }
 
 struct Entry {
-    raw: Vec<u8>,
+    input: Input,
+    grid: ImageGrid,
     picture: Arc<Picture>,
     charge: usize,
 }
@@ -219,19 +244,35 @@ impl Album {
         }
     }
 
-    fn get(&mut self, part: &Value) -> Result<Arc<Picture>> {
-        let (data, kind) = bytes(part)?;
-        if let Some(i) = self.entries.iter().position(|e| e.raw == data) {
+    fn inspect(&self, part: &Value) -> Result<Input> {
+        let (raw, kind) = bytes(part)?;
+        let native = if let Some(hit) = self.entries.iter().find(|e| e.input.raw == raw) {
+            hit.input.native
+        } else {
+            let (decoder, orientation) = decoder(&raw, kind)?;
+            oriented_grid(decoder.dimensions(), orientation)
+        };
+        Ok(Input { raw, kind, native })
+    }
+
+    fn get(&mut self, input: Input, limit: usize) -> Result<Arc<Picture>> {
+        let grid = input.native.fit(limit)?;
+        // A resolution change needs both a new projection and a new prefix key.
+        if let Some(i) = self
+            .entries
+            .iter()
+            .position(|e| e.grid == grid && e.input.raw == input.raw)
+        {
             let hit = self.entries.remove(i).unwrap();
             let picture = hit.picture.clone();
             self.entries.push_back(hit);
             return Ok(picture);
         }
-        let patches = decode(&data, kind, self.format)?;
+        let patches = decode(&input, grid, self.format)?;
         let tokens = patches.tokens();
         // One projected row is larger than its four input patches. The
         // new embedding replaces the patches on the single GPU worker.
-        let charge = data.len() + tokens * WIDTH * 4;
+        let charge = input.raw.len() + tokens * WIDTH * 4;
         while self.used + charge > MAX_CACHE || self.entries.len() >= 64 {
             let at = self
                 .entries
@@ -253,7 +294,8 @@ impl Album {
             output: OnceLock::new(),
         });
         self.entries.push_back(Entry {
-            raw: data,
+            input,
+            grid,
             picture: picture.clone(),
             charge,
         });
@@ -262,40 +304,112 @@ impl Album {
     }
 }
 
+// Reserve the native size of small images first. Share the remaining
+// positions evenly among larger images, independent of message order.
+fn image_limit(mut sizes: Vec<usize>) -> usize {
+    sizes.sort_unstable();
+    let mut remaining = MAX_TOKENS;
+    for (i, &size) in sizes.iter().enumerate() {
+        let share = remaining / (sizes.len() - i);
+        if size > share {
+            return share;
+        }
+        remaining -= size;
+    }
+    MAX_TOKENS
+}
+
 pub(crate) fn collect(
     body: &Value,
     album: Option<&Mutex<Album>>,
 ) -> Result<VecDeque<Arc<Picture>>> {
-    let mut images = VecDeque::new();
-    let mut tokens = 0;
+    let mut parts = Vec::new();
     for m in body["messages"].as_array().context("missing messages")? {
-        let Some(parts) = m["content"].as_array() else {
+        let Some(content) = m["content"].as_array() else {
             continue;
         };
-        for part in parts.iter().filter(|v| is_image(v)) {
+        for part in content.iter().filter(|v| is_image(v)) {
             ensure!(
                 matches!(m["role"].as_str(), Some("user" | "tool")),
                 "images require a user or tool message"
             );
-            ensure!(images.len() < MAX_IMAGES, "at most 16 images per request");
-            let cache =
-                album.context("image input disabled, start the server with --mmproj FILE")?;
-            let picture = cache.lock().unwrap().get(part)?;
-            tokens += picture.tokens + 1;
-            ensure!(
-                tokens <= MAX_TOKENS,
-                "more than 8192 image tokens in one request"
-            );
-            images.push_back(picture);
+            ensure!(parts.len() < MAX_IMAGES, "at most 16 images per request");
+            parts.push(part);
         }
     }
-    Ok(images)
+    if parts.is_empty() {
+        return Ok(VecDeque::new());
+    }
+    let cache = album.context("image input disabled, start the server with --mmproj FILE")?;
+    // Plan from headers. Decode only one image at a time and resample once.
+    let inputs = parts
+        .into_iter()
+        .map(|part| cache.lock().unwrap().inspect(part))
+        .collect::<Result<Vec<_>>>()?;
+    let limit = image_limit(
+        inputs
+            .iter()
+            .map(|input| input.native.positions())
+            .collect(),
+    );
+    inputs
+        .into_iter()
+        .map(|input| cache.lock().unwrap().get(input, limit))
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn image_budget_preserves_small_pictures_and_counts_repeated_images() -> Result<()> {
+        let square = ImageGrid::new(1540, 1540);
+        assert_eq!(image_limit(vec![3080, 3080, 2032]), MAX_TOKENS);
+        assert_eq!(
+            image_limit(vec![3080, 72, 3080, 3080]),
+            (MAX_TOKENS - 72) / 3
+        );
+        assert_eq!(
+            image_limit(vec![3080, 3080, 3080, 72]),
+            (MAX_TOKENS - 72) / 3
+        );
+        for count in 1..=MAX_IMAGES {
+            let limit = image_limit(vec![square.positions(); count]);
+            let sized = square.fit(limit)?;
+            assert!(sized.positions() * count <= MAX_TOKENS);
+            assert_eq!(sized == square, count <= 2);
+            if count == 4 {
+                assert_eq!(sized.positions() * count, 7920);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn orientation_changes_the_number_of_row_breaks() {
+        use Orientation::*;
+        for orientation in [Rotate90, Rotate270, Rotate90FlipH, Rotate270FlipH] {
+            assert_eq!(oriented_grid((112, 56), orientation).positions(), 12);
+        }
+        for orientation in [NoTransforms, FlipHorizontal, FlipVertical, Rotate180] {
+            assert_eq!(oriented_grid((112, 56), orientation).positions(), 10);
+        }
+    }
+
+    #[test]
+    fn image_count_is_checked_across_messages_before_decoding() {
+        let parts = vec![json!({"type": "image"}); MAX_IMAGES];
+        let b = json!({"messages": [
+            {"role": "user", "content": parts},
+            {"role": "tool", "content": [{"type": "input_image"}]}
+        ]});
+        assert_eq!(
+            collect(&b, None).err().unwrap().to_string(),
+            "at most 16 images per request"
+        );
+    }
 
     #[test]
     fn inline_only_and_no_content_type_confusion() {

@@ -20,7 +20,7 @@ use moeon_hip::{Buffer, Device, Fence, Host, Launch, Stream};
 use scratch::Scratch;
 use std::{path::Path, sync::Arc};
 use tables::Tables;
-pub use vision::{Embedding, ImageFormat, Patches};
+pub use vision::{Embedding, ImageFormat, ImageGrid, Patches};
 
 /// Prompt arithmetic stays fixed for the lifetime of an engine and its caches.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

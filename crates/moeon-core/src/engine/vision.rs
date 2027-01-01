@@ -7,7 +7,7 @@ mod image;
 mod weights;
 use super::{BetweenLayers, Engine};
 use anyhow::{Context, Result, ensure};
-pub use image::{ImageFormat, Patches};
+pub use image::{ImageFormat, ImageGrid, Patches};
 use moeon_hip::{Buffer, Device, Fence, Launch, Stream};
 use weights::Frame;
 

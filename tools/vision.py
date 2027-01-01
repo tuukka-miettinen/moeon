@@ -33,9 +33,9 @@ def solid(rgb, width=224, height=224):
     return "data:image/png;base64," + base64.b64encode(png).decode()
 
 
-def post(base, content, tokens=12, depth=None, *, timeout=600):
+def post(base, content, tokens=12, depth=None, *, timeout=600, history=()):
     data = dict(model="nemochonk", temperature=0, reasoning_effort="none",
-                messages=[dict(role="user", content=content)], max_tokens=tokens,
+                messages=[*history, dict(role="user", content=content)], max_tokens=tokens,
                 moeon_lookup=False)
     if depth is not None:
         data["moeon_mtp_depth"] = depth
@@ -95,7 +95,22 @@ def run(base, full=False):
         for color, job in jobs.items():
             times[color] = check_color(job.result(), color, 66)
     if full:
-        times["large"] = check_color(post(base, task(solid((0, 0, 255), 1700, 1700))), "blue", 3080)
+        large = solid((0, 0, 255), 1700, 1700)
+        times["large"] = check_color(post(base, task(large)), "blue", 3080)
+        # Replay an agent's tool result. Four copies of the same pixels
+        # cost four sets of positions but need just one smaller projection.
+        history = [dict(role="user", content="Read the four pictures."),
+                   dict(role="assistant", tool_calls=[dict(id="read1", type="function",
+                        function=dict(name="read", arguments="{}"))]),
+                   dict(role="tool", tool_call_id="read1", content=[image(large)] * 4)]
+        before = idle(base)["image_projections"]
+        for key, question in [("four", "What color are the pictures?"),
+                              ("followup", "What color is the last picture?")]:
+            reply = post(base, question + " Reply with one English word.", history=history)
+            times[key] = check_color(reply, "blue", 4 * 44 * 45)
+        if idle(base)["image_projections"] - before > 1:
+            raise RuntimeError("reprojected identical resized images")
+        times["large_repeat"] = check_color(post(base, task(large)), "blue", 3080)
     if first["mtp"]:
         # Condition on two distinct pictures. Hold the prefix and forced
         # greedy policy fixed, and isolate MTP from prompt lookup.
@@ -166,7 +181,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", default="http://127.0.0.1:8080")
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--full", action="store_true", help="also test all 3,079 image embeddings")
+    mode.add_argument("--full", action="store_true", help="also test a full grid and four-image history")
     mode.add_argument("--history", type=int, help="instead test images and draft verification after a cached log")
     parser.add_argument("--marker", type=int, help="six-digit log identifier for --history")
     parser.add_argument("--reuse-history", action="store_true", help="require an existing log with the same marker")
