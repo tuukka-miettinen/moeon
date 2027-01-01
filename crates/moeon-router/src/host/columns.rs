@@ -40,15 +40,14 @@ pub(super) fn compute_mask_pair(chunk: &[f32]) -> [u32; 2] {
 
 #[inline]
 pub(super) fn apply_stripe(
-    weights: &[u8],
-    expert: usize,
+    down: &[u8],
     stripe: usize,
     input: &[f32],
     mask: &[u32; BLOCKS],
     y: &mut [f32],
 ) {
-    let start = (expert * 2 + 1) * PLANE + stripe * (BLOCKS * STRIPE * 17);
-    let w = &weights[start..start + BLOCKS * STRIPE * 17];
+    let start = stripe * (BLOCKS * STRIPE * 17);
+    let w = &down[start..start + BLOCKS * STRIPE * 17];
     // SAFETY: columns validated at construction, stripe and input bounds fixed.
     unsafe {
         cols::<STRIPE, 4>(w, input, mask, y);

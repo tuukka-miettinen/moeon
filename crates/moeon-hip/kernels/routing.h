@@ -517,6 +517,25 @@ KERNEL WG256 void twin_bf16_route_2(Args a){twin_par_route_impl<2,8,4,6>(a);}
 KERNEL WG256 void twin_bf16_route_3(Args a){twin_par_route_impl<3,8,4,4>(a);}
 KERNEL WG256 void twin_bf16_route_4(Args a){twin_par_route_impl<4,8,4,4>(a);}
 
+// Routing uses the normalized shortcut in y. The last Batch groups
+// independently mix and normalize the three residual streams into x.
+// All outputs are consumed on this stream after the launch completes.
+template<int Batch,int Elect,int Steps> DEVICE void route_read(Args a){
+    constexpr u32 first=96+64*Batch;
+    if(gx()<first){
+        a.p[2]+=sizeof(float)*HIDDEN*Batch;
+        twin_par_route_impl<Batch,8,Elect,Steps>(a);
+    }else{
+        a.p[3]=a.p[2];
+        a.p[0]=a.p[9];a.p[1]=a.p[10];a.p[2]=a.p[11];
+        read_views<1>(a,gx()-first);
+    }
+}
+KERNEL WG256 void route_read1(Args a){route_read<1,8,8>(a);}
+KERNEL WG256 void route_read2(Args a){route_read<2,4,6>(a);}
+KERNEL WG256 void route_read3(Args a){route_read<3,4,4>(a);}
+KERNEL WG256 void route_read4(Args a){route_read<4,4,4>(a);}
+
 KERNEL WG32 void routes_wave(Args a){wave_routes(a);}
 KERNEL WG256 void route_input_wave(Args a){
     if(gx()<a.n[0]){

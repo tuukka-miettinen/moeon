@@ -287,8 +287,15 @@ impl Pass<'_> {
         }
         let weights = bank.pairs();
         let columns = bank.columns;
+        let compact = bank.compact_up;
         let workers = &mut *workers;
-        let mut work = move || workers.execute_with_columns(weights, columns, x, jobs, dest);
+        let mut work = move || {
+            if compact {
+                workers.execute_compact(weights, x, jobs, dest)
+            } else {
+                workers.execute_with_columns(weights, columns, x, jobs, dest)
+            }
+        };
         if let Some(submit) = during {
             std::thread::scope(|scope| {
                 let active = std::thread::Builder::new().spawn_scoped(scope, work)?;

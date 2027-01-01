@@ -3,11 +3,12 @@
 //! prefills can use all 512 experts without flushing the hot set.
 use anyhow::{Context, Result, ensure};
 use moeon_hip::{Buffer, Device, Host};
-use moeon_router::{EXPERTS, PLANE, SELECT};
+use moeon_router::{EXPERTS, PLANE, SELECT, host::COMPACT_UP};
 use serde::Serialize;
 
 const EMPTY: usize = usize::MAX;
 pub(crate) const PAIR: usize = PLANE * 2;
+const COMPACT_PAIR: usize = COMPACT_UP + PLANE;
 pub(crate) const STAGING_WAVE: usize = 64;
 pub(crate) const STAGING_PAIRS: usize = 2 * STAGING_WAVE;
 
@@ -36,6 +37,8 @@ pub struct Traffic {
     pub resident: u64,
     pub pairs_copied: u64,
     pub up_only_copied: u64,
+    /// Transfers that contain the smaller packed up projection.
+    pub compact_copies: u64,
     pub down_only_copied: u64,
     pub cpu_jobs: u64,
     pub promotions: u64,
@@ -51,6 +54,7 @@ impl Traffic {
     pub fn expert_bytes(self) -> u64 {
         self.pairs_copied * PAIR as u64
             + (self.up_only_copied + self.down_only_copied) * PLANE as u64
+            - self.compact_copies * (PLANE - COMPACT_UP) as u64
     }
 }
 
@@ -238,13 +242,43 @@ impl Policy {
     }
 }
 
-// Small allocations let a long conversation borrow space from every
-// layer's expert cache without moving or copying any resident weight.
-// Five 3.1875 MiB pairs fill 15.9375 MiB. On the development driver
-// a four-pair allocation consumed 14 MiB and wasted over 1 GiB in total.
-const CHUNK: usize = 5;
-fn address(slabs: &[Buffer], slot: usize) -> u64 {
-    slabs[slot / CHUNK].addr() + ((slot % CHUNK) * PAIR) as u64
+// A layer uses one stride on both devices, so adjacent expert copies
+// can be coalesced even when the first projection is compact.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Layout {
+    Raw,
+    Compact,
+}
+
+impl Layout {
+    fn new(compact: bool) -> Self {
+        if compact { Self::Compact } else { Self::Raw }
+    }
+    fn bytes(self) -> usize {
+        match self {
+            Self::Raw => PAIR,
+            Self::Compact => COMPACT_PAIR,
+        }
+    }
+    // The driver rounds each allocation to 2 MiB. Seven compact pairs
+    // use 21.875 MiB. Five ordinary pairs use 15.9375 MiB. Keep slabs
+    // small enough to release individually as conversation state grows.
+    fn capacity(self) -> usize {
+        match self {
+            Self::Raw => 5,
+            Self::Compact => 7,
+        }
+    }
+    fn address(self, slabs: &[Buffer], slot: usize) -> u64 {
+        let n = self.capacity();
+        slabs[slot / n].addr() + ((slot % n) * self.bytes()) as u64
+    }
+    fn projection(self, up: u64) -> Projection {
+        Projection {
+            up,
+            down: up + (self.bytes() - PLANE) as u64,
+        }
+    }
 }
 
 pub(crate) struct Staging {
@@ -265,9 +299,9 @@ impl Staging {
     pub(super) fn spare(&self, keep: usize) -> impl Iterator<Item = u64> + '_ {
         (keep..self.capacity).map(|i| self.base.addr() + (i * PAIR) as u64)
     }
-    fn addr(&self, slot: usize) -> u64 {
+    fn addr(&self, slot: usize, layout: Layout) -> u64 {
         debug_assert!(slot < self.capacity);
-        self.base.addr() + (PAIR * slot) as u64
+        self.base.addr() + (layout.bytes() * slot) as u64
     }
 }
 
@@ -368,6 +402,7 @@ pub(crate) struct Bank {
     down_pending: [bool; EXPERTS],
     // Host and device use the same second projection layout.
     pub(crate) columns: bool,
+    pub(crate) compact_up: bool,
     hot: Vec<Buffer>,
     // Addresses in engine-owned scratch. Only the leading shared
     // entries survive a transition from decode to a small prompt.
@@ -377,9 +412,26 @@ pub(crate) struct Bank {
     session: Option<Box<Session>>,
     pub(crate) observed: Option<Histogram>,
 }
-// Most transfers fetch both projections. Keep each pair contiguous, even
-// when several threads are packing disjoint ranges of the same layer.
-fn pack_pairs(dst: &mut [u8], up: &[u8], down: &[u8], columns: bool) -> Result<()> {
+// Keep each up projection next to its matching down columns. A batch
+// selects one kernel for the whole layer. Discard a partial compact
+// bank if any row would need more than two bits per exponent delta.
+fn pack_compact(dst: &mut [u8], up: &[u8], down: &[u8]) -> Result<bool> {
+    for ((pair, a), b) in dst
+        .as_chunks_mut::<COMPACT_PAIR>()
+        .0
+        .iter_mut()
+        .zip(up.as_chunks::<PLANE>().0)
+        .zip(down.as_chunks::<PLANE>().0)
+    {
+        if !moeon_router::host::pack_up(a, &mut pair[..COMPACT_UP])? {
+            return Ok(false);
+        }
+        moeon_router::host::pack_columns(b, &mut pair[COMPACT_UP..])?;
+    }
+    Ok(true)
+}
+
+fn pack_full(dst: &mut [u8], up: &[u8], down: &[u8], columns: bool) -> Result<()> {
     for ((pair, a), b) in dst
         .as_chunks_mut::<PAIR>()
         .0
@@ -405,26 +457,27 @@ fn pack_while_pinning<T>(
     down: &[u8],
     helpers: usize,
     pin: impl FnOnce() -> Result<T>,
-) -> Result<T> {
-    let pairs = (dst.len() / PAIR).div_ceil(helpers);
+) -> Result<(T, bool)> {
+    let pairs = (dst.len() / COMPACT_PAIR).div_ceil(helpers);
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(helpers);
         for ((out, a), b) in dst
-            .chunks_mut(pairs * PAIR)
+            .chunks_mut(pairs * COMPACT_PAIR)
             .zip(up.chunks(pairs * PLANE))
             .zip(down.chunks(pairs * PLANE))
         {
             handles.push(
-                std::thread::Builder::new()
-                    .spawn_scoped(scope, move || pack_pairs(out, a, b, true))?,
+                std::thread::Builder::new().spawn_scoped(scope, move || pack_compact(out, a, b))?,
             );
         }
         let next = pin();
+        let mut compact = true;
         for h in handles {
-            h.join()
+            compact &= h
+                .join()
                 .map_err(|_| anyhow::anyhow!("expert packer panicked"))??;
         }
-        next
+        Ok((next?, compact))
     })
 }
 
@@ -456,28 +509,43 @@ impl<'a> BankLoader<'a> {
             capacity <= EXPERTS && up.len() == PLANE * EXPERTS && down.len() == up.len(),
             "incorrect expert shape"
         );
-        let allocate = || dev.mapped(PAIR * EXPERTS);
+        let allocate = || dev.mapped(Layout::new(self.columns).bytes() * EXPERTS);
         let mut raw = match self.next.take() {
             Some(raw) => raw,
             None => allocate()?,
         };
         // SAFETY: this allocation has never been submitted to the GPU.
-        // Both paths initialize every byte before the bank is published.
+        // Each successful packing path initializes the whole bank.
         let dst = unsafe { raw.as_bytes_mut() };
-        if self.columns && self.helpers > 0 {
-            self.next = pack_while_pinning(dst, up, down, self.helpers, || {
+        let compact_up = if !self.columns {
+            pack_full(dst, up, down, false)?;
+            false
+        } else if self.helpers > 0 {
+            let (next, compact) = pack_while_pinning(dst, up, down, self.helpers, || {
                 (!self.complete()).then(allocate).transpose()
             })?;
+            self.next = next;
+            compact
         } else {
-            pack_pairs(dst, up, down, self.columns)?;
+            pack_compact(dst, up, down)?
+        };
+        if self.columns && !compact_up {
+            // Helpers finished before pack_while_pinning returned. Free the
+            // rejected buffer before allocating the normal, larger pair layout.
+            drop(raw);
+            raw = dev.mapped(PAIR * EXPERTS)?;
+            // SAFETY: fresh allocation, no readers until packing succeeds.
+            pack_full(unsafe { raw.as_bytes_mut() }, up, down, true)?;
         }
+        let layout = Layout::new(compact_up);
         let hot = (0..capacity)
-            .step_by(CHUNK)
-            .map(|i| dev.allocate(PAIR * CHUNK.min(capacity - i)))
+            .step_by(layout.capacity())
+            .map(|i| dev.allocate(layout.bytes() * layout.capacity().min(capacity - i)))
             .collect::<Result<Vec<_>>>()?;
         Ok(Bank {
             raw,
             columns: self.columns,
+            compact_up,
             hot,
             temporary: Vec::new(),
             shared: 0,
@@ -507,16 +575,17 @@ impl Bank {
         for (i, &freq) in histogram.iter().enumerate() {
             self.policy.score[i] = (freq * 4096 / total) as u32;
         }
+        let layout = Layout::new(self.compact_up);
         for (slot, &id) in order.iter().take(self.policy.owner.len()).enumerate() {
             self.policy.slot[id] = slot;
             self.down_pending[id] = false;
             self.policy.owner[slot] = id;
-            let src = self.raw.addr() + (PAIR * id) as u64;
+            let src = self.raw.addr() + (layout.bytes() * id) as u64;
             let dst = self.locate(slot);
             // SAFETY: this bank is unused until initialization completes,
             // each source is a checked expert plane, every slot is distinct.
             unsafe {
-                dev.stream.copy(dst, src, PAIR)?;
+                dev.stream.copy(dst, src, layout.bytes())?;
             }
         }
         dev.sync()
@@ -542,7 +611,7 @@ impl Bank {
     fn locate(&self, slot: usize) -> u64 {
         let start = self.permanent();
         if slot < start {
-            address(&self.hot, slot)
+            Layout::new(self.compact_up).address(&self.hot, slot)
         } else {
             self.temporary[slot - start]
         }
@@ -564,12 +633,13 @@ impl Bank {
     pub(super) fn release(&mut self) -> Option<Buffer> {
         let slab = self.hot.pop()?;
         let old = self.permanent();
-        self.policy.resize_base(old, old - slab.size() / PAIR);
+        let stride = Layout::new(self.compact_up).bytes();
+        self.policy.resize_base(old, old - slab.size() / stride);
         Some(slab)
     }
     pub(super) fn restore(&mut self, slab: Buffer) {
         let old = self.permanent();
-        let size = old + slab.size() / PAIR;
+        let size = old + slab.size() / Layout::new(self.compact_up).bytes();
         // New loans may have filled the bank while its base was small.
         self.keep_workspace(self.temporary.len().min(EXPERTS - size));
         self.policy.resize_base(old, size);
@@ -635,6 +705,7 @@ impl Bank {
         let mut wave_copies: Vec<Vec<Transfer>> = Vec::new();
         let mut wave_of = [0usize; EXPERTS];
         let multi_wave = n > super::engine::SHORT_ROWS;
+        let layout = Layout::new(self.compact_up);
         let half = (cold.capacity() / 2).max(1);
         for (id, &count) in counts.iter().enumerate() {
             if count == 0 {
@@ -649,7 +720,7 @@ impl Bank {
             let (dest, w_idx, part) = if slot != EMPTY {
                 let dest = self.locate(slot);
                 if !std::mem::take(&mut self.down_pending[id]) {
-                    addresses[id] = Projection::pair(dest);
+                    addresses[id] = layout.projection(dest);
                     traffic.resident += u64::from(count);
                     continue;
                 }
@@ -678,7 +749,7 @@ impl Bank {
                 continue;
             } else if !multi_wave {
                 ensure!(staging < cold.capacity(), "expert staging budget exceeded");
-                let p = cold.addr(staging);
+                let p = cold.addr(staging, layout);
                 staging += 1;
                 // For a one-use sparse expert only the up projection is
                 // dense. The GPU can fetch active down columns directly
@@ -688,15 +759,15 @@ impl Bank {
                 let w = staging / half;
                 let phys = (w & 1) * half + (staging % half);
                 staging += 1;
-                (cold.addr(phys), w, Part::Pair)
+                (cold.addr(phys, layout), w, Part::Pair)
             };
-            let base = self.raw.addr() + (PAIR * id) as u64;
+            let base = self.raw.addr() + (layout.bytes() * id) as u64;
             wave_of[id] = w_idx + 1;
             if wave_copies.len() <= w_idx {
                 wave_copies.resize_with(w_idx + 1, Vec::new);
             }
             let copies = &mut wave_copies[w_idx];
-            let (copy, weights) = part.transfer(dest, base, traffic);
+            let (copy, weights) = part.transfer(dest, base, layout, traffic);
             addresses[id] = weights;
             if let Some(last) = copies.last_mut()
                 && copy.dst >= cold.base.addr()
@@ -711,7 +782,7 @@ impl Bank {
             }
         }
         traffic.routed += ids.len() as u64;
-        Ok(Plan::arrange(
+        let mut plan = Plan::arrange(
             &ids,
             &counts,
             &addresses,
@@ -719,7 +790,9 @@ impl Bank {
             tile,
             &wave_of,
             wave_copies,
-        ))
+        );
+        plan.compact_up = self.compact_up;
+        Ok(plan)
     }
 }
 /// Estimate the fraction of routes still missing if a layer can
@@ -819,43 +892,45 @@ struct Projection {
     down: u64,
 }
 
-impl Projection {
-    fn pair(up: u64) -> Self {
-        Self {
-            up,
-            down: up + PLANE as u64,
-        }
-    }
-}
-
 enum Part {
     Pair,
     Up,
     Down,
 }
 impl Part {
-    fn transfer(self, dst: u64, src: u64, traffic: &mut Traffic) -> (Transfer, Projection) {
-        let mut weights = Projection::pair(dst);
+    fn transfer(
+        self,
+        dst: u64,
+        src: u64,
+        layout: Layout,
+        traffic: &mut Traffic,
+    ) -> (Transfer, Projection) {
+        let mut weights = layout.projection(dst);
+        let source_down = src + (layout.bytes() - PLANE) as u64;
+        if matches!(self, Self::Down) {
+            traffic.down_only_copied += 1;
+            return (
+                Transfer {
+                    dst: weights.down,
+                    src: source_down,
+                    bytes: PLANE,
+                },
+                weights,
+            );
+        }
         let mut copy = Transfer {
             dst,
             src,
-            bytes: PLANE,
+            bytes: layout.bytes(),
         };
-        match self {
-            Self::Pair => {
-                traffic.pairs_copied += 1;
-                copy.bytes = PAIR;
-            }
-            Self::Up => {
-                traffic.up_only_copied += 1;
-                weights.down = src + PLANE as u64;
-            }
-            Self::Down => {
-                traffic.down_only_copied += 1;
-                copy.src += PLANE as u64;
-                copy.dst += PLANE as u64;
-            }
+        if matches!(self, Self::Up) {
+            traffic.up_only_copied += 1;
+            weights.down = source_down;
+            copy.bytes -= PLANE;
+        } else {
+            traffic.pairs_copied += 1;
         }
+        traffic.compact_copies += u64::from(layout == Layout::Compact);
         (copy, weights)
     }
 }
@@ -877,6 +952,7 @@ pub(crate) struct Wave {
 }
 
 pub(crate) struct Plan {
+    pub compact_up: bool,
     /// Prefix lengths that can run before any cold transfer arrives.
     pub ready_singles: usize,
     pub ready_pairs: usize,
@@ -973,6 +1049,7 @@ impl Plan {
             }
             let ready_pairs = pair(&mut jobs[..ready_singles]);
             return Self {
+                compact_up: false,
                 #[cfg(test)]
                 singles: jobs.len(),
                 ready_pairs,
@@ -1072,6 +1149,7 @@ impl Plan {
             prev_s = end_s;
         }
         Self {
+            compact_up: false,
             ready_pairs,
             waves,
             jobs,
@@ -1166,6 +1244,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn one_wide_row_falls_back_to_raw_up_across_parallel_chunks() -> Result<()> {
+        if !moeon_router::quant::fast_cpu() {
+            return Ok(());
+        }
+        let mut up = vec![121; 3 * PLANE];
+        up[2 * PLANE + 17] = 125;
+        let down = vec![0x33; 3 * PLANE];
+        let mut dst = vec![0; 3 * COMPACT_PAIR];
+        let (_, compact) = pack_while_pinning(&mut dst, &up, &down, 2, || Ok(()))?;
+        assert!(!compact);
+        let mut dst = vec![0; 3 * PAIR];
+        pack_full(&mut dst, &up, &down, true)?;
+        for (pair, src) in dst
+            .as_chunks::<PAIR>()
+            .0
+            .iter()
+            .zip(up.as_chunks::<PLANE>().0)
+        {
+            assert!(pair[..PLANE] == *src);
+            assert!(pair[PLANE..].iter().all(|&b| b == 0x33));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn compact_transfers_and_slots_preserve_both_projection_boundaries() {
+        for layout in [Layout::Raw, Layout::Compact] {
+            let mut traffic = Traffic::default();
+            let stride = layout.bytes();
+            let up_bytes = stride - PLANE;
+            let (full, weights) = Part::Pair.transfer(256, 512, layout, &mut traffic);
+            assert_eq!((full.dst, full.src, full.bytes), (256, 512, stride));
+            assert_eq!(weights.up, 256);
+            assert_eq!(weights.down, 256 + up_bytes as u64);
+            let (up, first) = Part::Up.transfer(256, 512, layout, &mut traffic);
+            let (down, second) = Part::Down.transfer(256, 512, layout, &mut traffic);
+            assert_eq!((up.dst, up.src, up.bytes), (full.dst, full.src, up_bytes));
+            assert_eq!(
+                (down.dst, down.src, down.bytes),
+                (weights.down, 512 + up_bytes as u64, PLANE)
+            );
+            assert_eq!((first.up, first.down), (weights.up, down.src));
+            assert_eq!((second.up, second.down), (weights.up, weights.down));
+            assert_eq!(down.dst + down.bytes as u64, 256 + stride as u64);
+            assert_eq!(traffic.transfers(), 3);
+            assert_eq!(traffic.expert_bytes(), (2 * stride) as u64);
+        }
+    }
+
+    #[test]
     fn parallel_packing_preserves_the_final_partial_group_and_joins_on_error() -> Result<()> {
         if !moeon_router::quant::fast_cpu() {
             return Ok(());
@@ -1173,19 +1301,19 @@ mod tests {
         let planes = 3 * PLANE;
         let up: Vec<_> = (0..planes).map(|i| (i / PLANE + 1) as u8).collect();
         let down: Vec<_> = (0..planes).map(|i| (i + i / PLANE) as u8).collect();
-        let mut reference = vec![0; planes * 2];
-        pack_pairs(&mut reference, &up, &down, true)?;
+        let mut reference = vec![0; 3 * COMPACT_PAIR];
+        assert!(pack_compact(&mut reference, &up, &down)?);
         let mut dst = vec![0; reference.len()];
         let owner = std::thread::current().id();
         let value = pack_while_pinning(&mut dst, &up, &down, 2, || {
             assert_eq!(std::thread::current().id(), owner);
             Ok(42)
         })?;
-        assert_eq!(value, 42);
+        assert_eq!(value, (42, true));
         assert!(reference == dst);
 
         dst.fill(0);
-        let result: Result<()> = pack_while_pinning(&mut dst, &up, &down, 4, || {
+        let result: Result<((), bool)> = pack_while_pinning(&mut dst, &up, &down, 4, || {
             anyhow::bail!("allocation failed")
         });
         assert_eq!(result.unwrap_err().to_string(), "allocation failed");
@@ -1319,8 +1447,8 @@ mod tests {
         let src = 0x1_0000_0000;
         let dst = 0x2_0000_0000;
         let mut traffic = Traffic::default();
-        let (a, first) = Part::Up.transfer(dst, src, &mut traffic);
-        let (b, next) = Part::Down.transfer(dst, src, &mut traffic);
+        let (a, first) = Part::Up.transfer(dst, src, Layout::Raw, &mut traffic);
+        let (b, next) = Part::Down.transfer(dst, src, Layout::Raw, &mut traffic);
         assert_eq!((a.dst, a.src, a.bytes), (dst, src, PLANE));
         assert_eq!((first.up, first.down), (a.dst, b.src));
         assert_eq!(
@@ -1356,7 +1484,7 @@ mod tests {
                 staging + (i * PAIR) as u64
             };
             let part = if i == 3 { Part::Up } else { Part::Pair };
-            addresses[i] = part.transfer(dst, src, &mut traffic).1;
+            addresses[i] = part.transfer(dst, src, Layout::Raw, &mut traffic).1;
         }
         let plan = Plan::arrange(
             &ids,
@@ -1400,7 +1528,7 @@ mod tests {
         let p = Plan::arrange(
             &ids,
             &counts,
-            &addresses.map(Projection::pair),
+            &addresses.map(|p| Layout::Raw.projection(p)),
             vec![1.; ids.len()],
             true,
             &wave_of,
@@ -1454,7 +1582,7 @@ mod tests {
         let p = Plan::arrange(
             &ids,
             &counts,
-            &addresses.map(Projection::pair),
+            &addresses.map(|p| Layout::Raw.projection(p)),
             vec![1.; 10],
             false,
             &wave_of,
@@ -1537,7 +1665,7 @@ mod tests {
         let p = Plan::arrange(
             &ids,
             &counts,
-            &addresses.map(Projection::pair),
+            &addresses.map(|p| Layout::Raw.projection(p)),
             vec![1.; ids.len()],
             true,
             &wave_of,
@@ -1636,7 +1764,7 @@ mod tests {
         let p = Plan::arrange(
             &ids,
             &counts,
-            &addresses.map(Projection::pair),
+            &addresses.map(|p| Layout::Raw.projection(p)),
             vec![],
             true,
             &wave_of,
@@ -1698,7 +1826,7 @@ mod tests {
                 let p = Plan::arrange(
                     &ids,
                     &counts,
-                    &addresses.map(Projection::pair),
+                    &addresses.map(|p| Layout::Raw.projection(p)),
                     weights.clone(),
                     tiled,
                     &wave_of,

@@ -34,6 +34,9 @@ const SCALE: [f32; 256] = {
     table
 };
 
+mod compact;
+pub use compact::{COMPACT_UP, pack_up};
+
 #[cfg(target_arch = "x86_64")]
 mod columns;
 #[cfg(target_arch = "x86_64")]
@@ -268,11 +271,35 @@ impl Workers {
         jobs: &[Job],
         output: &mut [f32],
     ) -> Result<()> {
+        self.execute_layout::<false, { 2 * PLANE }>(weights, columns, x, jobs, output)
+    }
+
+    /// The up plane is the output of a successful pack_up call. The
+    /// down plane uses the same pack_columns layout as sparse workers.
+    pub fn execute_compact(
+        &mut self,
+        weights: &[u8],
+        x: &[f32],
+        jobs: &[Job],
+        output: &mut [f32],
+    ) -> Result<()> {
+        self.execute_layout::<true, { COMPACT_UP + PLANE }>(weights, true, x, jobs, output)
+    }
+
+    fn execute_layout<const COMPACT: bool, const STRIDE: usize>(
+        &mut self,
+        weights: &[u8],
+        columns: bool,
+        x: &[f32],
+        jobs: &[Job],
+        output: &mut [f32],
+    ) -> Result<()> {
         ensure!(
             !columns || cfg!(target_arch = "x86_64"),
             "invalid sparse worker architecture"
         );
-        let w = weights.as_chunks::<{ 2 * PLANE }>().0;
+        let (w, tail) = weights.as_chunks::<STRIDE>();
+        ensure!(!COMPACT || tail.is_empty(), "truncated compact expert pair");
         let inputs = x.as_chunks::<LATENT>().0;
         ensure!(
             jobs.len() == output.len() / LATENT
@@ -288,7 +315,7 @@ impl Workers {
 
         #[cfg(target_arch = "x86_64")]
         if columns {
-            return self.execute_sparse(weights, w, inputs, jobs, output);
+            return self.execute_sparse::<COMPACT, STRIDE>(w, inputs, jobs, output);
         }
 
         // Dense fallback path (non-columns)
@@ -386,10 +413,9 @@ impl Workers {
     }
 
     #[cfg(target_arch = "x86_64")]
-    fn execute_sparse(
+    fn execute_sparse<const COMPACT: bool, const STRIDE: usize>(
         &mut self,
-        weights: &[u8],
-        w: &[[u8; 2 * PLANE]],
+        w: &[[u8; STRIDE]],
         inputs: &[[f32; LATENT]],
         jobs: &[Job],
         output: &mut [f32],
@@ -426,16 +452,19 @@ impl Workers {
                     }
                     let (start, len) = groups[g];
                     let batch = &jobs[start..start + len];
-                    let plane = &w[batch[0].expert][..PLANE];
+                    let plane = &w[batch[0].expert][..STRIDE - PLANE];
                     let dst = &mut local_mid[..len * EXPANDED];
                     let inp = |i: usize| &inputs[batch[i].output / SELECT][..];
                     match len {
-                        1 => product::<LATENT, true, 1>(plane, [inp(0)], dst),
-                        2 => product::<LATENT, true, 2>(plane, [inp(0), inp(1)], dst),
-                        3 => product::<LATENT, true, 3>(plane, [inp(0), inp(1), inp(2)], dst),
-                        4 => {
-                            product::<LATENT, true, 4>(plane, [inp(0), inp(1), inp(2), inp(3)], dst)
-                        }
+                        1 => up_product::<COMPACT, 1>(plane, 0, [inp(0)], dst),
+                        2 => up_product::<COMPACT, 2>(plane, 0, [inp(0), inp(1)], dst),
+                        3 => up_product::<COMPACT, 3>(plane, 0, [inp(0), inp(1), inp(2)], dst),
+                        4 => up_product::<COMPACT, 4>(
+                            plane,
+                            0,
+                            [inp(0), inp(1), inp(2), inp(3)],
+                            dst,
+                        ),
                         _ => unreachable!(),
                     }
                     for k in 0..len {
@@ -451,8 +480,7 @@ impl Workers {
                         };
                         for stripe in 0..(LATENT / columns::STRIPE) {
                             columns::apply_stripe(
-                                weights,
-                                batch[k].expert,
+                                &w[batch[k].expert][STRIDE - PLANE..],
                                 stripe,
                                 act,
                                 &mask,
@@ -508,8 +536,8 @@ impl Workers {
                 let mask_pair =
                     |job: usize| (masks_ptr as *mut [u32; 2]).wrapping_add(job * CHUNKS + chunk);
                 let batch = &jobs[start..start + len];
-                let off = (chunk * UP) * (PLANE / EXPANDED);
-                let src = &w[batch[0].expert][off..off + UP * (PLANE / EXPANDED)];
+                let src = &w[batch[0].expert][..STRIDE - PLANE];
+                let first = chunk * UP;
                 let inp = |i: usize| &inputs[batch[i].output / SELECT][..];
                 if len == 1 {
                     // SAFETY: disjoint UP slice inside job `start` and disjoint
@@ -520,7 +548,7 @@ impl Workers {
                             UP,
                         )
                     };
-                    product::<LATENT, true, 1>(src, [inp(0)], dst);
+                    up_product::<COMPACT, 1>(src, first, [inp(0)], dst);
                     let m = columns::compute_mask_pair(dst);
                     // SAFETY: this worker owns (start, chunk) until the
                     // release below. No reference spans another chunk.
@@ -531,9 +559,14 @@ impl Workers {
                     let mut tmp = [0f32; 4 * UP];
                     let dst = &mut tmp[..len * UP];
                     match len {
-                        2 => product::<LATENT, true, 2>(src, [inp(0), inp(1)], dst),
-                        3 => product::<LATENT, true, 3>(src, [inp(0), inp(1), inp(2)], dst),
-                        4 => product::<LATENT, true, 4>(src, [inp(0), inp(1), inp(2), inp(3)], dst),
+                        2 => up_product::<COMPACT, 2>(src, first, [inp(0), inp(1)], dst),
+                        3 => up_product::<COMPACT, 3>(src, first, [inp(0), inp(1), inp(2)], dst),
+                        4 => up_product::<COMPACT, 4>(
+                            src,
+                            first,
+                            [inp(0), inp(1), inp(2), inp(3)],
+                            dst,
+                        ),
                         _ => unreachable!(),
                     }
                     for k in 0..len {
@@ -587,8 +620,7 @@ impl Workers {
                                 columns::STRIPE,
                             );
                             columns::apply_stripe(
-                                weights,
-                                jobs[j].expert,
+                                &w[jobs[j].expert][STRIDE - PLANE..],
                                 stripe,
                                 mid_j,
                                 mask_j,
@@ -610,6 +642,33 @@ impl Workers {
     }
 }
 
+// A short job distributes 64-row pieces across workers. Keep the
+// original plane in scope so each piece can also reach its headers.
+#[cfg(target_arch = "x86_64")]
+fn up_product<const COMPACT: bool, const N: usize>(
+    plane: &[u8],
+    first: usize,
+    x: [&[f32]; N],
+    out: &mut [f32],
+) {
+    assert_eq!(plane.len(), if COMPACT { COMPACT_UP } else { PLANE });
+    assert!(out.len().is_multiple_of(N));
+    let end = first + out.len() / N;
+    assert!(end <= EXPANDED);
+    if COMPACT {
+        assert!(x.iter().all(|v| v.len() == LATENT));
+        // SAFETY: Workers checks AVX2, FMA and F16C on construction.
+        // The entire code and header regions are present, including
+        // the header for the last row of the last chunk.
+        unsafe {
+            rows::<LATENT, true, N, true>(plane, x, out, first);
+        }
+    } else {
+        const ROW: usize = PLANE / EXPANDED;
+        product::<LATENT, true, N>(&plane[first * ROW..end * ROW], x, out);
+    }
+}
+
 fn product<const WIDTH: usize, const UP: bool, const N: usize>(
     w: &[u8],
     x: [&[f32]; N],
@@ -622,7 +681,7 @@ fn product<const WIDTH: usize, const UP: bool, const N: usize>(
     // SAFETY: private call from Workers, which checks CPU capabilities on
     // construction. Length checks above cover each 16-byte and 8-float load.
     unsafe {
-        rows::<WIDTH, UP, N>(w, x, out);
+        rows::<WIDTH, UP, N, false>(w, x, out, 0);
     }
     #[cfg(not(target_arch = "x86_64"))]
     for (x, y) in x.into_iter().zip(out.chunks_exact_mut(out.len() / N)) {
@@ -635,10 +694,11 @@ fn product<const WIDTH: usize, const UP: bool, const N: usize>(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn rows<const WIDTH: usize, const UP: bool, const N: usize>(
+unsafe fn rows<const WIDTH: usize, const UP: bool, const N: usize, const COMPACT: bool>(
     w: &[u8],
     x: [&[f32]; N],
     out: &mut [f32],
+    first: usize,
 ) {
     // The high bytes of binary16 encode twice the E2M1 magnitude, plus
     // the sign. Multiplying by the half-scale restores the true value.
@@ -656,9 +716,19 @@ unsafe fn rows<const WIDTH: usize, const UP: bool, const N: usize>(
         // weights across inputs leaves fewer registers for each input.
         let unroll = if N == 1 { 4 } else { 2 };
         assert!(WIDTH.is_multiple_of(32 * unroll));
-        let stride = WIDTH / 32 * 17;
+        let stride = if COMPACT {
+            compact::ROW_BYTES
+        } else {
+            WIDTH / 32 * 17
+        };
         for row in 0..pitch {
-            let ptr = w.as_ptr().add(row * stride);
+            let ptr = w.as_ptr().add((first + row) * stride);
+            let header = if COMPACT {
+                let p = w.as_ptr().add(compact::CODES + 8 * (first + row));
+                std::ptr::read_unaligned(p.cast::<u64>())
+            } else {
+                0
+            };
             if row + 2 < pitch {
                 let ahead = ptr.add(2 * stride);
                 let mut off = 0usize;
@@ -671,8 +741,14 @@ unsafe fn rows<const WIDTH: usize, const UP: bool, const N: usize>(
             for group in 0..WIDTH / (32 * unroll) {
                 for offset in 0..unroll {
                     let block = group * unroll + offset;
-                    let p = ptr.add(17 * block);
-                    let q = _mm_loadu_si128(p.add(1).cast());
+                    let (codes, exponent) = if COMPACT {
+                        let delta = ((header >> (8 + 2 * block)) & 3) as u8;
+                        (ptr.add(16 * block), (header as u8).wrapping_add(delta))
+                    } else {
+                        let p = ptr.add(17 * block);
+                        (p.add(1), *p)
+                    };
+                    let q = _mm_loadu_si128(codes.cast());
                     let lo = _mm_shuffle_epi8(table, _mm_and_si128(q, mask));
                     let hi = _mm_shuffle_epi8(table, _mm_and_si128(_mm_srli_epi16::<4>(q), mask));
                     let levels = [
@@ -681,7 +757,7 @@ unsafe fn rows<const WIDTH: usize, const UP: bool, const N: usize>(
                         _mm256_cvtph_ps(_mm_unpacklo_epi8(zero, hi)),
                         _mm256_cvtph_ps(_mm_unpackhi_epi8(zero, hi)),
                     ];
-                    let scale = _mm256_set1_ps(SCALE[*p as usize]);
+                    let scale = _mm256_set1_ps(SCALE[exponent as usize]);
                     for (&v, acc) in x.iter().zip(&mut acc) {
                         let vals = v.as_ptr().add(32 * block);
                         let mut dot = _mm256_mul_ps(levels[0], _mm256_loadu_ps(vals));

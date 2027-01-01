@@ -56,6 +56,7 @@ impl Pass<'_> {
             "pairs_copied": copies,
             "up_only_copied": after.up_only_copied - initial.up_only_copied,
             "down_only_copied": after.down_only_copied - initial.down_only_copied,
+            "compact_copies": after.compact_copies - initial.compact_copies,
             "expert_bytes": after.expert_bytes() - initial.expert_bytes(),
         });
         eprintln!("host target {} {metrics}", self.count);

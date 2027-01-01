@@ -247,8 +247,14 @@ pub struct Stream {
     rt: Rc<Runtime>,
     handle: Handle,
 }
-pub struct Buffer {
+// Every view retains the allocation. Only the original hipMalloc
+// address is passed to hipFree when the last view disappears.
+struct Allocation {
     rt: Rc<Runtime>,
+    ptr: Handle,
+}
+pub struct Buffer {
+    allocation: Rc<Allocation>,
     ptr: Handle,
     bytes: usize,
 }
@@ -275,7 +281,7 @@ impl Drop for Device {
         }
     }
 }
-impl Drop for Buffer {
+impl Drop for Allocation {
     fn drop(&mut self) {
         unsafe {
             (self.rt.hipFree)(self.ptr);
@@ -358,7 +364,10 @@ impl Device {
             )
             .with_context(|| format!("requesting {} bytes", bytes))?;
         Ok(Buffer {
-            rt: self.rt.clone(),
+            allocation: Rc::new(Allocation {
+                rt: self.rt.clone(),
+                ptr: p,
+            }),
             ptr: p,
             bytes,
         })
@@ -367,6 +376,22 @@ impl Device {
         let b = self.allocate(size_of_val(data))?;
         b.write(0, data)?;
         Ok(b)
+    }
+    /// Place related immutable model weights in one device allocation.
+    /// Each returned buffer can only read or write its own tensor. Large
+    /// individual allocations otherwise round up to 2 MiB on gfx1100.
+    pub fn upload_group<const N: usize>(&self, data: [&[u8]; N]) -> Result<[Buffer; N]> {
+        let (offsets, total) = group_layout(data.map(<[u8]>::len))?;
+        let owner = self.allocate(total)?;
+        let buffers = std::array::from_fn(|i| Buffer {
+            allocation: owner.allocation.clone(),
+            ptr: owner.ptr.wrapping_byte_add(offsets[i]),
+            bytes: data[i].len(),
+        });
+        for (b, src) in buffers.iter().zip(data) {
+            b.write(0, src)?;
+        }
+        Ok(buffers)
     }
     pub fn mapped(&self, bytes: usize) -> Result<Host> {
         ensure!(bytes > 0, "empty host allocation");
@@ -625,8 +650,9 @@ impl Buffer {
             offset <= self.bytes && len <= self.bytes - offset,
             "device write out of range"
         );
-        self.rt.check(
-            unsafe { (self.rt.hipMemcpy)(self.ptr.byte_add(offset), data.as_ptr().cast(), len, 1) },
+        let rt = &self.allocation.rt;
+        rt.check(
+            unsafe { (rt.hipMemcpy)(self.ptr.byte_add(offset), data.as_ptr().cast(), len, 1) },
             "upload",
         )
     }
@@ -636,10 +662,9 @@ impl Buffer {
             offset <= self.bytes && len <= self.bytes - offset,
             "device read out of range"
         );
-        self.rt.check(
-            unsafe {
-                (self.rt.hipMemcpy)(data.as_mut_ptr().cast(), self.ptr.byte_add(offset), len, 2)
-            },
+        let rt = &self.allocation.rt;
+        rt.check(
+            unsafe { (rt.hipMemcpy)(data.as_mut_ptr().cast(), self.ptr.byte_add(offset), len, 2) },
             "download",
         )
     }
@@ -742,9 +767,54 @@ impl Drop for Fence {
     }
 }
 
+/// Keep each tensor aligned even for a group of mixed element sizes.
+fn group_layout<const N: usize>(sizes: [usize; N]) -> Result<([usize; N], usize)> {
+    let mut offsets = [0; N];
+    let mut end = 0usize;
+    for (offset, bytes) in offsets.iter_mut().zip(sizes) {
+        ensure!(bytes != 0, "empty weight tensor");
+        *offset = end
+            .checked_next_multiple_of(256)
+            .context("weight offset overflow")?;
+        end = offset.checked_add(bytes).context("weight size overflow")?;
+    }
+    ensure!(end != 0, "empty weight group");
+    Ok((offsets, end))
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grouped_weights_are_aligned_disjoint_and_bounded() {
+        let (offsets, total) = group_layout([257, 512, 3]).unwrap();
+        assert_eq!(offsets, [0, 512, 1024]);
+        assert_eq!(total, 1027);
+        assert!(group_layout([]).is_err());
+        assert!(group_layout([1, 0]).is_err());
+        assert!(group_layout([usize::MAX, 1]).is_err());
+        assert!(group_layout([256, usize::MAX]).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires an idle HIP device"]
+    fn grouped_weights_keep_the_allocation_until_the_last_view() -> Result<()> {
+        let d = Device::open()?;
+        let [first, middle, last] = d.upload_group([&[3u8; 257], &[7u8; 512], &[9u8; 4]])?;
+        assert_eq!(middle.addr() - first.addr(), 512);
+        assert_eq!(last.addr() - middle.addr(), 512);
+        assert!(first.write(257, &[0u8]).is_err());
+        assert!(middle.read(511, &mut [0u8; 2]).is_err());
+        drop(first);
+        let mut words = [0u8; 2];
+        middle.read(510, &mut words)?;
+        assert_eq!(words, [7, 7]);
+        middle.write(511, &[1u8])?;
+        drop(middle);
+        last.read(0, &mut words)?;
+        assert_eq!(words, [9, 9]);
+        Ok(())
+    }
 
     #[test]
     fn kernel_name_cannot_hit_a_cached_prefix() {

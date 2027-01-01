@@ -447,8 +447,7 @@ impl Pass<'_> {
                 &head.gate,
                 &head.bias,
                 &head.shrink,
-                self.scratch.experts.raw,
-                None,
+                super::ShortRoute::Draft,
             )?;
         } else {
             self.run(

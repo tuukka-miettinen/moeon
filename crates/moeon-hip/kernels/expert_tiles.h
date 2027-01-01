@@ -30,10 +30,22 @@ DEVICE h16 mx_fragment(const u8 GLOBAL* packet,int half){
     }
     return mx_unpack_hi_bytes(d,(f16)mxscale(*packet));
 }
-DEVICE void mx_fragment_pair(const u8 GLOBAL* packet,h16& lo,h16& hi){
-    Word4 q,d0,d1;
+DEVICE Word4 load_mx_codes(const u8 GLOBAL* packet){
+    Word4 q;
     __builtin_memcpy(&q,packet+1,16);
-    f16 scale=(f16)mxscale(*packet);
+    return q;
+}
+template<bool Compact> DEVICE void mx_fragment_pair(const u8 GLOBAL* w,int row,int blocks,int b,h16& lo,h16& hi){
+    Word4 q,d0,d1;
+    f16 scale;
+    if constexpr(Compact){
+        q=*reinterpret_cast<const Word4 GLOBAL*>(w+384*row+16*b);
+        scale=(f16)mxscale(compact_exponent(w,row,b));
+    }else{
+        const auto packet=w+(row*blocks+b)*17;
+        q=load_mx_codes(packet);
+        scale=(f16)mxscale(*packet);
+    }
     #pragma unroll
     for(int i=0;i<4;i++){
         d0[i]=mx_high(q[i]);
@@ -86,12 +98,13 @@ KERNEL void tile_down(Args a){expert_tile<false,2>(a);}
 // next 16-feature panel. Down can load both halves of a 32-feature
 // packet contiguously. Split panels add the residual of each activation.
 // When two token tiles share a weight packet we decode it only once.
-template<bool Up,int TM,int TN,bool Staged=false,int Waves=8,bool Split=false>
+template<bool Up,int TM,int TN,bool Staged=false,int Waves=8,bool Split=false,bool Compact=false>
 DEVICE void expert_panel(Args a,Group group,int first=0){
     constexpr int width=Up?768:4096;
     constexpr int height=Up?4096:768;
     const int lane=tid()&31, u=lane%16;
     static_assert(!Split||Staged);
+    static_assert(!Compact||Up);
     constexpr int parts=Split?2:1;
     const int out=16*TN*(gx()*Waves+wave_id());
     if(out>=height)return;
@@ -126,9 +139,8 @@ DEVICE void expert_panel(Args a,Group group,int first=0){
         #pragma unroll
         for(int j=0;j<TN;j++){
             int r=out+16*j+u;
-            auto p=w+(r*(width/32)+k/32)*17;
             h16 lo,hi;
-            mx_fragment_pair(p,lo,hi);
+            mx_fragment_pair<Compact>(w,r,width/32,k/32,lo,hi);
             #pragma unroll
             for(int i=0;i<TM;i++){
                 acc[i][j]=product(v[i][0],lo,acc[i][j]);
@@ -170,14 +182,15 @@ DEVICE void expert_panel(Args a,Group group,int first=0){
         }
     }
 }
-template<bool Up,int TN> DEVICE void panel_job(Args a){
+template<bool Up,int TN,bool Compact=false> DEVICE void panel_job(Args a){
     auto g=a.at<Group>(3)[gy()];
-    if(g.count>16)expert_panel<Up,2,TN>(a,g);
-    else expert_panel<Up,1,TN>(a,g);
+    if(g.count>16)expert_panel<Up,2,TN,false,8,false,Compact>(a,g);
+    else expert_panel<Up,1,TN,false,8,false,Compact>(a,g);
 }
 KERNEL void pair_up(Args a){panel_job<true,2>(a);}
 KERNEL void pair_down(Args a){panel_job<false,2>(a);}
 KERNEL void thin_up(Args a){panel_job<true,1>(a);}
+KERNEL void compact_thin_up(Args a){panel_job<true,1,true>(a);}
 KERNEL void thin_down(Args a){panel_job<false,1>(a);}
 
 // The gather from independent tokens favors more output features per
@@ -236,16 +249,17 @@ KERNEL WG256 void pack_expert_split(Args a){pack_expert_inputs<true>(a);}
 
 // One wave covers up to 64 tokens and 32 output features.
 // Both projections reuse the same half-fragment layout.
-template<bool Up,bool Split=false> DEVICE void staged_job(Args a){
+template<bool Up,bool Split=false,bool Compact=false> DEVICE void staged_job(Args a){
     auto g=a.at<Group>(3)[gy()];
-    if(g.count>48)expert_panel<Up,4,2,true,8,Split>(a,g);
-    else if(g.count>32)expert_panel<Up,(Split ? 3 : 4),2,true,8,Split>(a,g);
-    else if(g.count>16)expert_panel<Up,2,2,true,8,Split>(a,g);
-    else expert_panel<Up,1,2,true,8,Split>(a,g);
+    if(g.count>48)expert_panel<Up,4,2,true,8,Split,Compact>(a,g);
+    else if(g.count>32)expert_panel<Up,(Split ? 3 : 4),2,true,8,Split,Compact>(a,g);
+    else if(g.count>16)expert_panel<Up,2,2,true,8,Split,Compact>(a,g);
+    else expert_panel<Up,1,2,true,8,Split,Compact>(a,g);
 }
 KERNEL void staged_up(Args a){staged_job<true>(a);}
 KERNEL void staged_down(Args a){staged_job<false>(a);}
 KERNEL WG256 void staged_split_up(Args a){staged_job<true,true>(a);}
+KERNEL WG256 void compact_split_up(Args a){staged_job<true,true,true>(a);}
 KERNEL WG256 void staged_split_down(Args a){staged_job<false,true>(a);}
 
 // Both workgroups must pick the same pair within this stripe. On success
@@ -266,7 +280,7 @@ template<bool Up> DEVICE bool paired_groups(Args a,Group& group){
 // Two full groups of the same expert can share every decoded packet.
 // Each Y workgroup takes half the features of both groups. Keep the two
 // 64-row panels separate so the down projection can read them as usual.
-DEVICE void paired_panel_up(Args a,Group left){
+template<bool Compact> DEVICE void paired_panel_up(Args a,Group left){
     const int base=left.first-a.n[0], lane=tid()%32, u=lane%16;
     const auto w=global_ptr<const u8>(a.at<Task>(0)[left.first].up);
     const int tile=(gy()&1)*128+gx()*4+wave_id();
@@ -274,9 +288,8 @@ DEVICE void paired_panel_up(Args a,Group left){
     acc8 acc[8]={};
     #pragma unroll 1
     for(int k=0;k<24;k++){
-        auto packet=w+((tile*16+u)*24+k)*17;
         h16 lo,hi;
-        mx_fragment_pair(packet,lo,hi);
+        mx_fragment_pair<Compact>(w,tile*16+u,24,k,lo,hi);
         const auto src=x+k*128;
         #pragma unroll
         for(int side=0;side<2;side++){
@@ -298,12 +311,15 @@ DEVICE void paired_panel_up(Args a,Group left){
         }
     }
 }
-KERNEL __attribute__((amdgpu_flat_work_group_size(128,128)))
-void staged_pairs(Args a){
+template<bool Compact> DEVICE void staged_pair_job(Args a){
     auto g=a.at<Group>(3)[gy()];
-    if(paired_groups<true>(a,g))paired_panel_up(a,g);
-    else if(g.count>48)expert_panel<true,4,2,true,4>(a,g);
-    else if(g.count>32)expert_panel<true,3,2,true,4>(a,g);
-    else if(g.count>16)expert_panel<true,2,2,true,4>(a,g);
-    else expert_panel<true,1,2,true,4>(a,g);
+    if(paired_groups<true>(a,g))paired_panel_up<Compact>(a,g);
+    else if(g.count>48)expert_panel<true,4,2,true,4,false,Compact>(a,g);
+    else if(g.count>32)expert_panel<true,3,2,true,4,false,Compact>(a,g);
+    else if(g.count>16)expert_panel<true,2,2,true,4,false,Compact>(a,g);
+    else expert_panel<true,1,2,true,4,false,Compact>(a,g);
 }
+KERNEL __attribute__((amdgpu_flat_work_group_size(128,128)))
+void staged_pairs(Args a){staged_pair_job<false>(a);}
+KERNEL __attribute__((amdgpu_flat_work_group_size(128,128)))
+void compact_staged_pairs(Args a){staged_pair_job<true>(a);}

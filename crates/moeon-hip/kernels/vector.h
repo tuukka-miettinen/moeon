@@ -96,14 +96,14 @@ template<int N,int Mask=16> DEVICE float reduce_expert_rows(float* v,u32 lane){
 
 // A wave handles one or two tokens for the same expert. Reuse its
 // unpacked weights and keep independent accumulators per token.
-template<bool Up,int Rows,int Steps,int Tokens,bool FuseCombine=false>
+template<bool Up,int Rows,int Steps,int Tokens,bool FuseCombine=false,bool Packed=false>
 DEVICE void expert_rows(Args a,u32 pos,u32 stripe){
     constexpr u32 width=Up?768:4096;
     constexpr u32 height=Up?4096:768;
     constexpr u32 blocks=width/32;
     const auto jobs=a.at<Task>(0)+pos;
     const u32 first=(stripe*8+wave_id())*Rows;
-    const auto w=global_ptr<const u8>(Up?jobs[0].up:jobs[0].down)+(u64)first*(blocks*17);
+    const auto w=global_ptr<const u8>(Up?jobs[0].up:jobs[0].down)+(Packed?0:(u64)first*(blocks*17));
     const float GLOBAL* xbase[Tokens];
     #pragma unroll
     for(int t=0;t<Tokens;t++)xbase[t]=a.at(1)+(u64)(Up?jobs[t].input:pos+t)*width;
@@ -125,8 +125,14 @@ DEVICE void expert_rows(Args a,u32 pos,u32 stripe){
             #pragma unroll
             for(u32 r=0;r<Rows;r++){
                 const u32 woff=(r*blocks+b)*17;
-                codes[r]=load4(w+woff+1+q);
-                exps[r]=w[woff];
+                if constexpr(Packed){
+                    auto ptr=reinterpret_cast<const u32 GLOBAL*>(w+(first+r)*384+b*16+q);
+                    codes[r]=__builtin_nontemporal_load(ptr);
+                    exps[r]=compact_exponent(w,first+r,b);
+                }else{
+                    codes[r]=load4(w+woff+1+q);
+                    exps[r]=w[woff];
+                }
             }
             #pragma unroll
             for(int r=0;r<Rows;r++){
@@ -145,7 +151,7 @@ DEVICE void expert_rows(Args a,u32 pos,u32 stripe){
             }
         }
     }
-    if constexpr(Up && Rows==8){
+    if constexpr(Up && (Rows==8||Packed)){
         constexpr int N=Rows*Tokens, stride=32/N;
         static_assert(N<=32 && (N&(N-1))==0);
         float v[N];
@@ -204,8 +210,16 @@ DEVICE void expert_rows(Args a,u32 pos,u32 stripe){
         }
     }
 }
-// Target and draft projections share each input across eight output rows.
-// Keep the four-row kernel for the vector and paired-expert comparisons.
+// Compact rows have aligned codes. Stream them through the GPU
+// while keeping the repeated activations and headers cacheable.
+// Four output rows per wave preserve the same XOR reduction order.
+KERNEL WG256 void compact_single_up(Args a){expert_rows<true,4,1,1,false,true>(a,gy(),gx());}
+KERNEL WG256 void compact_paired_up(Args a){
+    const u32 pairs=a.n[0];
+    if(gy()<pairs)expert_rows<true,4,1,2,false,true>(a,gy()*2,gx());
+    else expert_rows<true,4,1,1,false,true>(a,gy()+pairs,gx());
+}
+// The draft head and unpacked target keep the original MXFP4 layout.
 KERNEL WG256 void single_up(Args a){expert_rows<true,8,1,1>(a,gy(),gx());}
 KERNEL WG256 void single_up4(Args a){expert_rows<true,4,3,1>(a,gy(),gx());}
 // Fused draft down projection + last-WG rank-ordered combine.

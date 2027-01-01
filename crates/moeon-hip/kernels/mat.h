@@ -13,12 +13,19 @@ DEVICE float e2m1(u32 bits) {
     int a=(0xc8643210u>>((bits&7)*4))&15;
     return float((bits&8)?-a:a);
 }
-DEVICE float mxrow(const u8 GLOBAL* w,const float GLOBAL* x,int width) {
+// Each compact up plane holds 4096 rows of 384 code bytes followed
+// by one 64-bit header per row. See moeon-router host/compact.rs.
+DEVICE u32 compact_exponent(const u8 GLOBAL* w,u32 r,u32 b){
+    const u64 h=reinterpret_cast<const u64 GLOBAL*>(w+4096*384)[r];
+    return (h&255)+((h>>(8+2*b))&3);
+}
+template<bool Packed=false>
+DEVICE float mxrow(const u8 GLOBAL* w,const float GLOBAL* x,int width,u32 row=0) {
     const int lane=tid()&31, q=(lane&3)*4;
     float dot=0;
     for(int b=lane>>2;b<width/32;b+=8){
         const u8 GLOBAL* packet=w+17*b;
-        u32 code=load4(packet+1+q);
+        u32 code=Packed?load4(w+row*384+16*b+q):load4(packet+1+q);
         float lo=0, hi=0;
         f4 xx=*reinterpret_cast<const f4 GLOBAL*>(x+b*32+q);
         f4 yy=*reinterpret_cast<const f4 GLOBAL*>(x+b*32+q+16);
@@ -27,7 +34,7 @@ DEVICE float mxrow(const u8 GLOBAL* w,const float GLOBAL* x,int width) {
             lo=fma(e2m1(code>>(j*8)),xx[j],lo);
             hi=fma(e2m1(code>>(j*8+4)),yy[j],hi);
         }
-        dot=fma(lo+hi,mxscale(*packet),dot);
+        dot=fma(lo+hi,mxscale(Packed?compact_exponent(w,row,b):*packet),dot);
     }
     return reduce32(dot);
 }
@@ -80,14 +87,15 @@ KERNEL WG256 void mat_bf16(Args a){mat<2>(a);}
 struct Task { u64 up,down; u32 input,output; };
 static_assert(sizeof(Task)==24);
 
-template<bool Up> DEVICE void experts(Args a){
+template<bool Up,bool Packed=false> DEVICE void experts(Args a){
     const Task job=a.at<Task>(0)[gy()];
     const int row=gx()*8+wave_id();
     const int width=Up?768:4096;
     auto w=global_ptr<const u8>(Up?job.up:job.down);
     const float GLOBAL* x=a.at(1)+(Up?job.input:gy())*width;
-    float v=mxrow(w+row*(width/32*17),x,width);
+    float v=Packed ? mxrow<true>(w,x,width,row) : mxrow(w+row*(width/32*17),x,width);
     if(!(tid()&31))a.at(2)[(Up?gy():job.output)*(Up?4096:768)+row]=Up?square_relu(v):v;
 }
 KERNEL void mx_up(Args a){experts<true>(a);}
+KERNEL void compact_mx_up(Args a){experts<true,true>(a);}
 KERNEL void mx_down(Args a){experts<false>(a);}

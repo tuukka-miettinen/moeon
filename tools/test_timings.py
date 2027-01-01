@@ -40,6 +40,15 @@ class TimingsTest(unittest.TestCase):
         self.assertEqual(counts["down_only_copied"], 1)
         self.assertEqual(counts["pairs_copied"], 3)
         self.assertEqual(counts["expert_bytes"], 13369344)
+        self.assertEqual(counts["compact_copies"], 0)
+
+    def test_compact_transfers_already_exclude_padding(self):
+        old = records()
+        new = [old[0].replace('"expert_bytes": 6684672',
+                              '"compact_copies": 2, "expert_bytes": 6553600'), old[1]]
+        counts = summarize(old + new, 1, 4)["traffic"]
+        self.assertEqual(counts["compact_copies"], 2)
+        self.assertEqual(counts["expert_bytes"], 6684672 + 6553600)
 
     def test_bad_trace(self):
         for lines in ([], records()[:1], records()[1:], records()[:1] * 2,

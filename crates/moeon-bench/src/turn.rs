@@ -63,6 +63,7 @@ fn replay(codec: &Tokenizer, i: usize, n: usize) -> Vec<u32> {
 fn traffic(t: Traffic) -> Value {
     json!({"routes":t.routed,"resident_fraction":t.resident as f64/t.routed.max(1) as f64,
         "promotions":t.promotions,"expert_transfers":t.transfers(),
+        "compact_copies":t.compact_copies,
         "up_only_copied":t.up_only_copied,"down_only_copied":t.down_only_copied,
         "expert_bytes":t.expert_bytes(),"cpu_jobs":t.cpu_jobs})
 }
@@ -273,12 +274,14 @@ mod tests {
             cpu_jobs: 3,
             pairs_copied: 1,
             up_only_copied: 1,
+            compact_copies: 2,
             down_only_copied: 0,
             promotions: 1,
         });
         assert_eq!(report["cpu_jobs"], 3);
         assert_eq!(report["expert_transfers"], 2);
         assert_eq!(report["up_only_copied"], 1);
-        assert_eq!(report["expert_bytes"], 3_342_336 + 1_671_168);
+        assert_eq!(report["compact_copies"], 2);
+        assert_eq!(report["expert_bytes"], 3_342_336 + 1_671_168 - 2 * 65_536);
     }
 }

@@ -42,8 +42,7 @@ KERNEL void embed(Args a){
 // Fold the same three streams for attention and, on large routed
 // batches, the shortcut. Each view has its own coefficients and RMS
 // weights. The two reductions share a barrier but use separate slots.
-template<int Views> DEVICE void read_views(Args a){
-    const int t=gx();
+template<int Views> DEVICE void read_views(Args a,int t=gx()){
     const float GLOBAL* __restrict__ x=a.at(0)+3*HIDDEN*t;
     float rw[Views][3];
     #pragma unroll

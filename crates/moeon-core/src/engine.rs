@@ -1394,13 +1394,15 @@ impl Engine {
                                 ReadAddrs::of(&routed.read),
                                 ReadAddrs::of(&nb.read),
                             ))
+                        } else if let Some(r) = nb.ffn.as_ref().and_then(|f| f.routed.as_ref()) {
+                            let next = ReadAddrs::of(&r.read);
+                            if count <= 4 && r.gate.bf16 {
+                                Some(NextRead::Shortcut(next))
+                            } else {
+                                Some(NextRead::Single(next))
+                            }
                         } else {
-                            let r = nb
-                                .ffn
-                                .as_ref()
-                                .and_then(|f| f.routed.as_ref())
-                                .map_or(&nb.read, |routed| &routed.read);
-                            Some(NextRead::Single(ReadAddrs::of(r)))
+                            Some(NextRead::Single(ReadAddrs::of(&nb.read)))
                         }
                     } else {
                         needs_head.then(|| NextRead::Single(ReadAddrs::of(&self.model.head)))
@@ -1693,6 +1695,15 @@ fn split_stripes(bytes: usize, width: usize, height: usize, tokens: usize) -> (u
     (cols, (capacity - cols) / 64 * 64)
 }
 
+// A refill reuses the buffer from two waves earlier.
+fn resident_after(rows: usize, waves: usize) -> usize {
+    if rows < 2048 {
+        0
+    } else {
+        waves.saturating_sub(2)
+    }
+}
+
 // Each pair owns two adjacent jobs at the start of the dispatch.
 // The final stripe can also include unpaired jobs.
 fn pairs_in_stripe(pairs: usize, offset: usize, count: usize) -> usize {
@@ -1724,6 +1735,7 @@ impl ReadAddrs {
 #[derive(Clone, Copy)]
 enum NextRead {
     Single(ReadAddrs),
+    Shortcut(ReadAddrs),
     Pair(ReadAddrs, ReadAddrs),
     DraftNorm(u64),
 }
@@ -1732,7 +1744,14 @@ enum NextRead {
 enum ReadState {
     None,
     Single,
+    // The shortcut occupies y. Routing will produce the attention input in x.
+    Shortcut,
     Pair,
+}
+
+enum ShortRoute<'a> {
+    Target(Option<&'a Read>),
+    Draft,
 }
 
 struct Pass<'a> {
@@ -1792,6 +1811,7 @@ impl Pass<'_> {
                 | "filter_norm"
                 | "column_prefill"
                 | "column_split"
+                | "compact_staged_pairs"
                 | "staged_pairs" => 128,
                 "index_reset" | "routes_wave" => 32,
                 "index_sample" | "index_certify" | "index_prefix" => 1024,
@@ -1818,6 +1838,7 @@ impl Pass<'_> {
                     | "mqa_sum4"
                     | "thin_down"
                     | "staged_down"
+                    | "compact_split_up"
                     | "staged_split_up"
                     | "staged_split_down"
                     | "column_split"
@@ -1830,6 +1851,8 @@ impl Pass<'_> {
             ) || (matches!(
                 key,
                 "staged_pairs"
+                    | "compact_staged_pairs"
+                    | "compact_thin_up"
                     | "column_prefill"
                     | "staged_up"
                     | "thin_up"
@@ -2268,6 +2291,17 @@ impl Pass<'_> {
             &[],
         )
     }
+    // The final workgroup normalizes a completed read after all waves
+    // have consumed y. A shortcut may stay there while other groups in
+    // the next launch read the same residual streams into x.
+    fn decode_read(&self, next: Option<NextRead>) -> Option<(ReadAddrs, u64, ReadState)> {
+        match next {
+            Some(NextRead::Single(r)) => Some((r, self.scratch.x, ReadState::Single)),
+            Some(NextRead::Shortcut(r)) => Some((r, self.b.y.addr(), ReadState::Shortcut)),
+            _ => None,
+        }
+    }
+
     fn write_next(&self, w: &Write, extra: u64, next_read: Option<NextRead>) -> Result<ReadState> {
         if self.use_tiles && self.count >= 320 {
             match next_read {
@@ -2328,7 +2362,7 @@ impl Pass<'_> {
         next_read: Option<NextRead>,
     ) -> Result<ReadState> {
         if self.use_tiles && self.count <= 8 && width.is_multiple_of(256) {
-            if let Some(NextRead::Single(nr)) = next_read {
+            if let Some((nr, output, ready)) = self.decode_read(next_read) {
                 const KEYS: [&str; 8] = [
                     "duo_wr1", "duo_wr2", "duo_wr3", "duo_wr4", "duo_wr5", "duo_wr6", "duo_wr7",
                     "duo_wr8",
@@ -2352,13 +2386,13 @@ impl Pass<'_> {
                         add,
                         nr.coeff,
                         nr.norm,
-                        self.scratch.x,
+                        output,
                         self.b.route_flag.addr(),
                         self.b.y.addr(),
                     ],
                     &[width, D, D, 0, self.count],
                 )?;
-                return Ok(ReadState::Single);
+                return Ok(ready);
             }
             const KEYS: [&str; 8] = [
                 "duo_write1",
@@ -3241,14 +3275,25 @@ impl Pass<'_> {
     fn dispatch_experts(&self, plan: &Plan, inline: Option<&Routed>) -> Result<()> {
         let b = self.b;
         let before = self.profile.as_ref().map(|_| std::time::Instant::now());
-        if plan.ready_singles + plan.ready_groups > 0 {
-            self.tick("descriptors")?;
-            self.expert_rows(
-                plan,
-                0..plan.ready_singles,
-                0..plan.ready_groups,
-                plan.ready_pairs,
-            )?;
+        // Long prompts overlap the first two transfers
+        // with attention and the shared FFN. Retire cold waves first so
+        // their staging slots can be refilled. Run the independent hot
+        // rows while those final two transfers are in flight.
+        let after = resident_after(self.count, plan.waves.len());
+        let resident = || -> Result<()> {
+            if plan.ready_singles + plan.ready_groups != 0 {
+                self.tick("descriptors")?;
+                self.expert_rows(
+                    plan,
+                    0..plan.ready_singles,
+                    0..plan.ready_groups,
+                    plan.ready_pairs,
+                )?;
+            }
+            Ok(())
+        };
+        if after == 0 {
+            resident()?;
         }
         // CPU jobs read complete expert pairs from RAM and write distinct
         // output ranks. Allow them to run while DMA feeds the cold GPU list.
@@ -3310,6 +3355,9 @@ impl Pass<'_> {
                 }
                 b.wave_ready[slot].record(&b.transfer)?;
             }
+            if w + 1 == after {
+                resident()?;
+            }
             prev_s = wave.singles_end;
             prev_g = wave.groups_end;
         }
@@ -3347,7 +3395,7 @@ impl Pass<'_> {
         if !mapped
             && self.use_tiles
             && self.count <= 4
-            && let Some(NextRead::Single(nr)) = next_read
+            && let Some((nr, output, ready)) = self.decode_read(next_read)
         {
             const DIRECT_KEYS: [&str; 4] = [
                 "combine_expand_direct1",
@@ -3368,14 +3416,14 @@ impl Pass<'_> {
                     b.y.addr(),
                     nr.coeff,
                     nr.norm,
-                    self.scratch.x,
+                    output,
                     b.route_flag.addr(),
                     r.norm.addr(),
                     weights,
                 ],
                 &[768, D, D, 0, self.count],
             )?;
-            return Ok(ReadState::Single);
+            return Ok(ready);
         }
         self.run(
             if mapped { "combine_mapped" } else { "combine" },
@@ -3424,6 +3472,9 @@ impl Pass<'_> {
                 0
             };
             let (up, down, grid, used) = match (self.use_tiles, pairs) {
+                (true, 1..) if plan.compact_up => ("compact_paired_up", "paired_down", 128, pairs),
+                (true, _) if plan.compact_up => ("compact_single_up", "fast_down", 128, 0),
+                (false, _) if plan.compact_up => ("compact_mx_up", "mx_down", 512, 0),
                 (true, 1..) => ("paired_up", "paired_down", 64, pairs),
                 (true, _) => ("single_up", "fast_down", 64, 0),
                 (false, _) => ("mx_up", "mx_down", 512, 0),
@@ -3511,7 +3562,15 @@ impl Pass<'_> {
                 && last[0] as usize + last[1] as usize - base <= 16 * stripe.len()
                 && stripe.iter().all(|g| g[1] <= 32);
             let (up, grid, src) = if narrow {
-                ("thin_up", 32, b.latent.addr())
+                (
+                    if plan.compact_up {
+                        "compact_thin_up"
+                    } else {
+                        "thin_up"
+                    },
+                    32,
+                    b.latent.addr(),
+                )
             } else {
                 self.run(
                     if split {
@@ -3525,7 +3584,17 @@ impl Pass<'_> {
                     &[base],
                 )?;
                 if split {
-                    ("staged_split_up", 16, scratch.auxiliary)
+                    (
+                        if plan.compact_up {
+                            "compact_split_up"
+                        } else {
+                            "staged_split_up"
+                        },
+                        16,
+                        scratch.auxiliary,
+                    )
+                } else if plan.compact_up {
+                    ("compact_staged_pairs", 32, scratch.auxiliary)
                 } else if b.columns {
                     ("staged_pairs", 32, scratch.auxiliary)
                 } else {
@@ -3569,12 +3638,16 @@ impl Pass<'_> {
         gate: &crate::model::Gate,
         bias: &Buffer,
         shrink: &Buffer,
-        routes: u64,
-        host: Option<u64>,
+        destination: ShortRoute<'_>,
     ) -> Result<()> {
         let n = self.count;
         debug_assert!((1..=8).contains(&n));
         let b = self.b;
+        let (routes, host, attention) = match destination {
+            ShortRoute::Target(read) => (b.routes.addr(), self.host_latent(), read),
+            ShortRoute::Draft => (self.scratch.experts.raw, None, None),
+        };
+        debug_assert!(attention.is_none() || gate.bf16 && n <= 4);
         if gate.bf16 && n <= 4 {
             const FUSED_KEYS: [&str; 4] = [
                 "twin_bf16_route_1",
@@ -3582,23 +3655,31 @@ impl Pass<'_> {
                 "twin_bf16_route_3",
                 "twin_bf16_route_4",
             ];
-            return self.run(
-                FUSED_KEYS[n - 1],
-                96 + 64 * n,
-                1,
-                &[
-                    gate.addr(),
-                    input,
-                    self.scratch.temp,
-                    shrink.addr(),
-                    b.latent.addr(),
-                    bias.addr(),
-                    routes,
-                    host.unwrap_or(0),
-                    b.route_flag.addr(),
-                ],
-                &[],
-            );
+            let mut args = [
+                gate.addr(),
+                input,
+                self.scratch.temp,
+                shrink.addr(),
+                b.latent.addr(),
+                bias.addr(),
+                routes,
+                host.unwrap_or(0),
+                b.route_flag.addr(),
+                0,
+                0,
+                0,
+            ];
+            let work = 96 + 64 * n;
+            if let Some(view) = attention {
+                const WITH_READ: [&str; 4] =
+                    ["route_read1", "route_read2", "route_read3", "route_read4"];
+                args[9..].copy_from_slice(&[b.streams.addr(), view.coeff.addr(), view.norm.addr()]);
+                // The gate logits directly follow the attention input in scratch.
+                debug_assert_eq!(self.scratch.x + (4 * D * n) as u64, self.scratch.temp);
+                args[2] = self.scratch.x;
+                return self.run(WITH_READ[n - 1], work + n, 1, &args, &[]);
+            }
+            return self.run(FUSED_KEYS[n - 1], work, 1, &args, &[]);
         }
         const F32_KEYS: [&str; 8] = [
             "twin1", "twin2", "twin3", "twin4", "twin5", "twin6", "twin7", "twin8",
@@ -3806,7 +3887,7 @@ impl Pass<'_> {
         if let Some(r) = layer.ffn.as_mut().and_then(|f| f.routed.as_mut()) {
             // Both inputs use the pre-attention residuals. The shortcut
             // can borrow y until the shrink projection consumes it.
-            let shortcut = if read_done == ReadState::Pair {
+            let shortcut = if matches!(read_done, ReadState::Pair | ReadState::Shortcut) {
                 input_ready = true;
                 b.y.addr()
             } else if self.use_tiles && self.count >= 320 && self.count <= b.safe_y_rows() {
@@ -3839,8 +3920,7 @@ impl Pass<'_> {
                     &r.gate,
                     &r.bias,
                     &r.shrink,
-                    b.routes.addr(),
-                    self.host_latent(),
+                    ShortRoute::Target((read_done == ReadState::Shortcut).then_some(&layer.read)),
                 )?;
                 b.routed.record(&self.d.stream)?;
                 self.tick("routing")?;
@@ -4130,6 +4210,18 @@ mod tests {
             assert_eq!(next, n);
         }
         Ok(())
+    }
+
+    #[test]
+    fn only_long_prefills_can_delay_resident_work() {
+        for waves in 0..=8 {
+            assert_eq!(resident_after(8, waves), 0);
+            assert_eq!(resident_after(2047, waves), 0);
+            assert_eq!(resident_after(4096, waves.min(2)), 0);
+            if waves > 2 {
+                assert_eq!(resident_after(16360, waves) + 2, waves);
+            }
+        }
     }
 
     #[test]

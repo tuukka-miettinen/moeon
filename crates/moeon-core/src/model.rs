@@ -126,28 +126,31 @@ impl Draft {
             w: &w,
             prefix: "blk.40.".into(),
         };
+        let [q, k, v, out] = l.projections(4096, 256, 256, 4096)?;
+        let (gate, shrink, expand) = l.route_weights()?;
+        let [shared_up, shared_down] = l.feed_forward(false)?;
         let mut draft = Self {
             eh: l.q("nextn.eh_proj", D * 2, D)?,
             en: l.vector("nextn.enorm", D)?,
             hn: l.vector("nextn.hnorm", D)?,
             head: l.vector("nextn.shared_head_norm", D)?,
             attn: l.vector("attn_norm", D)?,
-            q: l.q("attn_q", D, 4096)?,
-            k: l.q("attn_k", D, 256)?,
-            v: l.q("attn_v", D, 256)?,
-            out: l.q("attn_output", 4096, D)?,
+            q,
+            k,
+            v,
+            out,
             indexer: l.mqa(8)?,
             ffn: l.vector("ffn_norm", D)?,
             shortcut: l.vector("ffn_pre_exp_norm", D)?,
-            gate: l.gate("ffn_gate_inp")?,
+            gate,
             bias: l.vector("exp_probs_b.bias", 512)?,
-            shrink: l.q("ffn_latent_down", D, 768)?,
-            expand: l.q("ffn_latent_up", 768, D)?,
+            shrink,
+            expand,
             norm: l.vector("ffn_routed_norm", 768)?,
             up: l.upload("ffn_up_exps", Kind::Mx4, &[768, 4096, 512])?,
             down: l.upload("ffn_down_exps", Kind::Mx4, &[4096, 768, 512])?,
-            shared_up: l.q("ffn_up_shexp", D, 4096)?,
-            shared_down: l.q("ffn_down_shexp", 4096, D)?,
+            shared_up,
+            shared_down,
             source: w,
         };
         draft.source.release_window();
@@ -189,23 +192,44 @@ impl Loader<'_> {
     fn upload(&self, name: &str, kind: Kind, dims: &[usize]) -> Result<Buffer> {
         self.d.upload(self.tensor(name, kind, dims)?)
     }
-    /// Store FP32 router weights losslessly as BF16 when every element has
-    /// zero low 16 bits, halving VRAM bandwidth with bit-exact FP32 values.
-    fn gate(&self, name: &str) -> Result<Gate> {
-        let bytes = self.tensor(name, Kind::F32, &[D, 512])?;
+    /// Store FP32 router weights losslessly as BF16 only when every
+    /// element has zero low bits. Group them with the latent projections.
+    fn route_weights(&self) -> Result<(Gate, Buffer, Buffer)> {
+        let bytes = self.tensor("ffn_gate_inp", Kind::F32, &[D, 512])?;
         let words: &[u32] = bytemuck::cast_slice(bytes);
-        if words.iter().all(|&w| (w & 0xffff) == 0) {
-            let packed: Vec<u16> = words.iter().map(|&w| (w >> 16) as u16).collect();
-            Ok(Gate {
-                weights: self.d.upload(&packed)?,
-                bf16: true,
-            })
+        let bf16 = words.iter().all(|&w| w & 0xffff == 0);
+        let packed: Vec<u16>;
+        let gate = if bf16 {
+            packed = words.iter().map(|&w| (w >> 16) as u16).collect();
+            bytemuck::cast_slice(&packed)
         } else {
-            Ok(Gate {
-                weights: self.d.upload(bytes)?,
-                bf16: false,
-            })
-        }
+            bytes
+        };
+        let [weights, shrink, expand] = self.d.upload_group([
+            gate,
+            self.tensor("ffn_latent_down", Kind::Q8, &[D, 768])?,
+            self.tensor("ffn_latent_up", Kind::Q8, &[768, D])?,
+        ])?;
+        Ok((Gate { weights, bf16 }, shrink, expand))
+    }
+    fn projections(&self, q: usize, k: usize, v: usize, out: usize) -> Result<[Buffer; 4]> {
+        self.d.upload_group([
+            self.tensor("attn_q", Kind::Q8, &[D, q])?,
+            self.tensor("attn_k", Kind::Q8, &[D, k])?,
+            self.tensor("attn_v", Kind::Q8, &[D, v])?,
+            self.tensor("attn_output", Kind::Q8, &[out, D])?,
+        ])
+    }
+    fn feed_forward(&self, dense: bool) -> Result<[Buffer; 2]> {
+        let (up, down, n) = if dense {
+            ("ffn_up", "ffn_down", 12288)
+        } else {
+            ("ffn_up_shexp", "ffn_down_shexp", 4096)
+        };
+        self.d.upload_group([
+            self.tensor(up, Kind::Q8, &[D, n])?,
+            self.tensor(down, Kind::Q8, &[n, D])?,
+        ])
     }
     fn vector(&self, key: &str, len: usize) -> Result<Buffer> {
         self.upload(key, Kind::F32, &[len])
@@ -255,13 +279,14 @@ impl Loader<'_> {
     }
     fn routed(&self, banks: &mut BankLoader<'_>) -> Result<Routed> {
         let bias = self.vector("exp_probs_b.bias", 512)?;
+        let (gate, shrink, expand) = self.route_weights()?;
         Ok(Routed {
             read: self.read("moe", "ffn_pre_exp_norm")?,
-            gate: self.gate("ffn_gate_inp")?,
+            gate,
             bias,
-            shrink: self.q("ffn_latent_down", D, 768)?,
+            shrink,
             norm: self.vector("ffn_routed_norm", 768)?,
-            expand: self.q("ffn_latent_up", 768, D)?,
+            expand,
             bank: banks.load(
                 self.d,
                 self.tensor("ffn_up_exps", Kind::Mx4, &[768, 4096, 512])?,
@@ -270,18 +295,11 @@ impl Loader<'_> {
         })
     }
     fn ffn(&self, dense: bool, banks: &mut BankLoader<'_>) -> Result<Ffn> {
-        let (up, down, routed) = if dense {
-            (
-                self.q("ffn_up", D, 12288)?,
-                self.q("ffn_down", 12288, D)?,
-                None,
-            )
+        let [up, down] = self.feed_forward(dense)?;
+        let routed = if dense {
+            None
         } else {
-            (
-                self.q("ffn_up_shexp", D, 4096)?,
-                self.q("ffn_down_shexp", 4096, D)?,
-                Some(Box::new(self.routed(banks)?)),
-            )
+            Some(Box::new(self.routed(banks)?))
         };
         Ok(Ffn {
             read: self.read("ffn", "ffn_norm")?,
@@ -312,13 +330,14 @@ impl Loader<'_> {
         } else {
             Some(self.ffn(!(2..38).contains(&i), banks)?)
         };
+        let [q, k, v, out] = self.projections(q, k, v, out)?;
         Ok(Block {
             read: self.read("attn", "attn_norm")?,
             write: self.write("attn")?,
-            q: self.q("attn_q", D, q)?,
-            k: self.q("attn_k", D, k)?,
-            v: self.q("attn_v", D, v)?,
-            out: self.q("attn_output", out, D)?,
+            q,
+            k,
+            v,
+            out,
             attention,
             ffn,
         })
