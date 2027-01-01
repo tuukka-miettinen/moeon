@@ -42,7 +42,7 @@ impl Prompt {
     }
 }
 
-fn name(function: &Value) -> Result<&str> {
+pub(crate) fn name(function: &Value) -> Result<&str> {
     let s = function["name"].as_str().context("missing function name")?;
     ensure!(
         (1..=128).contains(&s.len())
@@ -53,7 +53,7 @@ fn name(function: &Value) -> Result<&str> {
     Ok(s)
 }
 
-fn choice(body: &Value, names: &[String]) -> Result<Choice> {
+pub(crate) fn choice(body: &Value, names: &[String]) -> Result<Choice> {
     let c = &body["tool_choice"];
     match c.as_str() {
         Some("none") => Ok(Choice::None),
@@ -77,7 +77,7 @@ fn choice(body: &Value, names: &[String]) -> Result<Choice> {
 
 // Use the model's JSON separators without changing escaped strings,
 // reordering keys, or changing the representation of user data.
-fn spaced(v: &Value) -> String {
+pub(crate) fn spaced(v: &Value) -> String {
     let encoded = v.to_string();
     let mut out = String::with_capacity(encoded.len() + 16);
     let mut quote = false;

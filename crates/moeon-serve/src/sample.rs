@@ -53,7 +53,17 @@ impl Sampler {
     // can restrict the choice to specific text IDs even when text is off.
     pub fn pick(&mut self, logits: &[f32], text: bool, allowed: &[u32]) -> u32 {
         let start = if text { TEXT as usize } else { logits.len() };
-        let scores = &logits[start..];
+        self.pick_in(logits, start..logits.len(), allowed)
+    }
+
+    pub(crate) fn pick_in(
+        &mut self,
+        logits: &[f32],
+        range: std::ops::Range<usize>,
+        allowed: &[u32],
+    ) -> u32 {
+        let start = range.start;
+        let scores = &logits[range];
         let controls = || allowed.iter().map(|&id| (id, logits[id as usize]));
         let mut special = (0, f32::NEG_INFINITY);
         for (id, v) in controls() {
@@ -145,10 +155,26 @@ impl Sampler {
         if !text {
             return Some(self.pick(&row.controls, false, allowed));
         }
-        if row.text.is_empty() {
+        self.pick_filtered_in(row, 0, allowed)
+    }
+
+    /// Keep the real vocabulary IDs in the sort and draw. NemoChonk's
+    /// control window starts at zero, Qwen4's follows the text tokens.
+    pub(crate) fn pick_filtered_in(
+        &mut self,
+        row: &Shortlist,
+        base: u32,
+        allowed: &[u32],
+    ) -> Option<u32> {
+        if self.greedy()
+            || row.text.is_empty()
+            || allowed.iter().any(|&id| id.wrapping_sub(base) >= 64)
+        {
             return None;
         }
-        let controls = allowed.iter().map(|&id| (id, row.controls[id as usize]));
+        let controls = allowed
+            .iter()
+            .map(|&id| (id, row.controls[(id - base) as usize]));
         let best = controls.clone().fold(row.best, |m, (_, v)| m.max(v));
         let cutoff = self.cutoff(best, best + self.filter_offset());
         if cutoff < row.floor {
@@ -267,6 +293,31 @@ fn gather(out: &mut Vec<Candidate>, scores: &[f32], base: u32, at: f32) {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn leading_text_range_excludes_unused_qwen_controls() {
+        let mut logits = vec![0.; 248320];
+        logits[0] = 10.;
+        logits[248044] = 9.;
+        logits[248046] = 8.;
+        logits[248069] = 11.;
+        logits[248319] = 100.;
+        let mut s = Sampler::parse(&json!({"temperature":0})).unwrap();
+        assert_eq!(s.pick_in(&logits, 0..248044, &[248044, 248046]), 0);
+        assert_eq!(
+            s.pick_in(&logits, 0..248044, &[248044, 248046, 248069]),
+            248069
+        );
+        logits[0] = 0.;
+        assert_eq!(s.pick_in(&logits, 0..248044, &[248044, 248046]), 248044);
+        let mut s = Sampler::parse(&json!({"temperature":1,"top_k":2,"seed":1})).unwrap();
+        for _ in 0..8 {
+            assert!(matches!(
+                s.pick_in(&logits, 0..248044, &[248044, 248046]),
+                248044 | 248046
+            ));
+        }
+    }
+
     #[test]
     fn integer_order_matches_the_logit_comparator() {
         let input = [
@@ -391,6 +442,33 @@ mod tests {
             best,
             floor,
             text,
+        }
+    }
+
+    #[test]
+    fn qwen4_controls_after_text_match_dense_sampling() {
+        let base = moeon_core::flash::EOS;
+        let mut scores = vec![-40_f32; base as usize + 64];
+        for id in [0, 3, 92, base - 1, base, base + 2, base + 25] {
+            scores[id as usize] = 2.0;
+        }
+        let body = json!({"temperature":0.65,"min_p":0.02,"seed":92});
+        let mut dense = Sampler::parse(&body).unwrap();
+        let mut fast = Sampler::parse(&body).unwrap();
+        let row = Shortlist {
+            text: vec![(base - 1, 2.), (92, 2.), (3, 2.), (0, 2.)],
+            controls: scores[base as usize..].try_into().unwrap(),
+            best: 2.,
+            floor: 2. + fast.window(),
+        };
+        assert!(fast.pick_filtered_in(&row, base, &[base - 1]).is_none());
+        assert!(fast.pick_filtered_in(&row, base, &[base + 64]).is_none());
+        for allowed in [&[base + 25, base + 2, base][..], &[base], &[]] {
+            for _ in 0..32 {
+                let expected = dense.pick_in(&scores, 0..base as usize, allowed);
+                assert_eq!(fast.pick_filtered_in(&row, base, allowed), Some(expected));
+                assert_eq!(fast.rng, dense.rng);
+            }
         }
     }
 

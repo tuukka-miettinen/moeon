@@ -1,4 +1,5 @@
 pub mod check;
+pub mod flash;
 pub mod gguf;
 pub mod token;
 

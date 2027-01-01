@@ -34,7 +34,16 @@ fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     println!("cargo:rerun-if-changed=kernels");
     println!("cargo:rerun-if-env-changed=MOEON_CPU_ONLY");
-    let image = out.join("gfx1100.hsaco");
+    for (name, source) in [
+        ("gfx1100", "kernels/moeon.hip"),
+        ("qwen4", "kernels/qwen4/qwen4.hip"),
+    ] {
+        compile(&out, name, source);
+    }
+}
+
+fn compile(out: &Path, name: &str, source: &str) {
+    let image = out.join(format!("{name}.hsaco"));
     if env::var("MOEON_CPU_ONLY").as_deref() == Ok("1") {
         fs::write(image, []).unwrap();
         return;
@@ -44,7 +53,7 @@ fn main() {
         "MOEON_LLD",
         &["ld.lld-21", "ld.lld", "/opt/rocm/llvm/bin/ld.lld"],
     );
-    let obj = out.join("kernels.bc");
+    let obj = out.join(format!("{name}.bc"));
     let mut compile = Command::new(cc);
     compile
         .args([
@@ -61,10 +70,12 @@ fn main() {
             "-Werror",
             "-c",
         ])
-        .arg(Path::new("kernels/moeon.hip"))
+        .arg(Path::new(source))
         .arg("-o")
         .arg(&obj);
-    if cfg!(feature = "fp32") {
+    if name == "qwen4" {
+        compile.args(["-std=c++20", "-ffp-contract=fast", "-fno-math-errno"]);
+    } else if cfg!(feature = "fp32") {
         compile.arg("-DMOEON_FP32");
     }
     run(&mut compile);

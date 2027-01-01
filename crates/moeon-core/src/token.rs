@@ -30,7 +30,7 @@ pub struct Tokenizer {
     bytes: Vec<Box<[u8]>>,
 }
 
-fn byte(c: char) -> Result<u8> {
+pub(crate) fn byte(c: char) -> Result<u8> {
     let value = c as u32;
     Ok(match value {
         33..=126 | 161..=172 | 174..=255 => value as u8,
@@ -43,9 +43,9 @@ fn byte(c: char) -> Result<u8> {
 
 const U: u8 = 1;
 const L: u8 = 2;
-const N: u8 = 4;
+pub(crate) const N: u8 = 4;
 const MARK: u8 = 8;
-fn class(c: char) -> u8 {
+pub(crate) fn class(c: char) -> u8 {
     if c.is_ascii() {
         return match c {
             'A'..='Z' => U,
@@ -63,7 +63,7 @@ fn class(c: char) -> u8 {
         _ => 0,
     }
 }
-fn sep(c: char) -> bool {
+pub(crate) fn sep(c: char) -> bool {
     matches!(c, '\n' | '\r')
 }
 fn prefix(c: char) -> bool {

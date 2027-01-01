@@ -8,6 +8,8 @@ For coding sessions, run **`moeon vibe`** or `moeon vibe --model nemochonk-origi
 
 [Speed](#speed-on-am4) · [Concurrency & reliability](#concurrency-and-always-on-serving) · [Thermal protection](#built-in-thermal-management) · [Accuracy](#numerical-accuracy) · [Long context](#cached-edits-and-long-context) · [Quick start](#quick-start) · [24/7 service](#running-247-on-linux) · [Design](docs/design.md) · [v0.2.0](CHANGELOG.md)
 
+Run **`moeon --model qwen4`** for the experimental [Qwen4 35B A3B server](docs/qwen4.md) on the RX 7900 XTX. It supports Unsloth UD-Q4_K_XL, the embedded draft head, function calls, streaming and screenshots with the BF16 projector. Use the model ID `qwen4-35b-a3b`. See the [Qwen4 benchmarks](docs/qwen4.md#measured-performance) for results against Pyroclast and llama.cpp. The following tables cover NemoChonk.
+
 ## Speed on AM4
 
 [Moeon `39e6861`](docs/results/am4-39e6861-http.json) ran NemoChonk Uncensored `MXFP4_MOE` with the [Q8_0 draft head](docs/setup.md#optional-multi-token-prediction) and a [local expert profile](docs/performance.md#build-a-local-expert-profile) on a Ryzen 7 5700X, 96 GiB DDR4-3200 and an RX 7900 XTX capped at 283 W.
@@ -151,10 +153,10 @@ WantedBy=multi-user.target
 
 ## Development
 
-Moeon started as an MIT-licensed implementation when [Pyroclast](https://github.com/AlienTekOrigin/Pyroclast) used a non-commercial license and was considering a closed commercial license. Pyroclast has since switched to MIT, and Moeon adapts its Pixtral vision preprocessing ([notice](third_party/Pyroclast-LICENSE)). Today, this repository stays focused on **AM4/DDR4 and headless, thermally managed 24/7 Linux home servers** on a single RX 7900 XTX.
+Moeon started as an MIT-licensed implementation when [Pyroclast](https://github.com/AlienTekOrigin/Pyroclast) used a non-commercial license and was considering a closed commercial license. Pyroclast has since switched to MIT. Moeon adapts its Pixtral vision preprocessing and [Qwen4 GPU kernels](docs/qwen4.md#implementation) under the [MIT notice](third_party/Pyroclast-LICENSE). Today, this repository stays focused on **AM4/DDR4 and headless, thermally managed 24/7 Linux home servers** on a single RX 7900 XTX.
 
 With inputs, settings and expert placement fixed, speed changes must reproduce every FP32 logit, greedy choice and draft proposal in [each profile’s replay](docs/optimizations.md#between-optimizations). Numerical corrections require [>= 99% top-1 agreement, mean KL <= 0.0005 nats and a paired loss check](docs/precision.md#accuracy-requirements). Validated on `gfx1100` + NemoChonk `MXFP4_MOE`; see the [AM4 handoff](docs/handoff.md) and [system requirements](docs/setup.md#requirements).
 
 ## License
 
-[MIT](LICENSE) · [Pyroclast notice](third_party/Pyroclast-LICENSE) · [Separate model license](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md)
+[MIT](LICENSE) · [Pyroclast notice](third_party/Pyroclast-LICENSE) · [ggml notice](third_party/ggml-LICENSE) · [NemoChonk model license](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md)

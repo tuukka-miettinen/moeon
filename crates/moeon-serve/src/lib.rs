@@ -1,6 +1,7 @@
 //! OpenAI Chat Completions for local coding agents. The server never
 //! executes a tool. It returns validated function call objects to the client.
 mod decode;
+pub mod flash;
 mod image;
 pub mod prompt;
 mod sample;
@@ -142,14 +143,25 @@ async fn health(State(a): State<Shared>) -> Response {
 struct Header {
     uid: String,
     created: u64,
+    model: &'static str,
 }
 impl Header {
+    fn new(model: &'static str, id: u64) -> Self {
+        Self {
+            uid: format!("chatcmpl-moeon-{id:x}"),
+            created: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+            model,
+        }
+    }
     fn chunk(&self, delta: Value, finish: Option<&str>) -> Value {
-        json!({"id":self.uid,"object":"chat.completion.chunk","created":self.created,"model":"nemochonk",
+        json!({"id":self.uid,"object":"chat.completion.chunk","created":self.created,"model":self.model,
             "choices":[{"index":0,"delta":delta,"finish_reason":finish}]})
     }
     fn complete(&self, message: Value, finish: &str, usage: Value, timings: Value) -> Value {
-        json!({"id":self.uid,"object":"chat.completion","created":self.created,"model":"nemochonk",
+        json!({"id":self.uid,"object":"chat.completion","created":self.created,"model":self.model,
            "choices":[{"index":0,"message":message,"finish_reason":finish}],"usage":usage,"timings":timings})
     }
 }
@@ -157,17 +169,11 @@ async fn chat(State(a): State<Shared>, Json(body): Json<Value>) -> Response {
     let Ok(permit) = a.capacity.clone().try_acquire_owned() else {
         return error(StatusCode::TOO_MANY_REQUESTS, "request queue is full");
     };
-    let (tx, mut rx) = mpsc::channel(256);
+    let (tx, rx) = mpsc::channel(256);
     let id = a.serial.fetch_add(1, Ordering::Relaxed);
     let stream = body["stream"] == true;
     let include_usage = body["stream_options"]["include_usage"] == true;
-    let header = Header {
-        uid: format!("chatcmpl-moeon-{id:x}"),
-        created: SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs(),
-    };
+    let header = Header::new("nemochonk", id);
     let c = a.clone();
     let job = tokio::task::spawn_blocking(move || Job::parse(&body, id, &c, tx, permit)).await;
     let request = match job {
@@ -178,6 +184,15 @@ async fn chat(State(a): State<Shared>, Json(body): Json<Value>) -> Response {
     if a.queue.try_send(request).is_err() {
         return error(StatusCode::SERVICE_UNAVAILABLE, "model unavailable");
     }
+    respond(header, rx, stream, include_usage).await
+}
+
+async fn respond(
+    header: Header,
+    mut rx: mpsc::Receiver<Packet>,
+    stream: bool,
+    include_usage: bool,
+) -> Response {
     if stream {
         let first = tokio_stream::once(header.chunk(json!({"role":"assistant"}), None));
         let updates = ReceiverStream::new(rx).map(move |p| match p {

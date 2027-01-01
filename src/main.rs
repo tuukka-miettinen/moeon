@@ -4,6 +4,7 @@ use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use moeon_core::{
     engine::Prefill,
+    flash::{self, Checkpoint, Family},
     gguf::{Kind, Weights},
 };
 use std::path::PathBuf;
@@ -34,15 +35,19 @@ struct ServeArgs {
     selected: Option<String>,
     #[arg(long)]
     model_dir: Option<PathBuf>,
-    /// BF16 NemoChonk vision projector. Overrides MOEON_MMPROJ.
+    /// Disable Qwen4 multi-token prediction.
+    #[arg(long)]
+    no_mtp: bool,
+    /// BF16 vision projector. Qwen4 also recognizes a sibling mmproj-BF16.gguf.
     #[arg(long, value_name = "FILE")]
     mmproj: Option<PathBuf>,
     #[arg(long, default_value_t = 8080)]
     port: u16,
     #[arg(long, default_value = "127.0.0.1")]
     host: std::net::IpAddr,
-    #[arg(long, default_value_t = 8)]
-    slots: usize,
+    /// Active sequences. Defaults to eight for NemoChonk and one for Qwen4.
+    #[arg(long)]
+    slots: Option<usize>,
     /// Prefix retention budget in MiB, including shared pages in spill RAM.
     #[arg(long, default_value_t = 1024)]
     cache_mib: usize,
@@ -53,8 +58,9 @@ struct ServeArgs {
     batch: usize,
     #[arg(long, default_value_t = 65536)]
     context: usize,
-    #[arg(long, default_value_t = 144)]
-    hot: usize,
+    /// Experts per layer in VRAM. NemoChonk defaults to 144. Qwen4 manages this automatically.
+    #[arg(long)]
+    hot: Option<usize>,
     /// Prompt arithmetic. Overrides MOEON_PREFILL (default fast).
     #[arg(long, value_name = "fast|accurate")]
     prefill: Option<Prefill>,
@@ -64,6 +70,29 @@ struct ServeArgs {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Generate text with qwen4-35b-a3b.
+    Run {
+        model: String,
+        /// A GGUF file or the directory containing one quant's shards.
+        #[arg(long)]
+        model_dir: Option<PathBuf>,
+        #[arg(short, long)]
+        prompt: String,
+        #[arg(short = 'n', long, default_value_t = 64)]
+        max_tokens: usize,
+        /// Complete plain text without inserting chat tokens.
+        #[arg(long)]
+        raw: bool,
+        /// Open a thinking turn (high effort for Qwen4).
+        #[arg(long, conflicts_with = "raw")]
+        think: bool,
+        /// Print token IDs to stderr for reproducible comparisons.
+        #[arg(long)]
+        show_tokens: bool,
+        /// Disable Qwen4 multi-token prediction.
+        #[arg(long)]
+        no_mtp: bool,
+    },
     /// Serve OpenAI-compatible Chat Completions to Pi and Hermes.
     #[command(visible_alias = "start")]
     Serve {
@@ -110,12 +139,20 @@ enum Cmd {
     /// Check the model directory and quantization without allocating VRAM.
     Inspect {
         model: String,
-        /// Also allocate the model and an empty sequence on the GPU.
+        /// Also load the checkpoint on the GPU.
         #[arg(long)]
         load: bool,
         #[arg(long)]
         model_dir: Option<PathBuf>,
     },
+}
+
+fn installed_model(folder: &str) -> Option<PathBuf> {
+    let home = PathBuf::from(std::env::var_os("HOME")?);
+    ["opt/models", "models"]
+        .into_iter()
+        .map(|p| home.join(p).join(folder))
+        .find(|p| p.is_dir())
 }
 
 fn model_path(model: &str, explicit: Option<PathBuf>) -> Result<PathBuf> {
@@ -132,13 +169,7 @@ fn model_path(model: &str, explicit: Option<PathBuf>) -> Result<PathBuf> {
     };
     let path = explicit
         .or_else(|| std::env::var_os(var).map(PathBuf::from))
-        .or_else(|| {
-            let home = PathBuf::from(std::env::var_os("HOME")?);
-            ["opt/models", "models"]
-                .into_iter()
-                .map(|p| home.join(p).join(folder))
-                .find(|p| p.is_dir())
-        })
+        .or_else(|| installed_model(folder))
         .with_context(|| format!("set {var} or pass --model-dir for {model}"))?;
     if model == "nemochonk-original" {
         ensure!(
@@ -147,6 +178,23 @@ fn model_path(model: &str, explicit: Option<PathBuf>) -> Result<PathBuf> {
         );
     }
     Ok(path)
+}
+
+fn flash_path(family: Family, explicit: Option<PathBuf>) -> Result<PathBuf> {
+    // Look only in a known quant directory. Mixing shards from sibling
+    // quantizations or a vision projector would invalidate the model.
+    let folder = match family {
+        Family::Qwen4 => "Qwen4-35B-A3B-GGUF/UD-Q4_K_XL",
+    };
+    explicit
+        .or_else(|| std::env::var_os("MOEON_MODEL").map(PathBuf::from))
+        .or_else(|| installed_model(folder))
+        .with_context(|| {
+            format!(
+                "set MOEON_MODEL or pass --model-dir for {} (expected {folder})",
+                family.name()
+            )
+        })
 }
 
 // Keep the low-level subcommands while allowing a direct server launch.
@@ -162,11 +210,30 @@ fn command(mut args: Vec<std::ffi::OsString>) -> Cli {
     Cli::parse_from(args)
 }
 
+fn qwen_projector(model: &std::path::Path) -> Option<PathBuf> {
+    let dir = if model.is_file() {
+        model.parent()?
+    } else {
+        model
+    };
+    let sidecar = dir.join("mmproj-BF16.gguf");
+    if sidecar.is_file() {
+        return Some(sidecar);
+    }
+    let parent = dir.parent()?;
+    if parent.file_name()? != "Qwen4-35B-A3B-GGUF" {
+        return None;
+    }
+    let shared = parent.join("mmproj-BF16.gguf");
+    shared.is_file().then_some(shared)
+}
+
 fn serve(options: ServeArgs, vibe: bool) -> Result<()> {
     let ServeArgs {
         model,
         selected,
         model_dir,
+        no_mtp,
         mmproj,
         host,
         port,
@@ -180,31 +247,140 @@ fn serve(options: ServeArgs, vibe: bool) -> Result<()> {
         profile_out,
     } = options;
     let model = model.or(selected).unwrap_or_else(|| "nemochonk".into());
-    tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
-        .build()?
-        .block_on(moeon_serve::serve(
-            model_path(&model, model_dir)?,
-            moeon_core::engine::Config {
-                batch,
-                context,
-                hot,
-                prefill,
-                kv_spill: kv.kv_spill,
-                kv_window: kv.kv_window,
-                mmproj: mmproj.or_else(|| std::env::var_os("MOEON_MMPROJ").map(PathBuf::from)),
-            },
+        .build()?;
+    if let Some(family) = Family::from_name(&model) {
+        ensure!(!vibe, "Vibe requires a NemoChonk checkpoint");
+        ensure!(slots.unwrap_or(1) == 1, "Qwen4 supports --slots 1");
+        let path = flash_path(family, model_dir)?;
+        ensure!(
+            hot.is_none()
+                && prefill.is_none()
+                && profile_out.is_none()
+                && kv.kv_spill == 0
+                && kv.kv_window == 8
+                && batch == 2048,
+            "Qwen4 manages expert placement, prefill, KV storage and batching automatically"
+        );
+        let backend = moeon_serve::flash::Config {
+            mtp: !no_mtp,
+            cache: cache_mib >= 70,
+        };
+        let projector = mmproj.or_else(|| qwen_projector(&path));
+        return runtime.block_on(moeon_serve::flash::serve(
+            path.clone(),
+            family,
             (host, port).into(),
-            slots,
-            cache_mib,
-            profile_out,
-            vibe.then(vibe::load).transpose()?,
-        ))
+            context,
+            backend,
+            projector,
+        ));
+    }
+    ensure!(!no_mtp, "--no-mtp is only available for Qwen4");
+    runtime.block_on(moeon_serve::serve(
+        model_path(&model, model_dir)?,
+        moeon_core::engine::Config {
+            batch,
+            context,
+            hot: hot.unwrap_or(144),
+            prefill,
+            kv_spill: kv.kv_spill,
+            kv_window: kv.kv_window,
+            mmproj: mmproj.or_else(|| std::env::var_os("MOEON_MMPROJ").map(PathBuf::from)),
+        },
+        (host, port).into(),
+        slots.unwrap_or(8),
+        cache_mib,
+        profile_out,
+        vibe.then(vibe::load).transpose()?,
+    ))
 }
 
 fn main() -> Result<()> {
     match command(std::env::args_os().collect()).cmd {
+        Cmd::Run {
+            model,
+            model_dir,
+            prompt,
+            max_tokens,
+            raw,
+            think,
+            show_tokens,
+            no_mtp,
+        } => {
+            use std::io::Write;
+            let family = Family::from_name(&model).context("run expects qwen4-35b-a3b")?;
+            let cp = Checkpoint::open(&flash_path(family, model_dir)?, family)?;
+            let tok = &cp.tokenizer;
+            let ids = if raw {
+                tok.encode(&prompt)
+            } else {
+                tok.chat(&[flash::Turn::new("user", prompt.as_str())], think, true)?
+            };
+            ensure!(
+                !ids.is_empty() && ids.len().saturating_add(max_tokens) <= cp.max_context(),
+                "empty prompt or context exceeded"
+            );
+            if show_tokens {
+                eprintln!("prompt {ids:?}");
+            }
+            if max_tokens == 0 {
+                return Ok(());
+            }
+            let mtp = !no_mtp;
+            use flash::qwen4::{Options, Selection, Session};
+            let mut session = Session::open(&cp, ids.len() + max_tokens, mtp)?;
+            let opts = Options {
+                selection: if raw {
+                    Selection::Raw
+                } else {
+                    Selection::Greedy
+                },
+                draft: if mtp { 5 } else { 0 },
+                max_tokens,
+            };
+            let mut generated = Vec::new();
+            let mut thinking = think;
+            let mut out = std::io::stdout().lock();
+            let times = session.generate(
+                &ids,
+                opts,
+                || false,
+                |choice| {
+                    let id = choice.greedy(if raw {
+                        &[]
+                    } else {
+                        flash::chat_controls(thinking)
+                    });
+                    generated.push(id);
+                    if matches!(id, flash::END | flash::EOS) {
+                        return Ok((id, false));
+                    }
+                    if id == flash::END_THINK {
+                        thinking = false;
+                    }
+                    out.write_all(tok.bytes(id))?;
+                    out.flush()?;
+                    Ok((id, true))
+                },
+            )?;
+            if show_tokens {
+                eprintln!("output {generated:?}");
+            }
+            let speed = if generated.len() > 1 {
+                (generated.len() - 1) as f64 / times.decode.as_secs_f64()
+            } else {
+                0.
+            };
+            eprintln!(
+                "{} prompt tokens in {:.2}s, {} generated, {speed:.2} decode tok/s",
+                ids.len(),
+                times.prefill.as_secs_f64(),
+                generated.len()
+            );
+        }
         Cmd::Serve { options, vibe } => serve(options, vibe)?,
         Cmd::Vibe(options) => serve(options, true)?,
         Cmd::Bench {
@@ -263,6 +439,15 @@ fn main() -> Result<()> {
             model_dir,
             load,
         } => {
+            if let Some(family) = Family::from_name(&model) {
+                let checkpoint = Checkpoint::open(&flash_path(family, model_dir)?, family)?;
+                println!("{}", checkpoint.summary());
+                if load {
+                    let session = flash::qwen4::Session::open(&checkpoint, 65536, true)?;
+                    println!("ready, {} experts resident", session.resident());
+                }
+                return Ok(());
+            }
             let dir = model_path(&model, model_dir)?;
             let w = Weights::open(&dir)?;
             let tokenizer = moeon_core::token::Tokenizer::from_gguf(&w.meta.tokens)?;
@@ -357,6 +542,50 @@ mod tests {
         assert!(model_path("unknown", Some(".".into())).is_err());
     }
 
+    #[test]
+    fn qwen4_accepts_direct_server_and_explicit_weights() {
+        let Cmd::Serve { options, .. } = command(
+            ["moeon", "--model", "qwen4", "--no-mtp"]
+                .into_iter()
+                .map(Into::into)
+                .collect(),
+        )
+        .cmd
+        else {
+            panic!("expected direct Qwen4 server")
+        };
+        assert_eq!(
+            options.selected.as_deref().and_then(Family::from_name),
+            Some(Family::Qwen4)
+        );
+        assert!(options.no_mtp);
+        let path = PathBuf::from("other/model-00001-of-00002.gguf");
+        assert_eq!(flash_path(Family::Qwen4, Some(path.clone())).unwrap(), path);
+    }
+    #[test]
+    fn text_run_and_inspect_options() {
+        let run = |options: &[&str]| {
+            Cli::try_parse_from(
+                ["moeon", "run", "qwen4", "-p", "Hi"]
+                    .into_iter()
+                    .chain(options.iter().copied()),
+            )
+        };
+        assert!(matches!(
+            run(&[]).unwrap().cmd,
+            Cmd::Run { max_tokens: 64, .. }
+        ));
+        assert!(matches!(
+            run(&["--think", "--no-mtp"]).unwrap().cmd,
+            Cmd::Run {
+                think: true,
+                no_mtp: true,
+                ..
+            }
+        ));
+        assert!(run(&["--think", "--raw"]).is_err());
+        assert!(run(&["--hot", "128"]).is_err());
+    }
     #[test]
     fn vibe_is_an_opt_in_server_command_for_either_checkpoint() {
         let parse = |args: &[&str]| command(args.iter().map(Into::into).collect()).cmd;

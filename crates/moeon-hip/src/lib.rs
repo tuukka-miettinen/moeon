@@ -298,7 +298,17 @@ impl Drop for Host {
 
 impl Device {
     pub fn open() -> Result<Self> {
-        ensure!(!HSACO.is_empty(), "rebuild with MOEON_CPU_ONLY unset");
+        Self::open_image(HSACO)
+    }
+
+    /// Keep model-specific kernels and their ABI separate. Loading NemoChonk
+    /// does not load the Qwen4 code object, or vice versa.
+    pub fn qwen4() -> Result<Self> {
+        Self::open_image(include_bytes!(concat!(env!("OUT_DIR"), "/qwen4.hsaco")))
+    }
+
+    fn open_image(image: &'static [u8]) -> Result<Self> {
+        ensure!(!image.is_empty(), "rebuild with MOEON_CPU_ONLY unset");
         let rt = Runtime::load()?;
         let info = rt.info(0)?;
         ensure!(
@@ -318,7 +328,7 @@ impl Device {
         let stream = Stream::new(&rt)?;
         let mut module = ptr::null_mut();
         rt.check(
-            unsafe { (rt.hipModuleLoadData)(&mut module, HSACO.as_ptr().cast()) },
+            unsafe { (rt.hipModuleLoadData)(&mut module, image.as_ptr().cast()) },
             "load gfx1100 code",
         )?;
         Ok(Self {
@@ -419,7 +429,24 @@ impl Device {
         key: &'static str,
         grid: [u32; 3],
         threads: u32,
-        mut a: Launch,
+        a: Launch,
+    ) -> Result<()> {
+        // SAFETY: the caller checked the Launch ABI and all pointer arguments.
+        unsafe { self.run_struct(key, grid, threads, &a) }
+    }
+
+    /// Launch a kernel with a single struct argument, copied by HIP on entry.
+    ///
+    /// # Safety
+    /// The kernel must take exactly this C layout by value. Pointers must be
+    /// valid for the specified grid through completion, as for [Self::run].
+    #[inline]
+    pub unsafe fn run_struct<T: Copy>(
+        &self,
+        key: &'static str,
+        grid: [u32; 3],
+        threads: u32,
+        a: &T,
     ) -> Result<()> {
         let ptr_key = key.as_ptr() as usize;
         let slot = (ptr_key >> 2).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56;
@@ -449,7 +476,7 @@ impl Device {
             };
             f
         };
-        let mut args = [(&mut a as *mut Launch).cast()];
+        let mut args = [ptr::from_ref(a).cast_mut().cast()];
         self.rt.check(
             unsafe {
                 (self.rt.hipModuleLaunchKernel)(

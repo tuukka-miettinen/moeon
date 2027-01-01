@@ -216,7 +216,7 @@ impl Job {
 /// Each reply has a single writer on the model thread. The receiver can
 /// only free slots. Reserve the last slot for Done or an explicit error
 /// so a stalled local client never blocks the other conversations.
-fn send_delta(sink: &mpsc::Sender<Packet>, delta: Value) -> Result<()> {
+pub(crate) fn send_delta(sink: &mpsc::Sender<Packet>, delta: Value) -> Result<()> {
     ensure!(
         sink.capacity() > 1,
         "stream consumer fell behind, response interrupted"

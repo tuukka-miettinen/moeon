@@ -110,7 +110,7 @@ pub struct Decoder {
     pub finish: Option<&'static str>,
 }
 
-fn stop_strings(value: &Value) -> Result<Vec<String>> {
+pub(crate) fn stop_strings(value: &Value) -> Result<Vec<String>> {
     if value.is_null() {
         return Ok(vec![]);
     }
@@ -131,7 +131,11 @@ fn stop_strings(value: &Value) -> Result<Vec<String>> {
     Ok(list)
 }
 
-fn split_output(pending: &mut Vec<u8>, stops: &[String], finalize: bool) -> (String, bool) {
+pub(crate) fn split_output(
+    pending: &mut Vec<u8>,
+    stops: &[String],
+    finalize: bool,
+) -> (String, bool) {
     let mut matched = None;
     let mut keep = 0;
     for s in stops {

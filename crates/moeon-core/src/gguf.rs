@@ -12,35 +12,53 @@ mod original;
 
 const MAX_STRING: usize = 4 << 20;
 const MAX_ARRAY: usize = 1 << 20;
+// Token strings and merges are copied out of the mapping. Bound their
+// aggregate size as well as each individual length.
+const MAX_HEADER: usize = 64 << 20;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Kind {
-    F32,
-    F16,
-    Bf16,
-    Q8,
-    Mx4,
+// GGML id, elements per block and packed bytes per block.
+macro_rules! formats {
+    ($($kind:ident = $id:literal, $name:literal, $n:literal, $stride:literal;)*) => {
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+        #[repr(u32)]
+        pub enum Kind { $($kind = $id,)* }
+
+        impl Kind {
+            pub(crate) fn parse(t: u32, flash: bool) -> Result<Self> {
+                ensure!(flash || matches!(t, 0 | 1 | 8 | 30 | 39), "unsupported GGML type {t}");
+                Ok(match t {
+                    $($id => Self::$kind,)*
+                    _ => bail!("unsupported GGML type {t}"),
+                })
+            }
+            pub(crate) fn block(self) -> (usize,usize) {
+                match self { $(Self::$kind => ($n,$stride),)* }
+            }
+        }
+
+        impl std::fmt::Display for Kind {
+            fn fmt(&self, f:&mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(match self { $(Self::$kind => $name,)* })
+            }
+        }
+    };
+}
+
+formats! {
+    F32 = 0, "F32", 1, 4;
+    F16 = 1, "F16", 1, 2;
+    Q8 = 8, "Q8_0", 32, 34;
+    Q4K = 12, "Q4_K", 256, 144;
+    Q5K = 13, "Q5_K", 256, 176;
+    Q6K = 14, "Q6_K", 256, 210;
+    Iq4Nl = 20, "IQ4_NL", 32, 18;
+    Bf16 = 30, "BF16", 1, 2;
+    Mx4 = 39, "MXFP4", 32, 17;
 }
 
 impl Kind {
-    fn parse(t: u32) -> Result<Self> {
-        Ok(match t {
-            0 => Self::F32,
-            1 => Self::F16,
-            8 => Self::Q8,
-            30 => Self::Bf16,
-            39 => Self::Mx4,
-            _ => bail!("unsupported GGML type {t}"),
-        })
-    }
-
     pub fn bytes(self, count: usize) -> Result<usize> {
-        let (block, stride) = match self {
-            Self::F32 => (1, 4),
-            Self::F16 | Self::Bf16 => (1, 2),
-            Self::Q8 => (32, 34),
-            Self::Mx4 => (32, 17),
-        };
+        let (block, stride) = self.block();
         ensure!(
             count > 0 && count.is_multiple_of(block),
             "invalid {self:?} row length {count}"
@@ -81,7 +99,7 @@ impl<'a> Cursor<'a> {
         Ok(std::str::from_utf8(self.take(n)?)?)
     }
 
-    fn field(&mut self, name: &str, meta: &mut Metadata) -> Result<()> {
+    fn field(&mut self, name: &str, meta: &mut Metadata, flash: bool) -> Result<()> {
         let ty = self.u32()?;
         if ty == 8 {
             let text = self.string()?;
@@ -93,7 +111,10 @@ impl<'a> Cursor<'a> {
                     | "tokenizer.ggml.pre"
                     | "clip.projector_type"
                     | "clip.vision.image_resize_algo"
-            ) {
+            ) || (flash
+                && (matches!(name, "tokenizer.ggml.model" | "tokenizer.chat_template")
+                    || name.ends_with(".rope.scaling.type")))
+            {
                 meta.text.insert(name.to_owned(), text.to_owned());
             }
         } else if ty == 9 {
@@ -102,15 +123,30 @@ impl<'a> Cursor<'a> {
             ensure!(n <= MAX_ARRAY, "oversized GGUF array");
             if item == 8 {
                 let tokens = name == "tokenizer.ggml.tokens";
+                let merges = flash && name == "tokenizer.ggml.merges";
                 if tokens {
-                    ensure!(n == 262144, "unexpected vocabulary size {n}");
+                    ensure!(
+                        n == if flash { 248320 } else { 262144 },
+                        "unexpected vocabulary size {n}"
+                    );
                 }
                 for _ in 0..n {
                     let s = self.string()?;
                     if tokens {
                         meta.tokens.push(s.to_owned());
+                    } else if merges {
+                        meta.merges.push(s.to_owned());
                     }
                 }
+            } else if flash && name.starts_with("qwen4exp.") {
+                ensure!(n <= 4096, "oversized architecture array");
+                let mut values = Vec::with_capacity(n);
+                for b in self.take(width(item)? * n)?.chunks_exact(width(item)?) {
+                    let mut raw = [0; 8];
+                    raw[..b.len()].copy_from_slice(b);
+                    values.push(u64::from_le_bytes(raw));
+                }
+                meta.arrays.insert(name.to_owned(), values);
             } else if matches!(name, "clip.vision.image_mean" | "clip.vision.image_std") {
                 ensure!(item == 6 && n == 3, "invalid RGB statistics");
                 let mut rgb = [0.; 3];
@@ -149,6 +185,8 @@ pub struct Metadata {
     pub text: BTreeMap<String, String>,
     pub(crate) rgb: BTreeMap<String, [f32; 3]>,
     pub tokens: Vec<String>,
+    pub(crate) merges: Vec<String>,
+    pub(crate) arrays: BTreeMap<String, Vec<u64>>,
 }
 
 impl Metadata {
@@ -189,21 +227,30 @@ struct Header {
 }
 
 fn parse(data: &[u8], shard: usize) -> Result<Header> {
-    let mut r = Cursor { buf: data, at: 0 };
+    parse_header(data, shard, false)
+}
+
+fn parse_header(data: &[u8], shard: usize, flash: bool) -> Result<Header> {
+    let mut r = Cursor {
+        buf: &data[..data.len().min(MAX_HEADER)],
+        at: 0,
+    };
     ensure!(
         r.take(4)? == b"GGUF" && r.u32()? == 3,
         "expected GGUF version 3"
     );
     let (nt, nm) = (r.size()?, r.size()?);
     ensure!(
-        (1..=8192).contains(&nt) && nm <= 4096,
+        (nt > 0 || (flash && shard == 0)) && nt <= 8192 && nm <= 4096,
         "invalid tensor or metadata count"
     );
     let mut meta = Metadata::default();
+    let mut keys = std::collections::BTreeSet::new();
     for _ in 0..nm {
         let k = r.string()?;
         ensure!(k.len() <= 256, "metadata key too long");
-        r.field(k, &mut meta)
+        ensure!(keys.insert(k), "duplicate metadata key {k}");
+        r.field(k, &mut meta, flash)
             .with_context(|| format!("reading {k}"))?;
     }
     let alignment = meta.numbers.get("general.alignment").copied().unwrap_or(32) as usize;
@@ -222,7 +269,8 @@ fn parse(data: &[u8], shard: usize) -> Result<Header> {
             *d = r.size()?;
             ensure!(*d > 0, "empty tensor {name}");
         }
-        let kind = Kind::parse(r.u32()?)?;
+        let kind =
+            Kind::parse(r.u32()?, flash).with_context(|| format!("reading tensor {name}"))?;
         let size = shape[1..].iter().try_fold(kind.bytes(shape[0])?, |a, &n| {
             a.checked_mul(n).context("tensor size overflow")
         })?;
@@ -265,6 +313,21 @@ pub struct Weights {
 }
 
 impl Weights {
+    /// The Qwen4 GPU session copies the whole n-gram table to pinned RAM
+    /// once. Restore read-ahead for this mapping during that sequential copy.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn sequential_grams(&self, enable: bool) {
+        use memmap2::Advice;
+        if let Some(t) = self.tensors.get("per_layer_token_embd.weight") {
+            let mode = if enable {
+                Advice::Sequential
+            } else {
+                Advice::Random
+            };
+            let _ = self.files[t.shard].advise_range(mode, t.offset, t.size);
+        }
+    }
+
     /// Keep the GGUFs immutable for the lifetime of the process.
     pub fn open(dir: &Path) -> Result<Self> {
         if dir.join(original::PROJECTIONS).try_exists()? {
@@ -290,32 +353,8 @@ impl Weights {
             "expected the two NemoChonk MXFP4_MOE GGUF files together in one directory, found {}",
             paths.len()
         );
-        let mut files = Vec::new();
-        let mut shards = Vec::new();
-        let mut tensors = BTreeMap::new();
-        let mut meta = None;
-        for (i, p) in paths.iter().enumerate() {
-            let handle = File::open(p)?;
-            // SAFETY: local read-only checkpoint. Replacing or truncating
-            // the mapped files while the engine runs is unsupported.
-            let file = unsafe { Mmap::map(&handle)? };
-            shards.push(handle);
-            let h = parse(&file, i).with_context(|| format!("parsing {}", p.display()))?;
-            h.meta.require("split.count", 2)?;
-            h.meta.require("split.no", i as u64)?;
-            if i == 0 {
-                meta = Some(h.meta);
-            }
-            for (name, t) in h.tensors {
-                ensure!(
-                    tensors.insert(name.clone(), t).is_none(),
-                    "duplicate tensor {name}"
-                );
-            }
-            files.push(file);
-        }
-        let meta = meta.unwrap();
-        meta.require("split.tensors.count", tensors.len() as u64)?;
+        let w = Self::map_shards(&paths, false)?;
+        let meta = &w.meta;
         ensure!(
             meta.text
                 .get("general.architecture")
@@ -347,13 +386,6 @@ impl Weights {
             meta.require(&format!("nemochonk.{suffix}"), n)?;
         }
         ensure!(meta.tokens.len() == 262144, "missing tokenizer");
-        let w = Self {
-            files,
-            shards,
-            copied: Default::default(),
-            tensors,
-            meta,
-        };
         w.checked("token_embd.weight", Kind::Q8, &[3072, 262144])?;
         w.checked("output.weight", Kind::Q8, &[3072, 262144])?;
         let mut count = 0;
@@ -376,6 +408,62 @@ impl Weights {
         }
         ensure!(count == 28, "found {count} expert layers, expected 28");
         Ok(w)
+    }
+
+    pub(crate) fn map_shards(paths: &[PathBuf], flash: bool) -> Result<Self> {
+        ensure!(
+            (1..=128).contains(&paths.len()),
+            "expected 1 to 128 GGUF files"
+        );
+        let mut files = Vec::new();
+        let mut shards = Vec::new();
+        let mut tensors = BTreeMap::new();
+        let mut meta: Option<Metadata> = None;
+        for (i, p) in paths.iter().enumerate() {
+            let handle = File::open(p).with_context(|| format!("opening {}", p.display()))?;
+            // SAFETY: local read-only checkpoint. Replacing or truncating
+            // the mapped files while the engine runs is unsupported.
+            let file = unsafe { Mmap::map(&handle)? };
+            shards.push(handle);
+            let h = parse_header(&file, i, flash)
+                .with_context(|| format!("parsing {}", p.display()))?;
+            if paths.len() > 1 || h.meta.numbers.keys().any(|k| k.starts_with("split.")) {
+                h.meta.require("split.count", paths.len() as u64)?;
+                h.meta.require("split.no", i as u64)?;
+                if let Some(first) = &meta {
+                    h.meta
+                        .require("split.tensors.count", first.number("split.tensors.count")?)?;
+                }
+            }
+            if i == 0 {
+                meta = Some(h.meta);
+            }
+            for (name, t) in h.tensors {
+                ensure!(
+                    tensors.insert(name.clone(), t).is_none(),
+                    "duplicate tensor {name}"
+                );
+            }
+            files.push(file);
+        }
+        let meta = meta.unwrap();
+        ensure!(!tensors.is_empty(), "empty GGUF checkpoint");
+        if paths.len() > 1 || meta.numbers.contains_key("split.count") {
+            meta.require("split.tensors.count", tensors.len() as u64)?;
+        }
+        // The large n-gram table is touched at just 16 hash-selected rows
+        // per token. Avoid reading adjacent pages into the expert cache.
+        #[cfg(target_os = "linux")]
+        if flash && let Some(t) = tensors.get("per_layer_token_embd.weight") {
+            let _ = files[t.shard].advise_range(memmap2::Advice::Random, t.offset, t.size);
+        }
+        Ok(Self {
+            files,
+            shards,
+            copied: Default::default(),
+            tensors,
+            meta,
+        })
     }
 
     /// An unsplit sidecar follows the same tensor bounds as the main shards.
@@ -529,6 +617,7 @@ impl Weights {
     pub fn bytes(&self) -> usize {
         self.files.iter().map(|m| m.len()).sum()
     }
+
     pub fn data(&self, name: &str) -> Result<&[u8]> {
         let t = self
             .tensors
@@ -589,6 +678,87 @@ mod tests {
         assert_eq!(Kind::Q8.bytes(3072).unwrap(), 3264);
         assert!(Kind::Mx4.bytes(45).is_err());
         assert!(Kind::F32.bytes(usize::MAX).is_err());
+        assert_eq!(Kind::Q4K.bytes(2560).unwrap(), 1440);
+        assert!(Kind::Q4K.bytes(640).is_err());
+        assert_eq!(Kind::Q5K.bytes(512).unwrap(), 352);
+    }
+
+    fn shard(fields: &[(&str, u32)], tensors: &[(&str, u64)]) -> Vec<u8> {
+        fn string(out: &mut Vec<u8>, s: &str) {
+            out.extend((s.len() as u64).to_le_bytes());
+            out.extend(s.as_bytes());
+        }
+        let mut doc = b"GGUF\x03\0\0\0".to_vec();
+        doc.extend((tensors.len() as u64).to_le_bytes());
+        doc.extend((fields.len() as u64).to_le_bytes());
+        for &(name, value) in fields {
+            string(&mut doc, name);
+            doc.extend(4u32.to_le_bytes());
+            doc.extend(value.to_le_bytes());
+        }
+        for &(name, offset) in tensors {
+            string(&mut doc, name);
+            doc.extend(1u32.to_le_bytes());
+            doc.extend(256u64.to_le_bytes());
+            doc.extend((Kind::Q4K as u32).to_le_bytes());
+            doc.extend(offset.to_le_bytes());
+        }
+        doc.resize(doc.len().next_multiple_of(32) + 160 * tensors.len(), 0);
+        doc
+    }
+
+    #[test]
+    fn flash_header_checks_are_independent_of_nemochonk() {
+        let only_meta = shard(&[("split.no", 0)], &[]);
+        assert!(parse_header(&only_meta, 0, true).is_ok());
+        assert!(parse_header(&only_meta, 1, true).is_err());
+        assert!(parse(&only_meta, 0).is_err());
+        let mut q4 = shard(&[], &[("a", 0), ("b", 160)]);
+        assert!(parse(&q4, 0).is_err());
+        assert_eq!(parse_header(&q4, 0, true).unwrap().tensors[1].1.size, 144);
+        q4.truncate(q4.len() - 19);
+        assert!(parse_header(&q4, 0, true).is_err());
+        let overlap = shard(&[], &[("a", 0), ("b", 64)]);
+        assert!(parse_header(&overlap, 0, true).is_err());
+        let duplicate = shard(&[("a", 1), ("a", 1)], &[("b", 0)]);
+        assert!(parse_header(&duplicate, 0, true).is_err());
+    }
+
+    #[test]
+    fn flash_split_checks_count_order_and_unique_tensors() -> Result<()> {
+        use std::{fs, time::SystemTime};
+        let stamp = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)?
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("moeon-gguf-{}-{stamp}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let paths = ["first", "second", "third"].map(|name| dir.join(name));
+        let doc = |i, n, tensors: &[(&str, u64)]| {
+            shard(
+                &[
+                    ("split.no", i),
+                    ("split.count", 3),
+                    ("split.tensors.count", n),
+                ],
+                tensors,
+            )
+        };
+        fs::write(&paths[0], doc(0, 2, &[]))?;
+        fs::write(&paths[1], doc(1, 2, &[("a", 0)]))?;
+        assert!(Weights::map_shards(&paths, true).is_err());
+        assert!(Weights::map_shards(&paths[..2], true).is_err());
+        for bad in [
+            doc(1, 2, &[("b", 0)]),
+            doc(2, 3, &[("b", 0)]),
+            doc(2, 2, &[("a", 0)]),
+        ] {
+            fs::write(&paths[2], bad)?;
+            assert!(Weights::map_shards(&paths, true).is_err());
+        }
+        fs::write(&paths[2], doc(2, 2, &[("b", 0)]))?;
+        assert_eq!(Weights::map_shards(&paths, true)?.data("b")?.len(), 144);
+        fs::remove_dir_all(dir)?;
+        Ok(())
     }
     #[test]
     fn directory_bounds() {

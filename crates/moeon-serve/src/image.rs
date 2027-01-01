@@ -129,7 +129,13 @@ fn decode(input: &Input, grid: ImageGrid, format: ImageFormat) -> Result<Patches
         ImageGrid::new(w, h) == input.native,
         "image dimensions changed during decode"
     );
-    let rgb = if pixels.color().has_alpha() {
+    let rgb = opaque(pixels);
+    format.patches_for(&rgb, grid)
+}
+
+fn opaque(pixels: DynamicImage) -> Vec<u8> {
+    let (w, h) = (pixels.width() as usize, pixels.height() as usize);
+    if pixels.color().has_alpha() {
         let rgba = pixels.into_rgba8();
         let mut out = Vec::with_capacity(w * h * 3);
         for p in rgba.pixels() {
@@ -141,10 +147,8 @@ fn decode(input: &Input, grid: ImageGrid, format: ImageFormat) -> Result<Patches
         out
     } else {
         pixels.into_rgb8().into_raw()
-    };
-    format.patches_for(&rgb, grid)
+    }
 }
-
 pub(crate) struct Picture {
     pub key: u32,
     pub tokens: usize,
@@ -319,10 +323,7 @@ fn image_limit(mut sizes: Vec<usize>) -> usize {
     MAX_TOKENS
 }
 
-pub(crate) fn collect(
-    body: &Value,
-    album: Option<&Mutex<Album>>,
-) -> Result<VecDeque<Arc<Picture>>> {
+fn parts(body: &Value) -> Result<Vec<&Value>> {
     let mut parts = Vec::new();
     for m in body["messages"].as_array().context("missing messages")? {
         let Some(content) = m["content"].as_array() else {
@@ -337,6 +338,14 @@ pub(crate) fn collect(
             parts.push(part);
         }
     }
+    Ok(parts)
+}
+
+pub(crate) fn collect(
+    body: &Value,
+    album: Option<&Mutex<Album>>,
+) -> Result<VecDeque<Arc<Picture>>> {
+    let parts = parts(body)?;
     if parts.is_empty() {
         return Ok(VecDeque::new());
     }
@@ -358,8 +367,87 @@ pub(crate) fn collect(
         .collect()
 }
 
+// Two-by-two 16px patches per image token. Match the encoder's
+// whole-cell rounding, then share the request budget across screenshots.
+fn qwen_grid(w: u32, h: u32, limit: usize) -> Result<(usize, usize)> {
+    ensure!(
+        w.min(h) > 0 && w.max(h) <= 200 * w.min(h),
+        "unsupported Qwen4 image aspect ratio"
+    );
+    let (x, y) = (w as f64 / 32., h as f64 / 32.);
+    let (a, b) = (
+        x.round_ties_even().max(1.) as usize,
+        y.round_ties_even().max(1.) as usize,
+    );
+    if a * b > limit {
+        let scale = (limit as f64 / (x * y)).sqrt();
+        let cols = ((x * scale).floor() as usize).clamp(1, limit);
+        Ok((cols, ((y * scale).floor() as usize).clamp(1, limit / cols)))
+    } else if a * b < 64 {
+        let scale = (64. / (x * y)).sqrt();
+        Ok(((x * scale).ceil() as usize, (y * scale).ceil() as usize))
+    } else {
+        Ok((a, b))
+    }
+}
+
+pub(crate) fn qwen_images(
+    body: &Value,
+    vision: bool,
+) -> Result<VecDeque<moeon_core::flash::qwen4::Image>> {
+    use moeon_core::flash::qwen4::{Image, MAX_CELLS, MAX_VISUAL_TOKENS};
+    const _: () = assert!(MAX_VISUAL_TOKENS == MAX_TOKENS);
+    let list = parts(body)?;
+    ensure!(
+        list.is_empty() || vision,
+        "image input disabled, start Qwen4 with --mmproj FILE"
+    );
+    let mut inputs = Vec::new();
+    let mut sizes = Vec::new();
+    for part in list {
+        let (raw, kind) = bytes(part)?;
+        let (w, h) = decoder(&raw, kind)?.0.dimensions();
+        let (a, b) = qwen_grid(w, h, MAX_CELLS)?;
+        sizes.push(a * b);
+        inputs.push((raw, kind));
+    }
+    let limit = image_limit(sizes).min(MAX_CELLS);
+    inputs
+        .into_iter()
+        .map(|(raw, kind)| {
+            let (decoder, orientation) = decoder(&raw, kind)?;
+            let mut pixels = DynamicImage::from_decoder(decoder).context("cannot decode image")?;
+            pixels.apply_orientation(orientation);
+            let (w, h) = (pixels.width(), pixels.height());
+            let (cols, rows) = qwen_grid(w, h, limit)?;
+            let rgb = image::RgbImage::from_raw(w, h, opaque(pixels))
+                .context("invalid image dimensions")?;
+            let dst = image::imageops::resize(
+                &rgb,
+                (cols * 32) as u32,
+                (rows * 32) as u32,
+                image::imageops::FilterType::CatmullRom,
+            );
+            Image::new(0, cols, rows, dst.into_raw())
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn qwen_grid_matches_cells_and_request_budget() {
+        assert_eq!(qwen_grid(1920, 1080, 4096).unwrap(), (60, 34));
+        assert_eq!(qwen_grid(4000, 3000, 4096).unwrap(), (73, 55));
+        assert_eq!(qwen_grid(10, 10, 4096).unwrap(), (8, 8));
+        assert!(qwen_grid(2010, 10, 4096).is_err());
+        let limit = image_limit(vec![4096; 16]);
+        for (w, h) in [(4000, 3000), (3840, 2160), (8000, 40), (40, 8000)] {
+            let (cols, rows) = qwen_grid(w, h, limit).unwrap();
+            assert!(cols * rows * 16 <= 8192);
+        }
+    }
+
     use super::*;
     use serde_json::json;
 
