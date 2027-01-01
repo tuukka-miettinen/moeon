@@ -8,7 +8,7 @@ Follow the [accuracy rule](../README.md#accuracy-first) for every optimization. 
 
 ### Between optimizations
 
-Start from the reviewed build with an idle GPU. Fix the model, draft head, expert profile, worker settings, batch size and cooling targets. Record the revision and save [one local fixture per profile](precision.md#quick-check-for-performance-changes) before editing. The commands below assume `MOEON_MODEL` and `MOEON_MTP` are set. Use the same environment for both runs.
+Start from the reviewed build with an idle GPU. Fix the model, draft head, expert profile, worker settings, batch size and cooling targets. Record the revision and save [one local fixture per profile](precision.md#quick-check-for-performance-changes) before editing. The commands below assume `MOEON_MODEL` and `MOEON_MTP` are set. Use the same environment for both runs. Match the [service defaults](setup.md#thermal-management) for all AM4 measurements. With the fans running, verify 86 °C for large prefills and 90 °C for decode in `/stats` before publishing rates. Include cooling pauses in the README tables.
 
 Use the [scaled Q8 baseline](precision.md#scaled-q8-in-the-default-profile) for v0.1.0 replays of the default profile. The previous default fixture has a different profile ID. For changes to Q8 packing, also run `cargo run --locked --release --example levels` on the idle GPU. It checks all four projection shapes against a direct WMMA implementation and samples FP64 dot products.
 

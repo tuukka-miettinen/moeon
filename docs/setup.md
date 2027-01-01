@@ -231,10 +231,10 @@ For [mixed draft settings](agents.md#verify-drafting), start with a fresh server
 
 The live KV spill budget and the prefix cache serve different purposes. To reuse the prefix after an edit, allow room for a full checkpoint. With MTP, a full window contains 11.25 GiB of pages plus the index, recurrent state and metadata. The retention budget counts both live GPU and spilled pages. It does not allocate the entire budget at startup or increase the pinned RAM limit. Sharing a prefix between snapshots counts each shared allocation once.
 
-The [measured full-window run](performance.md#full-window-retrieval-and-edits) used the Q8_0 draft head, a local expert profile and the lower hotspot setting below. Run the server in one terminal and the clients in another. A cold full-window test can take several minutes.
+The [measured full-window run](performance.md#full-window-retrieval-and-edits) used the Q8_0 draft head, a local expert profile and an 82 °C hotspot target. The command below uses the [standard AM4 thresholds](#thermal-management). Run the server in one terminal and the clients in another. A cold full-window test can take several minutes.
 
 ```sh
-MOEON_JUNCTION_C=82 MOEON_CACHE_MIB=16384 sh examples/am4-xtx.sh --context 1048576 --kv-spill 8 --kv-window 32
+MOEON_CACHE_MIB=16384 sh examples/am4-xtx.sh --context 1048576 --kv-spill 8 --kv-window 32
 # From a second terminal, check a code near the beginning and change the final instruction.
 python3 tools/context.py --lengths 1048320 --marker 418023 --percent 5 --edit
 ```
@@ -294,7 +294,7 @@ Both use the same quantized model, 16-bit KV cache and single-token decode kerne
 
 The [AM4 launcher](../examples/am4-xtx.sh) enables [CPU pacing](performance.md#cpu-pacing-with-the-standard-gpu-settings) with `MOEON_CPU_PACING=1`. Moeon reads the Ryzen `k10temp` sensor, GPU temperatures and GPU fan speed. The [temperature monitor](../crates/moeon-core/src/thermal.rs) pauses inference when any temperature reaches its threshold. Work resumes only when **every** monitored temperature is below its resume threshold.
 
-These are the AM4 defaults in standard mode with the GPU fans running.
+Use the same AM4 defaults for the service and benchmarks. Leave `MOEON_JUNCTION_C` and `MOEON_QUIET` unset in both the shell and service configuration, including systemd drop-ins. With the fans running, check `/stats` for `gpu_pacing.prefill_junction_c = 86` and `gpu_pacing.junction_c = 90`.
 
 | Sensor | Pause at | Resume below | Stop at |
 |---|---:|---:|---:|
@@ -308,7 +308,7 @@ During large prefills, Moeon limits queued GPU work between checks and starts co
 
 **Optional adaptive pacing.** Start with `MOEON_ADAPTIVE_PACING=1 sh examples/am4-xtx.sh` to add checkpoints in batches over 2,048 rows. They begin 6 °C below the prefill threshold and also apply when the fan reading is zero or unavailable. Cooling and stop thresholds stay the same. The option is off by default and has no effect in quiet mode or an FP32 build. In `/stats`, `gpu_pacing.adaptive` reports whether the option is enabled. See the [stress test](handoff.md#adaptive-thermal-pacing) for the throughput cost.
 
-You can lower the targets at startup. `MOEON_JUNCTION_C` accepts whole degrees from 65 to 90 °C. For targets below 90 °C, large prefills pause 3 °C below the target with the fans running. For example, the [full-window check](#retaining-a-million-token-conversation) used `MOEON_JUNCTION_C=82`, which starts cooling at 79 °C during large prefills with the fans running. `MOEON_CPU_TARGET_C` accepts values from 60 to 85 °C.
+The optional `MOEON_JUNCTION_C` override accepts whole degrees from 65 to 90 °C. For targets below 90 °C, the large-prefill threshold is 3 °C below the target with the fans running. `MOEON_CPU_TARGET_C` accepts values from 60 to 85 °C.
 
 `MOEON_VRAM_C` accepts whole degrees from 65 to 83 °C and requires the GPU sensor labeled `mem`. The default is 83 °C. Quiet mode caps this target at 72 °C. Memory must cool below the target minus 1 °C before work resumes. Check the sensor's resolution when tuning this value. On a card reporting even degrees, lowering the target from 83 to 82 °C starts cooling at 82 instead of 84 °C. Both settings resume at 80 °C or lower.
 

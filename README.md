@@ -20,16 +20,16 @@ After [building Moeon](docs/setup.md#build-and-verify) and downloading the weigh
 
 ## Speed on AM4
 
-[Moeon v0.3.0](docs/results/am4-v030-http.json) ran NemoChonk Uncensored `MXFP4_MOE` with the [Q8_0 draft head](docs/setup.md#optional-multi-token-prediction) and a [local expert profile](docs/performance.md#build-a-local-expert-profile) on a Ryzen 7 5700X, 96 GiB DDR4-3200 and an RX 7900 XTX capped at 283 W. These tests used an 80 °C hotspot target (`MOEON_JUNCTION_C=80`). The [previous README run](docs/results/am4-39e6861-http.json) used 90 °C. Rates include [cooling pauses](docs/performance.md#time-spent-cooling) and exclude model loading.
+[Moeon v0.3.0](docs/results/am4-v030-defaults.json) ran NemoChonk Uncensored `MXFP4_MOE` with the [Q8_0 draft head](docs/setup.md#optional-multi-token-prediction) and a [local expert profile](docs/performance.md#build-a-local-expert-profile) on a Ryzen 7 5700X, 96 GiB DDR4-3200 and an RX 7900 XTX capped at 283 W. The service and benchmarks share the [AM4 hotspot thresholds](#built-in-thermal-management) of **86 °C for large prefills and 90 °C for decode** with the fans running. Rates include [cooling pauses](docs/performance.md#time-spent-cooling) and exclude model loading.
 
 **Single-client medians in tok/s** across three rounds of greedy decoding with 4,096 and 16,360 uncached input tokens.
 
 | Workload | 4K prefill | 4K decode | 16K prefill | 16K decode |
 |---|---:|---:|---:|---:|
-| [Job-log coding replay](docs/performance.md#reproduce-the-128-token-replay), 128-token cap | 3,654 | 151.6 | 3,543 | 147.0 |
-| [Record summaries](docs/performance.md#what-the-client-measured), 512-token cap | 3,855 | 153.4 | 3,716 | 125.2 |
+| [Job-log coding replay](docs/performance.md#reproduce-the-128-token-replay), 128-token cap | 5,267 | 176.5 | 5,259 | 179.7 |
+| [Record summaries](docs/performance.md#what-the-client-measured), 512-token cap | 5,226 | 162.4 | 5,271 | 157.0 |
 
-All six coding replays spent their 128 output tokens on reasoning and returned no visible text. The record summaries reached the first token in **1.09 s** at 4K and **4.44 s** at 16K. Median time to the first visible text was **2.52 s** and **7.04 s** respectively.
+All six coding replays spent their 128 output tokens on reasoning and returned no visible text. The record summaries reached the first token in a median **0.82 s** at 4K and **3.13 s** at 16K. Median time to the first visible text was **2.23 s** and **5.22 s** respectively.
 
 ### Engine comparison
 
@@ -37,13 +37,13 @@ All six coding replays spent their 128 output tokens on reasoning and returned n
 
 | Engine | 4K prefill | 4K decode | 16K prefill | 16K decode | 8 clients total |
 |---|---:|---:|---:|---:|---:|
-| Moeon v0.3.0 | 3,885 | 163.0 | 3,741 | 128.1 | 312.9 |
+| Moeon v0.3.0 | 5,233 | 164.5 | 5,280 | 157.5 | 316.4 |
 | Pyroclast 0.6.3 | 4,214 | 131.9 | 4,532 | 126.2 | 179.3 |
 | llama.cpp b13762 Vulkan | 1,033 | 44.5 | 1,070 | 46.4 | 53.9 |
 
-Moeon delivered a median **293.4 tok/s** across eight clients and passed **12/12** instruction, retrieval and tool-call checks.
+Moeon delivered a median **315.8 tok/s** across eight clients and passed **12/12** instruction, retrieval and tool-call checks.
 
-The [archived Pyroclast and llama.cpp results](docs/results/am4-v010-unpaced.json) used the same hardware, weights, draft head and requests. Pyroclast shared Moeon’s expert profile. The engines differ in chat templates and cooling settings. See the [v0.3.0 comparison at matched temperature targets](docs/performance.md#nemochonk-in-v030), [benchmark method](docs/performance.md#engine-comparison-on-am4) and [cooling measurements](docs/performance.md#effect-of-cooling-pauses).
+The [archived Pyroclast and llama.cpp results](docs/results/am4-v010-unpaced.json) used the same hardware, weights, draft head and requests. Pyroclast shared Moeon’s expert profile. The engines differ in chat templates and cooling settings. See the [v0.3.0 results at the AM4 defaults](docs/performance.md#nemochonk-in-v030), [benchmark method](docs/performance.md#engine-comparison-on-am4) and [cooling measurements](docs/performance.md#effect-of-cooling-pauses).
 
 ### Sampling with a fixed seed
 
@@ -75,7 +75,7 @@ The AM4 launcher monitors AMD GPU sensors, fan speed and Ryzen `k10temp`, boundi
 | GPU memory / GPU edge | 83 / 76 °C | 82 / 75 °C | 95 °C |
 | CPU (`k10temp`) | 85 °C | 84 °C | 90 °C |
 
-Reaching a hard stop or stalling in a cooling pause for **30 s** halts the worker. Fan curves and power caps stay under OS/BIOS control. For 24/7 servers, tune `MOEON_JUNCTION_C` (`65..90`), `MOEON_CPU_TARGET_C` (`60..85`), `MOEON_QUIET=1` or experimental `MOEON_ADAPTIVE_PACING=1`; see the [thermal guide](docs/setup.md#thermal-management).
+Reaching a hard stop or stalling in a cooling pause for **30 s** halts the worker. Fan curves and power caps stay under OS/BIOS control. The [AM4 service](#running-247-on-linux) and benchmarks use the same [thermal defaults](docs/setup.md#thermal-management). Leave `MOEON_JUNCTION_C` and `MOEON_QUIET` unset. With the fans running, `/stats` should report `gpu_pacing.prefill_junction_c = 86` and `gpu_pacing.junction_c = 90`.
 
 <a id="accuracy-first"></a>
 <a id="precision-rule"></a>
@@ -148,7 +148,9 @@ User=moeon
 SupplementaryGroups=render video
 WorkingDirectory=/opt/moeon
 Environment=MOEON_MODEL=/srv/models/nemochonk-mxfp4
-# Optional: MOEON_MTP=..., MOEON_EXPERT_PROFILE=..., MOEON_JUNCTION_C=82
+# Optional weights and placement profile
+# Environment=MOEON_MTP=/srv/models/mtp.gguf
+# Environment=MOEON_EXPERT_PROFILE=/srv/models/experts.eprof
 ExecStart=/bin/sh examples/am4-xtx.sh --port 8080
 KillSignal=SIGINT
 Restart=on-failure

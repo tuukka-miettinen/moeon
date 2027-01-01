@@ -4,8 +4,8 @@ These measurements identify the tested revisions and workloads. The test system 
 
 | Question | Measurement |
 |---|---|
-| What changed in v0.3.0? | [NemoChonk at the same cooling targets](#nemochonk-in-v030) and [Qwen4 with UD-Q4_K_XL](qwen4.md#measured-performance) |
-| How does NemoChonk handle extended generation and longer prompts at lower temperature targets? | [Coding and long prompts](#nemochonk-with-lower-temperature-targets) |
+| What changed in v0.3.0? | [NemoChonk with the AM4 defaults](#nemochonk-in-v030) and [Qwen4 with UD-Q4_K_XL](qwen4.md#measured-performance) |
+| What did the earlier cooling experiments measure? | [Coding and long prompts](#nemochonk-with-lower-temperature-targets) |
 | Does adaptive drafting help when sampling with a seed? | [Seeded coding prompts](#adaptive-drafting-for-sampled-replies) |
 | How fast is the standard AM4 setup with and without a draft head? | [128-token HTTP replay](#http-replay-with-the-new-thermal-defaults) |
 | How do other engines handle identical requests? | [Cross-engine test with up to 512 output tokens](#engine-comparison-on-am4) |
@@ -19,37 +19,36 @@ A **cold prompt** reused zero cached tokens. A server can be warm while processi
 
 ## NemoChonk in v0.3.0
 
-The [v0.3.0 HTTP runs](results/am4-v030-http.json) compare [`f162ed9`](https://github.com/tuukka-miettinen/moeon/commit/f162ed90641b5992525d3f178a187d75fe68ad6c), the last NemoChonk update before Qwen4, with this release. Each row used a fresh process, the [AM4 launcher](setup.md#start-the-server), fast prefill, a local expert profile and the Q8_0 draft head. The text-only server started with 4,872 expert slots, eight client slots, a 65,536-token context and 512 MiB of prefix cache.
+The [v0.3.0 rerun](results/am4-v030-defaults.json) and the [previous README benchmark](results/am4-39e6861-http.json) used the same requests, weights and [AM4 settings](#am4-profile). With the fans running, the service and benchmarks start cooling at **86 °C for large prefills and 90 °C for decode**. The GPU memory threshold is 83 °C and the CPU threshold is 85 °C.
 
-**Median tok/s across three rounds** with the same prompts and cooling settings. Both versions ran with `MOEON_JUNCTION_C=80` and `MOEON_VRAM_C=83`. The GPU hotspot peaked at 83 °C across the two v0.3.0 runs. The [previous README results](results/am4-39e6861-http.json) used a 90 °C hotspot target for the fast profile.
+Each test started a fresh text-only server with fast prefill, a local expert profile, the Q8_0 draft head, 4,872 expert slots, eight client slots, a 65,536-token context and 512 MiB of prefix cache. Each timed single-client prompt was uncached.
+
+**Median tok/s across three rounds**, including cooling pauses.
 
 | Build and task | 4K prefill | 4K decode | 16K prefill | 16K decode | 8 clients total |
 |---|---:|---:|---:|---:|---:|
-| `f162ed9` · coding replay | 3,721 | 162.6 | 3,607 | 148.3 | — |
-| v0.3.0 · coding replay | 3,654 | 151.6 | 3,543 | 147.0 | — |
-| `f162ed9` · record summaries | 3,878 | 141.7 | 3,625 | 125.7 | 296.2 |
-| v0.3.0 · record summaries | 3,855 | 153.4 | 3,716 | 125.2 | 293.4 |
+| `39e6861` · coding replay | 5,200 | 170.0 | 5,103 | 173.0 | — |
+| v0.3.0 · coding replay | 5,267 | 176.5 | 5,259 | 179.7 | — |
+| `39e6861` · record summaries | 5,075 | 153.4 | 5,109 | 151.0 | 301.2 |
+| v0.3.0 · record summaries | 5,226 | 162.4 | 5,271 | 157.0 | 315.8 |
 
-The [coding replay](#reproduce-the-128-token-replay) allows 128 output tokens. The [record summaries](#what-the-client-measured) allow 512. The eight-client bursts use 128 tokens per request. Each timed single-client prompt was uncached. Between builds, 0 of 6 coding replies and 41 of 50 responses in the full comparison matched in content, length and finish reason. The new build passed 12 of 12 instruction, retrieval and tool checks. With only three rounds, small speed differences can reflect normal variation.
+The [coding replay](#reproduce-the-128-token-replay) allows 128 output tokens. The [record summaries](#what-the-client-measured) allow 512. The eight-client bursts use 128 tokens per request. Moeon v0.3.0 passed 12 of 12 instruction, retrieval and tool checks. With three rounds and some differences in generated text, small changes can reflect variation between requests.
+
+### Time spent cooling
+
+The [first v0.3.0 measurements](results/am4-v030-http.json) used a service override that triggered cooling at 77 °C for large prefills and 80 °C for decode. The rerun used the same executable and prompts with the override removed. For 16K record summaries, the median cooling pause fell from 1,114 ms to zero during prefill and from 711 ms to zero during decode. The GPU also started the full comparison cooler (47 °C compared with 58 °C), so the change in thresholds alone may not explain the entire difference. The independent monitor recorded a peak hotspot of 84 °C across the two reruns. The server sampled a peak of 83 °C.
+
+At 16K, median prefill rose from 3,716 to 5,271 tok/s and median decode rose from 125.2 to 157.0 tok/s. All 50 responses in the full comparison and all six coding replies matched across the two v0.3.0 settings in content, length and finish reason. The [README](../README.md#speed-on-am4) uses elapsed rates. The JSON files also report active rates with the measured cooling pauses subtracted.
+
+### Earlier comparison with `f162ed9`
+
+The [original release comparison](results/am4-v030-http.json) tested [`f162ed9`](https://github.com/tuukka-miettinen/moeon/commit/f162ed90641b5992525d3f178a187d75fe68ad6c) and v0.3.0 under the same earlier 77/80 °C settings. The following placement and transfer measurements come from that comparison.
 
 [Compact expert storage and grouped GPU uploads](optimizations.md#placement-and-cpu-work) leave more memory for the active workload. Changing which experts fit on the GPU can change the order of floating-point operations. For a numerical check, replay the same token IDs with expert placement fixed. The fast and accurate prefill and decode captures each matched all 384 × 262,144 FP32 scores against the previous build.
 
 The two builds started with the same expert budget. At the end of the coding replay, v0.3.0 still had 4,823 permanent slots in VRAM, compared with 4,640 on the earlier build. All six responses reached the 128-token cap during reasoning. To check whether placement explained the differences, we repeated the six prompts with `--hot 150`. Both versions kept all 4,200 permanent slots and reported the same routing and draft counts. All six reply hashes matched. Expert weight copies fell from 122.71 GiB to 120.27 GiB.
 
 During the 50-request comparison, v0.3.0 copied 169,982 compact up projections. At 64 KiB saved per copy, that reduced the amount sent by 10.37 GiB for those same transfers. The server recorded 494.46 GiB of explicit expert weight copies in total. This counter excludes direct GPU reads from mapped RAM and CPU reads.
-
-### Time spent cooling
-
-For 16K record summaries on v0.3.0, the median pause was 1.11 s during prefill and 0.71 s during decode. The table below subtracts the reported cooling pauses from each request before computing its rates. It still includes work such as memory transfers and synchronization. Use the first table for elapsed speeds.
-
-**Median active tok/s with cooling pauses excluded**
-
-| Build and task | 4K prefill | 4K decode | 16K prefill | 16K decode |
-|---|---:|---:|---:|---:|
-| `f162ed9` · coding replay | 4,939 | 170.3 | 4,787 | 170.2 |
-| v0.3.0 · coding replay | 5,115 | 174.1 | 4,863 | 175.1 |
-| `f162ed9` · record summaries | 5,140 | 152.0 | 4,849 | 147.8 |
-| v0.3.0 · record summaries | 5,221 | 160.9 | 4,988 | 152.3 |
 
 ## NemoChonk with lower temperature targets
 
@@ -68,10 +67,10 @@ The [job-log test](#long-context-generation) took **419.2 seconds across four re
 
 Across the four requests, estimated GPU energy fell 2.7% even as average GPU power rose from 180 to 186 W. The average hotspot stayed at 76.8 °C. The independent monitor recorded peaks of 85 → 86 °C at the hotspot and 84 → 82 °C at memory. Each length was tested once per build. Cooling time varies with starting temperatures and fan speed.
 
-The tests used the [AM4 profile](#am4-profile), `fast` prefill, a local expert profile, the Q8_0 draft head, vision support, eight slots and 4,872 initial resident experts. After [setting the model paths](setup.md), set `MOEON_EXPERT_PROFILE` to the same local profile for both builds. Set `MOEON_BIN` to the executable you want to test. Start each build separately with the GPU free.
+The tests used the [AM4 profile](#am4-profile), `fast` prefill, a local expert profile, the Q8_0 draft head, vision support, eight slots and 4,872 initial resident experts. After [setting the model paths](setup.md), set `MOEON_EXPERT_PROFILE` to the same local profile for both builds. Set `MOEON_BIN` to the executable you want to test. Start each build separately with the GPU free. The following command uses the current service defaults for new measurements.
 
 ```sh
-MOEON_JUNCTION_C=81 MOEON_VRAM_C=83 MOEON_ADAPTIVE_PACING=1 MOEON_CACHE_MIB=8192 \
+MOEON_CACHE_MIB=8192 \
   sh examples/am4-xtx.sh --context 524288 --kv-spill 4 --kv-window 32
 ```
 
@@ -94,9 +93,9 @@ At 83/83 on the optimized build, the sixth answer took 35.1 seconds longer than 
 
 **For long logs**, the optimized build reduced wait time with `MOEON_JUNCTION_C=81`, `MOEON_VRAM_C=83` and `MOEON_ADAPTIVE_PACING=1`.
 
-**For sustained coding**, I would try 80/83 to keep the hotspot down. Relative to the optimized 83/83 runs, it gave up 1.9% of throughput, used 2.3% less GPU energy per token and lowered the peak hotspot from 85 to 83 °C. For a smaller speed cost, 83/82 gave up 0.3% of throughput and cut the time at or above 84 °C memory from 4.87% to 0.58%. Peak memory was 84 °C at every setting. Each lower setting was tested once and started with memory 2 °C cooler than the optimized 83/83 runs.
+The historical 80/83 run gave up 1.9% of throughput, used 2.3% less GPU energy per token and lowered the peak hotspot from 85 to 83 °C. For a smaller speed cost, 83/82 gave up 0.3% of throughput and cut the time at or above 84 °C memory from 4.87% to 0.58%. Peak memory was 84 °C at every setting. Each lower setting was tested once and started with memory 2 °C cooler than the optimized 83/83 runs.
 
-For this test, leave adaptive prefill pacing off. Start the server as above with the chosen `MOEON_JUNCTION_C` and `MOEON_VRAM_C` settings. Run the client on the same host, adjusting the card number as needed.
+To measure sustained coding at the service defaults, start the server as above. Run the client on the same host, adjusting the card number as needed.
 
 ```sh
 python3 tools/replay.py --cases queue --tokens 8192 --rounds 6 --clients 1 \
