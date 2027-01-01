@@ -1,8 +1,10 @@
 # Moeon v0.1.0 launch plan
 
+This document records the source preview. For the current release, see the [changelog](../CHANGELOG.md) and [setup guide](setup.md).
+
 **Source-only candidate for a [GitHub pre-release](https://docs.github.com/en/repositories/releasing-projects-on-github/managing-releases-in-a-repository).** The first milestone is an independent user getting a correct tool call and a fast follow-up on Linux, AM4, DDR4 and one RX 7900 XTX.
 
-Prepare v0.1.0 on the [release branch](https://github.com/tuukka-miettinen/moeon/tree/release/v0.1.0). The final engine changes added [per-conversation attention filtering](performance.md#mixed-long-context-edits) in `9205c23` and [opt-in adaptive pacing](handoff.md#adaptive-thermal-pacing) in `1e531dd`. The [README comparison](../README.md#speed-on-am4) uses the earlier `538b625` build.
+The [v0.1.0 source review](https://github.com/tuukka-miettinen/moeon/commit/0dc54c1) covered the preview. The final engine changes added [per-conversation attention filtering](performance.md#mixed-long-context-edits) in `9205c23` and [opt-in adaptive pacing](handoff.md#adaptive-thermal-pacing) in `1e531dd`. The [archived comparison](performance.md#engine-comparison-on-am4) used the earlier `538b625` build.
 
 **Scope.** v0.1.0 includes the accuracy correction, mixed long-context search and [built-in thermal management](setup.md#thermal-management). [Adaptive thermal pacing](handoff.md#adaptive-thermal-pacing) is experimental and opt-in. The v0.1.1 roadmap includes sustained prefill tuning. Preserve hardware protections throughout. Leave new model families, additional GPU targets, binary packaging and sponsorship for later.
 

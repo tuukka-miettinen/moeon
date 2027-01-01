@@ -6,7 +6,7 @@ Run `moeon` to serve the default Uncensored checkpoint or `moeon --model nemocho
 
 For coding sessions, run **`moeon vibe`** or `moeon vibe --model nemochonk-original`. [Vibe](docs/setup.md#vibe-coding-prompt) adds about 3,700 tokens of instructions on using tools, checking edits and reporting results. It uses the same weights and applies to all clients on that server. Plain `moeon` keeps the standard prompt.
 
-[Speed](#speed-on-am4) · [Concurrency & reliability](#concurrency-and-always-on-serving) · [Thermal protection](#built-in-thermal-management) · [Accuracy](#numerical-accuracy) · [Long context](#cached-edits-and-long-context) · [Quick start](#quick-start) · [24/7 service](#running-247-on-linux) · [Design](docs/design.md) · [v0.1.0 preview](CHANGELOG.md)
+[Speed](#speed-on-am4) · [Concurrency & reliability](#concurrency-and-always-on-serving) · [Thermal protection](#built-in-thermal-management) · [Accuracy](#numerical-accuracy) · [Long context](#cached-edits-and-long-context) · [Quick start](#quick-start) · [24/7 service](#running-247-on-linux) · [Design](docs/design.md) · [v0.2.0](CHANGELOG.md)
 
 ## Speed on AM4
 
@@ -113,7 +113,7 @@ sh examples/am4-xtx.sh --port 8080
 
 For a direct foreground server, run `target/release/moeon` from the checkout. After installing the binary on your PATH, just run `moeon`. The [AM4 launcher](docs/setup.md#start-the-server) applies the benchmark settings and accepts the same `--model` option. Run `sh examples/am4-xtx.sh vibe` for Vibe with those settings. The performance figures above use Uncensored with the standard prompt.
 
-Keep the unauthenticated API on `127.0.0.1`. Verify `/health` (`0.1.0`) and a reply of `4`:
+Keep the unauthenticated API on `127.0.0.1`. Check that `/health` reports `0.2.0` and that the server replies with `4`.
 
 ```sh
 curl -fsS http://127.0.0.1:8080/health
@@ -153,7 +153,7 @@ WantedBy=multi-user.target
 
 Moeon started as an MIT-licensed implementation when [Pyroclast](https://github.com/AlienTekOrigin/Pyroclast) used a non-commercial license and was considering a closed commercial license. Pyroclast has since switched to MIT, and Moeon adapts its Pixtral vision preprocessing ([notice](third_party/Pyroclast-LICENSE)). Today, this repository stays focused on **AM4/DDR4 and headless, thermally managed 24/7 Linux home servers** on a single RX 7900 XTX.
 
-With inputs, settings and expert placement fixed, speed changes must reproduce every FP32 logit, greedy choice and draft proposal in [each profile’s replay](docs/optimizations.md#between-optimizations). Numerical corrections require [>= 99% top-1 agreement, mean KL <= 0.0005 nats and a paired loss check](docs/precision.md#accuracy-requirements). Validated on `gfx1100` + NemoChonk `MXFP4_MOE`; see the [AM4 handoff](docs/handoff.md) and [v0.1.0 limits](CHANGELOG.md#limits).
+With inputs, settings and expert placement fixed, speed changes must reproduce every FP32 logit, greedy choice and draft proposal in [each profile’s replay](docs/optimizations.md#between-optimizations). Numerical corrections require [>= 99% top-1 agreement, mean KL <= 0.0005 nats and a paired loss check](docs/precision.md#accuracy-requirements). Validated on `gfx1100` + NemoChonk `MXFP4_MOE`; see the [AM4 handoff](docs/handoff.md) and [system requirements](docs/setup.md#requirements).
 
 ## License
 

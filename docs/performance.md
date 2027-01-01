@@ -1,6 +1,6 @@
 # Performance on AM4
 
-Moeon v0.1.0 was tested on a Ryzen 7 5700X, 96 GiB DDR4-3200 and a 24 GiB RX 7900 XTX capped at 283 W. Rates include time spent cooling unless marked active. Model loading is excluded.
+These measurements identify the tested revisions and workloads. The test system used a Ryzen 7 5700X, 96 GiB DDR4-3200 and a 24 GiB RX 7900 XTX capped at 283 W. Rates include time spent cooling unless marked active. Model loading is excluded.
 
 | Question | Measurement |
 |---|---|

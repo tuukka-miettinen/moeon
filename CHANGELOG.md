@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.2.0
+
+- Start the server with `moeon`. The default is Uncensored. Use `moeon --model nemochonk-original` for [original NemoChonk](docs/setup.md#original-nemochonk). Both checkpoints use the API model ID `nemochonk`.
+- Start either checkpoint with [`moeon vibe`](docs/setup.md#vibe-coding-prompt) to add optional coding instructions. Existing `moeon serve` commands still work.
+- [Image input](docs/setup.md#image-input) now fits screenshots from user and tool messages into 8,192 positions. Smaller images keep their normal resolution. Pi can continue a conversation after several large screenshots. Requests still have a 16-image limit and a 16 MiB JSON body limit.
+- [Adaptive drafting for seeded sampling](docs/performance.md#adaptive-drafting-for-sampled-replies) improved single-client decode by 8.5% in the Rust and Python tests and 14.6% in a separate cached prompt comparison. Greedy generation and unseeded sampling keep their previous policies.
+- Faster sparse attention and fused Q8 operations reduce GPU work. Use the [thermal controls](docs/setup.md#thermal-management) to set the GPU memory temperature target and check cooling time by sensor in `/stats`.
+
+[Build from source](docs/setup.md#build-and-verify) on Linux with a 24 GiB RX 7900 XTX and a supported NemoChonk MXFP4_MOE checkpoint. [Download the weights separately](docs/setup.md#get-the-model).
+
 ## v0.1.0 · source preview
 
 First preview for running [Pi and Hermes](docs/agents.md) on Linux with AM4, DDR4 and one 24 GiB RX 7900 XTX. The tested checkpoint is NemoChonk Nano 95B A7B Preview Uncensored MXFP4_MOE. [Build from source and verify the two model shards](docs/setup.md). The preview provides source only. Download the weights separately.

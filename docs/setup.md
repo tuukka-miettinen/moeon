@@ -122,7 +122,7 @@ curl -fsS http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model":"nemochonk","messages":[{"role":"user","content":"What is 2+2? Reply with only the number."}],"reasoning_effort":"none","temperature":0,"max_tokens":16}'
 ```
 
-Check for `"status":"ok"`, version `0.1.0` and `"precision_profile":"fast"` in the health response. The reply should contain `4` in `choices[0].message.content`. Use `http://127.0.0.1:8080/v1` with model `nemochonk`. See [Pi and Hermes](agents.md) for client configuration and tool checks.
+Check for `"status":"ok"`, version `0.2.0` and `"precision_profile":"fast"` in the health response. The reply should contain `4` in `choices[0].message.content`. Use `http://127.0.0.1:8080/v1` with model `nemochonk`. See [Pi and Hermes](agents.md) for client configuration and tool checks.
 
 The default context limit is **65,536 tokens per conversation**, including the formatted prompt and reply. Set `--context` up to 1,048,576 to change it. The AM4 launcher's 16,384-token batch is the largest chunk processed at once. Longer prompts use several chunks. At a million tokens (1,048,576), the KV cache alone needs 10 GiB or 11.25 GiB with the draft head. Pages grow on demand and share VRAM with other conversations and experts. As the cache grows the server can release GPU expert slots, which can slow generation.
 

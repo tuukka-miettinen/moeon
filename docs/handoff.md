@@ -1,12 +1,16 @@
 # AM4 optimization handoff · 30 December 2026
 
-The latest engine changes add [per-conversation attention filtering](performance.md#mixed-long-context-edits) in `9205c23` and [opt-in adaptive pacing](#adaptive-thermal-pacing) in `1e531dd`. The standard settings keep the GPU thresholds from `d3e2cc0` and the [scaled Q8 correction](precision.md#scaled-q8-in-the-default-profile) from `f4c1219`. Preserve the `fast-scaled-q8` replay ID for Moeon and the existing baselines for Moeon (increased precision) and FP32. The [release checklist](release-plan.md) tracks verification. Sustained 16K thermal tuning remains a **v0.1.1** goal.
+This handoff records the v0.1.0 preview. For the current release, see the [changelog](../CHANGELOG.md) and [AM4 benchmarks](../README.md#speed-on-am4).
+
+The preview added [per-conversation attention filtering](performance.md#mixed-long-context-edits) in `9205c23` and [opt-in adaptive pacing](#adaptive-thermal-pacing) in `1e531dd`. The standard settings keep the GPU thresholds from `d3e2cc0` and the [scaled Q8 correction](precision.md#scaled-q8-in-the-default-profile) from `f4c1219`. Preserve the `fast-scaled-q8` replay ID for Moeon and the existing baselines for Moeon (increased precision) and FP32. The [release checklist](release-plan.md) tracks verification. The next experiments focused on sustained 16K prefill.
 
 The priority is responsive coding in Pi and Hermes. Aim for **5,000 prefill tok/s and 160 decode tok/s** in the median single-client HTTP request at **both** 4K and 16K, including cooling. Preserve correctness, time to first visible text, streaming latency and throughput with two, four and eight clients. Track cached edits separately. A short edit and a full cold prefill have very different costs.
 
 <a id="what-the-latest-build-does"></a>
 
-## Starting point for v0.1.1
+<a id="starting-point-for-v011"></a>
+
+## Baseline after the v0.1.0 preview
 
 On the [30 December comparison](performance.md#engine-comparison-on-am4), the standard AM4 server with a Q8_0 draft head and local expert profile reached **5,132 prefill and 154.3 decode tok/s at 4K** and **5,125 prefill and 155.4 decode tok/s at 16K**. The eight-client bursts reached 298.1 tok/s combined. These are medians of three rounds. The six long requests spent 9 ms cooling during prefill and zero during decode. Reaching 160 tok/s on these prompts requires about 3.7% faster decode at 4K and 2.9% at 16K. Start with draft acceptance and time per verification pass.
 
