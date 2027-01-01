@@ -47,10 +47,12 @@ def task(case, history=0, marker=418023):
     return block * 2 + "Write a robust job retriever using Python and include tests. Explain your design."
 
 
-def complete(base, text, depth, tokens, timeout):
-    request = dict(model="nemochonk", temperature=0, seed=1, reasoning_effort="none",
+def complete(base, text, depth, tokens, timeout, *, temperature=0, seed=None):
+    request = dict(model="nemochonk", temperature=temperature, reasoning_effort="none",
                    messages=[dict(role="user", content=text)],
                    max_tokens=tokens, moeon_lookup=False)
+    if seed is not None:
+        request["seed"] = seed
     if depth != "auto":
         request["moeon_mtp_depth"] = int(depth)
     req = urllib.request.Request(
@@ -63,9 +65,12 @@ def complete(base, text, depth, tokens, timeout):
     return result["timings"], hashlib.sha256(payload).hexdigest()
 
 
-def check_drafting(depth, size, passes, spec, *, allow_skip=False):
+def check_drafting(depth, size, passes, spec, *, allow_skip=False, adaptive=True):
     """Check a cached turn with source lookup disabled."""
-    limit = 4 if depth == "auto" else int(depth)
+    if depth == "auto":
+        limit = 4 if adaptive else 2
+    else:
+        limit = int(depth)
     proposed, accepted = spec["mtp_proposed"], spec["mtp_accepted"]
     if (proposed, accepted) != (spec["proposed"], spec["accepted"]):
         raise RuntimeError("unexpected source proposals during a neural draft test")
@@ -84,7 +89,8 @@ def check_drafting(depth, size, passes, spec, *, allow_skip=False):
 def measure(args, case, text, depth, cycle):
     time.sleep(args.pause)
     a = idle(args.base)
-    timing, digest = complete(args.base, text, depth, args.tokens, args.timeout)
+    timing, digest = complete(args.base, text, depth, args.tokens, args.timeout,
+                              temperature=args.temperature, seed=args.seed)
     b = idle(args.base)
     if not timing["cache_n"] or timing["prompt_n"]:
         raise RuntimeError("expected an exact prompt hit, check --cache-mib and available VRAM")
@@ -98,7 +104,8 @@ def measure(args, case, text, depth, cycle):
     passes = b["passes"] - a["passes"]
     if "speculation" in timing and (timing["speculation"] != spec or timing["decode_passes"] != passes):
         raise RuntimeError("solo reply and server counters disagree")
-    check_drafting(depth, size, passes, spec)
+    adaptive = a.get("mtp_adaptive") and (args.temperature == 0 or args.seed is not None)
+    check_drafting(depth, size, passes, spec, adaptive=adaptive)
     return dict(case=case, depth=depth, round=cycle + 1,
                 cached=timing["cache_n"], decode_tokens=size, decode_s=seconds,
                 decode_tps=size / seconds, cooling_s=b["thermal_pause_s"] - a["thermal_pause_s"],
@@ -112,6 +119,10 @@ def main():
     parser.add_argument("--base", default="http://127.0.0.1:8080")
     parser.add_argument("--tokens", type=int, default=128)
     parser.add_argument("--rounds", type=int, default=2)
+    parser.add_argument("--temperature", type=float, default=0,
+                        help="sample at this temperature instead of greedy decoding")
+    parser.add_argument("--seed", type=int,
+                        help="explicit seed for repeatable sampling with GPU-only experts")
     parser.add_argument("--history", type=int, default=0,
                         help="replace the last question in a context.py log of this many tokens")
     parser.add_argument("--marker", type=int, default=418023,
@@ -122,6 +133,10 @@ def main():
     parser.add_argument("--cases", nargs="+", choices=(*PROMPTS, LONG_CASE), default=list(PROMPTS),
                         help="jobs-32k is opt-in and needs room for a 32,279-token prefix")
     args = parser.parse_args()
+    if not 0 <= args.temperature <= 2:
+        parser.error("--temperature must be between 0 and 2")
+    if args.seed is not None and not -(1 << 63) <= args.seed < (1 << 63):
+        parser.error("--seed must be a signed 64-bit integer")
     if args.tokens < 2 or args.rounds < 1 or args.pause < 0 or not math.isfinite(args.pause):
         parser.error("use at least two tokens, one round and a finite nonnegative pause")
     if len(set(args.depths)) != len(args.depths) or len(set(args.cases)) != len(args.cases):
@@ -139,7 +154,7 @@ def main():
     rows = []
     for i, case in enumerate(args.cases):
         text = task(case, args.history, args.marker)
-        complete(args.base, text, "0", 1, args.timeout)
+        complete(args.base, text, "0", 1, args.timeout, temperature=args.temperature, seed=args.seed)
         # Rotate across tasks and reverse each second round. The same
         # prompt stays hot throughout each block of comparisons.
         pivot = i % len(args.depths)
@@ -159,6 +174,7 @@ def main():
     distinct = {case: len({r["choice_sha256"] for r in rows if r["case"] == case})
                 for case in args.cases}
     print(json.dumps(dict(draft_vocab=info["mtp_vocab"], automatic=end.get("mtp_adaptive"),
+                          temperature=args.temperature, seed=args.seed,
                           history=args.history, marker=args.marker if args.history else None,
                           summary=summary, distinct_choices=distinct, trials=rows,
                           peak_fan_rpm=end["peak_fan_rpm"], sensors=end["sensors"],

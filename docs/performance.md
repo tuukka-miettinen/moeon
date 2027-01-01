@@ -5,6 +5,7 @@ Moeon v0.1.0 was tested on a Ryzen 7 5700X, 96 GiB DDR4-3200 and a 24 GiB RX 790
 | Question | Measurement |
 |---|---|
 | How does NemoChonk handle extended generation and longer prompts at lower temperature targets? | [Coding and long prompts](#nemochonk-with-lower-temperature-targets) |
+| Does adaptive drafting help when sampling with a seed? | [Seeded coding prompts](#adaptive-drafting-for-sampled-replies) |
 | How fast is the standard AM4 setup with and without a draft head? | [128-token HTTP replay](#http-replay-with-the-new-thermal-defaults) |
 | How do other engines handle identical requests? | [Cross-engine test with up to 512 output tokens](#engine-comparison-on-am4) |
 | What do automatic cooling pauses cost? | [Same prompts with pauses on and off](#effect-of-cooling-pauses) |
@@ -72,6 +73,30 @@ python3 tools/replay.py --cases queue --tokens 8192 --rounds 6 --clients 1 \
 In fixed-state tests, mean active time per verification pass fell 2.6% over 4,200 pairs at 4K–131K and 4.4% over 1,728 pairs above 131K through 524K. These tests reserve different amounts of GPU memory to keep the history on the device. For elapsed time including cooling, the 95% resampling intervals for time saved include zero in both tests. A separate server comparison matched 8,951 decode steps from six HTTP requests with the kernel order reversed on the second run. Mean step time fell from 14.42 to 14.24 ms active and 19.08 to 18.64 ms including cooling.
 
 Both [prefill profiles](setup.md#choosing-a-prefill-profile) matched 40,108,032 reference logits each. An interrupted append to a 196,608-token history matched 63,438,848 FP32 scores across 239 interruptions. See the [results](results/am4-nemochonk-thermal.json) for the batch widths, replay settings, GPU-only checks and timing intervals.
+
+## Adaptive drafting for sampled replies
+
+With [adaptive drafting](agents.md#checking-speculative-output) enabled, a single sampled request with an explicit `seed` can now check up to four guesses when the draft head is confident. The target model still samples each output token. Unseeded sampling keeps its two-token limit.
+
+The [seeded comparison](results/am4-sampled-drafting.json) used Rust and Python coding prompts with up to 160 output tokens. Each temperature ran six times across the two prompts. All 18 messages and output lengths matched the previous build at `878f5f3`. Rates pool tokens after the first over decode time, including cooling. Source lookup was off.
+
+| Temperature | Previous, tok/s | Adaptive, tok/s | Change |
+|---:|---:|---:|---:|
+| 0.6 | 94.7 | 97.5 | +3.0% |
+| 1.0 | 82.2 | 86.5 | +5.2% |
+| 1.3 | 41.3 | 46.7 | +13.0% |
+| **All** | **63.9** | **69.4** | **+8.5%** |
+
+A separate test on the new build rotated draft depths on four cached coding prompts at temperature 0.7 and seed 17. With a 128-token output limit, decode averaged 100.2 tok/s with drafting off, 135.8 at depth two and 155.7 with automatic depth. Automatic depth was faster than depth two in 11 of 12 pairs. All replies and finish reasons matched across depths.
+
+Both tests used the [AM4 launcher](#am4-profile), fast prefill, a Q8_0 draft head with a 65,536-token vocabulary, a local expert profile and 4,872 resident experts at startup. Vision was enabled. The context limit was 524,288 tokens with 4 GiB of KV spill and an 8 GiB prompt cache. Hotspot, memory and CPU targets were 80, 83 and 85 °C. These measurements apply to seeded requests, which use GPU-only experts. Adding a seed to a request can change both speed and output.
+
+Save the first command’s output on the previous build. On the new build, repeat it with `--compare` followed by the saved file path. Run the depth comparison on an idle server.
+
+```sh
+python3 tools/sampling.py --rounds 3 --pause 0.7 --tokens 160
+python3 tools/draft.py --depths 0 2 auto --temperature 0.7 --seed 17 --rounds 3 --pause 0.7 --tokens 128
+```
 
 ## HTTP replay with the new thermal defaults
 

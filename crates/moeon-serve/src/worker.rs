@@ -171,16 +171,16 @@ impl Job {
                     .context("moeon_mtp_depth must be 0..4")? as usize,
             )
         };
-        // Only a solo greedy request with automatic depth can shorten
-        // or extend its exploratory draft. Explicit depths remain fixed.
-        let adaptive = mtp_depth.is_none() && decoder.greedy() && adaptive_enabled();
+        // A non-greedy draft can change which experts run on the CPU.
+        // Keep the fixed limit for hybrid sampling, where a rounding
+        // difference can move a draw across a nucleus threshold.
+        let seeded = b["seed"].as_i64().is_some();
+        let adaptive = mtp_depth.is_none() && (decoder.greedy() || seeded) && adaptive_enabled();
         Ok(Self {
             adaptive,
             prompt: p,
-            // A fixed random draw can cross a nucleus threshold after a
-            // very small CPU/GPU rounding difference. Use one stable
-            // expert implementation for explicitly seeded sampling.
-            gpu_only: b["seed"].as_i64().is_some() && !decoder.greedy(),
+            // Keep explicitly seeded sampling on one expert implementation.
+            gpu_only: seeded && !decoder.greedy(),
             decoder,
             limit: max.min(remaining),
             priority,

@@ -115,12 +115,16 @@ The [AM4 launcher](../examples/am4-xtx.sh) enables adaptive drafting and tool ar
 
 | Active decoders | Automatic neural drafting on AM4 |
 |---|---|
-| One greedy request | Up to four tokens according to draft confidence |
-| One sampling request | Up to two tokens |
+| One greedy request or one sampled request with an explicit `seed` | Up to four tokens according to draft confidence |
+| One sampled request without a `seed` | Up to two tokens |
 | Two requests | Up to one token per decoder |
 | Three or more requests | Source lookup only until fewer decoders remain |
 
 These limits apply to **neural** guesses. Lookup can propose more tokens. All chats together have up to eight extra verification positions. The server prioritizes fresh prompt rows. Without `MOEON_MTP_ADAPTIVE=1` the single-decoder limit defaults to two.
+
+When sampling with an explicit `seed`, the target model draws each output token using the request’s sampling settings. At the first disagreement, it keeps its own draw and discards the remaining guesses. Set `"moeon_mtp_depth": 2` to restore the previous limit for that request.
+
+An explicit seed selects GPU-only experts for repeatable sampling. Without a seed, the AM4 launcher can split experts between CPU and GPU. Changing draft length can change that split, and small rounding differences can change the sampled reply. This path keeps its two-token limit. [Compare the measured rates](performance.md#adaptive-drafting-for-sampled-replies).
 
 | Per-request option | Effect |
 |---|---|
@@ -138,12 +142,13 @@ Use a fresh server with the draft head and prefix caching for the mixed-client t
 ```sh
 python3 tools/draft_batch.py --clients 4
 python3 tools/draft.py --depths 0 1 2 3 4 auto
+python3 tools/draft.py --depths 0 2 auto --temperature 0.7 --seed 17
 python3 tools/compare.py
 python3 tools/edits.py
 ```
 
 - `draft_batch.py` compares each concurrent reply and finish reason with its solo result, and checks proposal counts across requests. The [v0.1.0 checks](results/am4-v010-agents.json) matched all 28 replies across bursts of two, four and eight clients.
-- `draft.py` disables lookup and checks the reply, finish reason, depth limit and proposal counts. After the cached first token, target passes plus accepted guesses must equal the remaining output length. Add `--cases jobs-32k` for a 32,279-token coding prompt.
+- `draft.py` disables lookup and checks the reply, finish reason, depth limit and proposal counts. Omit `--seed` when testing sampled replies with CPU experts enabled. After the cached first token, target passes plus accepted guesses must equal the remaining output length. Add `--cases jobs-32k` for a 32,279-token coding prompt.
 - `compare.py` tests ordinary and speculative generation on six examples. `edits.py` checks the exact bytes of three synthetic file rewrites with lookup on and off. Neither script executes a tool.
 
 Use `timings.speculation.mtp_proposed` and `timings.speculation.mtp_accepted` for neural guesses alone. In `/stats` a verification batch shared by several clients counts as one pass.

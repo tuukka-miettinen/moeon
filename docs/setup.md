@@ -159,7 +159,7 @@ For speculative decoding, download the [Unsloth Q8_0 draft head](https://hugging
 export MOEON_MTP=/path/to/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf
 ```
 
-The separate GGUF needs the 41-block layout with the prediction layer at block 40. The loader checks its tokenizer and both shared vocabulary matrices. Allow about 1.68 GiB of extra VRAM plus one extra KV layer. The target model verifies proposals. The AM4 launcher enables [adaptive drafting](agents.md#checking-speculative-output) for single greedy requests. Leave `MOEON_MTP` unset to use source lookup alone.
+The separate GGUF needs the 41-block layout with the prediction layer at block 40. The loader checks its tokenizer and both shared vocabulary matrices. Allow about 1.68 GiB of extra VRAM plus one extra KV layer. The target model verifies proposals. The AM4 launcher enables [adaptive drafting](agents.md#checking-speculative-output) for a single greedy request or a sampled request with an explicit `seed`. Leave `MOEON_MTP` unset to use source lookup alone.
 
 ### Image input
 
