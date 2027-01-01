@@ -12,7 +12,7 @@ For coding sessions, run **`moeon vibe`** or `moeon vibe --model nemochonk-origi
 
 [Moeon `39e6861`](docs/results/am4-39e6861-http.json) ran NemoChonk Uncensored `MXFP4_MOE` with the [Q8_0 draft head](docs/setup.md#optional-multi-token-prediction) and a [local expert profile](docs/performance.md#build-a-local-expert-profile) on a Ryzen 7 5700X, 96 GiB DDR4-3200 and an RX 7900 XTX capped at 283 W.
 
-**Single-client medians in tok/s** across three rounds with 4,096 and 16,360 uncached input tokens. Rates include cooling pauses and exclude model loading.
+**Single-client medians in tok/s** across three rounds of greedy decoding with 4,096 and 16,360 uncached input tokens. Rates include cooling pauses and exclude model loading.
 
 | Workload | 4K prefill | 4K decode | 16K prefill | 16K decode |
 |---|---:|---:|---:|---:|
@@ -36,6 +36,17 @@ For the 4K record summaries, the median time to the first token was **0.83 s** a
 Moeon delivered a median **301.2 tok/s** across eight clients and passed **12/12** instruction, retrieval and tool-call checks with automatic cooling enabled.
 
 The [archived Pyroclast and llama.cpp results](docs/results/am4-v010-unpaced.json) used the same hardware, weights, draft head and requests. Pyroclast shared Moeon’s expert profile. See the [comparison method and template differences](docs/performance.md#engine-comparison-on-am4), [cooling measurements](docs/performance.md#effect-of-cooling-pauses) and [text-only results](docs/performance.md#http-replay-with-the-new-thermal-defaults).
+
+### Sampling with a fixed seed
+
+A client can send a fixed `seed` to make sampling repeatable. When one such request is decoding, [Moeon `fc8281b`](docs/performance.md#adaptive-drafting-for-sampled-replies) uses draft confidence to check up to four guesses at a time. Greedy generation and sampling without a seed are unchanged.
+
+| Single-client coding test | Depth 2, tok/s | Adaptive, tok/s | Gain |
+|---|---:|---:|---:|
+| Rust and Python, temperatures 0.6–1.3, 160-token cap | 63.9 | 69.4 | **8.5%** |
+| Four cached prompts, temperature 0.7 and seed 17, 128-token cap | 135.8 | 155.7 | **14.6%** |
+
+These [decode rates](docs/results/am4-sampled-drafting.json) include cooling. All 18 replies matched the previous build in the first test. The second compared both settings on the new build. Adaptive drafting was faster in 11 of 12 pairs with identical replies. Setting a seed selects GPU-only experts for sampling and can be slower than leaving it unset.
 
 ## Concurrency and always-on serving
 
