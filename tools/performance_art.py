@@ -35,19 +35,8 @@ def measurements():
     return n['source'], rows, median(bursts)
 
 
-# Draw the title and numeric displays without relying on a downloaded font.
-# Each glyph occupies a 10 by 14 grid, with 1-unit stepped corners.
+# Each digit occupies a 10 by 14 grid with stepped corners.
 GLYPHS = {
-    'B': 'M0 0H9V1H10V6H9V8H10V13H9V14H0ZM3 3V6H7V3ZM3 8V11H7V8Z',
-    'E': 'M0 0H10V3H3V5.5H9V8.5H3V11H10V14H0Z',
-    'N': 'M0 0H3V3H4V5H5V7H6V9H7V0H10V14H7V13H6V11H5V9H4V7H3V14H0Z',
-    'C': 'M1 0H10V3H3V11H10V14H1V13H0V1H1Z',
-    'H': 'M0 0H3V5.5H7V0H10V14H7V8.5H3V14H0Z',
-    'M': 'M0 0H3V2H4V4H6V2H7V0H10V14H7V6H6V9H4V6H3V14H0Z',
-    'A': 'M1 0H9V1H10V14H7V9H3V14H0V1H1ZM3 3V6H7V3Z',
-    'R': 'M0 0H9V1H10V8H8V10H9V12H10V14H7V12H6V10H5V9H3V14H0ZM3 3V6H7V3Z',
-    'K': 'M0 0H3V5H5V3H6V1H7V0H10V2H9V4H8V6H7V8H8V10H9V12H10V14H7V13H6V11H5V9H3V14H0Z',
-    'S': 'M1 0H10V3H3V5.5H9V6.5H10V13H9V14H0V11H7V8.5H1V7.5H0V1H1Z',
     '0': 'M1 0H9V1H10V13H9V14H1V13H0V1H1ZM3 3V11H7V3Z',
     '1': 'M4 0H7V11H10V14H1V11H4V4H1V2H3V1H4Z',
     '2': 'M0 0H9V1H10V7.5H9V8.5H3V11H10V14H0V6.5H1V5.5H7V3H0Z',
@@ -107,7 +96,6 @@ def render(version, rows, burst, mobile):
         ))
     desc.append(f'NemoChonk, eight clients combined including prefill, {burst:.1f} tokens/s.')
     glyphs = '\n'.join(f'<path id="g{GLYPH_IDS.get(c, c)}" d="{d}"/>' for c, d in GLYPHS.items())
-    headline = display('BENCHMARKS', 0, 0, 3.8, 'inherit')
     table = compact(version, burst) if mobile else wide(version, burst)
     return f'''<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
      width="{width * size:g}" height="{height * size:g}" viewBox="0 0 {width} {height}"
@@ -131,9 +119,6 @@ def render(version, rows, burst, mobile):
   }}
 </style>
 <defs>
-<linearGradient id="top" x2="0" y2="1">
- <stop stop-color="#ff9953"/><stop offset="1" stop-color="#ff481a"/>
-</linearGradient>
 <linearGradient id="spark">
  <stop stop-color="#ff481a" stop-opacity="0"/><stop offset=".75" stop-color="#ffc579"/>
  <stop offset="1" stop-color="#ff632d" stop-opacity="0"/>
@@ -154,11 +139,21 @@ def render(version, rows, burst, mobile):
  <use xlink:href="#arrow" x="288" fill="#ffa35c"/>
  <rect class="pulse" opacity="0" width="128" height="96" fill="url(#spark)"/>
 </g>
-<g id="headline">{headline}</g>
-<g id="heading">
- <use xlink:href="#headline" x="6" y="6" fill="#64250e" stroke="#64250e" stroke-width=".45"/>
- <use xlink:href="#headline" x="3" y="3" fill="#b33310"/>
- <use xlink:href="#headline" fill="url(#top)"/>
+<!-- The e, n and m outlines and 124-unit spacing come from moeon-angular.svg. -->
+<g id="heading" transform="translate(-4 13) scale(.38)" fill="#f7f6f1">
+ <title>benchmarks</title>
+ <path d="M11 112V-34H40V11L51 0H93L113 20V92L93 112ZM40 33V86H80L84 82V31L80 27H46Z"/>
+ <path transform="translate(124)" d="M31 0H93L113 20V67H40V83L44 87H80L84 83V79H113V92L93 112H31L11 92V20ZM40 44H84V29L80 25H44L40 29Z"/>
+ <path transform="translate(248)" d="M11 112V0H40V11L51 0H93L113 20V112H84V31L80 27H46L40 33V112Z"/>
+ <path transform="translate(372)" d="M31 0H93L113 20V44H84V30L80 26H44L40 30V82L44 86H80L84 82V68H113V92L93 112H31L11 92V20Z"/>
+ <path transform="translate(496)" d="M11 112V-34H40V11L51 0H93L113 20V112H84V31L80 27H46L40 33V112Z"/>
+ <g fill="#ff481a">
+  <path transform="translate(620)" d="M5 112V0H30V10L40 0H55L65 10L75 0H103L119 16V112H93V27H75V112H49V27H31V112Z"/>
+  <path transform="translate(744)" d="M31 0H93L113 20V112H84V101L73 112H31L11 92V64L31 44H84V29L80 25H44L40 29V33H11V20ZM40 71V83L44 87H78L84 81V67H44Z"/>
+  <path transform="translate(868)" d="M11 112V0H40V11L51 0H93L113 20V53H84V31L80 27H46L40 33V112Z"/>
+  <path transform="translate(992)" d="M11 112V-34H40V43H52L81 0H115L76 54L116 112H81L52 69H40V112Z"/>
+  <path transform="translate(1116)" d="M31 0H93L113 20V34H84V29L80 25H44L40 29V40L44 44H93L113 64V92L93 112H31L11 92V78H40V83L44 87H80L84 83V72L80 68H31L11 48V20Z"/>
+ </g>
 </g>
 <g id="nemo" transform="scale(4)">
  <path fill="#ffd24a" d="M1 0H2V1H1ZM5 0H6V1H5Z"/>

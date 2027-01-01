@@ -20,9 +20,6 @@
   }
 </style>
 <defs>
-<linearGradient id="top" x2="0" y2="1">
- <stop stop-color="#ff9953"/><stop offset="1" stop-color="#ff481a"/>
-</linearGradient>
 <linearGradient id="spark">
  <stop stop-color="#ff481a" stop-opacity="0"/><stop offset=".75" stop-color="#ffc579"/>
  <stop offset="1" stop-color="#ff632d" stop-opacity="0"/>
@@ -43,11 +40,21 @@
  <use xlink:href="#arrow" x="288" fill="#ffa35c"/>
  <rect class="pulse" opacity="0" width="128" height="96" fill="url(#spark)"/>
 </g>
-<g id="headline"><g fill="inherit" transform="translate(0 0) scale(3.8)"><title>BENCHMARKS</title><use x="0" xlink:href="#gB"/><use x="12" xlink:href="#gE"/><use x="24" xlink:href="#gN"/><use x="36" xlink:href="#gC"/><use x="48" xlink:href="#gH"/><use x="60" xlink:href="#gM"/><use x="72" xlink:href="#gA"/><use x="84" xlink:href="#gR"/><use x="96" xlink:href="#gK"/><use x="108" xlink:href="#gS"/></g></g>
-<g id="heading">
- <use xlink:href="#headline" x="6" y="6" fill="#64250e" stroke="#64250e" stroke-width=".45"/>
- <use xlink:href="#headline" x="3" y="3" fill="#b33310"/>
- <use xlink:href="#headline" fill="url(#top)"/>
+<!-- The e, n and m outlines and 124-unit spacing come from moeon-angular.svg. -->
+<g id="heading" transform="translate(-4 13) scale(.38)" fill="#f7f6f1">
+ <title>benchmarks</title>
+ <path d="M11 112V-34H40V11L51 0H93L113 20V92L93 112ZM40 33V86H80L84 82V31L80 27H46Z"/>
+ <path transform="translate(124)" d="M31 0H93L113 20V67H40V83L44 87H80L84 83V79H113V92L93 112H31L11 92V20ZM40 44H84V29L80 25H44L40 29Z"/>
+ <path transform="translate(248)" d="M11 112V0H40V11L51 0H93L113 20V112H84V31L80 27H46L40 33V112Z"/>
+ <path transform="translate(372)" d="M31 0H93L113 20V44H84V30L80 26H44L40 30V82L44 86H80L84 82V68H113V92L93 112H31L11 92V20Z"/>
+ <path transform="translate(496)" d="M11 112V-34H40V11L51 0H93L113 20V112H84V31L80 27H46L40 33V112Z"/>
+ <g fill="#ff481a">
+  <path transform="translate(620)" d="M5 112V0H30V10L40 0H55L65 10L75 0H103L119 16V112H93V27H75V112H49V27H31V112Z"/>
+  <path transform="translate(744)" d="M31 0H93L113 20V112H84V101L73 112H31L11 92V64L31 44H84V29L80 25H44L40 29V33H11V20ZM40 71V83L44 87H78L84 81V67H44Z"/>
+  <path transform="translate(868)" d="M11 112V0H40V11L51 0H93L113 20V53H84V31L80 27H46L40 33V112Z"/>
+  <path transform="translate(992)" d="M11 112V-34H40V43H52L81 0H115L76 54L116 112H81L52 69H40V112Z"/>
+  <path transform="translate(1116)" d="M31 0H93L113 20V34H84V29L80 25H44L40 29V40L44 44H93L113 64V92L93 112H31L11 92V78H40V83L44 87H80L84 83V72L80 68H31L11 48V20Z"/>
+ </g>
 </g>
 <g id="nemo" transform="scale(4)">
  <path fill="#ffd24a" d="M1 0H2V1H1ZM5 0H6V1H5Z"/>
@@ -62,16 +69,6 @@
  <use xlink:href="#arm" transform="rotate(240)"/>
 </g>
 <path id="eight" fill="#ff673b" d="M0 0h6v6H0zM9 0h6v6H9zM18 0h6v6H18zM27 0h6v6H27zM0 9h6v6H0zM9 9h6v6H9zM18 9h6v6H18zM27 9h6v6H27z"/>
-<path id="gB" d="M0 0H9V1H10V6H9V8H10V13H9V14H0ZM3 3V6H7V3ZM3 8V11H7V8Z"/>
-<path id="gE" d="M0 0H10V3H3V5.5H9V8.5H3V11H10V14H0Z"/>
-<path id="gN" d="M0 0H3V3H4V5H5V7H6V9H7V0H10V14H7V13H6V11H5V9H4V7H3V14H0Z"/>
-<path id="gC" d="M1 0H10V3H3V11H10V14H1V13H0V1H1Z"/>
-<path id="gH" d="M0 0H3V5.5H7V0H10V14H7V8.5H3V14H0Z"/>
-<path id="gM" d="M0 0H3V2H4V4H6V2H7V0H10V14H7V6H6V9H4V6H3V14H0Z"/>
-<path id="gA" d="M1 0H9V1H10V14H7V9H3V14H0V1H1ZM3 3V6H7V3Z"/>
-<path id="gR" d="M0 0H9V1H10V8H8V10H9V12H10V14H7V12H6V10H5V9H3V14H0ZM3 3V6H7V3Z"/>
-<path id="gK" d="M0 0H3V5H5V3H6V1H7V0H10V2H9V4H8V6H7V8H8V10H9V12H10V14H7V13H6V11H5V9H3V14H0Z"/>
-<path id="gS" d="M1 0H10V3H3V5.5H9V6.5H10V13H9V14H0V11H7V8.5H1V7.5H0V1H1Z"/>
 <path id="g0" d="M1 0H9V1H10V13H9V14H1V13H0V1H1ZM3 3V11H7V3Z"/>
 <path id="g1" d="M4 0H7V11H10V14H1V11H4V4H1V2H3V1H4Z"/>
 <path id="g2" d="M0 0H9V1H10V7.5H9V8.5H3V11H10V14H0V6.5H1V5.5H7V3H0Z"/>
