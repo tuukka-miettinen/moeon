@@ -13,14 +13,10 @@ Each process serves one checkpoint at `http://127.0.0.1:8080/v1` by default (`mo
 | [NemoChonk Uncensored](docs/setup.md#get-the-model) · MXFP4_MOE | `moeon` | `nemochonk` | RX 7900 XTX + 50+ GiB RAM | Up to 8 |
 | [Original NemoChonk](docs/setup.md#original-nemochonk) · MXFP4_MOE | `moeon --model nemochonk-original` | `nemochonk` | RX 7900 XTX + 50+ GiB RAM | Up to 8 |
 | [Qwen4 35B A3B](docs/qwen4.md#build-and-weights) · UD-Q4_K_XL (experimental) | `moeon --model qwen4` | `qwen4-35b-a3b` | RX 7900 XTX + ~23 GiB RAM (or CPU) | 1 |
-| [Qwen3.8 Flash Next](docs/flash.md#run-qwen38) · UD-Q3_K_XL (experimental) | `moeon --model qwen3.8fn` | `qwen3.8fn` | CPU or CPU + RX 7900 XTX | 1 |
-| [Agnes 3.1 Pro](docs/flash.md#run-agnes-31-pro) · 67G mixed 3-bit (experimental) | `moeon --model agnes-3.1-pro` | `agnes-3.1-pro` | CPU or CPU + RX 7900 XTX | 1 |
 
 **NemoChonk** runs a 49.7 GiB Uncensored checkpoint by splitting routed experts between VRAM and system RAM. On Linux, the [AM4 launcher](docs/setup.md#start-the-server) enables [lossless packing of expert scales](docs/optimizations.md#placement-and-cpu-work), saving 896 MiB of pinned system RAM on both tested checkpoints. [Pi and Hermes](docs/agents.md) (or any OpenAI-compatible coding agent) can share the server and reuse conversation history up to **1,048,576 tokens** with [KV spill enabled](docs/setup.md#retaining-a-million-token-conversation). Linux users can run `moeon vibe` or `moeon vibe --model nemochonk-original` to add about 3,700 tokens of [Vibe coding instructions](docs/setup.md#vibe-coding-prompt) for every client.
 
 **Qwen4** uses its embedded draft head and can reuse the previous prompt when you continue a conversation. With one client and the tested UD-Q4_K_XL weights, it decoded at a median **236 tok/s** after 5,551 input tokens and **227 tok/s** after 22,196. The [Qwen4 guide](docs/qwen4.md) includes verified weight hashes, BF16 projector setup and [benchmarks against Pyroclast and llama.cpp](docs/qwen4.md#measured-performance).
-
-**Qwen3.8FN and Agnes** serve text only. Build from the current source for these models. Both start on CPU by default. Add `--gpu --hot 128` for [mixed CPU and Radeon inference](docs/flash.md#memory-and-placement). Qwen3.8FN can [reuse the last conversation](docs/flash.md#qwen38fn-prompt-reuse) for faster follow-ups.
 
 Unless noted otherwise, the benchmarks, concurrency, thermal and accuracy sections below cover **NemoChonk on Linux**.
 
