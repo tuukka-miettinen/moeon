@@ -578,6 +578,86 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a complete Qwen3.8FN checkpoint in MOEON_FLASH_MODEL"]
+    fn flash_next_prompt_reuse_matches_fresh_logits() -> Result<()> {
+        let root = std::env::var("MOEON_FLASH_MODEL")?;
+        let cp = Checkpoint::open(Path::new(&root), Family::FlashNext)?;
+        let gpu = std::env::var("MOEON_FLASH_GPU").as_deref() == Ok("1");
+        let hot = std::env::var("MOEON_FLASH_HOT").map_or(Ok(0), |n| n.parse())?;
+        let pin = std::env::var("MOEON_FLASH_PIN").map_or(Ok(0), |n| n.parse())?;
+        let mut s = cp.session_with_pinned(gpu, hot, pin)?;
+        let ids = cp.tokenizer.encode("The capital of Finland is");
+        assert_eq!(ids.len(), 5); // one pooled group and a partial group
+        let answer = cp.tokenizer.encode(" Helsinki, which");
+        let mut follow = ids.clone();
+        follow.extend_from_slice(&answer);
+        follow.extend_from_slice(&[369, 1048]);
+        let mut edited = follow.clone();
+        edited[ids.len()] = 1234;
+        let compare = |a: &[f32], b: &[f32]| {
+            assert_eq!(a.len(), VOCAB);
+            assert!(
+                a.iter()
+                    .map(|x| x.to_bits())
+                    .eq(b.iter().map(|x| x.to_bits()))
+            );
+        };
+        let mut prefill = |tokens: &[u32]| -> Result<(Vec<f32>, usize)> {
+            Ok(s.prefill_chat(tokens, || false)?.unwrap())
+        };
+        let (original, cold) = prefill(&ids)?;
+        assert_eq!(cold, 0);
+        let (fresh_follow, _) = prefill(&follow)?;
+        let (fresh_edit, _) = prefill(&edited)?;
+        let fresh_next = s.step(1234, true)?;
+        assert!(!s.enable_prompt_cache(1));
+        assert!(s.enable_prompt_cache(128));
+        let (initial, cached) = s.prefill_chat(&ids, || false)?.unwrap();
+        assert_eq!(cached, 0);
+        compare(&initial, &original);
+        s.forward(&answer, false)?;
+        let (retry, cached) = s.prefill_chat(&ids, || false)?.unwrap();
+        assert_eq!(cached, ids.len());
+        compare(&retry, &original);
+        for &id in &answer {
+            s.step(id, true)?;
+        }
+        let (extended, cached) = s.prefill_chat(&follow, || false)?.unwrap();
+        assert_eq!(cached, ids.len() + answer.len());
+        compare(&extended, &fresh_follow);
+
+        // A shorter prompt needs a reset. Cancel during the next prefill,
+        // after at least one full batch has overwritten the active state.
+        let (_, cached) = s.prefill_chat(&ids, || false)?.unwrap();
+        assert_eq!(cached, 0);
+        let mut longer = ids.clone();
+        longer.extend([123; BATCH + 1]);
+        let calls = std::cell::Cell::new(0);
+        assert!(
+            s.prefill_chat(&longer, || {
+                calls.set(calls.get() + 1);
+                calls.get() == 3
+            })?
+            .is_none()
+        );
+        assert_eq!(s.position(), ids.len() + BATCH);
+        let (retry, cached) = s.prefill_chat(&ids, || false)?.unwrap();
+        assert_eq!(cached, ids.len());
+        compare(&retry, &original);
+        s.forward(&answer, true)?;
+        let (changed, cached) = s.prefill_chat(&edited, || false)?.unwrap();
+        assert_eq!(cached, ids.len());
+        compare(&changed, &fresh_edit);
+        compare(&s.step(1234, true)?, &fresh_next);
+        assert!(s.step(VOCAB as u32, true).is_err());
+        assert_eq!(s.position(), 0);
+        assert_eq!(s.prefill_chat(&edited, || false)?.unwrap().1, 0);
+        assert!(!s.enable_prompt_cache(0));
+        assert_eq!(s.prefill_chat(&edited, || false)?.unwrap().1, 0);
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires a complete checkpoint in MOEON_FLASH_MODEL"]
     fn batch_and_serial_logits_agree() -> Result<()> {
         let root = std::env::var("MOEON_FLASH_MODEL")?;

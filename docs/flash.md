@@ -65,10 +65,28 @@ curl -sS http://127.0.0.1:8081/v1/chat/completions \
   -d '{"model":"qwen3.8fn","messages":[{"role":"user","content":"Reply with the word hello."}],"temperature":0,"max_tokens":16}'
 ```
 
-- The server provides `/health`, `/stats`, `/status`, `/v1/models` and `/v1/chat/completions`. It runs one request at a time with a bounded queue and resets conversation history between requests.
+- The server provides `/health`, `/stats`, `/status`, `/v1/models` and `/v1/chat/completions`. It runs one request at a time with a bounded queue. Send the full message history on every request.
 - Supply an optional initial system message and user or assistant turns ending in a user message. The API accepts strings or arrays of text parts, SSE streaming, stop strings, seed, temperature, top-k, top-p and min-p. Thinking can be enabled using `"reasoning_effort":"medium"`. Assistant history can include `reasoning_content`. Set `chat_template_kwargs.preserve_thinking` to false to omit prior reasoning.
-- Only text is implemented here. Tool calls, vision, concurrent decoding, arbitrary prompt caching, KV spill, expert profiles and speculative decoding remain specific to the NemoChonk path. An optional MTP layer in the checkpoint is excluded from trunk inference.
+- This text path does not support tools, images, concurrent decoding, KV spill, expert profiles or speculative decoding. An optional MTP layer in the checkpoint is excluded from trunk inference.
 - Prompt batches contain up to 16 tokens. KV history grows with the input. The maximum in model metadata describes the architecture. Long-window performance and accuracy have not been established for these models.
+
+### Qwen3.8FN prompt reuse
+
+The CPU and Radeon servers can reuse the last conversation by default. A follow-up whose token IDs match the live conversation skips the already evaluated prompt and reply. If only the last prompt matches, Moeon restores its recurrent state and evaluates the new suffix. An exact retry can use the saved prompt scores and sample a new reply. Changing an earlier message, shortening the prompt or restarting the server causes a fresh evaluation.
+
+The server keeps one snapshot in host RAM. It shares the active attention history and needs **115 MiB** of additional budget for recurrent state, scores and token IDs. The default `--cache-mib 1024` covers it. Below 115 MiB, Moeon evaluates each request from scratch. Use `--cache-mib 0` to turn off reuse, for example when unrelated clients share the server. The cache is shared across requests to this process and never written to a cache file.
+
+Check `usage.prompt_tokens_details.cached_tokens` or `timings.cache_n`. The total input length is `timings.prompt_n + timings.cache_n`. For streaming, set `"stream_options":{"include_usage":true}` to receive usage in the final event.
+
+On the Ryzen 7 5700X and RX 7900 XTX, the follow-up reached its first text **2.9× faster**. These are medians of three warmed, single-client streaming runs per build using UD-Q3_K_XL, eight Rayon threads, `--context 8192 --gpu --hot 128` and greedy sampling. Time to first text excludes the initial role-only event.
+
+| Request | Tokens reused | First text before | First text with reuse |
+|---|---:|---:|---:|
+| New chat | 0 of 46 | 2.507 s | 2.517 s |
+| Follow-up | 49 of 74 | 4.018 s | 1.373 s |
+| Exact retry of follow-up | 74 of 74 | 4.022 s | 0.011 s |
+
+The follow-up evaluated 25 new tokens. Prefill throughput for evaluated tokens was 18.42 tok/s before and 18.22 tok/s with reuse. Decode was 7.63 and 7.68 tok/s respectively. The gain comes from skipping repeated work. These short exchanges do not establish long-context throughput. See the [prompts, settings and individual timings](results/am4-qwen38fn-prompt-reuse.json).
 
 ## Run Agnes 3.1 Pro
 
@@ -128,6 +146,7 @@ The full UD-Q3_K_XL test used the four SHA-256 verified files at the revision ab
 - On a Ryzen 7 5700X and RX 7900 XTX, the CPU, `--gpu` and `--gpu --hot 160` produced identical 16-token greedy continuations of `The capital of Finland is`, starting with ` Helsinki`. On this short prompt, a warmed dense-only run decoded 5.71 tokens/s and a run with 160 resident experts per layer decoded 6.08 tokens/s. These are single-run checks with eight Rayon threads. Disk cache state affects results.
 - On the same 21 input positions, CPU and Radeon with 160 resident experts matched all top-1 choices from llama.cpp b13762 CPU with FP32 KV. An FP64 replay of the same model equations with FP32 dequantized weights also agreed on all 21 choices. This short comparison does not establish accuracy on long prompts.
 - Both CPU and Radeon passed the serial versus batched replay, answered `12+30` with `42` and passed streaming, non-streaming and stop-string checks. CPU tests also covered multi-turn chat and cancellation.
+- On CPU and on Radeon with 128 resident experts per layer, prompt reuse matched all 248,320 logits bit for bit against fresh evaluation on the same backend. The test covered retrying a prompt, continuing a reply, editing the reply, cancelling a partially evaluated follow-up and comparing the next step after restoration.
 
 Run the hardware checks only on a free supported card. The replay compares all final logits bit for bit between serial and batched evaluation on the same backend. Set `MOEON_FLASH_GPU=1` and optionally `MOEON_FLASH_HOT=128` for the Radeon replay.
 
@@ -135,6 +154,8 @@ Run the hardware checks only on a free supported card. The replay compares all f
 cargo test --locked -p moeon-core --lib flash::
 MOEON_FLASH_MODEL="$model" MOEON_FLASH_FAMILY=qwen3.8fn \
   cargo test --release --locked -p moeon-core --lib batch_and_serial_logits_agree -- --ignored
+MOEON_FLASH_MODEL="$model" \
+  cargo test --release --locked -p moeon-core --lib flash_next_prompt_reuse_matches_fresh_logits -- --ignored
 cargo test --release --locked -p moeon-core --lib flash::gpu:: -- --ignored --test-threads=1
 ```
 

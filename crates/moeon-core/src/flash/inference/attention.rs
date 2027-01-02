@@ -25,6 +25,23 @@ pub(super) struct SparseCache {
 }
 
 impl Cache {
+    // DeltaNet overwrites its entire state. Sparse attention only overwrites
+    // the partial group, so the per-token keys, values and index can be shared.
+    pub(super) fn recurrent(&mut self) -> [&mut [f32]; 2] {
+        match self {
+            Self::Delta(s) => [&mut s.conv.data, &mut s.state],
+            Self::Sparse(s) => [&mut s.pending, &mut []],
+        }
+    }
+
+    pub(super) fn truncate(&mut self, tokens: usize) {
+        if let Self::Sparse(s) = self {
+            s.keys.truncate(tokens * KV_HEADS * HEAD);
+            s.values.truncate(tokens * KV_HEADS * HEAD);
+            s.pooled.truncate(tokens / GROUP * LINEAR);
+        }
+    }
+
     pub fn new(layer: &Attention<'_>) -> Self {
         match layer {
             Attention::Delta(d) => Self::Delta(DeltaCache {
@@ -293,6 +310,70 @@ impl Sparse<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prompt_restores_recurrent_state_and_truncates_sparse_history_in_place() {
+        use super::super::{History, prompt::Prompt};
+        let tokens = [1, 2, 3, 4, 5];
+        let rows = tokens.len() * KV_HEADS * HEAD;
+        let mut history = History {
+            position: tokens.len(),
+            previous: [5, 4],
+            ple: Convolution::new(1, 3),
+            cache: vec![
+                Cache::Delta(DeltaCache {
+                    conv: Convolution::new(2, 1),
+                    state: vec![0.; 8],
+                }),
+                Cache::Sparse(SparseCache {
+                    keys: vec![1.; rows],
+                    values: vec![2.; rows],
+                    pooled: vec![3.; LINEAR],
+                    pending: vec![0.; LINEAR],
+                }),
+            ],
+        };
+        assert!(Prompt::new(&mut history, 16, 0).is_none());
+        let mut prompt = Prompt::new(&mut history, 16, 1).unwrap();
+        assert!(!prompt.resume(&mut history, &tokens));
+        for (i, data) in history.recurrent().enumerate() {
+            data.fill((i + 1) as f32);
+        }
+        prompt.save(&mut history, &tokens, &[3., 1.]);
+        for data in history.recurrent() {
+            data.fill(-1.);
+        }
+        history.previous = [8, 7];
+        history.position = 8;
+        let Cache::Sparse(s) = &mut history.cache[1] else {
+            unreachable!()
+        };
+        s.keys.resize(8 * KV_HEADS * HEAD, -1.);
+        s.values.resize(8 * KV_HEADS * HEAD, -1.);
+        s.pooled.resize(2 * LINEAR, -1.);
+        let ptr = s.keys.as_ptr();
+        prompt.extend(&[6, 7, 8], history.position);
+        assert!(!prompt.resume(&mut history, &[1, 2, 3, 4]));
+        assert!(!prompt.resume(&mut history, &[1, 2, 3, 4, 9]));
+        assert!(prompt.resume(&mut history, &[1, 2, 3, 4, 5, 6, 7, 8, 9]));
+        assert_eq!(history.position, 8);
+        assert!(prompt.resume(&mut history, &[1, 2, 3, 4, 5, 6, 9]));
+        assert_eq!(history.position, 5);
+        assert_eq!(history.previous, [5, 4]);
+        for (i, data) in history.recurrent().enumerate() {
+            assert!(data.iter().all(|&x| x == (i + 1) as f32));
+        }
+        let Cache::Sparse(s) = &history.cache[1] else {
+            unreachable!()
+        };
+        assert_eq!(s.keys.as_ptr(), ptr);
+        assert_eq!(s.keys, vec![1.; rows]);
+        assert_eq!(s.values, vec![2.; rows]);
+        assert_eq!(s.pooled, vec![3.; LINEAR]);
+        assert_eq!(prompt.logits(), [3., 1.]);
+        prompt.clear();
+        assert!(!prompt.resume(&mut history, &tokens));
+    }
 
     #[test]
     fn delta_reads_decayed_state_before_writing() {

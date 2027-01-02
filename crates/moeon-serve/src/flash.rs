@@ -37,8 +37,16 @@ use tokio::sync::{mpsc, oneshot};
 
 #[derive(Clone, Copy)]
 pub enum Backend {
-    Reference { gpu: bool, hot: usize, pin: usize },
-    Qwen4 { mtp: bool, cache: bool },
+    Reference {
+        gpu: bool,
+        hot: usize,
+        pin: usize,
+        cache_mib: usize,
+    },
+    Qwen4 {
+        mtp: bool,
+        cache: bool,
+    },
 }
 
 enum Runner<'a> {
@@ -53,9 +61,20 @@ impl<'a> Runner<'a> {
         projector: Option<&std::path::Path>,
     ) -> Result<Self> {
         match backend {
-            Backend::Reference { gpu, hot, pin } => Ok(Self::Reference(Box::new(
-                cp.session_with_pinned(gpu, hot, pin)?,
-            ))),
+            Backend::Reference {
+                gpu,
+                hot,
+                pin,
+                cache_mib,
+            } => {
+                let mut model = cp.session_with_pinned(gpu, hot, pin)?;
+                if cache_mib > 0 && !model.enable_prompt_cache(cache_mib) {
+                    eprintln!(
+                        "Prompt cache unavailable within {cache_mib} MiB, evaluating each prompt in full"
+                    );
+                }
+                Ok(Self::Reference(Box::new(model)))
+            }
             Backend::Qwen4 { mtp, cache } => {
                 let mut model = qwen4::Session::open(cp, context, mtp)?;
                 if cache {

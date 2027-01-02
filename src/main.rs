@@ -10,6 +10,8 @@ use moeon_core::{
 };
 use std::path::PathBuf;
 
+const DEFAULT_CACHE_MIB: usize = 1024;
+
 #[derive(Parser)]
 #[command(version, about)]
 struct Cli {
@@ -58,7 +60,7 @@ struct ServeArgs {
     #[arg(long)]
     slots: Option<usize>,
     /// Prefix retention budget in MiB, including shared pages in spill RAM.
-    #[arg(long, default_value_t = 1024)]
+    #[arg(long, default_value_t = DEFAULT_CACHE_MIB)]
     cache_mib: usize,
     /// Write observed expert frequencies to a new .eprof file on Ctrl-C.
     #[arg(long)]
@@ -273,12 +275,13 @@ fn flash_backend(
     no_mtp: bool,
     hot: usize,
     pin: usize,
+    cache_mib: usize,
 ) -> Result<moeon_serve::flash::Backend> {
     use moeon_serve::flash::Backend;
     if family == Family::Qwen4 && !reference && hot == 0 && pin == 0 {
         return Ok(Backend::Qwen4 {
             mtp: !no_mtp,
-            cache: true,
+            cache: cache_mib >= 70,
         });
     }
     ensure!(!no_mtp, "--no-mtp requires the Qwen4 HIP backend");
@@ -286,7 +289,20 @@ fn flash_backend(
         !reference || family == Family::Qwen4,
         "--reference is for Qwen4 only"
     );
-    Ok(Backend::Reference { gpu, hot, pin })
+    ensure!(
+        family == Family::FlashNext || cache_mib == DEFAULT_CACHE_MIB,
+        "--cache-mib is supported by Qwen3.8FN and native Qwen4"
+    );
+    Ok(Backend::Reference {
+        gpu,
+        hot,
+        pin,
+        cache_mib: if family == Family::FlashNext {
+            cache_mib
+        } else {
+            0
+        },
+    })
 }
 
 fn serve(options: ServeArgs, vibe: bool) -> Result<()> {
@@ -322,10 +338,15 @@ fn serve(options: ServeArgs, vibe: bool) -> Result<()> {
             gpu || hot.unwrap_or(0) == 0,
             "--hot requires --gpu for Qwen or Agnes"
         );
-        let mut backend = flash_backend(family, gpu, reference, no_mtp, hot.unwrap_or(0), pin)?;
-        if let moeon_serve::flash::Backend::Qwen4 { cache, .. } = &mut backend {
-            *cache = cache_mib >= 70;
-        }
+        let backend = flash_backend(
+            family,
+            gpu,
+            reference,
+            no_mtp,
+            hot.unwrap_or(0),
+            pin,
+            cache_mib,
+        )?;
         let path = flash_path(family, model_dir)?;
         let native = matches!(backend, moeon_serve::flash::Backend::Qwen4 { .. });
         ensure!(
@@ -334,9 +355,8 @@ fn serve(options: ServeArgs, vibe: bool) -> Result<()> {
                 && profile_out.is_none()
                 && kv.kv_spill == 0
                 && kv.kv_window == 8
-                && batch == 2048
-                && (native || cache_mib == 1024),
-            "unsupported server options for this model (Qwen4 HIP accepts --mmproj and --cache-mib)"
+                && batch == 2048,
+            "unsupported server options for this model (only native Qwen4 accepts --mmproj)"
         );
         return runtime.block_on(moeon_serve::flash::serve(
             path.clone(),
@@ -416,7 +436,8 @@ fn main() -> Result<()> {
             use std::{io::IsTerminal, time::Instant};
             let family = Family::from_name(&model)
                 .context("run expects qwen3.8fn, agnes-3.1-pro or qwen4-35b-a3b")?;
-            let backend = flash_backend(family, gpu, reference, no_mtp, hot, pin)?;
+            let backend =
+                flash_backend(family, gpu, reference, no_mtp, hot, pin, DEFAULT_CACHE_MIB)?;
             let cp = Checkpoint::open(&flash_path(family, model_dir)?, family)?;
             let tok = &cp.tokenizer;
             let ids = if raw {
@@ -767,7 +788,7 @@ mod tests {
         ));
         assert!(!options.reference);
         let backend = |reference, no_mtp, hot| {
-            flash_backend(Family::Qwen4, hot != 0, reference, no_mtp, hot, 0)
+            flash_backend(Family::Qwen4, hot != 0, reference, no_mtp, hot, 0, 1024)
         };
         assert!(matches!(
             backend(false, false, 0),
@@ -793,7 +814,26 @@ mod tests {
             })
         ));
         assert!(backend(true, true, 0).is_err());
-        assert!(flash_backend(Family::AgnesPro, false, true, false, 0, 0).is_err());
+        assert!(flash_backend(Family::AgnesPro, false, true, false, 0, 0, 1024).is_err());
+    }
+
+    #[test]
+    fn flash_cache_budget_is_model_specific() {
+        use moeon_serve::flash::Backend;
+        let backend = |family, budget| flash_backend(family, false, false, false, 0, 0, budget);
+        for budget in [0, 128, 1024] {
+            assert!(matches!(backend(Family::FlashNext, budget),
+                Ok(Backend::Reference {cache_mib, ..}) if cache_mib == budget));
+        }
+        assert!(matches!(
+            backend(Family::Qwen4, 0),
+            Ok(Backend::Qwen4 { cache: false, .. })
+        ));
+        assert!(matches!(
+            backend(Family::AgnesPro, 1024),
+            Ok(Backend::Reference { cache_mib: 0, .. })
+        ));
+        assert!(backend(Family::AgnesPro, 128).is_err());
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! Stateful, causal text inference. One session owns all sequence history.
 mod attention;
+mod prompt;
 use super::{
     Checkpoint, Dimensions, EOS, EPS, Hashes, STREAMS, VOCAB,
     gpu::Projections,
@@ -8,6 +9,7 @@ use super::{
 };
 use anyhow::{Result, ensure};
 use attention::{Cache, Rotary};
+use prompt::Prompt;
 use rayon::prelude::*;
 
 pub struct Session<'a> {
@@ -19,7 +21,8 @@ pub struct Session<'a> {
     rotary: Rotary,
     history: History,
     fixed: Vec<u32>,
-    prefix: Option<History>,
+    fixed_snapshot: Option<History>,
+    prompt: Option<Prompt>,
 }
 
 // Everything needed to resume a causal sequence at a batch boundary.
@@ -71,7 +74,8 @@ impl Checkpoint {
                 position: 0,
             },
             fixed: self.tokenizer.fixed_prefix(),
-            prefix: None,
+            fixed_snapshot: None,
+            prompt: None,
         })
     }
 }
@@ -81,6 +85,9 @@ impl Session<'_> {
         self.history.position
     }
     pub fn reset(&mut self) {
+        if let Some(prompt) = &mut self.prompt {
+            prompt.clear();
+        }
         self.history.position = 0;
         self.history.previous = [EOS; 2];
         self.history.ple.data.fill(0.);
@@ -89,9 +96,8 @@ impl Session<'_> {
         }
     }
 
-    /// Start a fresh chat. Cache at most one fixed, model-supplied prefix,
-    /// never a caller's messages. A cancelled request returns None. On success
-    /// return the next-token scores and number of prompt tokens reused.
+    /// Return next-token scores and the number of verified prompt tokens reused,
+    /// or None on cancellation. Agnes only reuses its model-supplied prefix.
     pub fn prefill_chat(
         &mut self,
         ids: &[u32],
@@ -103,28 +109,43 @@ impl Session<'_> {
         );
         let n = self.fixed.len();
         let matched = n > 0 && ids.len() > n && ids.starts_with(&self.fixed);
-        if matched && let Some(prefix) = &self.prefix {
+        if let Some(prompt) = &mut self.prompt {
+            if cancelled() {
+                return Ok(None);
+            }
+            if !prompt.resume(&mut self.history, ids) {
+                self.reset();
+            } else if self.history.position == ids.len() {
+                return Ok(Some((prompt.logits(), ids.len())));
+            }
+        } else if matched && let Some(prefix) = &self.fixed_snapshot {
             self.history.clone_from(prefix);
         } else {
             self.reset();
         }
         let cached = self.position();
-        if matched && self.prefix.is_none() {
+        if matched && self.fixed_snapshot.is_none() {
             for chunk in ids[..n].chunks(super::BATCH) {
                 if cancelled() {
                     return Ok(None);
                 }
                 self.forward(chunk, false)?;
             }
-            self.prefix = Some(self.history.clone());
+            self.fixed_snapshot = Some(self.history.clone());
         }
         let mut chunks = ids[self.position()..].chunks(super::BATCH);
         let mut logits = Vec::new();
         while let Some(chunk) = chunks.next() {
             if cancelled() {
+                if let Some(prompt) = &mut self.prompt {
+                    prompt.discard_live();
+                }
                 return Ok(None);
             }
             logits = self.forward(chunk, chunks.len() == 0)?;
+        }
+        if let Some(prompt) = &mut self.prompt {
+            prompt.save(&mut self.history, ids, &logits);
         }
         Ok(Some((logits, cached)))
     }
@@ -138,6 +159,17 @@ impl Session<'_> {
     /// Apply up to BATCH consecutive tokens. Logits refer to the last
     /// token. Recurrent updates and KV insertion stay in causal order.
     pub fn forward(&mut self, ids: &[u32], logits: bool) -> Result<Vec<f32>> {
+        let result = self.evaluate(ids, logits);
+        if result.is_err() {
+            // A failed layer may already have mutated recurrent or sparse state.
+            self.reset();
+        } else if let Some(prompt) = &mut self.prompt {
+            prompt.extend(ids, self.history.position);
+        }
+        result
+    }
+
+    fn evaluate(&mut self, ids: &[u32], logits: bool) -> Result<Vec<f32>> {
         ensure!(
             (1..=super::BATCH).contains(&ids.len()),
             "invalid batch size"

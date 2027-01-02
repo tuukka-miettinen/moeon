@@ -1,0 +1,226 @@
+{
+  "checkpoint": {
+    "source": "unsloth/Qwen3.8-Flash-Next-GGUF",
+    "revision": "f5d175de2cf7f720d45d6064019a81fcf056e986",
+    "quant": "UD-Q3_K_XL"
+  },
+  "system": {
+    "cpu": "Ryzen 7 5700X",
+    "ram": "96 GiB DDR4-3200",
+    "gpu": "Radeon RX 7900 XTX 24 GiB",
+    "power_cap_w": 283
+  },
+  "protocol": {
+    "build": "cargo build --release --locked, Rust 1.99.1, Linux",
+    "command": "RAYON_NUM_THREADS=8 MOEON_CPU_PACING=1 MOEON_CPU_TARGET_C=85 MOEON_VRAM_C=83 MOEON_JUNCTION_C=90 MOEON_BLOCKING_SYNC=1 moeon serve qwen3.8fn --context 8192 --gpu --hot 128",
+    "client": "Single loopback HTTP client, /v1/chat/completions, stream true, stream_options.include_usage true, temperature 0, default thinking off",
+    "order": "Baseline then candidate, separate processes. One warm-up round discarded per process followed by three recorded rounds. Each round sent first, follow and retry in that order. The first prompt is shorter than the previous retry and starts fresh.",
+    "first": {
+      "user": "The release code is SPRUCE. Remember this for later. The build runs on Linux with eight worker threads. Keep your answers short. Reply with the release code only.",
+      "max_tokens": 8
+    },
+    "follow": {
+      "history": "First user turn and returned assistant text",
+      "user": "Count from one to twenty in digits separated by commas.",
+      "max_tokens": 16
+    },
+    "retry": "Repeat follow with the exact same messages and options.",
+    "metrics": "ttft_ms measures client time through the first nonempty content delta. prompt_n excludes cache_n. Prefill rate = 1000 * prompt_n / prompt_ms for nonzero prompt_n. Decode rate = 1000 * (predicted_n - 1) / predicted_ms."
+  },
+  "baseline_commit": "4a1d9cef14b075d400bf82daa7db37ee93a4be15",
+  "outputs": {
+    "first": "SPRUCE",
+    "follow": "1, 2, 3, 4, 5, 6",
+    "retry": "1, 2, 3, 4, 5, 6"
+  },
+  "baseline": {
+    "binary_sha256": "5f839524ccc4046c7f2dcebf744a70fdb379f7ba603dbabaafd8e1fc3085565d",
+    "rounds": [
+      {
+        "round": 1,
+        "task": "first",
+        "ttft_ms": 2484.096,
+        "prompt_n": 46,
+        "cache_n": 0,
+        "predicted_n": 4,
+        "prompt_ms": 2483.581,
+        "predicted_ms": 380.633
+      },
+      {
+        "round": 1,
+        "task": "follow",
+        "ttft_ms": 4018.1,
+        "prompt_n": 74,
+        "cache_n": 0,
+        "predicted_n": 16,
+        "prompt_ms": 4017.55,
+        "predicted_ms": 1965.768
+      },
+      {
+        "round": 1,
+        "task": "retry",
+        "ttft_ms": 4040.744,
+        "prompt_n": 74,
+        "cache_n": 0,
+        "predicted_n": 16,
+        "prompt_ms": 4040.179,
+        "predicted_ms": 1954.278
+      },
+      {
+        "round": 2,
+        "task": "first",
+        "ttft_ms": 2537.822,
+        "prompt_n": 46,
+        "cache_n": 0,
+        "predicted_n": 4,
+        "prompt_ms": 2537.268,
+        "predicted_ms": 387.588
+      },
+      {
+        "round": 2,
+        "task": "follow",
+        "ttft_ms": 4041.238,
+        "prompt_n": 74,
+        "cache_n": 0,
+        "predicted_n": 16,
+        "prompt_ms": 4040.7,
+        "predicted_ms": 1959.221
+      },
+      {
+        "round": 2,
+        "task": "retry",
+        "ttft_ms": 4008.383,
+        "prompt_n": 74,
+        "cache_n": 0,
+        "predicted_n": 16,
+        "prompt_ms": 4007.844,
+        "predicted_ms": 1936.142
+      },
+      {
+        "round": 3,
+        "task": "first",
+        "ttft_ms": 2506.631,
+        "prompt_n": 46,
+        "cache_n": 0,
+        "predicted_n": 4,
+        "prompt_ms": 2506.114,
+        "predicted_ms": 391.507
+      },
+      {
+        "round": 3,
+        "task": "follow",
+        "ttft_ms": 4006.083,
+        "prompt_n": 74,
+        "cache_n": 0,
+        "predicted_n": 16,
+        "prompt_ms": 4005.529,
+        "predicted_ms": 1965.123
+      },
+      {
+        "round": 3,
+        "task": "retry",
+        "ttft_ms": 4021.875,
+        "prompt_n": 74,
+        "cache_n": 0,
+        "predicted_n": 16,
+        "prompt_ms": 4021.328,
+        "predicted_ms": 1968.985
+      }
+    ]
+  },
+  "candidate": {
+    "binary_sha256": "880121a6a332175c980d4941b0bb98c3fd72eb6870724dff35327b23870b7dd6",
+    "rounds": [
+      {
+        "round": 1,
+        "task": "first",
+        "ttft_ms": 2516.89,
+        "prompt_n": 46,
+        "cache_n": 0,
+        "predicted_n": 4,
+        "prompt_ms": 2516.354,
+        "predicted_ms": 393.006
+      },
+      {
+        "round": 1,
+        "task": "follow",
+        "ttft_ms": 1398.706,
+        "prompt_n": 25,
+        "cache_n": 49,
+        "predicted_n": 16,
+        "prompt_ms": 1398.186,
+        "predicted_ms": 1946.609
+      },
+      {
+        "round": 1,
+        "task": "retry",
+        "ttft_ms": 10.928,
+        "prompt_n": 0,
+        "cache_n": 74,
+        "predicted_n": 16,
+        "prompt_ms": 10.491,
+        "predicted_ms": 1960.809
+      },
+      {
+        "round": 2,
+        "task": "first",
+        "ttft_ms": 2522.525,
+        "prompt_n": 46,
+        "cache_n": 0,
+        "predicted_n": 4,
+        "prompt_ms": 2522.03,
+        "predicted_ms": 390.258
+      },
+      {
+        "round": 2,
+        "task": "follow",
+        "ttft_ms": 1364.157,
+        "prompt_n": 25,
+        "cache_n": 49,
+        "predicted_n": 16,
+        "prompt_ms": 1363.62,
+        "predicted_ms": 1960.466
+      },
+      {
+        "round": 2,
+        "task": "retry",
+        "ttft_ms": 10.931,
+        "prompt_n": 0,
+        "cache_n": 74,
+        "predicted_n": 16,
+        "prompt_ms": 10.48,
+        "predicted_ms": 1948.289
+      },
+      {
+        "round": 3,
+        "task": "first",
+        "ttft_ms": 2511.921,
+        "prompt_n": 46,
+        "cache_n": 0,
+        "predicted_n": 4,
+        "prompt_ms": 2511.403,
+        "predicted_ms": 396.075
+      },
+      {
+        "round": 3,
+        "task": "follow",
+        "ttft_ms": 1372.749,
+        "prompt_n": 25,
+        "cache_n": 49,
+        "predicted_n": 16,
+        "prompt_ms": 1372.217,
+        "predicted_ms": 1952.163
+      },
+      {
+        "round": 3,
+        "task": "retry",
+        "ttft_ms": 12.081,
+        "prompt_n": 0,
+        "cache_n": 74,
+        "predicted_n": 16,
+        "prompt_ms": 11.618,
+        "predicted_ms": 1952.04
+      }
+    ]
+  }
+}
