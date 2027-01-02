@@ -1,6 +1,6 @@
 ![Moeon](docs/figures/moeon-angular.svg)
 
-**Moeon is an OpenAI-compatible (`/v1/chat/completions`) Rust inference server for coding agents on a single 24 GiB Radeon RX 7900 XTX.** It runs [NemoChonk Nano 95B A7B](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) and [Qwen4 35B A3B](docs/qwen4.md) with streamed replies, tool calls and screenshots via a vision projector. [Windows 11 support is experimental](#windows-11).
+**Moeon is an OpenAI-compatible (`/v1/chat/completions`) Rust inference server for coding agents, designed to run 24/7 on a Linux home server and tuned for best performance on the AM4 platform with a single 24 GiB Radeon RX 7900 XTX.** It runs [NemoChonk Nano 95B A7B](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) and [Qwen4 35B A3B](docs/qwen4.md) with streamed replies, tool calls and screenshots via a vision projector. [Windows 11 support is experimental](#windows-11).
 
 [Latest release](https://github.com/tuukka-miettinen/moeon/releases/latest) · [Changelog](CHANGELOG.md) · [Linux quick start](#quick-start) · [Windows 11](#windows-11) · [Benchmarks](#speed-on-am4) · [Accuracy](#numerical-accuracy) · [24/7 service](#running-247-on-linux) · [Design](docs/design.md)
 
