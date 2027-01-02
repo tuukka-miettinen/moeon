@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.4.0
+
+- [Pi and other coding agents](docs/agents.md#nemochonk-tool-use-on-am4) can reuse more of a prompt after an edit. NemoChonk can also propose longer spans of tool arguments and verify them in one pass. With the tool changes alone, Pi completed three edits, four image reads and a recall question in a median of 4.79 seconds, down from 5.52.
+- [NemoChonk on AM4](docs/performance.md#nemochonk-in-v040) sends fewer bytes per group during prefill. During decode, it overlaps transfers with shared expert work and reuses hidden states and attention addresses on the GPU. Median decode reached 166.5 tok/s at 4K and 161.1 tok/s at 16K on the RX 7900 XTX.
+- [Windows 11 x64 support](README.md#windows-11) is experimental for NemoChonk and Qwen4. The performance tables use Linux.
+
 ## v0.3.0
 
 - Serve [Qwen4 35B A3B](docs/qwen4.md) with `moeon --model qwen4` and the Unsloth UD-Q4_K_XL weights. This experimental backend handles one active request at a time. It supports the embedded draft head, prompt reuse, streamed replies, tool calls and image input with the BF16 projector. Clients use `qwen4-35b-a3b`.

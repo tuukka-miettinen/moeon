@@ -92,7 +92,7 @@ The two simulated agents read a Python fixture, make an edit, receive a failing 
 
 ### NemoChonk tool use on AM4
 
-[Paired measurements](results/am4-nemochonk-tool-loops.json) compare [`6df6385`](https://github.com/tuukka-miettinen/moeon/commit/6df63853c740718f7e4e9024bd425f314c88cd94) with this build. The server now predicts more of a file edit, saves checkpoints where prompts diverge and retains more expert weights during short follow-ups. Both builds used the Uncensored MXFP4_MOE model, Q8_0 draft head and fast profile on a Ryzen 7 5700X and RX 7900 XTX. Times include cooling at the [service defaults](setup.md#thermal-management) of 86 °C for large prefills and 90 °C for decode.
+[Paired measurements](results/am4-nemochonk-tool-loops.json) compare [`6df6385`](https://github.com/tuukka-miettinen/moeon/commit/6df63853c740718f7e4e9024bd425f314c88cd94) with the [tool optimizations in `78cb9e8`](https://github.com/tuukka-miettinen/moeon/commit/78cb9e8b7e56cf5abed1facaf8a7115ece67dc6c), before the additional GPU changes in v0.4.0. The updated server predicts more of a file edit, saves checkpoints where prompts diverge and retains more expert weights during short follow-ups. Both builds used the Uncensored MXFP4_MOE model, Q8_0 draft head and fast profile on a Ryzen 7 5700X and RX 7900 XTX. Times include cooling at the [service defaults](setup.md#thermal-management) of 86 °C for large prefills and 90 °C for decode.
 
 | Task | `6df6385` | Updated | Time change |
 | --- | ---: | ---: | ---: |

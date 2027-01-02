@@ -4,7 +4,7 @@ These measurements identify the tested revisions and workloads. The test system 
 
 | Question | Measurement |
 |---|---|
-| What changed in v0.3.0? | [NemoChonk with the AM4 defaults](#nemochonk-in-v030) and [Qwen4 with UD-Q4_K_XL](qwen4.md#measured-performance) |
+| What changed in v0.4.0? | [NemoChonk with the AM4 defaults](#nemochonk-in-v040) and [Qwen4 with UD-Q4_K_XL](qwen4.md#measured-performance) |
 | What did the earlier cooling experiments measure? | [Coding and long prompts](#nemochonk-with-lower-temperature-targets) |
 | Does adaptive drafting help when sampling with a seed? | [Seeded coding prompts](#adaptive-drafting-for-sampled-replies) |
 | How fast is the standard AM4 setup with and without a draft head? | [128-token HTTP replay](#http-replay-with-the-new-thermal-defaults) |
@@ -16,6 +16,25 @@ These measurements identify the tested revisions and workloads. The test system 
 | How can a change be measured locally? | [AM4 settings](#am4-profile) and [repeatable HTTP measurements](#repeatable-http-measurements) |
 
 A **cold prompt** reused zero cached tokens. A server can be warm while processing a cold prompt. First token includes reasoning. First text measures when the client received the first visible part of the answer.
+
+## NemoChonk in v0.4.0
+
+The [v0.4.0 run](results/am4-v040-defaults.json) and [v0.3.0 run](results/am4-v030-defaults.json) used the same Uncensored weights, Q8_0 draft head, local expert profile and request bodies. The GPU hotspot targets were 86 °C for large prefills and 90 °C for decode. Cooling pauses count toward the times below.
+
+Median tok/s across three rounds on each workload. The input lengths were 4,096 and 16,360 uncached tokens. The coding replay allowed 128 output tokens and record summaries allowed 512. The eight-client bursts used 128 output tokens per request and include prefill time.
+
+| Version and task | 4K prefill | 4K decode | 16K prefill | 16K decode | 8 clients total |
+|---|---:|---:|---:|---:|---:|
+| v0.3.0 · coding replay | 5,267 | 176.5 | 5,259 | 179.7 | — |
+| v0.4.0 · coding replay | 5,304 | 180.1 | 5,299 | 183.0 | — |
+| v0.3.0 · record summaries | 5,226 | 162.4 | 5,271 | 157.0 | 315.8 |
+| v0.4.0 · record summaries | 5,202 | 166.5 | 5,300 | 161.1 | 318.3 |
+
+Across the three v0.4.0 record summaries at each length, 4K prefill ranged from 5,136 to 5,209 tok/s and 16K decode ranged from 159.9 to 161.1 tok/s. The 4K prompts included 8.9 to 17.0 ms of cooling time.
+
+The [benchmarked code](https://github.com/tuukka-miettinen/moeon/commit/d56b7c6b1e8b25579594e4bdc6a05ec579081426) produced the same 50 replies as v0.3.0 in the comparison and passed all 12 instruction, retrieval and tool checks. Both runs of the shorter coding replay spent the entire output budget on reasoning. For the longer record summaries, median time to first token was 0.81 s at 4K and 3.11 s at 16K. Visible text took 2.20 s and 5.14 s respectively.
+
+A separate [Pi and tool-use comparison](agents.md#nemochonk-tool-use-on-am4) measures elapsed time for file edits, screenshots and follow-ups. Those tasks can benefit from reusing a prompt or predicting longer parts of a tool call. Results depend on the conversation and the text the model generates.
 
 ## NemoChonk in v0.3.0
 
