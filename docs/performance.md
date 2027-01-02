@@ -4,7 +4,8 @@ These measurements identify the tested revisions and workloads. The test system 
 
 | Question | Measurement |
 |---|---|
-| What changed in v0.4.0? | [NemoChonk with the AM4 defaults](#nemochonk-in-v040) and [Qwen4 with UD-Q4_K_XL](qwen4.md#measured-performance) |
+| What changed in v0.4.1? | [NemoChonk latency and throughput](#nemochonk-in-v041) and [Qwen4 with UD-Q4_K_XL](qwen4.md#measured-performance) |
+| How did v0.4.0 compare with v0.3.0? | [NemoChonk with the AM4 defaults](#nemochonk-in-v040) |
 | What did the earlier cooling experiments measure? | [Coding and long prompts](#nemochonk-with-lower-temperature-targets) |
 | Does adaptive drafting help when sampling with a seed? | [Seeded coding prompts](#adaptive-drafting-for-sampled-replies) |
 | How fast is the standard AM4 setup with and without a draft head? | [128-token HTTP replay](#http-replay-with-the-new-thermal-defaults) |
@@ -17,6 +18,42 @@ These measurements identify the tested revisions and workloads. The test system 
 | How can a change be measured locally? | [AM4 settings](#am4-profile) and [repeatable HTTP measurements](#repeatable-http-measurements) |
 
 A **cold prompt** reused zero cached tokens. A server can be warm while processing a cold prompt. First token includes reasoning. First text measures when the client received the first visible part of the answer.
+
+## NemoChonk in v0.4.1
+
+Median time to first token fell **6.5% for new short chats** and **7.4% for follow-ups** in four scripted conversations with test output. The [updated engine](https://github.com/tuukka-miettinen/moeon/commit/d817c9a900820ec539da08eb0048756717094057) shares more of the work in short Q8 projections and can read sparse down columns once for two routes to the same expert. The [implementation notes](optimizations.md#placement-and-cpu-work) describe when it uses each path.
+
+| Workload | Pairs | v0.4.0 median ms | v0.4.1 candidate median ms | Faster pairs |
+|---|---:|---:|---:|---:|
+| New short chats | 256 | 168.14 | 157.15 | 252 |
+| First turn in a tool session | 16 | 437.03 | 414.71 | 16 |
+| Follow-ups with a cached prefix | 176 | 196.81 | 182.19 | 176 |
+| Exact repeats | 96 | 0.39 | 0.38 | 52 |
+| Generated build logs | 32 | 324.44 | 324.27 | 21 |
+| Coding prompts | 12 | 306.24 | 296.02 | 11 |
+| At least 320 new tokens | 24 | 422.70 | 423.29 | 12 |
+| All requests | 588 | 166.50 | 155.88 | 528 |
+
+The [paired measurements](results/am4-v041-ttft.json) timed each local HTTP request from the POST to the first streamed reasoning, answer or tool content. We ran v0.4.0 first, the candidate twice and v0.4.0 again, starting a fresh server each time. Each handled two warmups and 294 timed requests with vision, an 8 GiB prompt cache and a 524,288-token context. The candidate used the same engine source as v0.4.1 before the package version changed.
+
+The 588 pairs covered 246 distinct requests, including exact repeats, generated logs and code. The longer-input row overlaps other groups. Short chats used a four-token cap. The scripted follow-ups used fixed seeds and a ten-token cap. Reply hashes, prompt lengths, cached token counts and CPU expert job counts matched for every pair. The [sampled BetterBench run](#betterbench) uses different requests and output limits.
+
+### Throughput at the AM4 defaults
+
+The [v0.4.1 release build](results/am4-v041-defaults.json) and [v0.4.0](results/am4-v040-defaults.json) used the same NemoChonk Uncensored weights, Q8_0 draft head, local expert profile and requests. Both used the 86 °C prefill and 90 °C decode hotspot targets. Rates include cooling pauses.
+
+Median tok/s across three rounds with 4,096 and 16,360 uncached input tokens. The coding replay allowed 128 output tokens and record summaries allowed 512. The eight-client column includes prefill and 128 generated tokens per client.
+
+| Version and task | 4K prefill | 4K decode | 16K prefill | 16K decode | 8 clients total |
+|---|---:|---:|---:|---:|---:|
+| v0.4.0 · coding replay | 5,304 | 180.1 | 5,299 | 183.0 | — |
+| v0.4.1 · coding replay | 5,319 | 180.6 | 5,302 | 183.2 | — |
+| v0.4.0 · record summaries | 5,202 | 166.5 | 5,300 | 161.1 | 318.3 |
+| v0.4.1 · record summaries | 5,259 | 166.2 | 5,270 | 160.3 | 319.0 |
+
+Across the three record summaries, 4K prefill was 5,090–5,275 tok/s and 4K decode was 161.7–168.7 tok/s. At 16K the ranges were 5,252–5,320 and 159.3–160.7 tok/s respectively.
+
+All 50 comparison replies and all six coding replays matched v0.4.0. NemoChonk passed 12 of 12 instruction, retrieval and tool checks. The coding replays used the whole output budget for reasoning. With record summaries, first visible text arrived after a median of 2.19 s at 4K and 5.18 s at 16K. Three rounds give limited evidence for small differences in throughput.
 
 ## NemoChonk in v0.4.0
 
@@ -330,6 +367,17 @@ The [resident versus RAM-backed comparison](../examples/spill.rs) at `1e531dd` i
 
 ## BetterBench
 
+The [20-pass comparison](results/am4-v041-ttft.json) used the same server settings as the paired latency test. Each build ran the two phases once. The figures include cooling pauses.
+
+| Engine | First token, ms | First answer, ms | Answers timed | Decode, tok/s | Best prefill, tok/s |
+|---|---:|---:|---:|---:|---:|
+| v0.4.0 | 205.8 | 199.5 | 145/160 | 134.1 | 2,772 |
+| v0.4.1 candidate | 189.6 | 184.3 | 146/160 | 133.9 | 2,720 |
+
+First-token latency improved by 7.8% and decode speed changed by less than 0.2%. Best sustained prefill was 1.9% lower. Both builds peaked at the 8K target, with about 6,000 actual input tokens. Reading included 74.7 s of cooling on v0.4.0 and 77.7 s on the candidate. The sampled prompts and outputs varied between runs.
+
+### Run BetterBench
+
 Use [BetterBench 26.12.2.2](https://github.com/GGZ14/BetterBench/tree/a8269df081461ad1eb520660bbeaf259850614ca) for sampled chat latency and prompt throughput. Install it once from the repository root with Python 3.10 or later, Git and pip.
 
 ```sh
@@ -337,7 +385,7 @@ python3 -m venv target/bench-env
 target/bench-env/bin/python -m pip install 'git+https://github.com/GGZ14/BetterBench.git@a8269df081461ad1eb520660bbeaf259850614ca'
 ```
 
-Run both phases against one idle, loaded server. Change `api` if your server uses a different address. The writing phase times 20 requests for each of eight tasks, followed by eight reading requests at each of four target lengths. Each invocation below creates a fresh results directory.
+Run both phases against one idle, loaded server. Change `api` if your server uses a different address. The writing phase times 20 requests for each of eight tasks, followed by eight reading requests at each of four target lengths. The commands below save both phases in a fresh directory.
 
 ```sh
 mkdir -p results

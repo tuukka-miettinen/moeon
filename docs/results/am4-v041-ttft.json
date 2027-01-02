@@ -1,0 +1,372 @@
+{
+  "subject": "NemoChonk Nano 95B A7B Preview Uncensored MXFP4_MOE, Linux, Ryzen 7 5700X, 96 GiB DDR4-3200, RX 7900 XTX 24 GiB",
+  "date_utc": "2027-01-02",
+  "comparison": "Two-element results list v0.4.0 first and the v0.4.1 engine candidate second. Elapsed times include automatic cooling and exclude model loading.",
+  "reference": {
+    "version": "v0.4.0",
+    "revision": "e681ecba62f8d5bbace2c88f0240dff8de4ac7b2",
+    "executable_sha256": "65aeff7fd1329ab4a2bd1adc4453c682708765a472a06089f34769e1536b997a"
+  },
+  "candidate": {
+    "revision": "d817c9a900820ec539da08eb0048756717094057",
+    "timed_executable_sha256": "a26aad31b21a8638ab39b16e8b6d438eaa07c725a6276e3e5bbb3dbda5a9fc52",
+    "release_executable_sha256": "9412eb67d4ab7209e5a03dc54ac81fe01e35e0a51e5ae6ac2d97d67dc1784642",
+    "note": "The latency and BetterBench runs preceded the package version bump. The timed candidate has the same Rust and HIP sources as the release. All 327 NemoChonk GPU kernels matched the release build byte for byte."
+  },
+  "settings": {
+    "power_cap_w": 283,
+    "hotspot_target_c": {
+      "large_prefill": 86,
+      "decode": 90
+    },
+    "memory_target_c": 83,
+    "cpu_target_c": 85,
+    "precision": "fast",
+    "mtp": "Q8_0",
+    "adaptive_drafting": true,
+    "vision": true,
+    "context": 524288,
+    "cache_mib": 8192,
+    "cpu_workers": 6,
+    "resident_expert_slots": 4872,
+    "expert_profile_sha256": "7c94a4bd7f8da054c6e3a4b3b2288bcbd2f645feba3fa0e34b7af9d91f417c40"
+  },
+  "fixed_streams": {
+    "timing": "Loopback POST to first nonempty reasoning, content or tool delta. One client. Two warmups and two rounds of 147 timed streams on each of four freshly loaded servers. Compare both reference runs with the corresponding candidate runs.",
+    "sequence": [
+      "reference",
+      "candidate",
+      "candidate",
+      "reference"
+    ],
+    "mix_per_round": "64 new BetterBench chat and task prompts, 24 exact repeats, 8 synthetic build logs, 3 coding prompts, 4 scripted sessions of 12 turns each. Greedy prompts use a 4-token cap (5 for logs). Scripted sessions use fixed seeds, temperature 0.72, top_p 0.9, top_k 32 and a 10-token cap. Two sessions include tool responses and two pass test output as user text.",
+    "group_definitions": "chats combines the new short prompts, hot covers exact repeats. first_tool and follow_up split the scripted sessions by whether the prompt reused any tokens. longer overlaps other groups and counts at least 320 new tokens.",
+    "statistics": "Positive reductions favor the candidate. Percentages use unrounded medians. Mean savings average paired differences by request hash. Intervals use 5,000 paired bootstrap resamples of the distinct requests.",
+    "matching_reply_hashes": 588,
+    "matching_cpu_job_counts": 588,
+    "groups": {
+      "chats": {
+        "pairs": 256,
+        "distinct_requests": 128,
+        "faster_pairs": 252,
+        "fresh_tokens_range": [
+          35,
+          164
+        ],
+        "median_ms": [
+          168.141499,
+          157.147931
+        ],
+        "median_reduction_pct": 6.538283,
+        "p95_ms": [
+          251.290084,
+          244.023633
+        ],
+        "mean_saved_ms": 10.053919,
+        "mean_saved_ci_95_ms": [
+          9.481796,
+          10.610487
+        ]
+      },
+      "first_tool": {
+        "pairs": 16,
+        "distinct_requests": 8,
+        "faster_pairs": 16,
+        "fresh_tokens_range": [
+          130,
+          308
+        ],
+        "median_ms": [
+          437.030967,
+          414.711543
+        ],
+        "median_reduction_pct": 5.107058,
+        "p95_ms": [
+          505.639284,
+          478.561044
+        ],
+        "mean_saved_ms": 22.603909,
+        "mean_saved_ci_95_ms": [
+          20.520783,
+          24.884604
+        ]
+      },
+      "follow_up": {
+        "pairs": 176,
+        "distinct_requests": 88,
+        "faster_pairs": 176,
+        "fresh_tokens_range": [
+          23,
+          288
+        ],
+        "median_ms": [
+          196.808409,
+          182.193397
+        ],
+        "median_reduction_pct": 7.42601,
+        "p95_ms": [
+          325.830353,
+          305.5886
+        ],
+        "mean_saved_ms": 12.605601,
+        "mean_saved_ci_95_ms": [
+          11.586246,
+          13.632614
+        ]
+      },
+      "hot": {
+        "pairs": 96,
+        "distinct_requests": 48,
+        "faster_pairs": 52,
+        "fresh_tokens_range": [
+          0,
+          0
+        ],
+        "median_ms": [
+          0.38765,
+          0.382515
+        ],
+        "median_reduction_pct": 1.324521,
+        "p95_ms": [
+          0.438558,
+          0.428535
+        ],
+        "mean_saved_ms": 0.004736,
+        "mean_saved_ci_95_ms": [
+          -0.00202,
+          0.011448
+        ]
+      },
+      "logs": {
+        "pairs": 32,
+        "distinct_requests": 16,
+        "faster_pairs": 21,
+        "fresh_tokens_range": [
+          43,
+          4573
+        ],
+        "median_ms": [
+          324.4351,
+          324.265337
+        ],
+        "median_reduction_pct": 0.052326,
+        "p95_ms": [
+          854.191466,
+          853.866318
+        ],
+        "mean_saved_ms": 3.276282,
+        "mean_saved_ci_95_ms": [
+          0.816097,
+          5.857471
+        ]
+      },
+      "code": {
+        "pairs": 12,
+        "distinct_requests": 6,
+        "faster_pairs": 11,
+        "fresh_tokens_range": [
+          34,
+          1058
+        ],
+        "median_ms": [
+          306.23517,
+          296.018332
+        ],
+        "median_reduction_pct": 3.336272,
+        "p95_ms": [
+          427.015,
+          426.454688
+        ],
+        "mean_saved_ms": 4.683876,
+        "mean_saved_ci_95_ms": [
+          1.436099,
+          8.161556
+        ]
+      },
+      "longer": {
+        "pairs": 24,
+        "distinct_requests": 12,
+        "faster_pairs": 12,
+        "fresh_tokens_range": [
+          395,
+          4573
+        ],
+        "median_ms": [
+          422.703666,
+          423.287663
+        ],
+        "median_reduction_pct": -0.138158,
+        "p95_ms": [
+          854.607046,
+          854.450493
+        ],
+        "mean_saved_ms": 0.495078,
+        "mean_saved_ci_95_ms": [
+          -1.125146,
+          2.875174
+        ]
+      },
+      "all": {
+        "pairs": 588,
+        "distinct_requests": 246,
+        "faster_pairs": 528,
+        "fresh_tokens_range": [
+          0,
+          4573
+        ],
+        "median_ms": [
+          166.50164,
+          155.881357
+        ],
+        "median_reduction_pct": 6.378486,
+        "p95_ms": [
+          384.676002,
+          366.554705
+        ],
+        "mean_saved_ms": 9.846507,
+        "mean_saved_ci_95_ms": [
+          9.136837,
+          10.533467
+        ]
+      }
+    },
+    "by_build": [
+      {
+        "elapsed_s": 113.008052,
+        "expert_copy_mib": 1866667.875,
+        "routed": 25397120,
+        "resident": 19436670,
+        "pairs_copied": 456852,
+        "up_only_copied": 285948,
+        "compact_copies": 742800,
+        "down_only_copied": 720,
+        "cpu_jobs": 607052,
+        "promotions": 84538
+      },
+      {
+        "elapsed_s": 107.652161,
+        "expert_copy_mib": 1639195.125,
+        "routed": 25397120,
+        "resident": 19436670,
+        "pairs_copied": 314124,
+        "up_only_copied": 428676,
+        "compact_copies": 742800,
+        "down_only_copied": 720,
+        "cpu_jobs": 607052,
+        "promotions": 84538
+      }
+    ],
+    "expert_copy_scope": "Explicit transfers only. This excludes GPU reads of mapped host columns and CPU reads.",
+    "speculation_per_build": {
+      "passes": 742,
+      "proposed": 1580,
+      "accepted": 658,
+      "mtp_proposed": 908,
+      "mtp_accepted": 562
+    }
+  },
+  "betterbench": {
+    "version": "26.12.2.2",
+    "revision": "a8269df081461ad1eb520660bbeaf259850614ca",
+    "scorer": "tools/score_betterbench.py",
+    "protocol": "One sampled run per build. 20 timed requests per writing task, three warmups. Eight timed requests at each reading depth, two warmups. The first-token and decode scores weight six task medians. Best prefill selects the highest of four depth medians. Phase durations and cooling times include warmups. Prompts and sampled completions vary.",
+    "by_build": [
+      {
+        "samples": 160,
+        "first_token_ms": 205.760203,
+        "decode_tps": 134.055841,
+        "median_answer_ms": 199.538507,
+        "timed_answers": 145,
+        "output_limited": 15,
+        "ended_in_reasoning": 0,
+        "unknown_reasoning": 15,
+        "prefill_tps": {
+          "2000": 2303.730327,
+          "8000": 2772.433733,
+          "16000": 2750.709398,
+          "32000": 2594.711573
+        },
+        "median_prompt_tokens": {
+          "2000": 1530.0,
+          "8000": 5944.0,
+          "16000": 11923.0,
+          "32000": 23777.5
+        },
+        "cached_prompt_tokens": {
+          "2000": 0,
+          "8000": 0,
+          "16000": 0,
+          "32000": 0
+        },
+        "best_prefill_tps": 2772.433733,
+        "cooling_writing_s": 119.476878,
+        "cooling_reading_s": 74.710947,
+        "phase_seconds": {
+          "writing": 398.514098,
+          "reading": 163.342745
+        },
+        "avg_hw": {
+          "edge_c": 61.965226,
+          "junction_c": 78.326675,
+          "vram_c": 81.037225,
+          "cpu_c": 78.39157,
+          "gpu_power_w": 186.919557
+        },
+        "peak_c": {
+          "edge": 66.0,
+          "junction": 90.0,
+          "mem": 86.0,
+          "cpu": 80.625
+        }
+      },
+      {
+        "samples": 160,
+        "first_token_ms": 189.625853,
+        "decode_tps": 133.873876,
+        "median_answer_ms": 184.308941,
+        "timed_answers": 146,
+        "output_limited": 14,
+        "ended_in_reasoning": 0,
+        "unknown_reasoning": 14,
+        "prefill_tps": {
+          "2000": 2274.739591,
+          "8000": 2720.400575,
+          "16000": 2707.230313,
+          "32000": 2563.503826
+        },
+        "median_prompt_tokens": {
+          "2000": 1517.5,
+          "8000": 5985.5,
+          "16000": 11892.5,
+          "32000": 23780.5
+        },
+        "cached_prompt_tokens": {
+          "2000": 0,
+          "8000": 0,
+          "16000": 0,
+          "32000": 0
+        },
+        "best_prefill_tps": 2720.400575,
+        "cooling_writing_s": 118.231316,
+        "cooling_reading_s": 77.687994,
+        "phase_seconds": {
+          "writing": 394.15231,
+          "reading": 166.002462
+        },
+        "avg_hw": {
+          "edge_c": 61.826067,
+          "junction_c": 78.470465,
+          "vram_c": 81.080004,
+          "cpu_c": 77.92399,
+          "gpu_power_w": 188.093201
+        },
+        "peak_c": {
+          "edge": 66.0,
+          "junction": 89.0,
+          "mem": 86.0,
+          "cpu": 80.375
+        }
+      }
+    ]
+  }
+}

@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.4.1
+
+- [NemoChonk](docs/performance.md#nemochonk-in-v041) returned the first token in a median of 157 ms for new short chats, down from 168 ms on v0.4.0. Follow-ups with test output took 182 ms, down from 197 ms. All 588 paired replies matched.
+- [Short prompts](docs/optimizations.md#gpu-work-and-model-precision) can share Q8 projection work and reuse sparse expert weights across two tokens. Medium prompts can use the expert transfer buffer for projection panels without reserving more VRAM.
+- [Score BetterBench runs](docs/performance.md#betterbench) with `python3 tools/score_betterbench.py PREFIX` to compare first-token latency, first-answer latency and decode speed. The scorer also reports prefill speed at four prompt depths.
+
 ## v0.4.0
 
 - [Pi and other coding agents](docs/agents.md#nemochonk-tool-use-on-am4) can reuse more of a prompt after an edit. NemoChonk can also propose longer spans of tool arguments and verify them in one pass. With the tool changes alone, Pi completed three edits, four image reads and a recall question in a median of 4.79 seconds, down from 5.52.

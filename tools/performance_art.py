@@ -18,8 +18,8 @@ def measurements():
         rates = [median(s[k] for s in samples) for k in ('prompt_tps', 'decode_tps', first)]
         return tokens, *rates
 
-    n = read('am4-v040-defaults.json')['runs']['release']
-    q = read('am4-v040-qwen4-defaults.json')['engines']['moeon']
+    n = read('am4-v041-defaults.json')['runs']['release']
+    q = read('am4-v041-qwen4-defaults.json')['engines']['moeon']
     assert n['executable_sha256'] == q['executable_sha256'] and n['source'] == q['version']
     replay = n['short_replay']
     assert replay['options']['tokens'] == 128 and replay['requests_with_visible_text'] == 0

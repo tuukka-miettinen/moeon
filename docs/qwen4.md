@@ -69,15 +69,15 @@ MOEON_QWEN4_MODEL="$model/UD-Q4_K_XL" \
 
 These are medians of three streaming requests per workload on a Ryzen 7 5700X with 96 GiB DDR4-3200 and an RX 7900 XTX capped at 283 W. All three servers used the same UD-Q4_K_XL shards, a 32,768-token context, one client and up to 512 output tokens. Moeon used the [standard hotspot thresholds](setup.md#thermal-management) of 86 °C for large prefills and 90 °C for decode. Rates are tokens per second and include cooling pauses. The record counts below use Moeon's actual input lengths. Pyroclast and llama.cpp results come from the [earlier comparison](results/am4-qwen4-ud-q4-k-xl.json).
 
-| Workload | Moeon v0.4.0 | Pyroclast 0.7.2 | llama.cpp b13762 Vulkan |
+| Workload | Moeon v0.4.1 | Pyroclast 0.7.2 | llama.cpp b13762 Vulkan |
 | --- | ---: | ---: | ---: |
-| 5,551 tokens, prefill | 6,331 | 6,049 | 2,590 |
+| 5,551 tokens, prefill | 6,309 | 6,049 | 2,590 |
 | 5,551 tokens, decode | 236 | 230 | 138 |
-| 22,196 tokens, prefill | 6,562 | 6,083 | 2,592 |
-| 22,196 tokens, decode | 228 | 224 | 139 |
-| Short question, decode | 262 | 261 | 137 |
-| Sampled TypeScript, decode | 323 | 291 | 178 |
+| 22,196 tokens, prefill | 6,543 | 6,083 | 2,592 |
+| 22,196 tokens, decode | 227 | 224 | 139 |
+| Short question, decode | 261 | 261 | 137 |
+| Sampled TypeScript, decode | 322 | 291 | 178 |
 
-Moeon’s median time to first token was 0.88 s at 5,551 tokens and 3.38 s at 22,196 tokens. Cooling pauses during the longer prefills ranged from 0.0 to 12.7 ms. The GPU hotspot peaked at 84 °C during the Moeon run. The servers use different backends and can generate different text. With just three runs, treat small differences as ties.
+Moeon’s median time to first token was 0.88 s at 5,551 tokens and 3.39 s at 22,196 tokens. Cooling pauses during the longer prefills ranged from 8.9 to 26.0 ms. The GPU hotspot peaked at 82 °C during the Moeon run. The servers use different backends and can generate different text. With just three runs, treat small differences as ties.
 
-Moeon passed 9 of 12 follow-up checks, including all four tool calls. In all three misses, the model wrapped JSON in Markdown fences when the request required a bare value. Pyroclast passed 8 and llama.cpp passed 10. The coding case measures speed only. See the [request settings and individual measurements](results/am4-v040-qwen4-defaults.json) for prompt lengths, output lengths, launch arguments and hardware data.
+Moeon passed 9 of 12 follow-up checks, including all four tool calls. In all three misses, the model wrapped JSON in Markdown fences when the request required a bare value. Pyroclast passed 8 and llama.cpp passed 10. The coding case measures speed only. See the [request settings and individual measurements](results/am4-v041-qwen4-defaults.json) for prompt lengths, output lengths, launch arguments and hardware data.
