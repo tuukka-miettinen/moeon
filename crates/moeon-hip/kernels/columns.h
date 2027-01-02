@@ -123,7 +123,8 @@ KERNEL WG256 void column_parts_sum(Args a){
                 if(!active[p])break;
                 const u32 k=__builtin_ctz(active[p]);
                 index[p][j]=k;
-                code[p][j]=reinterpret_cast<const u16 GLOBAL*>(cols+64*k)[lane];
+                const auto src=reinterpret_cast<const u16 GLOBAL*>(cols+64*k)+lane;
+                code[p][j]=__builtin_nontemporal_load(src);
                 active[p]&=active[p]-1;
             }
         }
@@ -153,36 +154,36 @@ KERNEL WG256 void column_parts_sum(Args a){
     SHARED f4 tile[256];
     tile[tid()]=sum;
     sync_lds();
-    if(tid()<32){
-        f4 row={};
-        #pragma unroll
-        for(int k=0;k<8;k++)row+=tile[k*32+lane];
-        a.at<f4>(2)[(gy()*Parts+part)*192+stripe*32+lane]=row;
-    }
+    if(tid()>=32)return;
+    f4 row={};
+    #pragma unroll
+    for(int k=0;k<8;k++)row+=tile[k*32+lane];
+    const auto parts=a.at<f4>(2)+gy()*Parts*192+stripe*32+lane;
+    parts[part*192]=row;
 
-    // Publish the partials before electing the last group. Six counters
-    // per job fit in the 1,024-word buffer for up to 170 jobs.
+    // Only the first wave wrote partials. Publish them before electing
+    // the last such wave in this stripe. Six counters per job fit in
+    // the 1,024-word buffer for up to 170 jobs.
     __builtin_amdgcn_fence(__ATOMIC_RELEASE,"agent");
-    sync();
-    SHARED u32 is_last;
+    __builtin_amdgcn_wave_barrier();
     const u32 slot=gy()*6+(u32)stripe;
-    if(tid()==0){
+    u32 last=0;
+    if(!lane){
         u32 old=__scoped_atomic_fetch_add(a.at<u32>(4)+slot,1u,__ATOMIC_ACQ_REL,__MEMORY_SCOPE_DEVICE);
-        is_last=(old+1u==(u32)Parts)?1u:0u;
+        last=(old+1u==(u32)Parts)?1u:0u;
     }
-    sync();
-    if(!is_last)return;
+    if(!__builtin_amdgcn_readfirstlane(last))return;
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE,"agent");
-    if(tid()==0)__scoped_atomic_store_n(a.at<u32>(4)+slot,0u,__ATOMIC_RELEASE,__MEMORY_SCOPE_DEVICE);
-    if(tid()<128){
-        const u32 q=tid()>>2, side=tid()&3;
-        const u32 row=16*(q/4)+2*(q&3)+(side&1)+8*(side>>1);
-        const auto data=a.at(2)+gy()*768*Parts+stripe*128+tid();
-        float result=0;
-        #pragma unroll
-        for(int j=0;j<Parts;j++)result+=data[768*j];
-        a.at(3)[job.output*768+stripe*128+row]=result;
-    }
+    if(!lane)__scoped_atomic_store_n(a.at<u32>(4)+slot,0u,__ATOMIC_RELEASE,__MEMORY_SCOPE_DEVICE);
+
+    // Keep the same component and part order as the scalar reduction.
+    f4 result={};
+    #pragma unroll
+    for(int p=0;p<Parts;p++)result+=parts[p*192];
+    using PairF=float __attribute__((ext_vector_type(2)));
+    auto out=reinterpret_cast<PairF GLOBAL*>(a.at(3)+job.output*768+stripe*128+row0);
+    out[0]=PairF{result[0],result[1]};
+    out[4]=PairF{result[2],result[3]};
 }
 
 // Four waves share 128 output rows, or 64 when processing two panels.

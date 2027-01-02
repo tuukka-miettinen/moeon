@@ -97,6 +97,79 @@ fn main() -> Result<()> {
             "packed filter mismatch"
         );
         println!("{} packed filter values matched", observed.len());
+
+        // The layout for long prompts groups Q, K and V by head. Compare
+        // all outputs and state words with the unmodified row layout.
+        let ordered = d.allocate(out.size())?;
+        let rates = d.allocate(n * 96 * 4)?;
+        let saved = d.allocate(history.size())?;
+        let result = d.allocate(n * V * 4)?;
+        let mut row_major = vec![0u32; history.size() / 4 + n * V];
+        let mut by_head = row_major.clone();
+        let dims = [0, 103, n as u32];
+        monitor.pace(&d, true)?;
+        // SAFETY: the two runs use independent copies of the initial
+        // states and overwrite exactly n rows. No undo record is requested.
+        unsafe {
+            d.stream
+                .copy(saved.addr(), history.addr(), history.size())?;
+            d.run(
+                "filter_heads",
+                [33, n as u32, 1],
+                128,
+                Launch::args(
+                    &[
+                        seq.addr(),
+                        rows.addr(),
+                        qkv.addr(),
+                        coeff.addr(),
+                        ordered.addr(),
+                        alpha.addr(),
+                        beta.addr(),
+                        rates.addr(),
+                    ],
+                    &dims,
+                ),
+            )?;
+        }
+        let offset = n * V;
+        for (key, matrix, words) in [
+            ("delta_long", out.addr(), &mut row_major),
+            ("delta_heads", ordered.addr(), &mut by_head),
+        ] {
+            // SAFETY: each descriptor references one live history buffer.
+            // Matrix, gate and result hold the whole stripe, including tails.
+            unsafe {
+                d.stream.copy(history.addr(), saved.addr(), saved.size())?;
+                d.stream.zero(result.addr(), result.size())?;
+                d.run(
+                    key,
+                    [96, lengths.len() as u32, 1],
+                    256,
+                    Launch::args(
+                        &[
+                            seq.addr(),
+                            matrix,
+                            alpha.addr(),
+                            beta.addr(),
+                            gate.addr(),
+                            result.addr(),
+                            0,
+                            rates.addr(),
+                        ],
+                        &dims,
+                    ),
+                )?;
+            }
+            d.sync()?;
+            result.read(0, &mut words[..offset])?;
+            history.read(0, &mut words[offset..])?;
+        }
+        ensure!(
+            row_major == by_head,
+            "head-ordered recurrence differs on a shared stripe"
+        );
+        println!("{} recurrence and history words matched", row_major.len());
     }
     let out = d.allocate(4 * ROWS * V)?;
     let state = d.allocate(4 * STATE)?;

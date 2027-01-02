@@ -99,11 +99,20 @@ DEVICE void store_params(Args a,u32 row,const float (&acc)[Rows][Batch]){
 
 // Accumulate an activation stripe once for several output rows. Each
 // accumulator keeps the same lane mapping and operation order as pack8.
-template<int Batch,int Steps,int Rows=2,int Spacing=8,bool StreamWeights=false>
+template<int Batch,int Steps,int Rows=2,int Spacing=8,bool StreamWeights=false,bool CacheHidden=false>
 DEVICE void q8_accum(Args a, u32 row, float (&acc)[Rows][Batch]){
     const u32 width=a.n[0];
     const u32 first=gy()*Batch, lane=tid()&31, q=(lane&7)*4;
     const u32 blocks=width/32;
+    // In two- and three-row GDP projections all eight waves read the
+    // same input. Stage its 3,072 floats per token once per workgroup.
+    SHARED f4 hidden[CacheHidden?Batch*(HIDDEN/4):1];
+    if constexpr(CacheHidden){
+        static_assert(Batch==2 || Batch==3);
+        #pragma unroll
+        for(int i=0;i<Batch*(HIDDEN/4);i+=256)hidden[i+tid()]=a.at<f4>(1)[i+tid()];
+        sync_lds();
+    }
     for(u32 base=lane>>3;base<blocks;base+=4*Steps){
         #pragma unroll
         for(int p=0;p<Steps;p++){
@@ -131,7 +140,9 @@ DEVICE void q8_accum(Args a, u32 row, float (&acc)[Rows][Batch]){
             #pragma unroll
             for(int k=0;k<Batch;k++){
                 const u32 t=Batch<8 || first+k<a.n[4]?first+k:first;
-                f4 x=*reinterpret_cast<const f4 GLOBAL*>(a.at(1)+t*width+b*32+q);
+                f4 x;
+                if constexpr(CacheHidden)x=hidden[t*(HIDDEN/4)+b*8+(lane&7)];
+                else x=*reinterpret_cast<const f4 GLOBAL*>(a.at(1)+t*width+b*32+q);
                 #pragma unroll
                 for(int r=0;r<Rows;r++){
                     float v=0;
@@ -371,6 +382,29 @@ DEVICE void q8_rows(Args a, u32 row=gx()*(8*Rows)+wave_id()){
     q8_accum<Batch,Steps,Rows,Spacing,StreamWeights>(a,row,acc);
     q8_finish<Batch,Rows,Spacing,false,false,0,Params>(a,row,acc);
 }
+// Short routed blocks need one 4096 -> 3072 projection and a small
+// descriptor upload. These read independent buffers. Dispatch them
+// together so the wavefronts streaming the matrix hide the PCIe read.
+// This is the 4096-wide specialization of paired_q8 below.
+template<int Batch> DEVICE void shared_down_tasks(Args a){
+    const u32 words=a.n[5], groups=(words+255)/256;
+    if(gx()<groups){
+        const u32 i=gx()*256+tid();
+        if(i<words)a.at<u32>(4)[i]=a.at<u32>(3)[i];
+        return;
+    }
+    const u32 row=(gx()-groups)*16+wave_id();
+    q8_rows<Batch,2,2,8,(Batch<=4)>(a,row);
+}
+KERNEL WG256 void shared_down1(Args a){shared_down_tasks<1>(a);}
+KERNEL WG256 void shared_down2(Args a){shared_down_tasks<2>(a);}
+KERNEL WG256 void shared_down3(Args a){shared_down_tasks<3>(a);}
+KERNEL WG256 void shared_down4(Args a){shared_down_tasks<4>(a);}
+KERNEL WG256 void shared_down5(Args a){shared_down_tasks<5>(a);}
+KERNEL WG256 void shared_down6(Args a){shared_down_tasks<6>(a);}
+KERNEL WG256 void shared_down7(Args a){shared_down_tasks<7>(a);}
+KERNEL WG256 void shared_down8(Args a){shared_down_tasks<8>(a);}
+
 // The dispatcher supplies whole pairs of eight rows. Only the last
 // group of the eight-token path can have fewer inputs than its width.
 // Share the epilogue across Steps=4 and Steps=2 to keep code object compact.

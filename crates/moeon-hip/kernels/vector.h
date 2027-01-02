@@ -55,6 +55,29 @@ KERNEL void transfer_tasks(Args a){
     if(i<a.n[0])a.at<u32>(1)[i]=a.at<u32>(0)[i];
 }
 
+// A prefill tile shares its expert pointers across up to 64 rows.
+// Copy the single tasks, group table and weights first, leaving a gap
+// after the singles. Independent pairs of waves fill the gap from the
+// per-group pointers and one output rank per tiled row.
+KERNEL WG256 void transfer_tiles(Args a){
+    const u32 singles=a.n[0], tiles=a.n[1], rows=a.n[2], words=a.n[3];
+    const u32 blocks=(words+255)/256;
+    if(gx()<blocks){
+        const u32 i=gx()*256+tid();
+        if(i<words)a.at<u32>(1)[i+(i<6*singles?0:6*rows)]=a.at<u32>(0)[i];
+        return;
+    }
+    const u32 g=(gx()-blocks)*4+tid()/64;
+    if(g>=tiles)return;
+    const auto groups=a.at<u32>(0)+6*singles;
+    const u32 begin=groups[2*g], offset=tid()%64;
+    if(offset>=groups[2*g+1])return;
+    const auto pointers=a.at<u64>(0)+words/2;
+    const auto ranks=a.at<u32>(0)+words+4*tiles;
+    const u32 i=begin+offset, rank=ranks[i-singles];
+    a.at<Task>(1)[i]=Task{pointers[2*g],pointers[2*g+1],rank/10u,rank};
+}
+
 // Optional CPU route transfers. One workgroup handles exactly one
 // 768-float vector. The CPU writes a destination per finished job.
 KERNEL void save_latent(Args a){

@@ -83,25 +83,30 @@ fn main() -> Result<()> {
             "attend_one",
             "attend_two",
             "attend_four",
+            "attend_two_reduce",
             "attend_two_gathered",
             "attend_four_gathered",
         ];
-        let div = [16, 16, 8, 4, 8, 4];
+        let div = [16, 16, 8, 4, 8, 8, 4];
         let mut timings = vec![vec![]; names.len()];
         let launch = |i: usize| -> Result<()> {
             // SAFETY: layer zero has a complete page table, every
             // selected index is causal, and scratch holds all parts.
             unsafe {
-                if names[i].ends_with("_gathered") {
+                let gathered = names[i].ends_with("_gathered");
+                if gathered {
                     dev.run(
                         "attend_gather",
                         [256, count as u32, 1],
                         256,
                         Launch::args(&[seq.addr(), rows.addr(), top.addr(), packed.addr()], &[0]),
                     )?;
+                }
+                if gathered || names[i].ends_with("_reduce") {
+                    let parts = (history + count).min(2048).div_ceil(128);
                     return dev.run(
                         names[i],
-                        [(div[i] * 16) as u32, count as u32, 1],
+                        [(div[i] * parts) as u32, count as u32, 1],
                         256,
                         Launch::args(
                             &[
@@ -109,7 +114,7 @@ fn main() -> Result<()> {
                                 rows.addr(),
                                 query.addr(),
                                 scratch.addr(),
-                                packed.addr(),
+                                if gathered { packed.addr() } else { top.addr() },
                                 dest.addr(),
                                 counters.addr(),
                             ],

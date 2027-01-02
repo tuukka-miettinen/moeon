@@ -27,8 +27,11 @@ template<int Batch> DEVICE void project_gdp(Args a){
     constexpr int Steps=Batch<=2?8:(Batch==3?6:(Batch==4?3:2));
     // At draft verification widths, hint that the weights are read
     // once. The much smaller activation vectors are reused by every row.
-    constexpr bool StreamWeights=Batch==2 || Batch==3;
-    q8_rows<Batch,Steps,Rows,1,StreamWeights>(a,row);
+    if constexpr(Batch==2 || Batch==3){
+        float acc[Rows][Batch]={};
+        q8_accum<Batch,Steps,Rows,1,true,true>(a,row,acc);
+        q8_finish<Batch,Rows,1>(a,row,acc);
+    }else q8_rows<Batch,Steps,Rows,1>(a,row);
 }
 KERNEL WG256 void gdp1(Args a){project_gdp<1>(a);}
 KERNEL WG256 void gdp2(Args a){project_gdp<2>(a);}

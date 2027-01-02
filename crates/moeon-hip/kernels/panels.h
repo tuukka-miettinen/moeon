@@ -66,7 +66,7 @@ template<bool Quantized,bool Split> DEVICE void pack_panel(Args a){
 KERNEL WG256 void panel_w(Args a){pack_panel<true,false>(a);}
 KERNEL WG256 void panel_x(Args a){pack_panel<false,false>(a);}
 
-template<int TM,int TN,int WX=4,bool Pack=false,int Swizzle=0> DEVICE void product_panels(Args a){
+template<int TM,int TN,int WX=4,bool Pack=false,int Swizzle=0,bool Full=false> DEVICE void product_panels(Args a){
     constexpr int WY=8/WX;
     int lane=tid()&31, u=lane%16, wave=wave_id();
     int width=a.n[0],height=a.n[1],stride=a.n[2],rows=a.n[4];
@@ -144,7 +144,7 @@ template<int TM,int TN,int WX=4,bool Pack=false,int Swizzle=0> DEVICE void produ
                     asm("" : "+v"(z)); // round the square before the f16 cast
                     int row=(mt+i)*height+16*(nt+j)+t%16;
                     a.at<f16>(2)[(u64)16*row+u]=(f16)z;
-                }else if(t<rows&&r<height)a.at(2)[(u64)t*stride+r]=a.n[3]?square_relu(y):y;
+                }else if(Full||(t<rows&&r<height))a.at(2)[(u64)t*stride+r]=a.n[3]?square_relu(y):y;
             }
         }
     }
@@ -155,6 +155,9 @@ KERNEL WG256 void panel33(Args a){product_panels<3,3>(a);}
 
 // 2x4 wave arrangement covering 128 inputs by 128 outputs with 4-column L2 swizzling.
 KERNEL WG256 void panel24(Args a){product_panels<2,4,2,false,4>(a);}
+// Every active wave writes a complete 32 by 64 output rectangle.
+// The coarse check above still rejects whole waves outside the grid.
+KERNEL WG256 void panel24_full(Args a){product_panels<2,4,2,false,4,true>(a);}
 KERNEL WG256 void panel_up24(Args a){product_panels<2,4,2,true,4>(a);}
 
 // Keep the rounding error of each half as a second half scaled by 2^11.

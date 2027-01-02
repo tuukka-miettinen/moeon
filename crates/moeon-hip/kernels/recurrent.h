@@ -82,7 +82,7 @@ DEVICE f4 filter_channels(const f4* coeff,f4 a0,f4 a1,f4 a2,f4 a3,int column){
 
 // Each stripe reads the preceding three inputs from the sequence state
 // until enough rows of this same sequence are available in the stripe.
-KERNEL WG128 void filter_norm(Args a){
+template<bool ByHead> DEVICE void filter_rows(Args a){
     constexpr int stride=CHANNELS/4;
     int column=gx()*128+tid(),t=gy();
     Row r=a.at<Row>(1)[t];
@@ -97,9 +97,31 @@ KERNEL WG128 void filter_norm(Args a){
     for(int i=0;i<3;i++){
         history[i]=local+i<3?prev[(local+i)*stride]:raw[(t+i-3)*stride];
     }
-    a.at<f4>(4)[t*stride+column]=filter_channels(
-        coeff,history[0],history[1],history[2],raw[t*stride],column);
+    f4 y=filter_channels(coeff,history[0],history[1],history[2],raw[t*stride],column);
+    if constexpr (ByHead){
+        // A long recurrence stays on one head. Lay out its four 128-wide
+        // projections and three 64-wide values consecutively for each row.
+        u32 row,offset;
+        if(column<4*24*32){
+            row=(column/32)%24;
+            offset=column/(24*32)*32+column%32;
+        }else{
+            u32 v=column-4*24*32;
+            row=(v/16)%24;
+            offset=128+v/(24*16)*16+v%16;
+        }
+        a.at<f4>(4)[(row*a.n[2]+t)*176+offset]=y;
+        if(column<24){
+            u32 beta=72*t+column;
+            a.at<f4>(7)[24*t+column]=f4{
+                a.at(5)[24*t+column],a.at(6)[beta],a.at(6)[beta+24],a.at(6)[beta+48]};
+        }
+    }else{
+        a.at<f4>(4)[t*stride+column]=y;
+    }
 }
+KERNEL WG128 void filter_norm(Args a){filter_rows<false>(a);}
+KERNEL WG128 void filter_heads(Args a){filter_rows<true>(a);}
 
 // One wave per 128-dimensional query/key vector.
 KERNEL WG256 void norm_keys(Args a){
@@ -193,9 +215,10 @@ template<int Parts> DEVICE float dot_lanes(f4* state,const f4* input){
 
 // Read the next inputs together, then visit the rows in temporal
 // order. Only the valid tail can write state, checkpoints or outputs.
-template<int Parts,int Window,bool FuseNorm=false,bool DeferGate=false>
+template<int Parts,int Window,bool FuseNorm=false,bool DeferGate=false,bool ByHead=false>
 DEVICE void recurrence_rows(Args a){
     static_assert(!DeferGate || !FuseNorm);
+    static_assert(!ByHead || DeferGate);
     constexpr int Lanes=32/Parts;
     Sequence seq=a.at<Sequence>(0)[gy()];
     // Only the long kernel can receive a stripe of a prompt.
@@ -217,19 +240,26 @@ DEVICE void recurrence_rows(Args a){
         #pragma unroll
         for(int p=0;p<Window;p++){
             u32 t=span.start+(at+p<span.count?at+p:at);
-            const float GLOBAL* qkv=a.at(1)+t*CHANNELS;
-            auto proj=reinterpret_cast<const f4 GLOBAL*>(qkv+128*h)+lane;
-            decay[p]=a.at(2)[24*t+h];
+            const float GLOBAL* qkv=a.at(1)+(ByHead?(h*a.n[2]+t)*704:t*CHANNELS);
+            auto proj=reinterpret_cast<const f4 GLOBAL*>(qkv+(ByHead?0:128*h))+lane;
+            if constexpr(ByHead){
+                f4 rates=a.at<f4>(7)[24*t+h];
+                decay[p]=rates[0];
+                #pragma unroll
+                for(int j=0;j<3;j++)beta[p][j]=rates[j+1];
+            }else{
+                decay[p]=a.at(2)[24*t+h];
+            }
             if constexpr(!DeferGate)gate[p]=a.at(4)[VALUES*t+i];
             #pragma unroll
             for(int j=0;j<4;j++){
                 #pragma unroll
-                for(int z=0;z<Parts;z++)vectors[p][j][z]=proj[j*24*32+z*Lanes];
+                for(int z=0;z<Parts;z++)vectors[p][j][z]=proj[j*(ByHead?1:24)*32+z*Lanes];
             }
             #pragma unroll
             for(int j=0;j<3;j++){
-                values[p][j]=qkv[12288+j*VALUES+i];
-                beta[p][j]=a.at(3)[72*t+24*j+h];
+                values[p][j]=qkv[ByHead?512+64*j+(i%64):12288+j*VALUES+i];
+                if constexpr(!ByHead)beta[p][j]=a.at(3)[72*t+24*j+h];
             }
         }
         #pragma unroll
@@ -459,3 +489,4 @@ KERNEL WG256 void delta_filter_norm(Args a){
 // Two rows per wave keep four timesteps of projections in registers.
 KERNEL __attribute__((amdgpu_flat_work_group_size(256,256)))
 void delta_long(Args a){recurrence_rows<2,4,false,true>(a);}
+KERNEL WG256 void delta_heads(Args a){recurrence_rows<2,4,false,true,true>(a);}

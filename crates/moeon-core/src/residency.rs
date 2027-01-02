@@ -1013,7 +1013,12 @@ pub(crate) struct Plan {
     pub ready_pairs: usize,
     pub ready_groups: usize,
     pub waves: Vec<Wave>,
+    /// Individual rows carry both addresses and their input/output indices.
     pub jobs: Vec<[u64; 3]>,
+    /// Grouped rows share one pair of addresses per tile. The device
+    /// reconstructs the same Task array from each row's original rank.
+    pub tile_weights: Vec<[u64; 2]>,
+    pub ranks: Vec<u32>,
     pub host: Vec<moeon_router::host::Job>,
     pub weights: Vec<f32>,
     #[cfg(test)]
@@ -1022,6 +1027,30 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
+    pub fn gpu_rows(&self) -> usize {
+        self.jobs.len() + self.ranks.len()
+    }
+
+    #[cfg(test)]
+    fn expanded(&self) -> Vec<[u64; 3]> {
+        let mut jobs = self.jobs.clone();
+        assert_eq!(self.tile_weights.len(), self.groups.len());
+        for (&[start, len], &[up, down]) in self.groups.iter().zip(&self.tile_weights) {
+            assert_eq!(start as usize, jobs.len());
+            assert!((6..=64).contains(&len));
+            let offset = jobs.len() - self.jobs.len();
+            for &rank in &self.ranks[offset..offset + len as usize] {
+                jobs.push([
+                    up,
+                    down,
+                    (u64::from(rank) << 32) | u64::from(rank / SELECT as u32),
+                ]);
+            }
+        }
+        assert_eq!(jobs.len(), self.gpu_rows());
+        jobs
+    }
+
     /// Counting sort directly into the descriptor array, partitioned by transfer wave.
     /// Wave 0 holds resident GPU experts; waves 1..=K hold pipelined cold transfers.
     fn arrange(
@@ -1109,6 +1138,8 @@ impl Plan {
                 singles: jobs.len(),
                 ready_pairs,
                 waves,
+                tile_weights: vec![],
+                ranks: vec![],
                 jobs,
                 host,
                 weights,
@@ -1143,6 +1174,7 @@ impl Plan {
         }
         let mut cursor = singles;
         let mut groups = Vec::with_capacity(ids.len() / 16 + EXPERTS);
+        let mut tile_weights = Vec::with_capacity(ids.len() / 64 + EXPERTS);
         let mut bulk = [0usize; EXPERTS];
         let mut ready_groups = 0;
         let mut wave_groups_end = vec![0usize; num_waves];
@@ -1150,11 +1182,12 @@ impl Plan {
             for id in 0..EXPERTS {
                 if wave_of[id] == w && counts[id] != 0 && addresses[id].up != 0 {
                     let count = counts[id];
-                    bulk[id] = cursor;
+                    bulk[id] = cursor - singles;
                     let end = cursor + usize::from(count) - tails[id];
                     while cursor < end {
                         let size = 64.min(end - cursor);
                         groups.push([cursor as u32, size as u32]);
+                        tile_weights.push([addresses[id].up, addresses[id].down]);
                         cursor += size;
                     }
                 }
@@ -1166,7 +1199,8 @@ impl Plan {
             }
         }
         let mut host = Vec::with_capacity(ids.len() - cursor);
-        let mut jobs = vec![[0u64; 3]; cursor];
+        let mut jobs = vec![[0u64; 3]; singles];
+        let mut ranks = vec![0u32; cursor - singles];
         for (i, &id) in ids.iter().enumerate() {
             if addresses[id].up == 0 {
                 debug_assert!((1..=12).contains(&counts[id]));
@@ -1176,19 +1210,19 @@ impl Plan {
                 });
                 continue;
             }
-            let at = if tails[id] > 0 {
+            if tails[id] > 0 {
                 tails[id] -= 1;
-                &mut first[id]
+                jobs[first[id]] = record(i, id);
+                first[id] += 1;
             } else {
-                &mut bulk[id]
-            };
-            jobs[*at] = record(i, id);
-            *at += 1;
+                ranks[bulk[id]] = i as u32;
+                bulk[id] += 1;
+            }
         }
         if ids.len() >= 64 * SELECT {
             host.sort_unstable_by_key(|j| (counts[j.expert] == 1, j.expert));
         }
-        debug_assert_eq!(jobs.len() + host.len(), ids.len());
+        debug_assert_eq!(jobs.len() + ranks.len() + host.len(), ids.len());
         let ready_pairs = pair(&mut jobs[..ready_singles]);
         let mut waves = Vec::with_capacity(num_waves);
         let mut prev_s = ready_singles;
@@ -1208,6 +1242,8 @@ impl Plan {
             ready_pairs,
             waves,
             jobs,
+            tile_weights,
+            ranks,
             host,
             weights,
             #[cfg(test)]
@@ -1744,6 +1780,7 @@ mod tests {
             &wave_of,
             vec![vec![]],
         );
+        let jobs = p.expanded();
         let cold = std::array::from_fn::<bool, EXPERTS, _>(|i| wave_of[i] != 0);
         assert!(
             p.singles > 0
@@ -1764,11 +1801,11 @@ mod tests {
         for (i, [start, n]) in p.groups.iter().copied().enumerate() {
             assert_eq!(start as usize, expected);
             expected += n as usize;
-            let id = ids[(p.jobs[start as usize][2] >> 32) as usize];
+            let id = ids[(jobs[start as usize][2] >> 32) as usize];
             assert_eq!(cold[id], i >= p.ready_groups);
         }
-        assert_eq!(expected, p.jobs.len());
-        for [w, _, slot] in p.jobs {
+        assert_eq!(expected, jobs.len());
+        for [w, _, slot] in jobs {
             assert_ne!(w, 0);
             let out = (slot >> 32) as usize;
             assert_eq!(w, addresses[ids[out]]);
@@ -1859,11 +1896,12 @@ mod tests {
             &wave_of,
             vec![vec![]],
         );
-        for (j, job) in p.jobs[..p.singles].iter().enumerate() {
+        let jobs = p.expanded();
+        for (j, job) in jobs[..p.singles].iter().enumerate() {
             assert_eq!(cold[ids[(job[2] >> 32) as usize]], j >= p.ready_singles);
         }
         for (j, &[start, _]) in p.groups.iter().enumerate() {
-            let id = ids[(p.jobs[start as usize][2] >> 32) as usize];
+            let id = ids[(jobs[start as usize][2] >> 32) as usize];
             assert_eq!(cold[id], j >= p.ready_groups);
         }
         let mut seen = vec![false; ids.len()];
@@ -1872,15 +1910,11 @@ mod tests {
             assert_eq!(cursor, start as usize);
             assert!((6..=64).contains(&len) && (len % 16 == 0 || len % 16 >= 6));
             let end = cursor + len as usize;
-            assert!(
-                p.jobs[cursor..end]
-                    .iter()
-                    .all(|r| r[0] == p.jobs[cursor][0])
-            );
+            assert!(jobs[cursor..end].iter().all(|r| r[0] == jobs[cursor][0]));
             cursor = end;
         }
         assert_eq!(cursor, ids.len());
-        for [up, down, id] in p.jobs {
+        for [up, down, id] in jobs {
             let k = (id >> 32) as usize;
             assert_eq!(up, addresses[ids[k]]);
             assert_eq!(up + PLANE as u64, down);
@@ -1921,6 +1955,7 @@ mod tests {
                     &wave_of,
                     waves,
                 );
+                let jobs = p.expanded();
                 assert_eq!(p.weights, weights);
                 let wave_pairs = p.waves.first().map_or(0, |w| w.pairs);
                 for (offset, end, pairs) in [
@@ -1929,20 +1964,20 @@ mod tests {
                 ] {
                     let bound = offset + 2 * pairs;
                     assert!(bound <= end);
-                    for pair in p.jobs[offset..bound].as_chunks::<2>().0 {
+                    for pair in jobs[offset..bound].as_chunks::<2>().0 {
                         assert_eq!(pair[0][..2], pair[1][..2]);
                         assert_ne!(pair[0][2], pair[1][2]);
                     }
                     if end - offset >= 4 {
                         let mut seen = std::collections::BTreeSet::new();
-                        for job in &p.jobs[bound..end] {
+                        for job in &jobs[bound..end] {
                             assert!(seen.insert(job[0]));
                         }
                     }
                 }
                 let mut by_output = vec![None; ids.len()];
                 let mut group = 0;
-                for (i, &[up, _, tag]) in p.jobs.iter().enumerate() {
+                for (i, &[up, _, tag]) in jobs.iter().enumerate() {
                     let output = (tag >> 32) as usize;
                     let id = ids[output];
                     let vector = i < p.singles;

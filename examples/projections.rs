@@ -89,6 +89,84 @@ fn check_short(dev: &Device, w: &Weights, x: &Buffer, monitor: &mut Monitor) -> 
         }
         println!("MQA and shared FFN match {words} words at {rows} rows");
     }
+    check_shared(dev, &down, x, monitor)
+}
+
+// Each short batch must produce the normal down projection and copy
+// exactly the descriptor words supplied by the CPU, including the tail.
+fn check_shared(dev: &Device, down: &Buffer, x: &Buffer, monitor: &mut Monitor) -> Result<()> {
+    const D: usize = 3072;
+    const ROWS: usize = 8;
+    const WORDS: usize = 90 * ROWS;
+    const KEYS: [&str; ROWS] = [
+        "shared_down1",
+        "shared_down2",
+        "shared_down3",
+        "shared_down4",
+        "shared_down5",
+        "shared_down6",
+        "shared_down7",
+        "shared_down8",
+    ];
+    ensure!(down.size() >= 4096 * D / 32 * 34 && x.size() >= 4 * 4096 * ROWS);
+    let source = dev.mapped(4 * WORDS)?;
+    let table = std::array::from_fn::<_, WORDS, _>(|i| 0x8765_1000u32 + i as u32);
+    // SAFETY: this mapping holds the full table and has no GPU readers yet.
+    unsafe {
+        std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), source.cpu(), 4 * WORDS);
+    }
+    let reference = dev.allocate(4 * ROWS * D)?;
+    let actual = dev.allocate(4 * ROWS * D)?;
+    let upload = dev.allocate(4 * (WORDS + 2))?;
+    for (i, key) in KEYS.into_iter().enumerate() {
+        monitor.pace(dev, false)?;
+        let rows = i + 1;
+        let words = 90 * rows;
+        let mut copied = [u32::MAX; WORDS + 2];
+        upload.write(0, &copied)?;
+        // SAFETY: both kernels consume the same whole rows. Only the
+        // fused dispatch gets the mapping and the guarded upload buffer.
+        unsafe {
+            dev.run(
+                "mat8",
+                [(D / 8) as u32, rows as u32, 1],
+                256,
+                Launch::args(
+                    &[down.addr(), x.addr(), reference.addr()],
+                    &[4096, D as u32, D as u32, 0, rows as u32],
+                ),
+            )?;
+            dev.run(
+                key,
+                [(D / 16 + words.div_ceil(256)) as u32, 1, 1],
+                256,
+                Launch::args(
+                    &[
+                        down.addr(),
+                        x.addr(),
+                        actual.addr(),
+                        source.addr(),
+                        upload.addr() + 4,
+                    ],
+                    &[4096, D as u32, D as u32, 0, rows as u32, words as u32],
+                ),
+            )?;
+        }
+        dev.sync()?;
+        upload.read(0, &mut copied)?;
+        ensure!(
+            copied[1..=words] == table[..words]
+                && copied[0] == u32::MAX
+                && copied[words + 1..].iter().all(|&v| v == u32::MAX),
+            "{key} descriptor copy differs"
+        );
+        let mut want = vec![0u32; D * rows];
+        let mut got = want.clone();
+        reference.read(0, &mut want)?;
+        actual.read(0, &mut got)?;
+        ensure!(want == got, "{key} projection differs");
+    }
+    println!("Shared down projections and descriptor copies matched for 1 to 8 rows");
     Ok(())
 }
 
@@ -153,10 +231,77 @@ fn check_head(dev: &Device, w: &Weights, x: &Buffer, monitor: &mut Monitor) -> R
     Ok(())
 }
 
+// Tiles share addresses, even across a partial last workgroup. Check the
+// expanded buffer including moved weights, group metadata and both guards.
+fn check_tiles(dev: &Device) -> Result<()> {
+    for (singles, sizes) in [
+        (0, &[6u32][..]),
+        (13, &[16, 32, 63, 64][..]),
+        (48, &[6, 32, 64, 7, 64, 11, 45][..]),
+    ] {
+        let single_words = (0..6 * singles)
+            .map(|i| 0x8765_0000 + i)
+            .collect::<Vec<_>>();
+        let mut packed = single_words.clone();
+        let mut expected = single_words;
+        let mut pairs = Vec::new();
+        let mut ranks = Vec::new();
+        for (i, &n) in sizes.iter().enumerate() {
+            let pair = [i as u32, 0xc0de_0000, i as u32 + 10, 0xdead_0000];
+            packed.extend([singles + ranks.len() as u32, n]);
+            pairs.extend(pair);
+            for _ in 0..n {
+                let rank = 40959 - (ranks.len() as u32 * 37);
+                ranks.push(rank);
+                expected.extend(pair);
+                expected.extend([rank / 10, rank]);
+            }
+        }
+        packed.extend((0..40960).map(|i| i ^ 0x0123_4567));
+        expected.extend_from_slice(&packed[6 * singles as usize..]);
+        let words = packed.len() as u32;
+        packed.extend(pairs);
+        packed.extend(&ranks);
+        let source = dev.mapped(packed.len() * 4)?;
+        let mut actual = vec![u32::MAX; expected.len() + 4];
+        let dest = dev.upload(&actual)?;
+        let tiles = sizes.len() as u32;
+        // SAFETY: the complete mapping and expanded buffer are live until
+        // sync. The two guard words at the front keep 64-bit alignment.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                packed.as_ptr().cast::<u8>(),
+                source.cpu(),
+                packed.len() * 4,
+            );
+            dev.run(
+                "transfer_tiles",
+                [words.div_ceil(256) + tiles.div_ceil(4), 1, 1],
+                256,
+                Launch::args(
+                    &[source.addr(), dest.addr() + 8],
+                    &[singles, tiles, ranks.len() as u32, words],
+                ),
+            )?;
+        }
+        dev.sync()?;
+        dest.read(0, &mut actual)?;
+        let end = expected.len() + 2;
+        ensure!(
+            actual[..2] == [u32::MAX; 2]
+                && actual[end..] == [u32::MAX; 2]
+                && actual[2..end] == expected,
+            "{tiles} tile descriptors differ"
+        );
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let w = Weights::open(std::env::var("MOEON_MODEL")?.as_ref())?;
     let dev = Device::open()?;
     let mut monitor = Monitor::new(&dev.info.pci)?;
+    check_tiles(&dev)?;
     let mut rng = 8571u32;
     const K: usize = 3072;
     const OUT: usize = 18528;

@@ -102,8 +102,17 @@ template<int Heads,int Step,bool FuseReduce=false,bool Gathered=false> DEVICE vo
     float largest[Heads],high[Heads],mass[Heads],y[Heads]={};
     #pragma unroll
     for(int u=0;u<Heads;++u)largest[u]=-__builtin_inff();
+    // In short verification passes resolve the selected positions once
+    // per workgroup. Each lane publishes one value address. The eight
+    // waves reuse the same table for both the keys and the values.
+    constexpr bool Stage=FuseReduce && !Gathered && Heads==2;
+    if constexpr(Stage){
+        if(tid()<n)values[tid()]=reinterpret_cast<u64>(position(s,a.n[0],top?top[tid()]:tid()+begin)+256);
+        sync_lds();
+    }
     for(u32 j=wave_id();j<n;j+=8){
-        auto src=Gathered?a.at<KvElement>(4)+(t*2048+begin+j)*512
+        auto src=Stage?global_ptr<KvElement>(values[j])-256
+                :Gathered?a.at<KvElement>(4)+(t*2048+begin+j)*512
                          :position(s,a.n[0],top?top[j]:j+begin);
         KvElement ks[8];
         #pragma unroll
@@ -124,7 +133,7 @@ template<int Heads,int Step,bool FuseReduce=false,bool Gathered=false> DEVICE vo
             largest[u]=__builtin_fmaxf(logit,largest[u]);
             if(!lane)scores[u][j]=logit;
         }
-        if(!lane)values[j]=reinterpret_cast<u64>(src+256);
+        if constexpr(!Stage)if(!lane)values[j]=reinterpret_cast<u64>(src+256);
     }
     // All heads publish their maxima together, then their exponent sums.
     SHARED float peaks[Heads][8],sums[Heads][8];
@@ -204,7 +213,7 @@ KERNEL WG256 void attend_one(Args a){joint_heads<1,16>(a);}
 KERNEL WG256 void attend_two(Args a){joint_heads<2,16>(a);}
 KERNEL WG256 void attend_four(Args a){joint_heads<4,8>(a);}
 KERNEL WG256 void attend_one_reduce(Args a){joint_heads<1,16,true>(a);}
-KERNEL WG256 void attend_two_reduce(Args a){joint_heads<2,16,true>(a);}
+KERNEL WG256 void attend_two_reduce(Args a){joint_heads<2,32,true>(a);}
 KERNEL WG256 void attend_four_reduce(Args a){joint_heads<4,8,true>(a);}
 KERNEL WG256 void attend_two_gathered(Args a){joint_heads<2,16,true,true>(a);}
 KERNEL WG256 void attend_four_gathered(Args a){joint_heads<4,8,true,true>(a);}

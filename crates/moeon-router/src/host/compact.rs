@@ -133,9 +133,10 @@ mod tests {
         let x: Vec<_> = (0..4 * LATENT)
             .map(|i| (i % 33) as f32 / 64. - 0.25)
             .collect();
-        // Exercise the striped path and the bulk path. The last job in
-        // each list reaches the last plane in the allocation.
-        for groups in [3, 12] {
+        // Exercise one group, grouped stripes, and whole-expert work.
+        // Compare both thread counts against the same CPU results.
+        let mut small = Workers::new(2)?;
+        for groups in [1, 2, 3, 12] {
             let jobs: Vec<_> = (0..groups)
                 .flat_map(|i| {
                     (0..=i % 4).map(move |k| Job {
@@ -146,7 +147,7 @@ mod tests {
                 .collect();
             let mut reference = vec![0.; jobs.len() * LATENT];
             let mut actual = vec![f32::NAN; reference.len()];
-            workers.execute_with_columns(&raw, true, &x, &jobs, &mut reference)?;
+            small.execute_with_columns(&raw, true, &x, &jobs, &mut reference)?;
             workers.execute_compact(&packed, &x, &jobs, &mut actual)?;
             assert!(reference.iter().all(|v| v.is_finite()) && reference.iter().any(|&v| v != 0.));
             assert!(

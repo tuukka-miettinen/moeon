@@ -209,9 +209,9 @@ impl Workers {
         Self::with_bulk_threads(threads, threads)
     }
 
-    /// Use up to `bulk` workers for large groups of sparse experts.
+    /// Use up to `bulk` workers for grouped sparse experts.
     /// Both counts include the calling thread. Only the difference is
-    /// created as extra helpers, which sleep through short dispatches.
+    /// created as extra helpers, which sleep through single-expert work.
     pub fn with_bulk_threads(threads: usize, bulk: usize) -> Result<Self> {
         ensure!(quant::fast_cpu(), "host offload needs AVX2, FMA and F16C");
         ensure!((1..=16).contains(&threads), "expected 1 to 16 host workers");
@@ -520,7 +520,7 @@ impl Workers {
                 }
             }
         }
-        self.pool.run(|_| {
+        let work = || {
             let mut guard = AbortGuard(&aborted, false);
             // Phase 1: claim UP chunks, compute their 2 mask words while L1-hot.
             loop {
@@ -637,7 +637,15 @@ impl Workers {
                 }
             }
             guard.1 = true;
-        });
+        };
+        // One cold expert normally finishes while attention runs.
+        // For multiple groups in a short batch, enlist the existing
+        // bulk helpers so the GPU spends less time waiting to combine.
+        if inputs.len() <= 8 && groups.len() >= 2 {
+            self.run_groups(work);
+        } else {
+            self.pool.run(|_| work());
+        }
         Ok(())
     }
 }

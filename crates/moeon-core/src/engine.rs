@@ -1704,6 +1704,16 @@ impl Engine {
 // produces the up input, and the up pass produces the down input.
 const FFN_TILE_ROWS: usize = 32;
 
+// One wave produces two rows and four columns of 16 by 16 tiles.
+// Only complete waves can omit the bounds checks on individual stores.
+fn panel24(height: usize, count: usize) -> &'static str {
+    if height.is_multiple_of(64) && count.is_multiple_of(32) {
+        "panel24_full"
+    } else {
+        "panel24"
+    }
+}
+
 // FP32 prefill reuses the vector kernels from decode. Limit the work
 // queued between temperature checks, keeping whole eight-row groups
 // and the same projection kernel even on the final partial stripe.
@@ -1851,6 +1861,7 @@ impl Pass<'_> {
                 | "index_packed"
                 | "index_packed_compact"
                 | "filter_norm"
+                | "filter_heads"
                 | "column_prefill"
                 | "column_split"
                 | "compact_staged_pairs"
@@ -1875,7 +1886,7 @@ impl Pass<'_> {
                 key,
                 "delta_state"
                     | "delta_short"
-                    | "delta_long"
+                    | "delta_heads"
                     | "mqa_sum"
                     | "mqa_sum4"
                     | "thin_down"
@@ -1953,11 +1964,10 @@ impl Pass<'_> {
         let [width, height, stride] = shape;
         let temp = self.b.panels.as_ref().unwrap();
         let wide = n >= 1024 && height >= 512 && height.is_multiple_of(64);
-        let (key, cols, rows, align) = match op {
-            PanelOp::FfnUp => ("panel_up24", 128, 128, FFN_TILE_ROWS),
-            PanelOp::FfnDown => ("panel24", 128, 128, FFN_TILE_ROWS),
-            PanelOp::Projection { .. } if wide => ("panel24", 128, 128, 32),
-            PanelOp::Projection { .. } => ("panel22", 128, 64, 32),
+        let (rows, align) = match op {
+            PanelOp::FfnUp | PanelOp::FfnDown => (128, FFN_TILE_ROWS),
+            PanelOp::Projection { .. } if wide => (128, 32),
+            PanelOp::Projection { .. } => (64, 32),
         };
         // Stripe at a multiple of the input tile. The two projections
         // may have different capacities but share all tile boundaries.
@@ -1991,9 +2001,14 @@ impl Pass<'_> {
                 )?;
                 xp
             };
+            let key = match op {
+                PanelOp::FfnUp => "panel_up24",
+                PanelOp::Projection { .. } if !wide => "panel22",
+                _ => panel24(height, count),
+            };
             self.run(
                 key,
-                height.div_ceil(cols),
+                height.div_ceil(128),
                 count.div_ceil(rows),
                 &[
                     temp.addr(),
@@ -2603,7 +2618,9 @@ impl Pass<'_> {
             for start in (0..self.count).step_by(scratch.rows) {
                 let n = scratch.rows.min(self.count - start);
                 self.delta_projections(layer, g, start, n, packed)?;
-                let (filter, groups) = if self.use_tiles {
+                let (filter, groups) = if self.head_order() {
+                    ("filter_heads", GDP_WIDTH / (128 * 4))
+                } else if self.use_tiles {
                     ("filter_norm", GDP_WIDTH / (128 * 4))
                 } else {
                     ("causal_filter", GDP_WIDTH / 256)
@@ -2618,8 +2635,11 @@ impl Pass<'_> {
                         scratch.raw,
                         g.conv.addr(),
                         scratch.filtered,
+                        b.alpha.addr() + (4 * 24 * start) as u64,
+                        b.beta.addr() + (4 * 72 * start) as u64,
+                        self.gdp_rates(start, n),
                     ],
-                    &[g.index],
+                    &[g.index, start, n],
                 )?;
                 self.run(
                     "filter_tail",
@@ -2715,7 +2735,7 @@ impl Pass<'_> {
                 offset += bytes;
             }
             let (key, cols, rows) = if n >= 1024 {
-                ("panel24", 128, 128)
+                (panel24(height, n), 128, 128)
             } else {
                 ("panel22", 128, 64)
             };
@@ -2728,6 +2748,18 @@ impl Pass<'_> {
             )?;
         }
         Ok(())
+    }
+
+    fn head_order(&self) -> bool {
+        self.use_tiles && self.count >= 512 * self.seq
+    }
+
+    fn gdp_rates(&self, start: usize, n: usize) -> u64 {
+        // This stripe has consumed D=3072 inputs per row. The recurrence
+        // outputs use the first 1536. The next 96 words per row hold the
+        // rates without touching the next stripe's inputs.
+        debug_assert!(1536 * (start + n) + 96 * n <= D * (start + n));
+        self.scratch.x + (4 * 1536 * (start + n)) as u64
     }
 
     fn advance_delta(&self, g: &Gdp, start: usize, n: usize, fuse_norm: bool) -> Result<bool> {
@@ -2755,9 +2787,9 @@ impl Pass<'_> {
             self.tick("gdp_state")?;
             return Ok(true);
         }
-        let defer_gate = self.use_tiles && self.count >= 512 * self.seq;
+        let defer_gate = self.head_order();
         let (key, groups) = if defer_gate {
-            ("delta_long", 96)
+            ("delta_heads", 96)
         } else if self.use_tiles {
             ("delta_short", 96)
         } else {
@@ -2776,6 +2808,7 @@ impl Pass<'_> {
                 scratch.gate,
                 out,
                 b.undo.as_ref().map_or(0, Buffer::addr),
+                self.gdp_rates(start, n),
             ],
             &[g.index, start, n],
         )?;
@@ -3070,7 +3103,9 @@ impl Pass<'_> {
                     },
                     16,
                 )
-            } else if parts * self.count <= 48 {
+            // Two adjacent heads keep their queries in registers. Use
+            // this path through eight fully populated verification rows.
+            } else if parts * self.count <= 128 {
                 (
                     if fuse_reduce {
                         "attend_two_reduce"
@@ -3199,7 +3234,27 @@ impl Pass<'_> {
         }
     }
 
-    fn stage(&self, r: &mut Routed, traffic: &mut Traffic) -> Result<Plan> {
+    fn start_transfers(&self, plan: &Plan) -> Result<()> {
+        let b = self.b;
+        for (w, wave) in plan.waves.iter().take(2).enumerate() {
+            for run in &wave.copies {
+                // SAFETY: every run is made up of consecutive in-bounds
+                // expert weights. Both allocations live through this pass.
+                unsafe {
+                    b.transfer.copy(run.dst, run.src, run.bytes)?;
+                }
+            }
+            b.wave_ready[w].record(&b.transfer)?;
+        }
+        Ok(())
+    }
+
+    fn stage(
+        &self,
+        r: &mut Routed,
+        traffic: &mut Traffic,
+        shared_down: Option<&Buffer>,
+    ) -> Result<Plan> {
         let b = self.b;
         let before = self.profile.as_ref().map(|_| std::time::Instant::now());
         // Only the shortcut must have completed. The following attention
@@ -3233,6 +3288,11 @@ impl Pass<'_> {
         let gathering = self.gather_inputs(&plan.host)?;
         self.host_mark("plan", t);
         let t = self.host_start();
+        // When the shared projection is still queued for submission,
+        // start copying weights while we pack its companion descriptors.
+        if shared_down.is_some() {
+            self.start_transfers(&plan)?;
+        }
         // Short batches have no tile groups. Use their descriptor space
         // to tell combine where to read each CPU or GPU result. Only the
         // addresses travel now, before the CPU workers start writing.
@@ -3245,18 +3305,21 @@ impl Pass<'_> {
         } else {
             &[][..]
         };
-        let parts: [&[u8]; 4] = [
+        let parts: [&[u8]; 6] = [
             bytemuck::cast_slice(&plan.jobs),
             bytemuck::cast_slice(&plan.groups),
             bytemuck::cast_slice(&plan.weights),
             addresses,
+            bytemuck::cast_slice(&plan.tile_weights),
+            bytemuck::cast_slice(&plan.ranks),
         ];
         let tasks = b.tasks.addr();
         let mut size = 0;
         // SAFETY: a later shortcut cannot run until the preceding layer
-        // consumed both the descriptors and the staging area. Every job
-        // uses at most 24 bytes plus an 8-byte group or result address
-        // and one f32 weight.
+        // consumed both the descriptors and the staging area. Each
+        // single uses 24 bytes and at most one 8-byte result address.
+        // Each tile uses 24 bytes plus four per row (at least six rows).
+        // All ranks also have one f32 weight.
         unsafe {
             for chunk in parts {
                 assert!(size + chunk.len() <= b.descriptors.size());
@@ -3271,13 +3334,51 @@ impl Pass<'_> {
         // The previous layer has consumed its descriptors before the route
         // fence. Read this small table on the compute stream so resident
         // jobs need no event from the independent weight transfer stream.
-        self.run(
-            "transfer_tasks",
-            size.div_ceil(1024),
-            1,
-            &[b.descriptors.addr(), tasks],
-            &[size / 4],
-        )?;
+        if let Some(down) = shared_down {
+            const KEYS: [&str; SHORT_ROWS] = [
+                "shared_down1",
+                "shared_down2",
+                "shared_down3",
+                "shared_down4",
+                "shared_down5",
+                "shared_down6",
+                "shared_down7",
+                "shared_down8",
+            ];
+            self.run(
+                KEYS[self.count - 1],
+                D / 16 + size.div_ceil(1024),
+                1,
+                &[
+                    down.addr(),
+                    self.scratch.temp,
+                    b.y.addr(),
+                    b.descriptors.addr(),
+                    tasks,
+                ],
+                &[4096, D, D, 0, self.count, size / 4],
+            )?;
+        } else if !plan.groups.is_empty() {
+            debug_assert!(addresses.is_empty());
+            let singles = plan.jobs.len();
+            let tiles = plan.groups.len();
+            let words = singles * 6 + tiles * 2 + plan.weights.len();
+            self.run(
+                "transfer_tiles",
+                words.div_ceil(256) + tiles.div_ceil(4),
+                1,
+                &[b.descriptors.addr(), tasks],
+                &[singles, tiles, plan.ranks.len(), words],
+            )?;
+        } else {
+            self.run(
+                "transfer_tasks",
+                size.div_ceil(1024),
+                1,
+                &[b.descriptors.addr(), tasks],
+                &[size / 4],
+            )?;
+        }
         // When there is a single wave and no overlap benefit, merge ready into wave 0.
         if plan.waves.len() == 1
             && (!b.overlap || !self.use_tiles || (self.count < 2 && plan.host.is_empty()))
@@ -3291,15 +3392,8 @@ impl Pass<'_> {
             plan.ready_pairs = 0;
             plan.ready_groups = 0;
         }
-        for (w, wave) in plan.waves.iter().take(2).enumerate() {
-            for run in &wave.copies {
-                // SAFETY: every run is made up of consecutive in-bounds
-                // expert weights. Both allocations live through this pass.
-                unsafe {
-                    b.transfer.copy(run.dst, run.src, run.bytes)?;
-                }
-            }
-            b.wave_ready[w].record(&b.transfer)?;
+        if shared_down.is_none() {
+            self.start_transfers(&plan)?;
         }
         self.host_mark("submit", t);
         if gathering {
@@ -3421,7 +3515,7 @@ impl Pass<'_> {
     ) -> Result<ReadState> {
         let b = self.b;
         let tasks = b.tasks.addr();
-        let groups = tasks + (plan.jobs.len() * 24) as u64;
+        let groups = tasks + (plan.gpu_rows() * 24) as u64;
         let weights = groups + (plan.groups.len() * 8) as u64;
         // CPU jobs have finished. The next routing fence protects the
         // mapping until combine has read it. Ten f32 weights per input
@@ -3492,7 +3586,7 @@ impl Pass<'_> {
     ) -> Result<()> {
         let b = self.b;
         let tasks = b.tasks.addr();
-        let groups = tasks + (plan.jobs.len() * 24) as u64;
+        let groups = tasks + (plan.gpu_rows() * 24) as u64;
         // Keep only one activation stripe. Task.output preserves the
         // original routing order regardless of grouping or stripe cuts.
         let scratch = &self.scratch.experts;
@@ -3781,6 +3875,7 @@ impl Pass<'_> {
     fn attention_and_shared(
         &self,
         layer: &Block,
+        join_down: bool,
         input_ready: bool,
         next_read: Option<NextRead>,
     ) -> Result<ReadState> {
@@ -3893,7 +3988,7 @@ impl Pass<'_> {
                         0,
                         next_read,
                     )?;
-                } else {
+                } else if !join_down {
                     self.q8(
                         &ffn.down,
                         self.scratch.temp,
@@ -4049,7 +4144,7 @@ impl Pass<'_> {
                 }
             }
             if self.count >= 128 || self.stage_short_prompt() {
-                staged = Some(self.stage(r, traffic)?);
+                staged = Some(self.stage(r, traffic, None)?);
             }
         }
         // A staged plan has already waited for the shortcut fence. The
@@ -4057,6 +4152,11 @@ impl Pass<'_> {
         // mapping. Submit the GPU ranks while the CPU works, then join
         // before merge_host reads the mapping and combine uses all ranks.
         let mut next_ready = ReadState::None;
+        let join_down = staged.is_none()
+            && self.use_tiles
+            && !b.quiet_wait
+            && self.count <= SHORT_ROWS
+            && layer.ffn.as_ref().is_some_and(|f| f.routed.is_some());
         let overlap = if self.selective_inputs()
             && let Some(plan) = &staged
             && !plan.host.is_empty()
@@ -4066,7 +4166,7 @@ impl Pass<'_> {
                 &r.bank,
                 &plan.host,
                 Some(|| {
-                    let _ = self.attention_and_shared(layer, input_ready, None)?;
+                    let _ = self.attention_and_shared(layer, false, input_ready, None)?;
                     self.tick("shared_ffn")?;
                     self.dispatch_experts(plan, None)
                 }),
@@ -4077,7 +4177,7 @@ impl Pass<'_> {
             let attn_in_ready = input_ready
                 || (layer.ffn.as_ref().and_then(|f| f.routed.as_ref()).is_none()
                     && read_done != ReadState::None);
-            next_ready = self.attention_and_shared(layer, attn_in_ready, next_read)?;
+            next_ready = self.attention_and_shared(layer, join_down, attn_in_ready, next_read)?;
             false
         };
         if let Some(ffn) = &mut layer.ffn {
@@ -4087,7 +4187,7 @@ impl Pass<'_> {
                 }
                 let plan = match staged {
                     Some(ready) => ready,
-                    None => self.stage(r, traffic)?,
+                    None => self.stage(r, traffic, join_down.then_some(&ffn.down))?,
                 };
                 if !overlap {
                     self.dispatch_experts(&plan, Some(r))?;
@@ -4171,6 +4271,19 @@ mod tests {
             assert!(Prefill::resolve(None, Some(value.into())).is_err());
         }
         Ok(())
+    }
+
+    #[test]
+    fn full_panel_stores_need_whole_waves() {
+        for height in [32, 64, 96, 128, 768, 3072, 4608] {
+            for n in [31, 32, 33, 96, 127, 128, 129, 4096, 16360, 16384] {
+                let full = panel24(height, n) == "panel24_full";
+                assert_eq!(
+                    full,
+                    n.next_multiple_of(32) == n && height.next_multiple_of(64) == height
+                );
+            }
+        }
     }
 
     #[test]

@@ -13,6 +13,7 @@ fn main() -> Result<()> {
     let mut seed = 1234567u32;
     for (name, k, n, m) in [
         ("blk.0.attn_k.weight", 3072usize, 9216usize, 2048usize),
+        ("blk.3.ffn_latent_down.weight", 3072, 768, 96),
         ("blk.3.ffn_latent_down.weight", 3072, 768, 4096),
         ("blk.3.ffn_down_shexp.weight", 4096, 3072, 2048),
         ("blk.3.ffn_down_shexp.weight", 4096, 3072, 514),
@@ -57,13 +58,16 @@ fn main() -> Result<()> {
             Ok::<_, anyhow::Error>(())
         };
         println!("m={m} k={k} n={n}");
-        let variants = [
+        let mut variants = vec![
             ("tile22", 64usize, 128usize),
             ("tile42", 128, 128),
             ("panel22", 64, 128),
             ("panel33", 96, 192),
             ("panel24", 128, 128),
         ];
+        if m.is_multiple_of(32) && n.is_multiple_of(64) {
+            variants.push(("panel24_full", 128, 128));
+        }
         let mut results = vec![vec![]; variants.len()];
         for round in 0..=9 {
             for step in 0..variants.len() {
