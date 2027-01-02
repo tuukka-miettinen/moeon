@@ -14,23 +14,33 @@ DEVICE f4 unpack_col_levels(u32 code){
     }
     return v;
 }
-template<int Parts,int Step> DEVICE void stripe_sum(Args a){
-    constexpr int Ahead=8;
+template<int Parts,int Step,int Rows=1> DEVICE void stripe_sum(Args a){
+    static_assert(Rows==1 || (Rows==2 && Parts==1));
+    constexpr int Ahead=Rows==2?16:8;
     const int lane=tid()&31,wave=wave_id(), stripe=gx()/Parts, part=gx()%Parts;
-    const auto job=a.at<Task>(0)[gy()];
+    const auto jobs=a.at<Task>(0)+gy()*Rows;
     const int block0=128*stripe;
-    const auto weights=global_ptr<const u8>(job.down)+block0*128*17;
-    const float GLOBAL* values=a.at(1)+gy()*4096;
+    const auto weights=global_ptr<const u8>(jobs[0].down)+block0*128*17;
+    const float GLOBAL* values=a.at(1)+gy()*Rows*4096;
     const int row0=16*(lane/4)+2*(lane&3);
-    f4 sum={};
+    f4 sum[Rows]={};
     for(int group=0;group<16/Parts;group+=Step){
     #pragma unroll
     for(int roll=0;roll<Step;roll++){
         int i=part*8+wave+Parts*8*(group+roll);
         const auto w=weights+i*128*17;
-        const float mine=values[i*32+lane];
-        u32 bits=__builtin_amdgcn_ballot_w32(mine!=0.f);
-        f4 partial={};
+        // The paired up projection puts two rows of the same expert
+        // together. Fetch the union of active columns once, then skip
+        // zeros independently to retain each row's exact FMA sequence.
+        float mine[Rows];
+        bool active=false;
+        #pragma unroll
+        for(int h=0;h<Rows;h++){
+            mine[h]=values[h*4096+i*32+lane];
+            active|=(mine[h]!=0.f);
+        }
+        u32 bits=__builtin_amdgcn_ballot_w32(active);
+        f4 partial[Rows]={};
         const auto s0=*reinterpret_cast<const u16 GLOBAL*>(w+row0);
         const auto s1=*reinterpret_cast<const u16 GLOBAL*>(w+row0+8);
         // Keep several independent cache line reads in flight. Lane
@@ -53,25 +63,35 @@ template<int Parts,int Step> DEVICE void stripe_sum(Args a){
                 if(k<take){
                     const auto code=codes[k];
                     const f4 f=unpack_col_levels(code|(code<<12));
-                    const float value=__builtin_bit_cast(float,__builtin_amdgcn_readlane(__builtin_bit_cast(int,mine),indices[k]));
                     #pragma unroll
-                    for(int r=0;r<4;r++)partial[r]=fma(f[r],value,partial[r]);
+                    for(int h=0;h<Rows;h++){
+                        const float value=__builtin_bit_cast(float,__builtin_amdgcn_readlane(__builtin_bit_cast(int,mine[h]),indices[k]));
+                        if(Rows==1 || value!=0.f){
+                            #pragma unroll
+                            for(int r=0;r<4;r++)partial[h][r]=fma(f[r],value,partial[h][r]);
+                        }
+                    }
                 }
             }
         }
         const u32 s=s0|((u32)s1<<16);
         #pragma unroll
-        for(int r=0;r<4;r++)sum[r]=fma(partial[r],mxscale((s>>(r*8))&255),sum[r]);
+        for(int r=0;r<4;r++){
+            const float scale=mxscale((s>>(r*8))&255);
+            #pragma unroll
+            for(int h=0;h<Rows;h++)sum[h][r]=fma(partial[h][r],scale,sum[h][r]);
+        }
     }}
-    SHARED f4 tile[256];
-    tile[tid()]=sum;
+    SHARED f4 tile[Rows][256];
+    #pragma unroll
+    for(int h=0;h<Rows;h++)tile[h][tid()]=sum[h];
     sync();
-    if(tid()<128){
-        int i=tid()&31, side=tid()/32, first=16*(i/4)+2*(i&3)+(side&1)+8*(side>>1);
+    if(tid()<Rows*128){
+        int h=tid()/128, side=wave&3, first=row0+(side&1)+8*(side>>1);
         float out=0;
         #pragma unroll
-        for(int k=0;k<8;k++)out+=tile[k*32+i][side];
-        a.at(2)[((Parts==1?job.output:gy())*Parts+part)*768+stripe*128+first]=out;
+        for(int k=0;k<8;k++)out+=tile[h][k*32+lane][side];
+        a.at(2)[((Parts==1?jobs[h].output:gy())*Parts+part)*768+stripe*128+first]=out;
     }
 }
 template<int Parts> DEVICE void stripe_reduce(Args a){
@@ -83,6 +103,17 @@ template<int Parts> DEVICE void stripe_reduce(Args a){
     a.at(1)[a.at<Task>(2)[gy()].output*768+idx]=result;
 }
 KERNEL WG256 void column_down(Args a){stripe_sum<1,2>(a);}
+KERNEL WG256 void column_paired_down(Args a){
+    const u32 pairs=a.n[0];
+    if(gy()<pairs){
+        stripe_sum<1,1,2>(a);
+    }else{
+        // Each preceding workgroup consumed one extra descriptor and row.
+        a.p[0]+=(u64)pairs*sizeof(Task);
+        a.p[1]+=(u64)pairs*4096*sizeof(float);
+        stripe_sum<1,2>(a);
+    }
+}
 KERNEL WG256 void column_parts(Args a){stripe_sum<8,2>(a);}
 KERNEL WG256 void column_sum(Args a){stripe_reduce<8>(a);}
 

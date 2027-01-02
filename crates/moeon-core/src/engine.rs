@@ -383,11 +383,16 @@ impl Work {
 // handles at most MAX_SEQUENCES rows, also 8. The caller must revoke
 // overlapping slots before dispatching a larger batch, including resumes.
 pub(crate) const SHORT_ROWS: usize = 8;
-// Below 320 rows there are no projection panels. Short GPU-only
-// appends can keep the panels and most of the arena on loan.
+// Short tool replies can keep most of the arena on loan. A prompt
+// with at least 96 new rows can use projection panels.
 const APPEND_ROWS: usize = 256;
 const _: () = assert!(SHORT_ROWS < APPEND_ROWS && APPEND_ROWS < 320);
 const SHORT_PICKS: usize = SHORT_ROWS * moeon_router::SELECT;
+// Reserve space for the largest Q8 matrix and up to APPEND_ROWS inputs.
+// Only a short prompt that lent its usual panel buffer needs this space.
+const PANEL_SLOTS: usize = 32;
+const _: () = assert!(PANEL_SLOTS * PAIR >= 2 * 12288 * (D + APPEND_ROWS));
+const _: () = assert!(crate::residency::STAGING_PAIRS >= PANEL_SLOTS + SHORT_PICKS);
 const GDP_WIDTH: usize = 3072 + 9216 + 4608;
 const _: () = assert!(MAX_SEQUENCES <= SHORT_ROWS);
 
@@ -443,6 +448,22 @@ impl Workspace {
         }
     }
 
+    // Short phases lend the panel allocation to cached experts.
+    // Shared keeps it only when the reserved prompt chunk is large.
+    fn lends_panels(&self, lending: Lending) -> bool {
+        match lending {
+            Lending::Decode | Lending::Append => true,
+            Lending::Shared => self.rows < 320,
+            Lending::None => false,
+        }
+    }
+
+    // A decode borrows the staging tail for experts. Larger batches
+    // have returned it by the time the first layer runs.
+    fn stages_panels(&self, lending: Lending, n: usize) -> bool {
+        (96..=APPEND_ROWS).contains(&n) && lending != Lending::Decode && self.lends_panels(lending)
+    }
+
     fn slots(&self, lending: Lending) -> [&[u64]; 3] {
         match lending {
             Lending::Decode => [&self.shared, &self.append, &self.short],
@@ -491,6 +512,24 @@ impl Work {
         Scratch::new(self.arena.addr(), bytes, n)
     }
 
+    fn staging_slots(&self, n: usize) -> usize {
+        let total = self.cold.capacity();
+        if self.panels.is_some() && self.workspace.stages_panels(self.lending, n) {
+            total - PANEL_SLOTS
+        } else {
+            total
+        }
+    }
+
+    fn panel_space(&self, n: usize) -> Option<(u64, usize)> {
+        let q = self.panels.as_ref()?;
+        if !self.workspace.lends_panels(self.lending) {
+            return Some((q.addr(), q.size()));
+        }
+        let slots = self.staging_slots(n);
+        (slots < self.cold.capacity()).then(|| self.cold.tail(slots))
+    }
+
     fn safe_y_rows(&self) -> usize {
         let total = self.y.size() / (D * 4);
         match self.lending {
@@ -506,8 +545,11 @@ impl Work {
         let slots = &mut self.workspace;
         slots.short.extend(self.cold.spare(SHORT_PICKS));
         if let Some(q) = &self.panels {
-            // No panels below 320 rows.
-            let shared = if slots.rows < 320 { 0 } else { usize::MAX };
+            let shared = if slots.lends_panels(Lending::Shared) {
+                0
+            } else {
+                usize::MAX
+            };
             slots.add(q.addr(), q.size(), 0, 0, shared);
         }
         slots.add(
@@ -1921,8 +1963,10 @@ impl Pass<'_> {
                         key,
                         "attend"
                             | "duo8"
+                            | "quad8"
                             | "pack8"
                             | "column_down"
+                            | "column_paired_down"
                             | "fast_down"
                             | "paired_down"
                             | "mx_down"
@@ -1962,7 +2006,7 @@ impl Pass<'_> {
             return self.packed_split(w, x, y, shape, matches!(op, PanelOp::FfnUp), n);
         }
         let [width, height, stride] = shape;
-        let temp = self.b.panels.as_ref().unwrap();
+        let (addr, bytes) = self.b.panel_space(self.count).unwrap();
         let wide = n >= 1024 && height >= 512 && height.is_multiple_of(64);
         let (rows, align) = match op {
             PanelOp::FfnUp | PanelOp::FfnDown => (128, FFN_TILE_ROWS),
@@ -1975,16 +2019,16 @@ impl Pass<'_> {
         let output_bytes = if matches!(op, PanelOp::FfnUp) { 2 } else { 4 };
         assert!(width.is_multiple_of(32) && height.is_multiple_of(32));
         let weights = 2 * width * height;
-        assert!(temp.size() > weights);
-        let cap = ((temp.size() - weights) / (2 * width)) / align * align;
+        assert!(bytes > weights);
+        let cap = ((bytes - weights) / (2 * width)) / align * align;
         assert!(cap > 0);
-        let xp = temp.addr() + weights as u64;
+        let xp = addr + weights as u64;
         let xgrid = width.div_ceil(64);
         self.run(
             "panel_w",
             xgrid,
             height / 16,
-            &[w.addr(), temp.addr()],
+            &[w.addr(), addr],
             &[width, height],
         )?;
         for start in (0..n).step_by(cap) {
@@ -2010,11 +2054,7 @@ impl Pass<'_> {
                 key,
                 height.div_ceil(128),
                 count.div_ceil(rows),
-                &[
-                    temp.addr(),
-                    input,
-                    y + (output_bytes * start * stride) as u64,
-                ],
+                &[addr, input, y + (output_bytes * start * stride) as u64],
                 &[width, height, stride, act as usize, count],
             )?;
         }
@@ -2218,9 +2258,12 @@ impl Pass<'_> {
 
     fn q8(&self, w: &Buffer, x: u64, y: u64, shape: [usize; 3], act: bool, n: usize) -> Result<()> {
         let [width, height, stride] = shape;
+        // Direct tiles and rounded panels use the same FP16 operands.
+        // Keep the existing minimum for compensated projections.
         if self.use_tiles
-            && n >= 320
-            && self.b.panels.is_some()
+            && n >= 96
+            && (n >= 320 || self.panel_math != PanelMath::Split)
+            && self.b.panel_space(self.count).is_some()
             && height >= 512
             && height.is_multiple_of(32)
             && width <= 12288
@@ -2245,6 +2288,22 @@ impl Pass<'_> {
                 key,
                 height.div_ceil(cols),
                 n.div_ceil(rows),
+                &[w.addr(), x, y],
+                &[width, height, stride, act as usize, n],
+            );
+        }
+        // For short prompts, reduce four rows by eight tokens into
+        // one output per lane. Keep one to eight tokens on the decode path.
+        if self.use_tiles
+            && (SHORT_ROWS + 1..96).contains(&n)
+            && height >= 512
+            && height.is_multiple_of(32)
+            && width.is_multiple_of(256)
+        {
+            return self.run(
+                "quad8",
+                height / 32,
+                n.div_ceil(8),
                 &[w.addr(), x, y],
                 &[width, height, stride, act as usize, n],
             );
@@ -2601,8 +2660,8 @@ impl Pass<'_> {
                 )?;
             }
             let packed = self.use_tiles
-                && self.count >= 320
-                && b.panels.is_some()
+                && self.count >= 96
+                && b.panel_space(self.count).is_some()
                 && self.panel_math != PanelMath::Split;
             if packed {
                 let padded = self.count.next_multiple_of(96);
@@ -2718,10 +2777,10 @@ impl Pass<'_> {
             }
             // At large batch sizes all four weight panels fit together.
             // Retain them across stripes. Small passes reuse one panel.
-            let workspace = self.b.panels.as_ref().unwrap();
-            let weights = workspace.addr() + offset as u64;
+            let (addr, capacity) = self.b.panel_space(self.count).unwrap();
+            let weights = addr + offset as u64;
             let bytes = 2 * D * height;
-            assert!(offset + bytes <= workspace.size());
+            assert!(offset + bytes <= capacity);
             if start == 0 {
                 self.run(
                     "panel_w",
@@ -3276,6 +3335,7 @@ impl Pass<'_> {
         let mut plan = r.bank.plan(
             picks,
             &b.cold,
+            b.staging_slots(self.count),
             traffic,
             self.use_tiles && !moeon_hip::FP32 && self.count >= 64,
             crate::residency::HostBudget {
@@ -3662,12 +3722,22 @@ impl Pass<'_> {
                         )?;
                     }
                 } else {
+                    // A wave's paired prefix shares one down projection.
+                    // Keep the wider single-row grid for resident weights.
+                    let share = used > 0
+                        && start >= plan.ready_singles
+                        && crate::residency::share_cold_columns(self.count, self.host_share());
+                    let (key, shared) = if share {
+                        ("column_paired_down", used)
+                    } else {
+                        ("column_down", 0)
+                    };
                     self.run(
-                        "column_down",
+                        key,
                         6,
-                        count,
+                        count - shared,
                         &[records, scratch.raw, self.scratch.x],
-                        &[],
+                        &[shared],
                     )?;
                 }
             } else {
@@ -4493,6 +4563,31 @@ mod tests {
             );
             assert_ne!(ws.lending(1, n, false), Lending::Append);
             assert_eq!(ws.lending(2, n, true), Lending::None);
+        }
+    }
+
+    #[test]
+    fn projection_panels_stay_off_loan_when_in_use() {
+        for batch in [320, 4096, 4097, 16384] {
+            let ws = Workspace::new(
+                1,
+                &Config {
+                    batch,
+                    ..Config::default()
+                },
+            );
+            for n in [8, 9, 95, 96, 255, 256, 257, 319, 320, batch] {
+                assert!(!ws.lends_panels(ws.lending(2, n, true)));
+                for keep_append in [false, true] {
+                    let mode = ws.lending(1, n, keep_append);
+                    let lent =
+                        n <= SHORT_ROWS || (n <= APPEND_ROWS && (batch <= 4096 || keep_append));
+                    assert_eq!(ws.lends_panels(mode), lent);
+                    assert_eq!(ws.stages_panels(mode, n), lent && n >= 96);
+                    assert!(!ws.stages_panels(Lending::None, n));
+                    assert!(!ws.stages_panels(Lending::Decode, n));
+                }
+            }
         }
     }
 

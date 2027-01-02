@@ -8,6 +8,7 @@ These measurements identify the tested revisions and workloads. The test system 
 | What did the earlier cooling experiments measure? | [Coding and long prompts](#nemochonk-with-lower-temperature-targets) |
 | Does adaptive drafting help when sampling with a seed? | [Seeded coding prompts](#adaptive-drafting-for-sampled-replies) |
 | How fast is the standard AM4 setup with and without a draft head? | [128-token HTTP replay](#http-replay-with-the-new-thermal-defaults) |
+| How quickly does a sampled chat start? | [BetterBench](#betterbench) |
 | How do other engines handle identical requests? | [Cross-engine test with up to 512 output tokens](#engine-comparison-on-am4) |
 | What do automatic cooling pauses cost? | [Same prompts with pauses on and off](#effect-of-cooling-pauses) |
 | How long does a coding agent wait? | [Tool calls and visible answers](agents.md#client-and-workflow-checks) |
@@ -326,6 +327,35 @@ All 13 cases matched bit for bit across 28,835,840 FP32 scores and 123 draft IDs
 The [image and KV checks](results/am4-v010-release.json) used the Q8_0 draft head and [BF16 projector](setup.md#image-input) for vision. The server identified two colors after a 32,768-token log and restored all 32,852 positions on each repeat. A two-image reply matched at draft depths zero and three, with 54 of 121 proposed tokens accepted. During a separate large image upload, the server ran 48 interleaved steps and the largest gap between text events was 173 ms.
 
 The [resident versus RAM-backed comparison](../examples/spill.rs) at `1e531dd` included a new chat sharing a batch with a sparse edit. [All 4,456,448 FP32 scores and three proposals matched](results/am4-mixed-pacing.json), including rollback and restore. An earlier test [interrupted a 16,384-token append](../examples/interrupt.rs) after a 196,608-token history to run a short stream. All 63,438,848 scores and three proposals matched their uninterrupted references across 239 interruptions.
+
+## BetterBench
+
+Use [BetterBench 26.12.2.2](https://github.com/GGZ14/BetterBench/tree/a8269df081461ad1eb520660bbeaf259850614ca) for sampled chat latency and prompt throughput. Install it once from the repository root with Python 3.10 or later, Git and pip.
+
+```sh
+python3 -m venv target/bench-env
+target/bench-env/bin/python -m pip install 'git+https://github.com/GGZ14/BetterBench.git@a8269df081461ad1eb520660bbeaf259850614ca'
+```
+
+Run both phases against one idle, loaded server. Change `api` if your server uses a different address. The writing phase times 20 requests for each of eight tasks, followed by eight reading requests at each of four target lengths. Each invocation below creates a fresh results directory.
+
+```sh
+mkdir -p results
+api=http://127.0.0.1:8080/v1
+prefix=$(mktemp -d results/bb-XXXXXXXX)/nemochonk
+printf '%s\n' '{"prefill_depths":[2000,8000,16000,32000]}' > "$prefix-config.json"
+target/bench-env/bin/betterbench run --endpoint "$api" --model nemochonk \
+  --decode --config "$prefix-config.json" --no-update-check --no-html --out "$prefix-writing.json"
+target/bench-env/bin/betterbench run --endpoint "$api" --model nemochonk \
+  --prefill --config "$prefix-config.json" --no-update-check --no-html --out "$prefix-reading.json"
+python3 tools/score_betterbench.py "$prefix"
+```
+
+The [scorer](../tools/score_betterbench.py) follows [Pyroclast’s chart calculation](https://github.com/AlienTekOrigin/Pyroclast/blob/82942e4fb2477e46fd1f2fb4f3bb6503605f2f45/tools/readme_art.py#L472-L488). First-token latency and decode speed are weighted averages of six task medians. Chat and math have zero weight. The first token can be reasoning. The first-answer median includes only responses for which BetterBench identified an answer. Check `timed_answers` and `ended_in_reasoning` alongside it. BetterBench can mark a capped reply as `unknown_reasoning` when it sees no separate reasoning channel.
+
+Prefill divides fresh tokens by time to first token for each request. The best prefill rate is the highest of four medians. Check the actual prompt lengths alongside the approximate targets. For three paired runs, supply all three prefixes to select the middle run by decode speed and keep its corresponding latency and prefill rates.
+
+Add `--quick` to **both** commands to reproduce [Pyroclast’s five-pass workload](https://github.com/AlienTekOrigin/Pyroclast/tree/82942e4fb2477e46fd1f2fb4f3bb6503605f2f45/docs/bench-results/v0.7.6). BetterBench recommends this small sample for smoke tests. Different hardware, reasoning defaults and sampled replies affect the result. Use [fixed HTTP replays](#repeatable-http-measurements) to compare changes to the engine.
 
 ## Repeatable HTTP measurements
 

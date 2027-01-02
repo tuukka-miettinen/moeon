@@ -170,6 +170,55 @@ fn check_shared(dev: &Device, down: &Buffer, x: &Buffer, monitor: &mut Monitor) 
     Ok(())
 }
 
+// Check each possible tail of the eight-token tile, including the
+// pitch between GDP outputs and the unused last rows of the allocation.
+fn check_quad(dev: &Device, w: &Weights, x: &Buffer, monitor: &mut Monitor) -> Result<()> {
+    for (name, width, height, stride, act) in [
+        ("blk.0.attn_k.weight", 3072usize, 9216usize, 16896usize, 0),
+        ("blk.3.ffn_up_shexp.weight", 3072, 4096, 4096, 1),
+        ("blk.3.ffn_down_shexp.weight", 4096, 3072, 3072, 0),
+        ("blk.3.ffn_latent_up.weight", 768, 3072, 3072, 0),
+    ] {
+        let matrix = dev.upload(w.checked(name, Kind::Q8, &[width, height])?)?;
+        ensure!(x.size() >= 4 * 95 * width);
+        let reference = dev.allocate(4 * 96 * stride)?;
+        let actual = dev.allocate(reference.size())?;
+        for rows in (9usize..=16).chain([17, 63, 64, 95]) {
+            monitor.pace(dev, true)?;
+            let shape = [width as u32, height as u32, stride as u32, act, rows as u32];
+            let args = |dst| Launch::args(&[matrix.addr(), x.addr(), dst], &shape);
+            // SAFETY: Each output has room for all rows, including the
+            // last padded tile. The input has at least rows * width floats.
+            unsafe {
+                dev.stream.zero(reference.addr(), reference.size())?;
+                dev.stream.zero(actual.addr(), actual.size())?;
+                dev.run(
+                    "mat8",
+                    [(height / 8) as u32, rows as u32, 1],
+                    256,
+                    args(reference.addr()),
+                )?;
+                dev.run(
+                    "quad8",
+                    [(height / 32) as u32, rows.div_ceil(8) as u32, 1],
+                    256,
+                    args(actual.addr()),
+                )?;
+            }
+            dev.sync()?;
+            let mut a = vec![0u32; rows.next_multiple_of(8) * stride];
+            let mut b = a.clone();
+            actual.read(0, &mut a)?;
+            reference.read(0, &mut b)?;
+            if let Some(pos) = a.iter().zip(b).position(|(&a, b)| a != b) {
+                anyhow::bail!("quad8 differs from mat8 for {name} at word {pos}, {rows} rows");
+            }
+        }
+        println!("quad8 matches mat8 for {name} including tails");
+    }
+    Ok(())
+}
+
 // Compare the staged kernels against the four-input kernel that reads
 // activations directly.
 fn check_head(dev: &Device, w: &Weights, x: &Buffer, monitor: &mut Monitor) -> Result<()> {
@@ -325,7 +374,7 @@ fn main() -> Result<()> {
         matrices.push(matrix);
     }
     let x = dev.upload(
-        &(0..16 * K)
+        &(0..95 * 4096)
             .map(|_| {
                 rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
                 (rng as i32 as f32) * 8e-10
@@ -334,6 +383,7 @@ fn main() -> Result<()> {
     )?;
     check_short(&dev, &w, &x, &mut monitor)?;
     check_head(&dev, &w, &x, &mut monitor)?;
+    check_quad(&dev, &w, &x, &mut monitor)?;
     let y = dev.allocate(16 * OUT * 4)?;
     args.push(x.addr());
     for rows in 1usize..=16 {

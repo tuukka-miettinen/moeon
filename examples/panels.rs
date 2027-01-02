@@ -14,6 +14,11 @@ fn main() -> Result<()> {
     for (name, k, n, m) in [
         ("blk.0.attn_k.weight", 3072usize, 9216usize, 2048usize),
         ("blk.3.ffn_latent_down.weight", 3072, 768, 96),
+        ("blk.0.attn_k.weight", 3072, 9216, 97),
+        ("blk.3.ffn_down_shexp.weight", 4096, 3072, 159),
+        ("blk.3.ffn_up_shexp.weight", 3072, 4096, 160),
+        ("blk.3.ffn_latent_down.weight", 3072, 768, 257),
+        ("blk.0.attn_gate.weight", 3072, 1536, 319),
         ("blk.3.ffn_latent_down.weight", 3072, 768, 4096),
         ("blk.3.ffn_down_shexp.weight", 4096, 3072, 2048),
         ("blk.3.ffn_down_shexp.weight", 4096, 3072, 514),
@@ -60,6 +65,7 @@ fn main() -> Result<()> {
         println!("m={m} k={k} n={n}");
         let mut variants = vec![
             ("tile22", 64usize, 128usize),
+            ("tile12", 32usize, 128usize),
             ("tile42", 128, 128),
             ("panel22", 64, 128),
             ("panel33", 96, 192),

@@ -205,6 +205,46 @@ fn main() -> Result<()> {
                 }
             }
 
+            // The last four groups use the same expert for 256 rows.
+            // Start one group earlier to cross a change in expert, then
+            // cover paired prefixes and the unpaired suffix in one launch.
+            if !split {
+                let jobs = 5 * 64;
+                let start = n - jobs;
+                let mut paired = vec![f32::NAN; jobs * LATENT];
+                for pairs in [1, 31, 32, 33, 127, 159, 160] {
+                    dst.write(0, &paired)?;
+                    // SAFETY: all groups have even length. Each pair reads
+                    // two rows of one expert. These descriptors write the
+                    // first jobs output ranks in reverse order.
+                    unsafe {
+                        dev.run(
+                            "column_paired_down",
+                            [6, (jobs - pairs) as u32, 1],
+                            256,
+                            Launch::args(
+                                &[
+                                    list + (start * 24) as u64,
+                                    x.addr() + (start * EXPANDED * 4) as u64,
+                                    dst.addr(),
+                                ],
+                                &[pairs as u32],
+                            ),
+                        )?;
+                    }
+                    dev.sync()?;
+                    dst.read(0, &mut paired)?;
+                    ensure!(
+                        paired
+                            .iter()
+                            .zip(&out)
+                            .all(|(a, b)| a.to_bits() == b.to_bits()),
+                        "paired down changed at {pct}% active with {pairs} pairs"
+                    );
+                    paired.fill(f32::NAN);
+                }
+            }
+
             let mut first = 0;
             for (expert, &width) in widths.iter().enumerate() {
                 for r in [0, 7, 8, 15, 127, 128, LATENT - 1] {

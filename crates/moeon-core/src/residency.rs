@@ -292,6 +292,15 @@ impl Staging {
             capacity,
         })
     }
+    // A caller borrowing the tail must pass the same slot limit to
+    // plan. Compact pairs take at most PAIR bytes, including both planes.
+    pub(super) fn tail(&self, slots: usize) -> (u64, usize) {
+        assert!(slots <= self.capacity);
+        (
+            self.base.addr() + (slots * PAIR) as u64,
+            (self.capacity - slots) * PAIR,
+        )
+    }
     pub fn capacity(&self) -> usize {
         self.capacity
     }
@@ -679,6 +688,7 @@ impl Bank {
         &mut self,
         picks: &[[u32; 2]],
         cold: &Staging,
+        slots: usize,
         traffic: &mut Traffic,
         tile: bool,
         host: HostBudget,
@@ -729,7 +739,15 @@ impl Bank {
         let mut wave_of = [0usize; EXPERTS];
         let multi_wave = n > super::engine::SHORT_ROWS;
         let layout = Layout::new(self.compact_up);
-        let half = (cold.capacity() / 2).max(1);
+        assert!((2..=cold.capacity()).contains(&slots));
+        // Short prompts enqueue the GPU work before the CPU pool starts.
+        // Overlap small copies with the preceding wave's computation. Large
+        // prompts need the full window while the CPU handles its experts.
+        let half = if self.columns && (32..128).contains(&n) && prefill_rows > 0 {
+            (slots / 2).min(12)
+        } else {
+            slots / 2
+        };
         for (id, &count) in counts.iter().enumerate() {
             if count == 0 {
                 continue;
@@ -771,7 +789,7 @@ impl Bank {
                 traffic.cpu_jobs += u64::from(count);
                 continue;
             } else if !multi_wave {
-                ensure!(staging < cold.capacity(), "expert staging budget exceeded");
+                ensure!(staging < slots, "expert staging budget exceeded");
                 let p = cold.addr(staging, layout);
                 staging += 1;
                 // For a one-use sparse expert only the up projection is
@@ -939,14 +957,27 @@ enum Part {
     Up,
     Down,
 }
+
+// Short prompts can read sparse down columns directly from
+// host memory. With CPU workers, larger batches contend for the same
+// bandwidth. GPU-only continuations can share the reads for longer.
+pub(super) fn share_cold_columns(n: usize, host_share: usize) -> bool {
+    n > 16 && (n < 128 || (host_share == 0 && n < 320))
+}
+
 impl Part {
-    // Cold prefill only. One or two uses stay on the vector path even
-    // in a tiled batch. Read just the active down columns in place.
-    // Once the CPU also starts gathering large groups, contention for
-    // host memory outweighs the saved transfers on longer prompts.
+    // Tiled groups (six or more rows) always use a complete pair.
+    // The short vector kernel can share one down read between two rows.
     fn staged(columns: bool, n: usize, count: u16, host_share: usize) -> Self {
         debug_assert!(n > super::engine::SHORT_ROWS);
-        if columns && count <= 2 && (n < 64 || (host_share == 0 && n <= 4096)) {
+        let limit = if share_cold_columns(n, host_share) {
+            if n < 64 { 4 } else { 3 }
+        } else if n <= 16 || (host_share == 0 && n <= 4096) {
+            2
+        } else {
+            0
+        };
+        if columns && count <= limit {
             Self::Up
         } else {
             Self::Pair
@@ -1535,20 +1566,30 @@ mod tests {
     }
     #[test]
     fn only_lightly_used_cold_columns_skip_the_full_transfer() {
-        for n in [9, 16, 63] {
-            for share in [0, 62] {
-                assert!(matches!(Part::staged(true, n, 1, share), Part::Up));
-                assert!(matches!(Part::staged(true, n, 2, share), Part::Up));
-                assert!(matches!(Part::staged(true, n, 3, share), Part::Pair));
-                assert!(matches!(Part::staged(false, n, 1, share), Part::Pair));
+        for (n, gpu, mixed) in [
+            (9, 2, 2),
+            (16, 2, 2),
+            (17, 4, 4),
+            (63, 4, 4),
+            (64, 3, 3),
+            (127, 3, 3),
+            (128, 3, 0),
+            (319, 3, 0),
+            (320, 2, 0),
+            (4096, 2, 0),
+            (4097, 0, 0),
+        ] {
+            for (share, limit) in [(0, gpu), (62, mixed)] {
+                for count in 1..=7 {
+                    assert_eq!(
+                        matches!(Part::staged(true, n, count, share), Part::Up),
+                        count <= limit,
+                        "{n} tokens, {share}% host, {count} uses"
+                    );
+                    assert!(matches!(Part::staged(false, n, count, share), Part::Pair));
+                }
             }
         }
-        for n in [64, 512, 1024, 4096] {
-            assert!(matches!(Part::staged(true, n, 2, 0), Part::Up));
-            assert!(matches!(Part::staged(true, n, 2, 62), Part::Pair));
-            assert!(matches!(Part::staged(true, n, 6, 0), Part::Pair));
-        }
-        assert!(matches!(Part::staged(true, 4097, 1, 0), Part::Pair));
     }
 
     #[test]

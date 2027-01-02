@@ -99,7 +99,7 @@ DEVICE void store_params(Args a,u32 row,const float (&acc)[Rows][Batch]){
 
 // Accumulate an activation stripe once for several output rows. Each
 // accumulator keeps the same lane mapping and operation order as pack8.
-template<int Batch,int Steps,int Rows=2,int Spacing=8,bool StreamWeights=false,bool CacheHidden=false>
+template<int Batch,int Steps,int Rows=2,int Spacing=8,bool StreamWeights=false,bool CacheHidden=false,bool PackedBytes=false>
 DEVICE void q8_accum(Args a, u32 row, float (&acc)[Rows][Batch]){
     const u32 width=a.n[0];
     const u32 first=gy()*Batch, lane=tid()&31, q=(lane&7)*4;
@@ -134,8 +134,12 @@ DEVICE void q8_accum(Args a, u32 row, float (&acc)[Rows][Batch]){
                     code=load4(block+2+q);
                     scales[r]=(float)*scale;
                 }
-                #pragma unroll
-                for(int l=0;l<4;l++)levels[r][l]=(float)(signed char)(code>>(8*l));
+                if constexpr(PackedBytes){
+                    levels[r]=__builtin_convertvector(q8_bytes(code),f4);
+                }else{
+                    #pragma unroll
+                    for(int l=0;l<4;l++)levels[r][l]=(float)(signed char)(code>>(8*l));
+                }
             }
             #pragma unroll
             for(int k=0;k<Batch;k++){
@@ -431,6 +435,38 @@ KERNEL WG256 void duo5(Args a){paired_q8<5>(a);}
 KERNEL WG256 void duo6(Args a){paired_q8<6>(a);}
 KERNEL WG256 void duo7(Args a){paired_q8<7>(a);}
 KERNEL WG256 void duo8(Args a){paired_q8<8>(a);}
+
+// Distribute 32 dot products across a wave. At each XOR step each
+// lane keeps its half of the outputs and sends the other half to
+// its partner. This preserves reduce32's addition tree with only one
+// exchange per pair of outputs. Each lane finishes with one result.
+template<int Bit> DEVICE void reduce_scatter(float (&v)[32],u32 lane){
+    #pragma unroll
+    for(int i=0;i<Bit;i++){
+        float x=v[i], y=v[i+Bit];
+        float keep=(lane&Bit)?y:x;
+        float send=(lane&Bit)?x:y;
+        v[i]=keep+partner<Bit>(send);
+    }
+    if constexpr(Bit>1)reduce_scatter<Bit/2>(v,lane);
+}
+
+// Eight short-prompt tokens share four adjacent Q8 rows per wave.
+KERNEL WG256 void quad8(Args a){
+    const u32 row=gx()*32+wave_id()*4, lane=tid()&31;
+    float acc[4][8]={};
+    // Unpack signed Q8 bytes together before the ordinary FP32 dot.
+    q8_accum<8,2,4,1,false,false,true>(a,row,acc);
+    float v[32];
+    #pragma unroll
+    for(int r=0;r<4;r++){
+        #pragma unroll
+        for(int k=0;k<8;k++)v[4*k+r]=acc[r][k];
+    }
+    reduce_scatter<16>(v,lane);
+    const u32 t=gy()*8+lane/4;
+    if(t<a.n[4])a.at(2)[t*a.n[2]+row+lane%4]=a.n[3]?square_relu(v[0]):v[0];
+}
 
 // Fused Q8 projection + residual stream update (eliminates write_streams launches).
 KERNEL WG256 void duo_write1(Args a){paired_q8<1,true>(a);}
