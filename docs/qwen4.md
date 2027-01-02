@@ -45,7 +45,7 @@ curl -sS http://127.0.0.1:8080/v1/chat/completions \
 - Send still images as base64 data URLs using `image_url` parts. Up to 16 PNG, JPEG or WebP images share 8,192 visual tokens. Larger inputs are resized, with a 4,096-token limit per image. The vision server limits HTTP bodies to 16 MiB. Remote URLs, video and file paths are unsupported.
 - The server defaults to `--context 65536` and `--slots 1`. Larger contexts use more VRAM and can move some experts to RAM. A long prompt must leave room for both model state and temporary buffers. The maximum in checkpoint metadata is not a tested hardware limit.
 - Repeating the last prompt or extending a conversation can reuse its state. The cache checks token IDs and resized image pixels. Check `usage.prompt_tokens_details.cached_tokens` for hits. Use `--cache-mib 0` to disable conversation reuse. This backend retains one prompt snapshot when the budget is at least 70 MiB.
-- Use `--no-mtp` to turn off drafting.
+- Use `--no-mtp` to turn off drafting. Use `--reference` for the slower [text-only CPU path](flash.md), optionally with `--gpu --hot N` for mixed placement. Setting a positive `--hot` also selects that path. The native backend manages expert placement automatically.
 - Use text responses with `n=1`. The server does not enforce JSON schemas or provide the NemoChonk-only Vibe prompt, multi-slot scheduling or disk-backed caches.
 
 ## Implementation
@@ -56,7 +56,7 @@ The 40-layer trunk routes each token to 8 of 256 experts per layer. Q4_K, Q5_K a
 
 The device groups prompt tokens by expert. While a layer computes attention, a second stream can transfer its nonresident experts. After prefill, the runtime returns temporary space to the experts. During speculative decoding it stores a single large FP32 recurrent state plus the per-token corrections needed to commit any accepted prefix. Each guess from the draft layer or a matching text span goes through the target model and the request's sampler.
 
-The fast path uses FP16 prompt intermediates and KV, FP32 accumulation and FP32 recurrent state. Small rounding differences can change expert routing and generated text.
+The fast path uses FP16 prompt intermediates and KV, FP32 accumulation and FP32 recurrent state. The reference path uses different arithmetic. Small rounding differences can change expert routing and generated text.
 
 On an idle card, check serial and batched scores, cached retries, filtered scores, and draft versus ordinary generation with the actual checkpoint.
 

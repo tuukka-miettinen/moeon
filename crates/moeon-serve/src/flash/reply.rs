@@ -152,7 +152,7 @@ impl Job {
         if cancel() {
             return Ok(());
         }
-        let mut reply = Reply::new(&self.tools, self.think);
+        let mut reply = Reply::new(self.tools.as_ref().unwrap(), self.think);
         let selection = if self.sampler.greedy() {
             Selection::Greedy
         } else {

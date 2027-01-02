@@ -47,13 +47,26 @@ macro_rules! formats {
 formats! {
     F32 = 0, "F32", 1, 4;
     F16 = 1, "F16", 1, 2;
+    Q4_0 = 2, "Q4_0", 32, 18;
+    Q4_1 = 3, "Q4_1", 32, 20;
+    Q5_0 = 6, "Q5_0", 32, 22;
+    Q5_1 = 7, "Q5_1", 32, 24;
     Q8 = 8, "Q8_0", 32, 34;
+    Q2K = 10, "Q2_K", 256, 84;
+    Q3K = 11, "Q3_K", 256, 110;
     Q4K = 12, "Q4_K", 256, 144;
     Q5K = 13, "Q5_K", 256, 176;
     Q6K = 14, "Q6_K", 256, 210;
+    Iq2Xxs = 16, "IQ2_XXS", 256, 66;
+    Iq2Xs = 17, "IQ2_XS", 256, 74;
+    Iq3Xxs = 18, "IQ3_XXS", 256, 98;
     Iq4Nl = 20, "IQ4_NL", 32, 18;
+    Iq3S = 21, "IQ3_S", 256, 110;
+    Iq2S = 22, "IQ2_S", 256, 82;
+    Iq4Xs = 23, "IQ4_XS", 256, 136;
     Bf16 = 30, "BF16", 1, 2;
     Mx4 = 39, "MXFP4", 32, 17;
+    Q2_0 = 42, "Q2_0", 64, 18;
 }
 
 impl Kind {
@@ -138,7 +151,7 @@ impl<'a> Cursor<'a> {
                         meta.merges.push(s.to_owned());
                     }
                 }
-            } else if flash && name.starts_with("qwen4exp.") {
+            } else if flash && (name.starts_with("qwen4exp.") || name.starts_with("agnes_pro.")) {
                 ensure!(n <= 4096, "oversized architecture array");
                 let mut values = Vec::with_capacity(n);
                 for b in self.take(width(item)? * n)?.chunks_exact(width(item)?) {
@@ -642,6 +655,60 @@ impl Weights {
     pub fn bytes(&self) -> usize {
         self.files.iter().map(|m| m.len()).sum()
     }
+    /// Reclaim whole pages from copies which the GPU can now read from
+    /// its own banks. Only advise ranges from this immutable checkpoint.
+    /// No file contents or unconsumed pages are changed.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn release_copies(&self, copies: &mut std::collections::VecDeque<&[u8]>) {
+        use std::os::fd::AsRawFd;
+
+        let Ok(info) = std::fs::read_to_string("/proc/meminfo") else {
+            return;
+        };
+        let mut need = cache_shortfall(&info, 0);
+        // SAFETY: this configuration query reads no user memory.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if page <= 0 {
+            return;
+        }
+        let page = page as usize;
+        while need > 0
+            && let Some(data) = copies.pop_front()
+        {
+            for (file, handle) in self.files.iter().zip(&self.shards) {
+                let Some(at) = (data.as_ptr() as usize).checked_sub(file.as_ptr() as usize) else {
+                    continue;
+                };
+                if data.len() > file.len().saturating_sub(at) {
+                    continue;
+                }
+                let first = at.next_multiple_of(page);
+                let last = (at + data.len()) / page * page;
+                if first >= last {
+                    break;
+                }
+                let n = last - first;
+                // SAFETY: a read-only mapping from the same open handle,
+                // entirely inside the consumed tensor. Its immutable bytes
+                // remain identical if the kernel faults a page back in.
+                unsafe {
+                    if file
+                        .unchecked_advise_range(memmap2::UncheckedAdvice::DontNeed, first, n)
+                        .is_ok()
+                        && libc::posix_fadvise(
+                            handle.as_raw_fd(),
+                            first as libc::off_t,
+                            n as libc::off_t,
+                            libc::POSIX_FADV_DONTNEED,
+                        ) == 0
+                    {
+                        need = need.saturating_sub(n);
+                    }
+                }
+                break;
+            }
+        }
+    }
 
     pub fn data(&self, name: &str) -> Result<&[u8]> {
         let t = self
@@ -706,6 +773,9 @@ mod tests {
         assert_eq!(Kind::Q4K.bytes(2560).unwrap(), 1440);
         assert!(Kind::Q4K.bytes(640).is_err());
         assert_eq!(Kind::Q5K.bytes(512).unwrap(), 352);
+        assert_eq!(Kind::Q3K.bytes(2560).unwrap(), 1100);
+        assert!(Kind::Q3K.bytes(640).is_err());
+        assert_eq!(Kind::Q4_0.bytes(640).unwrap(), 360);
     }
 
     fn shard(fields: &[(&str, u32)], tensors: &[(&str, u64)]) -> Vec<u8> {
@@ -725,10 +795,10 @@ mod tests {
             string(&mut doc, name);
             doc.extend(1u32.to_le_bytes());
             doc.extend(256u64.to_le_bytes());
-            doc.extend((Kind::Q4K as u32).to_le_bytes());
+            doc.extend((Kind::Q3K as u32).to_le_bytes());
             doc.extend(offset.to_le_bytes());
         }
-        doc.resize(doc.len().next_multiple_of(32) + 160 * tensors.len(), 0);
+        doc.resize(doc.len().next_multiple_of(32) + 128 * tensors.len(), 0);
         doc
     }
 
@@ -738,11 +808,11 @@ mod tests {
         assert!(parse_header(&only_meta, 0, true).is_ok());
         assert!(parse_header(&only_meta, 1, true).is_err());
         assert!(parse(&only_meta, 0).is_err());
-        let mut q4 = shard(&[], &[("a", 0), ("b", 160)]);
-        assert!(parse(&q4, 0).is_err());
-        assert_eq!(parse_header(&q4, 0, true).unwrap().tensors[1].1.size, 144);
-        q4.truncate(q4.len() - 19);
-        assert!(parse_header(&q4, 0, true).is_err());
+        let mut q3 = shard(&[], &[("a", 0), ("b", 128)]);
+        assert!(parse(&q3, 0).is_err());
+        assert_eq!(parse_header(&q3, 0, true).unwrap().tensors[1].1.size, 110);
+        q3.truncate(q3.len() - 19);
+        assert!(parse_header(&q3, 0, true).is_err());
         let overlap = shard(&[], &[("a", 0), ("b", 64)]);
         assert!(parse_header(&overlap, 0, true).is_err());
         let duplicate = shard(&[("a", 1), ("a", 1)], &[("b", 0)]);
@@ -781,7 +851,7 @@ mod tests {
             assert!(Weights::map_shards(&paths, true).is_err());
         }
         fs::write(&paths[2], doc(2, 2, &[("b", 0)]))?;
-        assert_eq!(Weights::map_shards(&paths, true)?.data("b")?.len(), 144);
+        assert_eq!(Weights::map_shards(&paths, true)?.data("b")?.len(), 110);
         fs::remove_dir_all(dir)?;
         Ok(())
     }

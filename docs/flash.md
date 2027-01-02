@@ -47,7 +47,9 @@ The 83.32 GiB Qwen quant includes a 26.82 GiB n-gram embedding table. Moeon memo
 
 `inspect` estimates GPU storage from the actual tensor formats. For this quant the dense weights use 3,721 MiB and each additional expert per layer costs about 104.64 MiB in total. With `--gpu --hot 128` the weights use about 16.7 GiB. Keep additional VRAM free for scratch buffers and the driver. Reduce `--hot` if needed. If another model occupies the card, run on the CPU or free the card first.
 
-The host and GPU evaluate disjoint sets of experts concurrently. The final reduction follows the router's order. Dense Q8_0 and Q6_K weights and supported routed experts keep their packed formats on the GPU. Other dense matrices expand to FP32 during loading. Activations and recurrent state use FP32. Expert placement is fixed for the session. Different hardware or placement can change rounding and generated text.
+The host and GPU evaluate disjoint sets of experts concurrently. The final reduction follows the router's order. Dense Q8_0 and Q6_K weights and supported routed experts keep their packed formats on the GPU. Other dense matrices expand to FP32 during loading. Activations and recurrent state use FP32. Different hardware or placement can change rounding and generated text.
+
+With `--gpu --hot N`, the optional `--pin M` assigns another M experts per layer to the GPU using page-locked host RAM. The GPU can swap frequently used experts into the N VRAM slots. The CPU handles the remaining experts. The sum of N and M cannot exceed 512 for Qwen3.8FN or Agnes. Pinned memory cannot be paged out, so start without `--pin` on a memory-constrained machine.
 
 ## Serve text chat
 

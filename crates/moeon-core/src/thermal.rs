@@ -123,6 +123,65 @@ impl CpuPacing {
     }
 }
 
+/// CPU inference also runs on hosts with no HIP device. Use the same
+/// Ryzen controls and fail closed when monitoring is explicitly required.
+pub(crate) struct CpuGuard {
+    sensor: Option<Sensor>,
+    pacing: CpuPacing,
+    last: Option<Instant>,
+}
+
+impl CpuGuard {
+    pub fn new() -> Result<Self> {
+        #[cfg(windows)]
+        windows_thermal_settings()?;
+        let sensor = Monitor::cpu_sensor();
+        let required = std::env::var("MOEON_CPU_PACING").as_deref() == Ok("1");
+        ensure!(
+            sensor.is_some() || !required,
+            "MOEON_CPU_PACING requires the AMD k10temp sensor"
+        );
+        let quiet = std::env::var("MOEON_QUIET").as_deref() == Ok("1");
+        let target = std::env::var("MOEON_CPU_TARGET_C").ok();
+        let pacing = CpuPacing::new(
+            quiet,
+            target.as_deref().or_else(|| (!required).then_some("85")),
+        )?;
+        Ok(Self {
+            sensor,
+            pacing,
+            last: None,
+        })
+    }
+
+    pub fn poll(&mut self) -> Result<()> {
+        let Some(s) = &self.sensor else { return Ok(()) };
+        if self
+            .last
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(40))
+        {
+            return Ok(());
+        }
+        let start = Instant::now();
+        let mut limit = self.pacing.target_c;
+        loop {
+            let temp = fs::read_to_string(&s.path)?.trim().parse::<i32>()? as f32 / 1000.;
+            self.pacing.check(temp)?;
+            if temp < limit {
+                break;
+            }
+            ensure!(
+                start.elapsed() < Duration::from_secs(30),
+                "CPU stayed hot during cooling pause"
+            );
+            limit = self.pacing.resume_below_c;
+            thread::sleep(Duration::from_millis(10));
+        }
+        self.last = Some(Instant::now());
+        Ok(())
+    }
+}
+
 /// Attribute each pause once, to the reading that initiated it. A different
 /// sensor can keep the card parked while waiting for the resume thresholds.
 #[derive(Clone, Debug, Default, Serialize)]

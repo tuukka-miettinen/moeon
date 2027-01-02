@@ -6,7 +6,11 @@ mod reply;
 mod tools;
 
 use crate::{
-    Header, VERSION, decode::stop_strings, error, respond, sample::Sampler, worker::Packet,
+    Header, VERSION,
+    decode::{split_output, stop_strings},
+    error, respond,
+    sample::Sampler,
+    worker::{Packet, send_delta},
 };
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -16,7 +20,9 @@ use axum::{
     response::Response,
     routing::{get, post},
 };
-use moeon_core::flash::{Checkpoint, Family, Tokenizer, qwen4};
+use moeon_core::flash::{
+    Checkpoint, END, END_THINK, EOS, Family, Session, Tokenizer, Turn, chat_controls, qwen4,
+};
 use serde_json::{Value, json};
 use std::{
     net::SocketAddr,
@@ -25,36 +31,48 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    time::Instant,
 };
 use tokio::sync::{mpsc, oneshot};
 
 #[derive(Clone, Copy)]
-pub struct Config {
-    pub mtp: bool,
-    pub cache: bool,
+pub enum Backend {
+    Reference { gpu: bool, hot: usize, pin: usize },
+    Qwen4 { mtp: bool, cache: bool },
 }
-impl Config {
-    fn open(
-        self,
-        cp: &Checkpoint,
+
+enum Runner<'a> {
+    Reference(Box<Session<'a>>),
+    Qwen4(Box<qwen4::Session>, usize),
+}
+impl<'a> Runner<'a> {
+    fn new(
+        cp: &'a Checkpoint,
+        backend: Backend,
         context: usize,
         projector: Option<&std::path::Path>,
-    ) -> Result<qwen4::Session> {
-        let Config { mtp, cache } = self;
-        let mut model = qwen4::Session::open(cp, context, mtp)?;
-        if cache {
-            model.enable_prefix_cache()?;
+    ) -> Result<Self> {
+        match backend {
+            Backend::Reference { gpu, hot, pin } => Ok(Self::Reference(Box::new(
+                cp.session_with_pinned(gpu, hot, pin)?,
+            ))),
+            Backend::Qwen4 { mtp, cache } => {
+                let mut model = qwen4::Session::open(cp, context, mtp)?;
+                if cache {
+                    model.enable_prefix_cache()?;
+                }
+                if let Some(path) = projector {
+                    model.attach_vision(path)?;
+                    eprintln!("Qwen4 vision · {}", path.display());
+                }
+                eprintln!(
+                    "Qwen4 · {} of 10240 experts resident · MTP {}",
+                    model.resident(),
+                    if mtp { "on" } else { "off" }
+                );
+                Ok(Self::Qwen4(Box::new(model), if mtp { 5 } else { 0 }))
+            }
         }
-        if let Some(path) = projector {
-            model.attach_vision(path)?;
-            eprintln!("Qwen4 vision · {}", path.display());
-        }
-        eprintln!(
-            "Qwen4 · {} of 10240 experts resident · MTP {}",
-            model.resident(),
-            if mtp { "on" } else { "off" }
-        );
-        Ok(model)
     }
 }
 
@@ -65,12 +83,12 @@ struct Shared {
     send: mpsc::Sender<Job>,
     serial: AtomicU64,
     busy: Arc<AtomicBool>,
-    backend: Config,
+    backend: Backend,
     vision: bool,
 }
 
 struct Job {
-    tools: tools::Tools,
+    tools: Option<tools::Tools>,
     images: Vec<qwen4::Image>,
     serial: u64,
     ids: Vec<u32>,
@@ -81,6 +99,42 @@ struct Job {
     stream: bool,
     sink: mpsc::Sender<Packet>,
 }
+
+fn messages(b: &Value) -> Result<Vec<Turn<'_>>> {
+    let list = b["messages"].as_array().context("expected messages")?;
+    ensure!(!list.is_empty(), "empty messages");
+    list.iter()
+        .map(|m| {
+            ensure!(
+                m["tool_calls"].is_null() || m["tool_calls"].as_array().is_some_and(Vec::is_empty),
+                "tool calls are unsupported"
+            );
+            let role = m["role"].as_str().context("missing message role")?;
+            let mut turn = match &m["content"] {
+                Value::String(s) => Turn::new(role, s.as_str()),
+                Value::Array(parts) => {
+                    let mut out = String::new();
+                    for part in parts {
+                        ensure!(
+                            part["type"] == "text",
+                            "this model supports text input only"
+                        );
+                        out.push_str(part["text"].as_str().context("missing text")?);
+                    }
+                    Turn::new(role, out)
+                }
+                _ => anyhow::bail!("expected text content"),
+            };
+            if role == "assistant" && !m["reasoning_content"].is_null() {
+                turn.reasoning = m["reasoning_content"]
+                    .as_str()
+                    .context("expected text reasoning_content")?;
+            }
+            Ok(turn)
+        })
+        .collect()
+}
+
 impl Job {
     fn parse(b: &Value, s: &Shared, serial: u64, sink: mpsc::Sender<Packet>) -> Result<Self> {
         ensure!(
@@ -93,12 +147,46 @@ impl Job {
             b["response_format"].is_null() || b["response_format"]["type"] == "text",
             "only text responses are supported"
         );
-        let chat::Chat {
-            ids,
-            thinking: think,
-            tools,
-            images,
-        } = chat::render(b, &s.tokenizer, s.vision)?;
+        let (ids, think, tools, images) = match s.backend {
+            Backend::Qwen4 { .. } => {
+                let rendered = chat::render(b, &s.tokenizer, s.vision)?;
+                (
+                    rendered.ids,
+                    rendered.thinking,
+                    Some(rendered.tools),
+                    rendered.images,
+                )
+            }
+            Backend::Reference { .. } => {
+                ensure!(
+                    b["tools"].is_null() || b["tools"].as_array().is_some_and(Vec::is_empty),
+                    "this model supports text chat only, disable tools"
+                );
+                let turns = messages(b)?;
+                let think = &b["chat_template_kwargs"]["enable_thinking"];
+                let think = if think.is_null() {
+                    &b["enable_thinking"]
+                } else {
+                    think
+                };
+                let think = if think.is_null() {
+                    match b["reasoning_effort"].as_str() {
+                        Some("medium") => true,
+                        Some("none" | "off") | None => false,
+                        _ => anyhow::bail!("expected medium or none for reasoning_effort"),
+                    }
+                } else {
+                    think.as_bool().context("enable_thinking must be boolean")?
+                };
+                let preserve = &b["chat_template_kwargs"]["preserve_thinking"];
+                let preserve = preserve.is_null()
+                    || preserve
+                        .as_bool()
+                        .context("preserve_thinking must be boolean")?;
+                let ids = s.tokenizer.chat(&turns, think, preserve)?;
+                (ids, think, None, vec![])
+            }
+        };
         ensure!(
             ids.len() < s.context,
             "{} prompt tokens exceed the context window of {}",
@@ -130,6 +218,92 @@ impl Job {
             sink,
         })
     }
+
+    fn generate(
+        &mut self,
+        model: &mut Session<'_>,
+        tok: &Tokenizer,
+        stopping: &AtomicBool,
+    ) -> Result<()> {
+        let cancelled = || self.sink.is_closed() || stopping.load(Ordering::Acquire);
+        if cancelled() {
+            return Ok(());
+        }
+        let start = Instant::now();
+        let Some((mut logits, cached)) = model.prefill_chat(&self.ids, cancelled)? else {
+            return Ok(());
+        };
+        let prefill = start.elapsed().as_secs_f64();
+        let start = Instant::now();
+        let mut why = String::new();
+        let mut text = String::new();
+        let mut pending = Vec::new();
+        let mut thinking = self.think;
+        let mut finish = "length";
+        let mut generated = 0;
+        for i in 0..self.limit {
+            if cancelled() {
+                return Ok(());
+            }
+            let controls = chat_controls(thinking);
+            let id = self.sampler.pick_in(&logits, 0..EOS as usize, controls);
+            generated += 1;
+            let done = matches!(id, END | EOS);
+            let boundary = id == END_THINK;
+            if !done && !boundary {
+                pending.extend_from_slice(tok.bytes(id));
+            }
+            let (piece, matched) = split_output(
+                &mut pending,
+                &self.stops,
+                done || boundary || generated == self.limit,
+            );
+            if !piece.is_empty() {
+                let (target, key) = if thinking {
+                    (&mut why, "reasoning_content")
+                } else {
+                    (&mut text, "content")
+                };
+                target.push_str(&piece);
+                if self.stream
+                    && let Err(e) = send_delta(&self.sink, json!({(key):piece}))
+                {
+                    let _ = self.sink.try_send(Packet::Error(e.to_string()));
+                    return Ok(());
+                }
+            }
+            if done || matched {
+                finish = "stop";
+                break;
+            }
+            if boundary {
+                thinking = false;
+            }
+            if i + 1 < self.limit {
+                logits = model.step(id, true)?;
+            }
+        }
+        let mut message = json!({"role":"assistant","content":text});
+        if self.think {
+            message["reasoning_content"] = json!(why);
+        }
+        let _ = self.sink.try_send(Packet::Done {
+            message,
+            finish,
+            usage: json!({
+                "prompt_tokens":self.ids.len(),
+                "prompt_tokens_details":{"cached_tokens":cached},
+                "completion_tokens":generated,
+                "total_tokens":self.ids.len()+generated
+            }),
+            timings: json!({
+                "prompt_n":self.ids.len()-cached,"cache_n":cached,"predicted_n":generated,
+                "prompt_ms":prefill*1e3,
+                "predicted_ms":start.elapsed().as_secs_f64()*1e3
+            }),
+        });
+        Ok(())
+    }
 }
 
 async fn chat(State(state): State<Arc<Shared>>, Json(body): Json<Value>) -> Response {
@@ -151,9 +325,12 @@ async fn chat(State(state): State<Arc<Shared>>, Json(body): Json<Value>) -> Resp
 }
 
 async fn health(State(s): State<Arc<Shared>>) -> Json<Value> {
-    let mtp = s.backend.mtp;
+    let (backend, mtp) = match s.backend {
+        Backend::Qwen4 { mtp, .. } => ("hip", mtp),
+        Backend::Reference { gpu, .. } => (if gpu { "hip+cpu" } else { "cpu" }, false),
+    };
     let mut status = json!({"status":"ok","engine":"moeon","version":VERSION,"model":s.family.name(),
-        "backend":"hip","vision":s.vision,"mtp":mtp,"context":s.context,"slots":1,
+        "backend":backend,"vision":s.vision,"mtp":mtp,"context":s.context,"slots":1,
         "busy":s.busy.load(Ordering::Acquire),"queued":s.send.max_capacity()-s.send.capacity()});
     if cfg!(windows) {
         status["thermal_monitoring"] = json!(false);
@@ -171,7 +348,7 @@ pub async fn serve(
     family: Family,
     addr: SocketAddr,
     context: usize,
-    backend: Config,
+    backend: Backend,
     projector: Option<PathBuf>,
 ) -> Result<()> {
     let vision = projector.is_some();
@@ -193,7 +370,7 @@ pub async fn serve(
     let worker = std::thread::Builder::new()
         .name("moeon-text".into())
         .spawn(move || -> Result<()> {
-            let mut model = match backend.open(&cp, context, projector.as_deref()) {
+            let mut model = match Runner::new(&cp, backend, context, projector.as_deref()) {
                 Ok(m) => m,
                 Err(e) => {
                     let _ = ready.send(Err(e));
@@ -206,12 +383,10 @@ pub async fn serve(
                     break;
                 }
                 active.store(true, Ordering::Release);
-                let result = job.fast(
-                    &mut model,
-                    &cp.tokenizer,
-                    if backend.mtp { 5 } else { 0 },
-                    &stopping,
-                );
+                let result = match &mut model {
+                    Runner::Reference(m) => job.generate(m, &cp.tokenizer, &stopping),
+                    Runner::Qwen4(m, draft) => job.fast(m, &cp.tokenizer, *draft, &stopping),
+                };
                 active.store(false, Ordering::Release);
                 if let Err(e) = result {
                     let _ = job.sink.try_send(Packet::Error(e.to_string()));
@@ -260,4 +435,30 @@ pub async fn serve(
     worker
         .join()
         .map_err(|_| anyhow::anyhow!("text worker panicked"))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn text_parts_and_assistant_history() {
+        let b = json!({"messages":[
+            {"role":"user","content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]},
+            {"role":"assistant","content":"42","reasoning_content":"xyz","tool_calls":[]},
+            {"role":"user","content":"more"}
+        ]});
+        let turns = messages(&b).unwrap();
+        assert_eq!(turns[0].content, "ab");
+        assert_eq!(turns[1].reasoning, "xyz");
+        assert_eq!(turns[2].content, "more");
+        for bad in [
+            json!({"role":"user","content":[{"type":"image_url"}]}),
+            json!({"role":"assistant","content":"","tool_calls":[{}]}),
+            json!({"role":"assistant","content":"","reasoning_content":3}),
+            json!({"role":"user","content":null}),
+            json!({"content":"no role"}),
+        ] {
+            assert!(messages(&json!({"messages":[bad]})).is_err());
+        }
+    }
 }

@@ -38,6 +38,12 @@ struct ServeArgs {
     selected: Option<String>,
     #[arg(long)]
     model_dir: Option<PathBuf>,
+    /// Use Radeon dense projections for Qwen or Agnes.
+    #[arg(long)]
+    gpu: bool,
+    /// Use the reference backend for Qwen4 (CPU, or mixed with --gpu).
+    #[arg(long)]
+    reference: bool,
     /// Disable Qwen4 multi-token prediction.
     #[arg(long)]
     no_mtp: bool,
@@ -48,7 +54,7 @@ struct ServeArgs {
     port: u16,
     #[arg(long, default_value = "127.0.0.1")]
     host: std::net::IpAddr,
-    /// Active sequences. Defaults to eight for NemoChonk and one for Qwen4.
+    /// Active sequences. Defaults to eight for NemoChonk and one for Qwen or Agnes.
     #[arg(long)]
     slots: Option<usize>,
     /// Prefix retention budget in MiB, including shared pages in spill RAM.
@@ -64,6 +70,9 @@ struct ServeArgs {
     /// Experts per layer in VRAM. NemoChonk defaults to 144. Qwen4 manages this automatically.
     #[arg(long)]
     hot: Option<usize>,
+    /// Pin the next N experts per layer in RAM for Qwen or Agnes. Requires --gpu and --hot.
+    #[arg(long, requires_all = ["gpu","hot"], default_value_t = 0)]
+    pin: usize,
     /// Prompt arithmetic. Overrides MOEON_PREFILL (default fast).
     #[arg(long, value_name = "fast|accurate")]
     prefill: Option<Prefill>,
@@ -73,7 +82,7 @@ struct ServeArgs {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Generate text with qwen4-35b-a3b.
+    /// Generate text with qwen3.8fn, agnes-3.1-pro or qwen4-35b-a3b.
     Run {
         model: String,
         /// A GGUF file or the directory containing one quant's shards.
@@ -92,9 +101,21 @@ enum Cmd {
         /// Print token IDs to stderr for reproducible comparisons.
         #[arg(long)]
         show_tokens: bool,
+        /// Offload large dense matrices to a Radeon RX 7900 XTX.
+        #[arg(long)]
+        gpu: bool,
+        /// Use the Qwen4 reference backend (CPU, or mixed with --gpu).
+        #[arg(long)]
+        reference: bool,
         /// Disable Qwen4 multi-token prediction.
         #[arg(long)]
         no_mtp: bool,
+        /// Also keep the first N routed experts per layer on the Radeon.
+        #[arg(long, requires = "gpu", default_value_t = 0)]
+        hot: usize,
+        /// Pin the next N experts per layer in RAM for the Radeon.
+        #[arg(long, requires_all = ["gpu","hot"], default_value_t = 0)]
+        pin: usize,
     },
     /// Serve OpenAI-compatible Chat Completions to Pi and Hermes.
     #[command(visible_alias = "start")]
@@ -144,9 +165,18 @@ enum Cmd {
     /// Check the model directory and quantization without allocating VRAM.
     Inspect {
         model: String,
-        /// Also load the checkpoint on the GPU.
+        /// Load NemoChonk or Qwen4 on the GPU, or test one token for Qwen3.8FN or Agnes.
         #[arg(long)]
         load: bool,
+        /// Test Qwen or Agnes dense projections on the Radeon.
+        #[arg(long, requires = "load")]
+        gpu: bool,
+        /// Also keep the first N routed experts per layer on the Radeon.
+        #[arg(long, requires = "gpu", default_value_t = 0)]
+        hot: usize,
+        /// Pin the next N experts per layer in RAM for the Radeon.
+        #[arg(long, requires_all = ["gpu","hot"], default_value_t = 0)]
+        pin: usize,
         #[arg(long)]
         model_dir: Option<PathBuf>,
     },
@@ -190,6 +220,8 @@ fn flash_path(family: Family, explicit: Option<PathBuf>) -> Result<PathBuf> {
     // Look only in a known quant directory. Mixing shards from sibling
     // quantizations or a vision projector would invalidate the model.
     let folder = match family {
+        Family::AgnesPro => "Agnes-3.1-Pro-GGUF/67G",
+        Family::FlashNext => "Qwen3.8-Flash-Next-GGUF/UD-Q3_K_XL",
         Family::Qwen4 => "Qwen4-35B-A3B-GGUF/UD-Q4_K_XL",
     };
     explicit
@@ -234,11 +266,36 @@ fn qwen_projector(model: &std::path::Path) -> Option<PathBuf> {
     shared.is_file().then_some(shared)
 }
 
+fn flash_backend(
+    family: Family,
+    gpu: bool,
+    reference: bool,
+    no_mtp: bool,
+    hot: usize,
+    pin: usize,
+) -> Result<moeon_serve::flash::Backend> {
+    use moeon_serve::flash::Backend;
+    if family == Family::Qwen4 && !reference && hot == 0 && pin == 0 {
+        return Ok(Backend::Qwen4 {
+            mtp: !no_mtp,
+            cache: true,
+        });
+    }
+    ensure!(!no_mtp, "--no-mtp requires the Qwen4 HIP backend");
+    ensure!(
+        !reference || family == Family::Qwen4,
+        "--reference is for Qwen4 only"
+    );
+    Ok(Backend::Reference { gpu, hot, pin })
+}
+
 fn serve(options: ServeArgs, vibe: bool) -> Result<()> {
     let ServeArgs {
         model,
         selected,
         model_dir,
+        gpu,
+        reference,
         no_mtp,
         mmproj,
         host,
@@ -247,6 +304,7 @@ fn serve(options: ServeArgs, vibe: bool) -> Result<()> {
         batch,
         context,
         hot,
+        pin,
         prefill,
         kv,
         cache_mib,
@@ -259,32 +317,41 @@ fn serve(options: ServeArgs, vibe: bool) -> Result<()> {
         .build()?;
     if let Some(family) = Family::from_name(&model) {
         ensure!(!vibe, "Vibe requires a NemoChonk checkpoint");
-        ensure!(slots.unwrap_or(1) == 1, "Qwen4 supports --slots 1");
-        let path = flash_path(family, model_dir)?;
+        ensure!(slots.unwrap_or(1) == 1, "Qwen and Agnes support --slots 1");
         ensure!(
-            hot.is_none()
+            gpu || hot.unwrap_or(0) == 0,
+            "--hot requires --gpu for Qwen or Agnes"
+        );
+        let mut backend = flash_backend(family, gpu, reference, no_mtp, hot.unwrap_or(0), pin)?;
+        if let moeon_serve::flash::Backend::Qwen4 { cache, .. } = &mut backend {
+            *cache = cache_mib >= 70;
+        }
+        let path = flash_path(family, model_dir)?;
+        let native = matches!(backend, moeon_serve::flash::Backend::Qwen4 { .. });
+        ensure!(
+            (native || mmproj.is_none())
                 && prefill.is_none()
                 && profile_out.is_none()
                 && kv.kv_spill == 0
                 && kv.kv_window == 8
-                && batch == 2048,
-            "Qwen4 manages expert placement, prefill, KV storage and batching automatically"
+                && batch == 2048
+                && (native || cache_mib == 1024),
+            "unsupported server options for this model (Qwen4 HIP accepts --mmproj and --cache-mib)"
         );
-        let backend = moeon_serve::flash::Config {
-            mtp: !no_mtp,
-            cache: cache_mib >= 70,
-        };
-        let projector = mmproj.or_else(|| qwen_projector(&path));
         return runtime.block_on(moeon_serve::flash::serve(
             path.clone(),
             family,
             (host, port).into(),
             context,
             backend,
-            projector,
+            mmproj.or_else(|| if native { qwen_projector(&path) } else { None }),
         ));
     }
-    ensure!(!no_mtp, "--no-mtp is only available for Qwen4");
+    ensure!(
+        !reference && !no_mtp,
+        "--reference and --no-mtp are only available for Qwen4"
+    );
+    ensure!(pin == 0, "--pin is only available for Qwen or Agnes");
     runtime.block_on(moeon_serve::serve(
         model_path(&model, model_dir)?,
         moeon_core::engine::Config {
@@ -340,10 +407,16 @@ fn main() -> Result<()> {
             raw,
             think,
             show_tokens,
+            gpu,
+            reference,
             no_mtp,
+            hot,
+            pin,
         } => {
-            use std::io::IsTerminal;
-            let family = Family::from_name(&model).context("run expects qwen4-35b-a3b")?;
+            use std::{io::IsTerminal, time::Instant};
+            let family = Family::from_name(&model)
+                .context("run expects qwen3.8fn, agnes-3.1-pro or qwen4-35b-a3b")?;
+            let backend = flash_backend(family, gpu, reference, no_mtp, hot, pin)?;
             let cp = Checkpoint::open(&flash_path(family, model_dir)?, family)?;
             let tok = &cp.tokenizer;
             let ids = if raw {
@@ -361,57 +434,104 @@ fn main() -> Result<()> {
             if max_tokens == 0 {
                 return Ok(());
             }
-            let mtp = !no_mtp;
-            use flash::qwen4::{Options, Selection, Session};
-            let mut session = Session::open(&cp, ids.len() + max_tokens, mtp)?;
-            let opts = Options {
-                selection: if raw {
-                    Selection::Raw
-                } else {
-                    Selection::Greedy
-                },
-                draft: if mtp { 5 } else { 0 },
-                max_tokens,
-            };
-            let mut generated = Vec::new();
-            let mut thinking = think;
             let console = cfg!(windows) && std::io::stdout().is_terminal();
             let mut emit = token_output(std::io::stdout().lock(), console);
-            let times = session.generate(
-                &ids,
-                opts,
-                || false,
-                |choice| {
-                    let id = choice.greedy(if raw {
-                        &[]
+            if let moeon_serve::flash::Backend::Qwen4 { mtp, .. } = backend {
+                use flash::qwen4::{Options, Selection, Session};
+                let mut session = Session::open(&cp, ids.len() + max_tokens, mtp)?;
+                let opts = Options {
+                    selection: if raw {
+                        Selection::Raw
                     } else {
-                        flash::chat_controls(thinking)
-                    });
-                    generated.push(id);
-                    if matches!(id, flash::END | flash::EOS) {
-                        return Ok((id, false));
-                    }
-                    if id == flash::END_THINK {
-                        thinking = false;
-                    }
-                    emit(Some(tok.bytes(id)))?;
-                    Ok((id, true))
-                },
-            )?;
+                        Selection::Greedy
+                    },
+                    draft: if mtp { 5 } else { 0 },
+                    max_tokens,
+                };
+                let mut generated = Vec::new();
+                let mut thinking = think;
+                let times = session.generate(
+                    &ids,
+                    opts,
+                    || false,
+                    |choice| {
+                        let id = choice.greedy(if raw {
+                            &[]
+                        } else {
+                            flash::chat_controls(thinking)
+                        });
+                        generated.push(id);
+                        if matches!(id, flash::END | flash::EOS) {
+                            return Ok((id, false));
+                        }
+                        if id == flash::END_THINK {
+                            thinking = false;
+                        }
+                        emit(Some(tok.bytes(id)))?;
+                        Ok((id, true))
+                    },
+                )?;
+                emit(None)?;
+                if show_tokens {
+                    eprintln!("output {generated:?}");
+                }
+                let speed = if generated.len() > 1 {
+                    (generated.len() - 1) as f64 / times.decode.as_secs_f64()
+                } else {
+                    0.
+                };
+                eprintln!(
+                    "{} prompt tokens in {:.2}s, {} generated, {speed:.2} decode tok/s",
+                    ids.len(),
+                    times.prefill.as_secs_f64(),
+                    generated.len()
+                );
+                return Ok(());
+            }
+            let mut session = cp.session_with_pinned(gpu, hot, pin)?;
+            let now = Instant::now();
+            let mut scores = Vec::new();
+            let mut chunks = ids.chunks(flash::BATCH);
+            while let Some(chunk) = chunks.next() {
+                scores = session.forward(chunk, chunks.len() == 0)?;
+            }
+            let prefill = now.elapsed().as_secs_f64();
+            let mut generated = Vec::new();
+            let mut thinking = think;
+            let now = Instant::now();
+            for step in 0..max_tokens {
+                let id = scores
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, _)| {
+                        raw || i < flash::EOS as usize
+                            || flash::chat_controls(thinking).contains(&(i as u32))
+                    })
+                    .max_by(|a, b| a.1.total_cmp(b.1).then(b.0.cmp(&a.0)))
+                    .unwrap()
+                    .0 as u32;
+                generated.push(id);
+                if matches!(id, flash::END | flash::EOS) {
+                    break;
+                }
+                if id == flash::END_THINK {
+                    thinking = false;
+                }
+                emit(Some(tok.bytes(id)))?;
+                if step + 1 < max_tokens {
+                    scores = session.step(id, true)?;
+                }
+            }
             emit(None)?;
+            let decode = now.elapsed().as_secs_f64();
             if show_tokens {
                 eprintln!("output {generated:?}");
             }
-            let speed = if generated.len() > 1 {
-                (generated.len() - 1) as f64 / times.decode.as_secs_f64()
-            } else {
-                0.
-            };
             eprintln!(
-                "{} prompt tokens in {:.2}s, {} generated, {speed:.2} decode tok/s",
+                "{} prompt tokens in {prefill:.2}s, {} generated, {:.2} decode tok/s",
                 ids.len(),
-                times.prefill.as_secs_f64(),
-                generated.len()
+                generated.len(),
+                (generated.len() - 1) as f64 / decode
             );
         }
         Cmd::Serve { options, vibe } => serve(options, vibe)?,
@@ -477,16 +597,31 @@ fn main() -> Result<()> {
             model,
             model_dir,
             load,
+            gpu,
+            hot,
+            pin,
         } => {
             if let Some(family) = Family::from_name(&model) {
                 let checkpoint = Checkpoint::open(&flash_path(family, model_dir)?, family)?;
                 println!("{}", checkpoint.summary());
-                if load {
+                if load && family == Family::Qwen4 && !gpu {
                     let session = flash::qwen4::Session::open(&checkpoint, 65536, true)?;
                     println!("ready, {} experts resident", session.resident());
+                } else if load {
+                    let mut session = checkpoint.session_with_pinned(gpu, hot, pin)?;
+                    let scores = session.step(flash::EOS, true)?;
+                    println!(
+                        "native {} self-test passed, {} finite logits",
+                        if gpu { "HIP and CPU" } else { "CPU" },
+                        scores.len()
+                    );
                 }
                 return Ok(());
             }
+            ensure!(
+                hot == 0 && pin == 0,
+                "--hot and --pin are available on inspect for Qwen or Agnes"
+            );
             let dir = model_path(&model, model_dir)?;
             let w = Weights::open(&dir)?;
             let tokenizer = moeon_core::token::Tokenizer::from_gguf(&w.meta.tokens)?;
@@ -600,7 +735,8 @@ mod tests {
     }
 
     #[test]
-    fn qwen4_accepts_direct_server_and_explicit_weights() {
+    fn qwen4_defaults_to_hip_and_supports_explicit_reference() {
+        use moeon_serve::flash::Backend;
         let Cmd::Serve { options, .. } = command(
             ["moeon", "--model", "qwen4", "--no-mtp"]
                 .into_iter()
@@ -618,31 +754,138 @@ mod tests {
         assert!(options.no_mtp);
         let path = PathBuf::from("other/model-00001-of-00002.gguf");
         assert_eq!(flash_path(Family::Qwen4, Some(path.clone())).unwrap(), path);
+        assert!(matches!(
+            Cli::try_parse_from(["moeon", "run", "qwen4", "-p", "Hi", "--think", "--no-mtp"])
+                .unwrap()
+                .cmd,
+            Cmd::Run {
+                think: true,
+                no_mtp: true,
+                max_tokens: 64,
+                ..
+            }
+        ));
+        assert!(!options.reference);
+        let backend = |reference, no_mtp, hot| {
+            flash_backend(Family::Qwen4, hot != 0, reference, no_mtp, hot, 0)
+        };
+        assert!(matches!(
+            backend(false, false, 0),
+            Ok(Backend::Qwen4 {
+                mtp: true,
+                cache: true
+            })
+        ));
+        assert!(matches!(
+            backend(false, true, 0),
+            Ok(Backend::Qwen4 { mtp: false, .. })
+        ));
+        assert!(matches!(
+            backend(true, false, 0),
+            Ok(Backend::Reference { gpu: false, .. })
+        ));
+        assert!(matches!(
+            backend(false, false, 128),
+            Ok(Backend::Reference {
+                gpu: true,
+                hot: 128,
+                ..
+            })
+        ));
+        assert!(backend(true, true, 0).is_err());
+        assert!(flash_backend(Family::AgnesPro, false, true, false, 0, 0).is_err());
     }
+
+    #[test]
+    fn agnes_server_and_explicit_weights() {
+        let Cmd::Serve {
+            options: s,
+            vibe: false,
+        } = command(
+            [
+                "moeon",
+                "--model",
+                "agnes-3.1-pro",
+                "--gpu",
+                "--hot",
+                "128",
+                "--pin",
+                "384",
+            ]
+            .into_iter()
+            .map(Into::into)
+            .collect(),
+        )
+        .cmd
+        else {
+            panic!("expected direct server command");
+        };
+        assert_eq!(s.selected.as_deref(), Some("agnes-3.1-pro"));
+        assert!(s.gpu);
+        assert_eq!(s.hot, Some(128));
+        assert_eq!(s.pin, 384);
+        let path = PathBuf::from("other/model-00001-of-00003.gguf");
+        assert_eq!(
+            flash_path(Family::AgnesPro, Some(path.clone())).unwrap(),
+            path
+        );
+    }
+
     #[test]
     fn text_run_and_inspect_options() {
         let run = |options: &[&str]| {
             Cli::try_parse_from(
-                ["moeon", "run", "qwen4", "-p", "Hi"]
+                ["moeon", "run", "qwen3.8fn", "-p", "Hi"]
                     .into_iter()
                     .chain(options.iter().copied()),
             )
         };
         assert!(matches!(
             run(&[]).unwrap().cmd,
-            Cmd::Run { max_tokens: 64, .. }
+            Cmd::Run {
+                gpu: false,
+                hot: 0,
+                max_tokens: 64,
+                ..
+            }
         ));
         assert!(matches!(
-            run(&["--think", "--no-mtp"]).unwrap().cmd,
+            run(&["--gpu", "--hot", "128", "--think"]).unwrap().cmd,
             Cmd::Run {
+                gpu: true,
+                hot: 128,
                 think: true,
-                no_mtp: true,
                 ..
             }
         ));
         assert!(run(&["--think", "--raw"]).is_err());
         assert!(run(&["--hot", "128"]).is_err());
+        assert!(run(&["--pin", "128"]).is_err());
+        assert!(run(&["--gpu", "--pin", "128"]).is_err());
+        assert!(matches!(
+            run(&["--gpu", "--hot", "144", "--pin", "368"]).unwrap().cmd,
+            Cmd::Run {
+                gpu: true,
+                hot: 144,
+                pin: 368,
+                ..
+            }
+        ));
+        assert!(Cli::try_parse_from(["moeon", "inspect", "agnes-3.1-pro", "--gpu"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "moeon",
+                "inspect",
+                "agnes-3.1-pro",
+                "--load",
+                "--gpu",
+                "--hot",
+                "64"
+            ])
+            .is_ok()
+        );
     }
+
     #[test]
     #[cfg(windows)]
     fn windows_rejects_vibe_and_live_spill_before_model_lookup() {

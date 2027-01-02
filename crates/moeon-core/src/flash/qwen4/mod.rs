@@ -1,5 +1,5 @@
 //! Qwen4 35B-A3B UD-Q4_K_XL. An independent, single-session HIP path for
-//! the RX 7900 XTX.
+//! the RX 7900 XTX. The generic Flash session remains a reference backend.
 mod buffers;
 mod generate;
 mod graph;
