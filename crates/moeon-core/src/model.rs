@@ -397,10 +397,30 @@ impl Model {
                 w,
                 prefix: format!("blk.{i}."),
             };
-            blocks.push(
+            // The first two FFNs are dense. Start reading the first
+            // expert bank at block 1, then stay one bank ahead. Join the
+            // readers before release_block takes the mapping exclusively.
+            let block = std::thread::scope(|_scope| {
+                #[cfg(target_os = "linux")]
+                let routed = |j| {
+                    w.tensors
+                        .contains_key(&format!("blk.{j}.ffn_up_exps.weight"))
+                };
+                #[cfg(target_os = "linux")]
+                if workers >= 6
+                    && (i == 1 || routed(i))
+                    && let Some(next) = (i + 1..40).find(|&j| routed(j))
+                {
+                    let weights = &*w;
+                    for name in ["ffn_up_exps", "ffn_down_exps"] {
+                        let _ = std::thread::Builder::new().spawn_scoped(_scope, move || {
+                            weights.read_ahead(&format!("blk.{next}.{name}.weight"));
+                        });
+                    }
+                }
                 l.block(i, &mut ng, &mut nm, &mut banks)
-                    .with_context(|| format!("loading block {i}"))?,
-            );
+            });
+            blocks.push(block.with_context(|| format!("loading block {i}"))?);
             w.release_block(i, headroom);
             if i % 5 == 4 {
                 eprintln!(

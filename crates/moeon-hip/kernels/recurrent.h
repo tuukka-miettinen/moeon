@@ -40,9 +40,10 @@ KERNEL void filter_tail(Args a){
     float* prev=gdp_memory(s,a.n[0])+STATE;
     auto raw=a.at(1)+span.start*CHANNELS;
     // Save the intermediate windows before mutating any previous row.
-    u32 start=(s.undo>>16)?s.undo&0xffff:1;
-    u32 end=(s.undo>>16)?start+1:s.count;
-    if(s.undo)for(u32 cut=start;cut<end;cut++){
+    u32 tag=s.undo>>16;
+    u32 saves=tag?(tag>8?2:1):s.count-1;
+    if(s.undo)for(u32 record=0;record<saves;record++){
+        u32 cut=tag?(record?tag:s.undo&0xffff):record+1;
         if(cut<=span.offset || cut>span.offset+span.count)continue;
         u32 k=cut-span.offset;
         int slot=record_at(s,cut-1);

@@ -128,6 +128,7 @@ enum Op {
 
 // All addresses in this layout are byte offsets from one allocation.
 // Padded channels are either zeroed by the packing kernel or masked.
+#[derive(Clone, Copy)]
 struct Layout {
     n: usize,
     padded: usize,
@@ -138,11 +139,33 @@ struct Layout {
     q: u64,
     k: u64,
     v: u64,
-    score: u64,
     bytes: usize,
 }
 
 impl Layout {
+    // All images share the largest image's scratch. Activations must
+    // survive between layers, so each picture gets its own x rows.
+    fn batch(rows: &[usize], base: u64) -> (Vec<Self>, usize) {
+        let largest = *rows.iter().max().unwrap();
+        let extra = (rows.iter().sum::<usize>() - largest) * D * 4;
+        let shared = Self::new(largest, base + extra as u64);
+        let mut x = base;
+        let layouts = rows
+            .iter()
+            .map(|&n| {
+                let m = Self {
+                    n,
+                    padded: n.next_multiple_of(32),
+                    x,
+                    ..shared
+                };
+                x += (n * D * 4) as u64;
+                m
+            })
+            .collect();
+        (layouts, shared.bytes + extra)
+    }
+
     fn new(n: usize, base: u64) -> Self {
         let padded = n.next_multiple_of(32);
         let plane = padded * D;
@@ -157,7 +180,6 @@ impl Layout {
         let packed = plane
             .max((n / 4).next_multiple_of(32) * 4 * D)
             .max(n.min(CHUNK).next_multiple_of(32) * FF);
-        let attention = HEADS * padded * STRIPE.min(padded);
         Self {
             n,
             padded,
@@ -168,7 +190,6 @@ impl Layout {
             q: take(plane),
             k: take(plane),
             v: take(plane),
-            score: take(attention),
             bytes,
         }
     }
@@ -242,6 +263,10 @@ impl Encoder<'_> {
                 &[m.n, m.padded, 2 * cols, usize::from(i == 2)],
             )?;
         }
+        // The Q, K and V projections have consumed tmp and packed.
+        // Together they fit a full score stripe for all 16 heads.
+        const _: () = assert!(HEADS * STRIPE <= 2 * D);
+        let score = m.tmp;
         // The softmax overwrites the score stripe with FP16 pairs.
         // The largest permitted input has 4 x 55 x 55 patches.
         let softmax = match m.padded.div_ceil(256) {
@@ -256,14 +281,14 @@ impl Encoder<'_> {
             self.launch(
                 "vision_qk",
                 [m.padded.div_ceil(128), rows.div_ceil(64), HEADS],
-                &[m.q, m.k, m.score],
+                &[m.q, m.k, score],
                 &dims,
             )?;
-            self.launch(softmax, [rows, HEADS, 1], &[m.score], &dims)?;
+            self.launch(softmax, [rows, HEADS, 1], &[score], &dims)?;
             self.launch(
                 "vision_pv",
                 [2, rows.div_ceil(32), HEADS],
-                &[m.score, m.v, m.norm],
+                &[score, m.v, m.norm],
                 &dims,
             )?;
             if start % (4 * STRIPE) == 3 * STRIPE {
@@ -326,55 +351,84 @@ impl Engine {
     pub fn project_image_with(
         &mut self,
         image: &Patches,
-        mut hook: Option<&mut dyn BetweenLayers>,
+        hook: Option<&mut dyn BetweenLayers>,
     ) -> Result<Vec<f32>> {
+        Ok(self.project_images_with(&[image], hook)?.remove(0))
+    }
+
+    /// Stream each layer's weights once for a group of small pictures.
+    /// Each image has independent attention, positions and output rows.
+    pub fn project_images_with(
+        &mut self,
+        images: &[&Patches],
+        mut hook: Option<&mut dyn BetweenLayers>,
+    ) -> Result<Vec<Vec<f32>>> {
+        ensure!((1..=16).contains(&images.len()), "invalid image batch size");
         let frame_bytes = self
             .projector
             .as_ref()
             .context("image input needs --mmproj")?
             .frame_bytes;
-        let n = image.cols * image.rows * 4;
-        let bytes = Layout::new(n, 0).bytes;
-        ensure!(
-            self.reserve(bytes + 2 * frame_bytes + (160 << 20))?,
-            "insufficient VRAM for image"
-        );
+        let rows: Vec<_> = images.iter().map(|p| p.cols * p.rows * 4).collect();
+        let (_, bytes) = Layout::batch(&rows, 0);
+        if !self.reserve(bytes + 2 * frame_bytes + (160 << 20))? {
+            ensure!(images.len() > 1, "insufficient VRAM for image");
+            let mut out = Vec::with_capacity(images.len());
+            for image in images {
+                out.push(self.project_image_with(image, hook.as_mut().map(|h| &mut **h as _))?);
+            }
+            return Ok(out);
+        }
         let workspace = self.dev.allocate(bytes)?;
         let rope = self.dev.upload(&rotations())?;
-        let m = Layout::new(n, workspace.addr());
-        workspace.write((m.tmp - workspace.addr()) as usize, &image.pixels)?;
+        let (layouts, _) = Layout::batch(&rows, workspace.addr());
+        // Until frame zero finishes, the patch pixels fit in the five
+        // scratch planes beginning at tmp. Each frame-zero kernel writes
+        // only its own x rows. The stream orders all later scratch reuse.
+        const _: () = assert!(16 * image::PIXELS <= 5 * D);
+        let mut patch = layouts[0].tmp;
+        let mut pixels = Vec::with_capacity(images.len());
+        for image in images {
+            workspace.write((patch - workspace.addr()) as usize, &image.pixels)?;
+            pixels.push(patch);
+            patch += (4 * image.pixels.len()) as u64;
+        }
         let pipe = Pipeline::new(&self.dev, frame_bytes)?;
         let mut i = 0;
         loop {
             let d = &self.dev;
             let p = self.projector.as_ref().unwrap();
             let segment = Segment { d, pipe: &pipe };
-            let encoder = Encoder {
-                d,
-                mem: &m,
-                rope: rope.addr(),
-            };
             if i == 0 {
                 pipe.fetch(0, &p.frames[0])?;
             }
             while i < p.frames.len() {
                 let w = pipe.begin(d, &p.frames, i)?;
-                if i == 0 {
-                    encoder.launch(
-                        "vision_patch",
-                        [D / 256, n / 4, 1],
-                        &[w[0], m.tmp, m.x],
-                        &[],
-                    )?;
-                    encoder.norm(w[1], m.x)?;
-                } else if i <= LAYERS {
-                    encoder.attention(image.cols, &w, &mut self.monitor)?;
-                    encoder.feed_forward(&w, &mut self.monitor)?;
-                } else {
-                    encoder.merge(image.cols, &w)?;
+                for (j, m) in layouts.iter().enumerate() {
+                    let encoder = Encoder {
+                        d,
+                        mem: m,
+                        rope: rope.addr(),
+                    };
+                    let image = images[j];
+                    let n = m.n;
+                    if i == 0 {
+                        encoder.launch(
+                            "vision_patch",
+                            [D / 256, n / 4, 1],
+                            &[w[0], pixels[j], m.x],
+                            &[],
+                        )?;
+                        encoder.norm(w[1], m.x)?;
+                    } else if i <= LAYERS {
+                        encoder.attention(image.cols, &w, &mut self.monitor)?;
+                        encoder.feed_forward(&w, &mut self.monitor)?;
+                    } else {
+                        encoder.merge(image.cols, &w)?;
+                    }
+                    self.monitor.pace(d, n >= 1024)?;
                 }
                 pipe.finish(d, i)?;
-                self.monitor.pace(d, n >= 1024)?;
                 i += 1;
                 if i < p.frames.len() && hook.as_mut().is_some_and(|h| h.ready()) {
                     break;
@@ -395,21 +449,27 @@ impl Engine {
             );
         }
         let p = self.projector.as_ref().unwrap();
-        let mut result = vec![0f32; image.tokens() * OUT];
-        let stride = image.cols * OUT;
-        let len = image.rows * stride;
-        workspace.read(0, &mut result[..len])?;
-        for row in (1..image.rows).rev() {
-            let src = row * stride;
-            let dst = src + row * OUT;
-            result.copy_within(src..src + stride, dst);
-            result[dst - OUT..dst].copy_from_slice(&p.row_break);
-        }
-        ensure!(
-            result.iter().all(|v| v.is_finite()),
-            "non-finite image embeddings"
-        );
-        Ok(result)
+        images
+            .iter()
+            .zip(&layouts)
+            .map(|(image, m)| {
+                let mut result = vec![0f32; image.tokens() * OUT];
+                let stride = image.cols * OUT;
+                let len = image.rows * stride;
+                workspace.read((m.x - workspace.addr()) as usize, &mut result[..len])?;
+                for row in (1..image.rows).rev() {
+                    let src = row * stride;
+                    let dst = src + row * OUT;
+                    result.copy_within(src..src + stride, dst);
+                    result[dst - OUT..dst].copy_from_slice(&p.row_break);
+                }
+                ensure!(
+                    result.iter().all(|v| v.is_finite()),
+                    "non-finite image embeddings"
+                );
+                Ok(result)
+            })
+            .collect()
     }
 }
 
@@ -421,18 +481,42 @@ mod tests {
         for n in (4..=55 * 55 * 4).step_by(4) {
             let m = Layout::new(n, 0);
             let step = CHUNK.min(m.padded / 2);
-            assert!(m.q + 2 * (step * FF * 4) as u64 <= m.score);
+            assert!(m.q + 2 * (step * FF * 4) as u64 <= m.bytes as u64);
             assert!(m.packed + ((n / 4).next_multiple_of(32) * 4 * D * 4) as u64 <= m.q);
             assert!(m.packed + (step.next_multiple_of(32) * FF * 4) as u64 <= m.q);
             assert!(m.x + (n / 4 * OUT * 4) as u64 <= m.norm);
             assert!(m.bytes < 1 << 30);
             assert!(m.padded <= 48 * 256);
-            assert_eq!(
-                m.bytes - m.score as usize,
-                4 * HEADS * m.padded * STRIPE.min(m.padded)
-            );
+            assert!(m.tmp + (4 * HEADS * m.padded * STRIPE.min(m.padded)) as u64 <= m.q);
+            assert_eq!(m.bytes, m.v as usize + 4 * m.padded * D);
         }
     }
+    #[test]
+    fn batch_uses_private_activations_and_shared_scratch() {
+        for rows in [
+            vec![4; 16],
+            vec![256; 16],
+            vec![4, 12100, 256, 1024],
+            vec![12100; 16],
+        ] {
+            let base = 0x1000;
+            let (layouts, bytes) = Layout::batch(&rows, base);
+            let mut end = base;
+            let mut input = layouts[0].tmp;
+            for (m, &n) in layouts.iter().zip(&rows) {
+                let single = Layout::new(n, 0);
+                assert_eq!((m.n, m.padded), (n, single.padded));
+                assert_eq!(m.x, end);
+                end += (4 * n * D) as u64;
+                assert!(end <= m.norm);
+                assert_eq!(m.norm, layouts[0].norm);
+                assert!(m.v + (4 * m.padded * D) as u64 <= base + bytes as u64);
+                input += (4 * n * image::PIXELS) as u64;
+            }
+            assert!(input <= base + bytes as u64);
+        }
+    }
+
     #[test]
     fn first_rotations_use_alternating_frequencies() {
         let r = rotations();

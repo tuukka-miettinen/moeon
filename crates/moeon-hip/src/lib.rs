@@ -449,7 +449,17 @@ impl Device {
             bytes: data[i].len(),
         });
         for (b, src) in buffers.iter().zip(data) {
-            b.write(0, src)?;
+            // Large synchronous copies directly from a file mapping can
+            // stall subsequent transfers on Linux. Bound each HIP call
+            // without allocating a second copy of the input.
+            let step = if cfg!(target_os = "linux") {
+                256 << 10
+            } else {
+                src.len()
+            };
+            for (i, piece) in src.chunks(step).enumerate() {
+                b.write(i * step, piece)?;
+            }
         }
         Ok(buffers)
     }
@@ -478,8 +488,20 @@ impl Device {
     /// Register private, page-aligned RAM for large, optional host stores.
     /// This keeps their backing separate from the driver's shared mappings.
     pub fn registered(&self, bytes: usize) -> Result<Host> {
+        self.registered_with(bytes, |_| ()).map(|(host, ())| host)
+    }
+
+    /// Initialize private anonymous pages before registering them with HIP.
+    /// The caller can fault them in as it writes, in parallel. On failure
+    /// the mapping and the initializer's return value are both dropped.
+    pub fn registered_with<T>(
+        &self,
+        bytes: usize,
+        initialize: impl FnOnce(&mut [u8]) -> T,
+    ) -> Result<(Host, T)> {
         ensure!(bytes > 0, "empty host allocation");
         let mut backing = memmap2::MmapMut::map_anon(bytes)?;
+        let value = initialize(&mut backing);
         let cpu = backing.as_mut_ptr().cast();
         // SAFETY: the mapping is exclusively owned by Host through
         // hipHostUnregister, including if mapping the GPU address fails.
@@ -500,7 +522,7 @@ impl Device {
             unsafe { (self.rt.hipHostGetDevicePointer)(&mut h.gpu, cpu, 0) },
             "map registered RAM",
         )?;
-        Ok(h)
+        Ok((h, value))
     }
     pub fn extra_stream(&self) -> Result<Stream> {
         Stream::new(&self.rt)

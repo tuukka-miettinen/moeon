@@ -65,6 +65,7 @@ fn main() -> Result<()> {
         fs::create_dir(dir)?;
     }
     let mut total = 0;
+    let mut group = vec![];
     for (w, h) in [
         (1usize, 1usize),
         (84, 56),
@@ -131,11 +132,30 @@ fn main() -> Result<()> {
             );
             turns = hook.turns;
         }
+        let values = original.len();
+        if w <= 257 {
+            group.push((img, original));
+        }
         println!(
             "{w}x{h} · {} values · {:.1} ms including {:.1} ms cooling · {turns} interruptions",
-            original.len(),
-            ms,
-            wait
+            values, ms, wait
+        );
+    }
+    let inputs = group.iter().map(|(img, _)| img).collect::<Vec<_>>();
+    let mut hook = Yield {
+        session: e.state()?,
+        turns: 0,
+    };
+    let batch = e.project_images_with(&inputs, Some(&mut hook))?;
+    ensure!(hook.turns >= 31 && batch.len() == group.len());
+    for (out, (_, expected)) in batch.iter().zip(group) {
+        ensure!(
+            out.len() == expected.len()
+                && out
+                    .iter()
+                    .zip(expected)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "interrupted image batch changed a projection"
         );
     }
     println!("Checked {total} FP32 values");

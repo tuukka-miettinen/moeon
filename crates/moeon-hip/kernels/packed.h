@@ -712,6 +712,21 @@ template<int Batch,int Rows,int Unroll=1> DEVICE void head(Args a){
         const u32 t=Batch<5 || first+k<a.n[4]?first+k:first;
         xbase[k]=a.at(1)+(u64)t*3072;
     }
+    // For narrow projections, each wave reads a different row of
+    // weights against the same hidden vectors. Load these vectors once
+    // per workgroup. Wider batches need the shared memory for occupancy.
+    constexpr bool stage=Batch<=3;
+    SHARED f4 hidden[stage?Batch*768:1];
+    if constexpr(stage){
+        #pragma unroll
+        for(int k=0;k<Batch;k++){
+            #pragma unroll
+            for(int j=0;j<768;j+=256){
+                hidden[k*768+j+tid()]=reinterpret_cast<const f4 GLOBAL*>(xbase[k])[j+tid()];
+            }
+        }
+        sync_lds();
+    }
     float acc[Rows][Batch]={};
     #pragma unroll Unroll
     for(u32 s=0;s<6;s++){
@@ -720,8 +735,15 @@ template<int Batch,int Rows,int Unroll=1> DEVICE void head(Args a){
         #pragma unroll
         for(u32 r=0;r<Rows;r++){
             const auto line=base+(r*8u)*3264u;
-            words[r]=reinterpret_cast<const Word4 GLOBAL*>(line+192)[s*32+lane];
-            scales[r]=reinterpret_cast<const Scale4 GLOBAL*>(line)[s*4+(lane>>3)];
+            auto qw=reinterpret_cast<const Word4 GLOBAL*>(line+192)+s*32+lane;
+            auto sc=reinterpret_cast<const Scale4 GLOBAL*>(line)+s*4+(lane>>3);
+            if constexpr(stage){
+                words[r]=__builtin_nontemporal_load(qw);
+                scales[r]=__builtin_nontemporal_load(sc);
+            }else{
+                words[r]=*qw;
+                scales[r]=*sc;
+            }
         }
         #pragma unroll
         for(u32 p=0;p<4;p++){
@@ -737,7 +759,9 @@ template<int Batch,int Rows,int Unroll=1> DEVICE void head(Args a){
             }
             #pragma unroll
             for(int k=0;k<Batch;k++){
-                auto x=*reinterpret_cast<const f4 GLOBAL*>(xbase[k]+s*512+p*128+lane*4);
+                f4 x;
+                if constexpr(stage)x=hidden[k*768+s*128+p*32+lane];
+                else x=*reinterpret_cast<const f4 GLOBAL*>(xbase[k]+s*512+p*128+lane*4);
                 #pragma unroll
                 for(int r=0;r<Rows;r++){
                     float sum=0;

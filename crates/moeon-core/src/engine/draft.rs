@@ -61,7 +61,7 @@ impl Engine {
         let ws = &mut self.buf.workspace;
         ws.draft_start = Some(ws.shared.len());
         for (addr, size) in spans {
-            ws.add(addr, size, 0, 0);
+            ws.add(addr, size, 0, 0, 0);
         }
         Ok(())
     }

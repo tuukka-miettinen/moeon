@@ -10,6 +10,7 @@ pub struct Sampler {
     min_p: f32,
     top_k: usize,
     rng: u64,
+    seeded: bool,
 }
 impl Sampler {
     pub fn parse(b: &Value) -> Result<Self> {
@@ -23,7 +24,7 @@ impl Sampler {
         let top_p = number("top_p", 1.)?;
         let min_p = number("min_p", 0.)?;
         let top_k = b["top_k"].as_u64().unwrap_or(0) as usize;
-        let seed = b["seed"].as_i64().unwrap_or(1) as u64;
+        let seed = b["seed"].as_i64();
         ensure!(
             (0.0..=2.0).contains(&temperature)
                 && top_p > 0.
@@ -36,7 +37,8 @@ impl Sampler {
             top_p,
             min_p,
             top_k,
-            rng: seed,
+            rng: seed.unwrap_or(1) as u64,
+            seeded: seed.is_some(),
         })
     }
     fn random(&mut self) -> f32 {
@@ -49,6 +51,23 @@ impl Sampler {
     pub fn greedy(&self) -> bool {
         self.temperature == 0. || self.top_k == 1
     }
+    pub(crate) fn gpu_only(&self) -> bool {
+        self.seeded && !self.greedy()
+    }
+    // Explicit seeds select GPU-only sampling. Unseeded hybrid draws
+    // retain the original proposal schedule and the associated CPU split.
+    pub(crate) fn can_adapt(&self) -> bool {
+        self.greedy() || self.seeded
+    }
+    // A one-token distribution still consumes a draw when sampling.
+    // Keep every subsequent draw aligned with dense masked selection.
+    pub(crate) fn only(&mut self, id: u32) -> u32 {
+        if !self.greedy() {
+            self.random();
+        }
+        id
+    }
+
     // The engine has checked every score for finiteness. Tool names
     // can restrict the choice to specific text IDs even when text is off.
     pub fn pick(&mut self, logits: &[f32], text: bool, allowed: &[u32]) -> u32 {
@@ -515,6 +534,43 @@ mod tests {
                 assert_eq!(compact.rng, dense.rng);
             }
             assert!(seen >= 48);
+        }
+    }
+
+    #[test]
+    fn a_seed_only_selects_gpu_experts_when_sampling() {
+        for (request, gpu_only, adaptive) in [
+            (json!({}), false, true),
+            (json!({"seed": 42, "temperature": 0.0}), false, true),
+            (
+                json!({"seed": 42, "temperature": 0.7, "top_k": 1}),
+                false,
+                true,
+            ),
+            (json!({"seed": 0, "temperature": 0.7}), true, true),
+            (json!({"temperature": 0.7}), false, false),
+        ] {
+            let sampler = Sampler::parse(&request).unwrap();
+            assert_eq!(sampler.gpu_only(), gpu_only, "{request}");
+            assert_eq!(sampler.can_adapt(), adaptive, "{request}");
+        }
+    }
+
+    #[test]
+    fn one_allowed_name_token_keeps_the_same_random_stream() {
+        for options in [
+            json!({"temperature":0.0, "seed":91}),
+            json!({"temperature":0.9, "top_k":1, "seed":91}),
+            json!({"temperature":0.9, "top_p":0.98, "seed":91}),
+        ] {
+            let mut dense = Sampler::parse(&options).unwrap();
+            let mut single = Sampler::parse(&options).unwrap();
+            let mut logits = vec![-50.; 8192];
+            logits[3191] = 4.;
+            for id in [17, 3191, 1207, 8191] {
+                assert_eq!(dense.pick(&logits, false, &[id]), single.only(id));
+                assert_eq!(dense.rng, single.rng);
+            }
         }
     }
 

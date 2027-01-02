@@ -6,11 +6,13 @@ struct Sequence {
 };
 
 // Short speculative trials save every intermediate token. A long
-// prefill can instead save one selected token in each sequence. The
-// upper halfword gives a one-based slot, the lower one a prefix length.
+// prefill saves a prefix length in the low halfword. The high halfword
+// is a one-based slot (1..8), or a second, later cut (>8) for one lane.
+// A pair always owns the first two slots of the same rollback buffer.
 DEVICE int record_at(const Sequence& s,u32 offset){
     if(!s.undo || offset+1>=s.count)return -1;
     const u32 slot=s.undo>>16;
+    if(slot>8)return offset+1==(s.undo&0xffff)?0:(offset+1==slot?1:-1);
     if(slot)return offset+1==(s.undo&0xffff)?(int)slot-1:-1;
     return s.undo-1+offset;
 }

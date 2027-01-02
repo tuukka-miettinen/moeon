@@ -156,27 +156,64 @@ pub(crate) struct Picture {
     output: OnceLock<Vec<f32>>,
 }
 
-impl Picture {
-    fn project(&self, model: &mut Engine, hook: Option<&mut dyn BetweenLayers>) -> Result<bool> {
-        if self.output.get().is_some() {
-            return Ok(false);
+// Group small pictures that would spend most of their time waiting
+// for the same weights. A large image already hides the transfers.
+// Bound activations to 32 MiB for each group of small pictures.
+pub(crate) fn pending(images: &[Placement], cache_hit: usize) -> Vec<Vec<&Picture>> {
+    const SMALL: usize = 320;
+    const GROUP: usize = 1024;
+    let mut groups = Vec::<Vec<_>>::new();
+    let mut seen = Vec::new();
+    let mut left = 0;
+    for p in images {
+        if p.ready(cache_hit) || seen.contains(&p.picture.key) {
+            continue;
         }
-        // Only the GPU worker projects pictures. A nested request must
-        // never wait for the in-flight projection on that same worker.
-        let mut pending = self
-            .patches
-            .try_lock()
-            .map_err(|_| anyhow::anyhow!("image projection in progress"))?;
-        let rows =
-            model.project_image_with(pending.as_ref().context("missing image patches")?, hook)?;
+        seen.push(p.picture.key);
+        let positions = p.picture.tokens + 1;
+        if positions > SMALL || positions > left {
+            groups.push(Vec::new());
+            left = if positions > SMALL { positions } else { GROUP };
+        }
+        groups.last_mut().unwrap().push(p.picture.as_ref());
+        left -= positions;
+    }
+    groups
+}
+
+// Only the GPU worker projects pictures. A nested request cannot
+// wait for an in-flight projection on that same worker.
+pub(crate) fn prepare(
+    model: &mut Engine,
+    pictures: &[&Picture],
+    hook: Option<&mut dyn BetweenLayers>,
+) -> Result<()> {
+    let mut pending = pictures
+        .iter()
+        .map(|p| {
+            p.patches
+                .try_lock()
+                .map_err(|_| anyhow::anyhow!("image projection in progress"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let images = pending
+        .iter()
+        .map(|g| g.as_ref().context("missing image patches"))
+        .collect::<Result<Vec<_>>>()?;
+    let batch = model.project_images_with(&images, hook)?;
+    ensure!(
+        batch.len() == pictures.len(),
+        "projector returned an invalid batch"
+    );
+    for ((p, patches), rows) in pictures.iter().zip(&mut pending).zip(batch) {
         ensure!(
-            rows.len() == self.tokens * WIDTH,
+            rows.len() == p.tokens * WIDTH,
             "projector returned an invalid shape"
         );
-        ensure!(self.output.set(rows).is_ok(), "image was already projected");
-        *pending = None;
-        Ok(true)
+        ensure!(p.output.set(rows).is_ok(), "image was already projected");
+        **patches = None;
     }
+    Ok(())
 }
 
 pub(crate) struct Placement {
@@ -194,17 +231,6 @@ impl std::fmt::Debug for Placement {
 impl Placement {
     pub fn ready(&self, cache_hit: usize) -> bool {
         self.start + self.picture.tokens <= cache_hit || self.picture.output.get().is_some()
-    }
-    pub fn prepare(
-        &self,
-        model: &mut Engine,
-        cache_hit: usize,
-        hook: Option<&mut dyn BetweenLayers>,
-    ) -> Result<bool> {
-        if self.ready(cache_hit) {
-            return Ok(false);
-        }
-        self.picture.project(model, hook)
     }
     pub fn slice(&self, from: usize, to: usize, base: usize) -> Result<Option<Embedding<'_>>> {
         let start = from.max(self.start);
@@ -532,6 +558,45 @@ mod tests {
                 .is_empty()
         );
     }
+    #[test]
+    fn image_groups_skip_hits_and_keep_large_pictures_separate() {
+        let pic = |key, tokens| {
+            Arc::new(Picture {
+                key,
+                tokens,
+                patches: Mutex::new(None),
+                output: OnceLock::new(),
+            })
+        };
+        let small = pic(1, 63);
+        let images = [
+            small.clone(),
+            pic(2, 255),
+            small.clone(),
+            small,
+            pic(3, 1100),
+            pic(4, 255),
+            pic(5, 255),
+            pic(6, 255),
+            pic(7, 255),
+            pic(8, 63),
+            pic(9, 31),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, picture)| Placement {
+            start: i * 1500,
+            picture,
+        })
+        .collect::<Vec<_>>();
+        images[10].picture.output.set(vec![]).unwrap();
+        let groups = pending(&images, 63)
+            .into_iter()
+            .map(|g| g.iter().map(|p| p.key).collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        assert_eq!(groups, [vec![2, 1], vec![3], vec![4, 5, 6, 7], vec![8]]);
+    }
+
     #[test]
     fn pending_projection_needs_a_complete_prefix() {
         let picture = Arc::new(Picture {

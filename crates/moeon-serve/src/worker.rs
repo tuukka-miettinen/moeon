@@ -9,7 +9,6 @@ use moeon_cache::{Boundary, Lookup, boundaries};
 use moeon_core::{
     engine::{BetweenLayers, Engine, Input, MAX_PROPOSALS, Scores, Trial},
     state::{MAX_SEQUENCES, PAGE, PAGE_BYTES_WITH_DRAFT, STATE_BYTES, State},
-    token::CALL,
     token::{END_RESULT, END_TOOLS, INST, Tokenizer},
 };
 use serde_json::{Value, json};
@@ -70,6 +69,8 @@ fn draft_limit(override_depth: Option<usize>, lanes: usize) -> usize {
 }
 
 const SHARED_MIN: usize = 192;
+// Different checkpoint schedules usually need a separate tail batch.
+const BRANCH_MIN: usize = 2048;
 
 // Keep a short window open for simultaneous appends, including
 // requests whose peers have yet to finish parsing the HTTP body.
@@ -126,6 +127,7 @@ impl Job {
             b["response_format"].is_null() || b["response_format"]["type"] == "text",
             "only text responses and function calling are supported"
         );
+        let sampler = crate::sample::Sampler::parse(b)?;
         let images = crate::image::collect(b, server.album.as_deref())?;
         let codec = &server.tok;
         let limit = server.context;
@@ -135,6 +137,7 @@ impl Job {
             &mut server.text.lock().unwrap(),
             images,
             server.vibe.as_deref(),
+            &sampler,
         )?;
         ensure!(
             p.ids.len() < limit,
@@ -156,7 +159,9 @@ impl Job {
         };
         ensure!(max > 0, "max_tokens must be positive");
         let priority = b["priority"].as_i64().unwrap_or(0).clamp(-100, 100) as i32;
-        let decoder = Decoder::new(b, &p, codec, id)?;
+        let can_adapt = sampler.can_adapt();
+        let gpu_only = sampler.gpu_only();
+        let decoder = Decoder::new(b, &p, codec, id, sampler)?;
         let speculate = b["moeon_speculation"] != false;
         let mtp_depth = if !speculate {
             Some(0)
@@ -173,13 +178,12 @@ impl Job {
         // A non-greedy draft can change which experts run on the CPU.
         // Keep the fixed limit for hybrid sampling, where a rounding
         // difference can move a draw across a nucleus threshold.
-        let seeded = b["seed"].as_i64().is_some();
-        let adaptive = mtp_depth.is_none() && (decoder.greedy() || seeded) && adaptive_enabled();
+        let adaptive = mtp_depth.is_none() && can_adapt && adaptive_enabled();
         Ok(Self {
             adaptive,
             prompt: p,
             // Keep explicitly seeded sampling on one expert implementation.
-            gpu_only: seeded && !decoder.greedy(),
+            gpu_only,
             decoder,
             limit: max.min(remaining),
             priority,
@@ -330,14 +334,14 @@ struct Branch<'a> {
 impl Lane {
     fn branch(&self) -> Option<Branch<'_>> {
         let pos = self.state.len();
-        if self.first.is_some()
-            || !self.job.prompt.images.is_empty()
-            || pos != self.cache_hit + self.shared
-        {
+        if self.first.is_some() || pos != self.cache_hit + self.shared {
             return None;
         }
+        // The text stream uses the same placeholder for every picture.
+        // Match against the cache key so sharing stops before the first
+        // embedding of a different image or a different resolution.
         Some(Branch {
-            ids: &self.job.prompt.ids,
+            ids: self.job.prompt.cache_key(),
             marks: &self.marks,
             pos,
             priority: self.job.priority,
@@ -382,14 +386,30 @@ fn shared_rows<'a>(
         {
             end = pos + i;
         }
-        if end < pos + SHARED_MIN
-            || !head
-                .marks
-                .iter()
-                .take_while(|m| m.0 <= end)
-                .eq(peer.marks.iter().take_while(|m| m.0 <= end))
-        {
+        if end < pos + SHARED_MIN {
             return 0;
+        }
+        // The leader saves its own checkpoints, including those a peer
+        // does not request. Stop before any checkpoint the peer alone
+        // needs. Splitting a short prefix to do so costs more than it saves.
+        if !head
+            .marks
+            .iter()
+            .take_while(|m| m.0 <= end)
+            .eq(peer.marks.iter().take_while(|m| m.0 <= end))
+        {
+            for mark in peer.marks {
+                if mark.0 > end {
+                    break;
+                }
+                if !head.marks.contains(mark) {
+                    end = mark.0.saturating_sub(1);
+                    break;
+                }
+            }
+            if end < pos + BRANCH_MIN {
+                return 0;
+            }
         }
     }
     end - pos
@@ -671,16 +691,20 @@ impl Queue {
             debug_assert_eq!(ids.len(), lane.state.len() + 1);
             inputs[i].push(*ids.last().unwrap());
             // Escaped file contents can supply long runs of argument
-            // tokens. Keep the existing fallback for every other request.
+            // tokens. Seeded sampling fixes the expert path on the GPU.
+            // Keep the existing schedule for hybrid sampling.
             let writing_source = n == 1
-                && j.decoder.greedy()
+                && (j.decoder.greedy() || (j.gpu_only && j.mtp_depth.is_none()))
                 && j.decoder.in_arguments()
                 && !j.prompt.sources.is_empty()
                 && j.mtp_depth != Some(0)
                 && model.has_draft();
             let ordinary = if writing_source { 7 } else { 6 };
-            let with_args =
-                n <= 4 && j.mtp_depth.is_none() && lane.lookup.is_some() && j.decoder.tool_draft();
+            let with_args = n <= 4
+                && (n == 1 || j.decoder.greedy())
+                && j.mtp_depth.is_none()
+                && lane.lookup.is_some()
+                && j.decoder.tool_draft();
             let limit = if with_args {
                 tool_limit(n, ordinary)
             } else {
@@ -698,13 +722,16 @@ impl Queue {
             let mut candidates = vec![];
             if let Some(index) = &mut lane.lookup {
                 candidates = j.decoder.tool_suffix(cap, with_args);
+                if candidates.is_empty() && n == 1 && with_args {
+                    candidates = j.decoder.next_key(&model.tokenizer, cap);
+                }
                 if candidates.is_empty() {
                     if writing_source {
                         // Quotes and punctuation repeat often in JSON. Give
                         // short matches to the neural draft, then lengthen
                         // copies as the matching file span grows.
-                        let (matched, span) = index.continuation(ids, cap, 8);
-                        let take = if matched >= 14 {
+                        let (matched, span) = index.file_continuation(ids, cap, 5);
+                        let take = if matched >= 8 {
                             span.len()
                         } else {
                             span.len().min(4)
@@ -765,26 +792,12 @@ impl Queue {
                 inputs[i].extend_from_slice(&row[..keep]);
             }
         }
-        // A matched CALL can move a lane into a tool-name mask halfway
-        // through a trial. A mismatched CALL already ends that trial.
-        let greedy = self
-            .active
-            .iter()
-            .zip(&inputs)
-            .all(|(lane, ids)| lane.job.decoder.compact() && !ids[1..].contains(&CALL));
-        // The widest requested window is safe for every sampled lane.
-        // Each decoder reapplies its own mask and exact cutoff. Mixed
-        // greedy/sampled batches and tool-name masks keep dense rows.
-        let window = self
-            .active
-            .iter()
-            .zip(&inputs)
-            .try_fold(0_f32, |offset, (lane, ids)| {
-                if ids[1..].contains(&CALL) {
-                    return None;
-                }
-                Some(offset.min(lane.job.decoder.sample_window()?))
-            });
+        // A trial retains its dense logits until commit. Tool-name masks
+        // can recover a single row on demand, even after a proposed CALL.
+        let greedy = self.active.iter().all(|l| l.job.decoder.greedy());
+        let window = self.active.iter().try_fold(0_f32, |offset, l| {
+            Some(offset.min(l.job.decoder.sample_window()?))
+        });
         // Sampled decoders can use bounded logits even when no draft
         // was requested or no lookup matched. Such a pass has exactly
         // one pending token per lane and no verification statistics.
@@ -931,14 +944,14 @@ impl Queue {
         let mut window = Window::new(self, rx);
         let mut result = Ok(());
         'prompts: for lane in &mut prompts {
-            for image in &lane.job.prompt.images {
+            for group in crate::image::pending(&lane.job.prompt.images, lane.cache_hit) {
                 if lane.job.sink.is_closed() {
                     lane.done = true;
                     break;
                 }
                 let hook = cooperate.then_some(&mut window as &mut dyn BetweenLayers);
-                match image.prepare(model, lane.cache_hit, hook) {
-                    Ok(done) => window.queue.image_projections += usize::from(done),
+                match crate::image::prepare(model, &group, hook) {
+                    Ok(()) => window.queue.image_projections += group.len(),
                     Err(e) if window.failed => {
                         result = Err(e);
                         break 'prompts;
@@ -1022,7 +1035,18 @@ impl Queue {
             && self.active.iter().any(long)
             && model.can_interleave()?
         {
-            self.active.extract_if(.., |l| long(l)).collect::<Vec<_>>()
+            // After a common prefill, keep its short tails together.
+            // Cooperative scheduling still admits new work between layers.
+            let together = self.active.len() > 1
+                && pending <= model.config().batch
+                && self.active.iter().all(|l| {
+                    l.first.is_none()
+                        && l.shared >= BRANCH_MIN
+                        && l.input_len - l.state.len() <= 3072
+                });
+            self.active
+                .extract_if(.., |l| together || long(l))
+                .collect::<Vec<_>>()
         } else {
             Vec::new()
         };
@@ -1051,6 +1075,7 @@ impl Queue {
         // First give every live decoder its next token. Divide the rest
         // among prefill jobs. One intermediate checkpoint per sequence
         // fits into the verification scratch space even for a full batch.
+        // A solo prefill can use two slots to keep an earlier branch point.
         let decodes = lanes.iter().filter(|l| l.first.is_some()).count();
         // Keep full prompt logits for future requests with other masks.
         let greedy = n == decodes && lanes.iter().all(|l| l.job.decoder.compact());
@@ -1099,8 +1124,8 @@ impl Queue {
                     })
             })
             .count();
-        let capture = interior > 0
-            && model.reserve((384 << 20) + model.verification_growth() + interior * STATE_BYTES)?;
+        let reserve = (384 << 20) + model.verification_growth() + interior * STATE_BYTES;
+        let capture = interior > 0 && model.reserve(reserve)?;
         let mut embeddings = Vec::new();
         let mut packed = 0;
         let mut cuts = Vec::with_capacity(n);
@@ -1125,7 +1150,24 @@ impl Queue {
                 if let Some(&(first, _)) = l.marks.first()
                     && first < end
                 {
+                    // An extra cut uses an idle rollback slot. Retain the
+                    // original end and every existing checkpoint, including
+                    // the one near the tail. A hint never restores state.
                     relative = first - pos;
+                    if n == 1
+                        && l.job.prompt.images.is_empty()
+                        && let Some(at) = l.marks.iter().take(2).position(|m| m.1 == Boundary::Page)
+                        && let Some(fork) =
+                            self.cache
+                                .fork(ids, if at == 0 { pos } else { first }, l.marks[at].0)
+                        && fork < end
+                        && fork - pos < 1 << 16
+                        && model.reserve(reserve + STATE_BYTES)?
+                    {
+                        l.marks.insert(at, (fork, Boundary::Page));
+                        cuts.push(l.marks[0].0 - pos);
+                        relative = l.marks[1].0 - pos;
+                    }
                 }
             } else {
                 l.marks.retain(|&(cut, _)| cut >= end);
@@ -1163,7 +1205,8 @@ impl Queue {
             }
             let pos = lane.state.len();
             let ids = lane.job.prompt.cache_key();
-            if let Some(Some(state)) = saved.next() {
+            let slots = if n == 1 { 2 } else { 1 };
+            for state in saved.by_ref().take(slots).flatten() {
                 let (cut, kind) = lane.marks.remove(0);
                 ensure!(
                     state.len() == cut && cut < pos,
@@ -1392,6 +1435,44 @@ mod tests {
         assert_eq!(gather_delay(8, 3, 3, us(0), true), us(0));
         assert_eq!(gather_delay(8, 1, 2, us(0), true), us(300));
         assert_eq!(gather_delay(8, 1, 2, us(5000), true), us(0));
+    }
+
+    #[test]
+    fn shared_prefix_respects_a_checkpoint_only_a_peer_needs() {
+        let ids = (0..4096).collect::<Vec<u32>>();
+        let mut tail = ids.clone();
+        tail[3700] = 0;
+        let head = Branch {
+            ids: &ids,
+            marks: &[(3072, Boundary::Page)],
+            pos: 256,
+            priority: 0,
+            gpu_only: false,
+        };
+        let peer = Branch {
+            ids: &tail,
+            marks: &[(3328, Boundary::Page)],
+            ..head
+        };
+        let rows = |a, b| shared_rows([Some(a), Some(b)].into_iter(), 4096);
+        assert_eq!(rows(head, peer), 3328 - 1 - 256);
+        assert_eq!(rows(peer, head), 3072 - 1 - 256);
+        assert_eq!(rows(head, Branch { marks: &[], ..peer }), 3700 - 256);
+        let short = Branch {
+            marks: &[(2304, Boundary::Page)],
+            ..peer
+        };
+        assert_eq!(rows(head, short), 0);
+        let exact = Branch {
+            marks: &[(2305, Boundary::Page)],
+            ..peer
+        };
+        assert_eq!(rows(head, exact), BRANCH_MIN);
+        let earlier = Branch {
+            marks: &[(3072, Boundary::Page), (3456, Boundary::Page)],
+            ..peer
+        };
+        assert_eq!(rows(head, earlier), 3456 - 1 - 256);
     }
 
     #[test]

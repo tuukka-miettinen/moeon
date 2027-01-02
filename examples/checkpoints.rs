@@ -166,6 +166,40 @@ fn packed(
     Ok(())
 }
 
+// Compare with two independent, single-cut passes at the same batch
+// size. Changing the batch shape would also change matrix tiling.
+fn paired(engine: &mut Engine, prefix: &State, fresh: &[u32], cuts: [usize; 2]) -> Result<()> {
+    let capture = |engine: &mut Engine, cuts: &[usize]| {
+        let mut state = engine.snapshot(prefix)?;
+        engine.forward_marked(
+            &mut [Input {
+                state: &mut state,
+                ids: fresh,
+                predict: true,
+            }],
+            cuts,
+        )
+    };
+    let (main, mut pair) = capture(engine, &cuts)?;
+    ensure!(pair.len() == 2);
+    for (saved, cut) in pair.iter_mut().zip(cuts) {
+        let (scores, mut one) = capture(engine, &[cut])?;
+        compare(main[0].all().unwrap(), scores[0].all().unwrap(), cut)?;
+        let mut a = saved.take().unwrap();
+        let mut b = one[0].take().unwrap();
+        ensure!(a.len() == prefix.len() + cut && b.len() == a.len());
+        ensure!(guess(engine, &mut a)? == guess(engine, &mut b)?);
+        for id in [187, 83, 91] {
+            compare(
+                &run(engine, &mut a, &[id])?,
+                &run(engine, &mut b, &[id])?,
+                cut,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let mut engine = Engine::open(std::env::var("MOEON_MODEL")?.as_ref(), Default::default())?;
     let mut ids = vec![BOS];
@@ -192,6 +226,8 @@ fn main() -> Result<()> {
         );
         ensure!(left.len() == 254);
     }
+    paired(&mut engine, &left, &ids[254..822], [2, 513])?;
+    paired(&mut engine, &right, &ids[51..64], [1, 9])?;
     let base = [&left, &right];
     for cuts in [[1, 3], [2, 2], [3, 1], [0, 2], [0, 0]] {
         packed(

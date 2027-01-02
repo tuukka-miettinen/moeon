@@ -38,6 +38,10 @@ def delete(path, version):
 """
 EXPECTED = SOURCE.replace('"PUT"', '"PATCH"')
 CASES = ("raw", "numbered", "nested")
+REPLACEMENTS = [
+    dict(oldText=line, newText=line.replace('"PUT"', '"PATCH"').replace('"DELETE"', '"POST"'))
+    for line in SOURCE.splitlines(True) if "response = send(" in line
+]
 MODES = ("off", "auto")
 
 
@@ -54,11 +58,22 @@ def request(case, enabled, tokens):
         dict(role="user", content=instruction),
         dict(role="assistant", content="", tool_calls=[
             dict(id="read_file_01", type="function", function=read)]),
-        dict(role="tool", tool_call_id="read_file_01", content=result[case]),
+        dict(role="tool", tool_call_id="read_file_01", content=result.get(case, SOURCE)),
     ]
     params = dict(type="object", required=["content"], properties=dict(content=dict(type="string")))
     write = dict(name="write_file", description="Write a complete source file", parameters=params)
-    choice = dict(type="function", function=dict(name="write_file"))
+    if case == "replacements":
+        messages[0]["content"] = (
+            "Edit request.py. Change PUT to PATCH and DELETE to POST in the two send calls. "
+            "Use the edit tool once. Supply two replacements in file order. For each oldText "
+            "and newText give the entire affected line including indentation and final newline."
+        )
+        item = dict(type="object", required=["oldText", "newText"],
+                    properties=dict(oldText=dict(type="string"), newText=dict(type="string")))
+        params = dict(type="object", required=["path", "edits"],
+                      properties=dict(path=dict(type="string"), edits=dict(type="array", items=item)))
+        write = dict(name="edit", description="Replace exact text in a file", parameters=params)
+    choice = dict(type="function", function=dict(name=write["name"]))
     return dict(model="nemochonk", temperature=0, seed=1, reasoning_effort="none",
                 messages=messages, tools=[dict(type="function", function=write)],
                 tool_choice=choice, max_tokens=tokens, moeon_lookup=enabled)
@@ -72,7 +87,7 @@ def post(base, body):
         return json.load(response)
 
 
-def check(choice):
+def check(choice, case="raw"):
     """Compare the supplied argument bytes after JSON decoding."""
     calls = choice["message"].get("tool_calls") or []
     if len(calls) != 1 or calls[0].get("type") != "function":
@@ -84,8 +99,11 @@ def check(choice):
         return False, None
     digest = hashlib.sha256(json.dumps([tool.get("name"), args, choice["finish_reason"]],
                                       sort_keys=True).encode()).hexdigest()
-    valid = (choice["finish_reason"] == "tool_calls" and tool.get("name") == "write_file"
-             and args == {"content": EXPECTED})
+    name, expected = "write_file", {"content": EXPECTED}
+    if case == "replacements":
+        name, expected = "edit", {"path": "request.py", "edits": REPLACEMENTS}
+    valid = (choice["finish_reason"] == "tool_calls" and tool.get("name") == name
+             and args == expected)
     return valid, digest
 
 
@@ -99,7 +117,7 @@ def measure(args, case, mode, cycle):
     t = response["timings"]
     if not t["cache_n"] or t["prompt_n"]:
         raise RuntimeError("expected an exact prompt hit, check --cache-mib and VRAM")
-    correct, digest = check(response["choices"][0])
+    correct, digest = check(response["choices"][0], case)
     spec = {k: v - a["speculation"][k] for k, v in b["speculation"].items()}
     output = max(t["predicted_n"] - 1, 0)
     seconds = t["predicted_ms"] / 1000
@@ -119,7 +137,7 @@ def main():
     parser.add_argument("--tokens", type=int, default=384)
     parser.add_argument("--rounds", type=int, default=2)
     parser.add_argument("--pause", type=float, default=3)
-    parser.add_argument("--cases", nargs="+", choices=CASES, default=CASES)
+    parser.add_argument("--cases", nargs="+", choices=(*CASES, "replacements"), default=CASES)
     args = parser.parse_args()
     if args.tokens < 2 or args.rounds < 1 or not math.isfinite(args.pause) or args.pause < 0:
         parser.error("use at least two tokens, one round and a finite nonnegative pause")

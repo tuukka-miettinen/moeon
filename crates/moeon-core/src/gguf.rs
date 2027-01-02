@@ -527,6 +527,28 @@ impl Weights {
         Ok(draft)
     }
 
+    /// An advisory read does not fault in the entire file. Submit short
+    /// ranges so the kernel's read-ahead limit does not truncate a tensor.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn read_ahead(&self, name: &str) {
+        const STEP: usize = 128 << 10;
+        let Some(t) = self.tensors.get(name) else {
+            return;
+        };
+        for at in (0..t.size).step_by(STEP) {
+            if self.files[t.shard]
+                .advise_range(
+                    memmap2::Advice::WillNeed,
+                    t.offset + at,
+                    (t.size - at).min(STEP),
+                )
+                .is_err()
+            {
+                break;
+            }
+        }
+    }
+
     /// Drop this process's stale page-table entries after copying a
     /// block. Linux can reclaim file-backed pages under pressure without
     /// walking a second live mapping of the entire checkpoint.

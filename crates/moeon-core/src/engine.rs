@@ -383,6 +383,10 @@ impl Work {
 // handles at most MAX_SEQUENCES rows, also 8. The caller must revoke
 // overlapping slots before dispatching a larger batch, including resumes.
 pub(crate) const SHORT_ROWS: usize = 8;
+// Below 320 rows there are no projection panels. Short GPU-only
+// appends can keep the panels and most of the arena on loan.
+const APPEND_ROWS: usize = 256;
+const _: () = assert!(SHORT_ROWS < APPEND_ROWS && APPEND_ROWS < 320);
 const SHORT_PICKS: usize = SHORT_ROWS * moeon_router::SELECT;
 const GDP_WIDTH: usize = 3072 + 9216 + 4608;
 const _: () = assert!(MAX_SEQUENCES <= SHORT_ROWS);
@@ -391,17 +395,19 @@ const _: () = assert!(MAX_SEQUENCES <= SHORT_ROWS);
 enum Lending {
     None,
     Shared,
+    Append,
     Decode,
 }
 
-// Only borrow whole pairs from the ends of buffers. The first list
-// survives small prompt additions. A decode pass can also borrow most of
-// the remaining space, including projection panels and the staging tail.
+// Only borrow whole pairs from the ends of buffers. Shared slots
+// survive a regular prompt chunk, append slots a short tool reply.
+// Decode can also borrow the staging tail and the remaining space.
 struct Workspace {
     streams: u64,
     rows: usize,
     context: usize,
     shared: Vec<u64>,
+    append: Vec<u64>,
     short: Vec<u64>,
     draft_start: Option<usize>,
 }
@@ -412,9 +418,10 @@ impl Workspace {
             streams,
             // Leave room for a 4K chunk on larger configurations, or a
             // short tool response on the standard 4K configuration.
-            rows: if c.batch > 4096 { 4096 } else { 256 },
+            rows: if c.batch > 4096 { 4096 } else { APPEND_ROWS },
             context: c.context,
             shared: Vec::new(),
+            append: Vec::new(),
             short: Vec::new(),
             draft_start: None,
         }
@@ -422,11 +429,13 @@ impl Workspace {
 
     // A suspended pass owns the residuals in the original allocation.
     // A nested call sees a different buffer and must not lend either one.
-    fn lending(&self, streams: u64, count: usize) -> Lending {
+    fn lending(&self, streams: u64, count: usize, keep_append: bool) -> Lending {
         if streams != self.streams {
             Lending::None
         } else if count <= SHORT_ROWS {
             Lending::Decode
+        } else if keep_append && self.rows > APPEND_ROWS && count <= APPEND_ROWS {
+            Lending::Append
         } else if count <= self.rows {
             Lending::Shared
         } else {
@@ -434,20 +443,31 @@ impl Workspace {
         }
     }
 
-    fn slots(&self, lending: Lending) -> (&[u64], &[u64]) {
+    fn slots(&self, lending: Lending) -> [&[u64]; 3] {
         match lending {
-            Lending::Decode => (&self.shared, &self.short),
-            Lending::Shared => (&self.shared, &[]),
-            Lending::None => (&[], &[]),
+            Lending::Decode => [&self.shared, &self.append, &self.short],
+            Lending::Append => [&self.shared, &self.append, &[]],
+            Lending::Shared => [&self.shared, &[], &[]],
+            Lending::None => [&[], &[], &[]],
         }
     }
 
-    fn add(&mut self, base: u64, bytes: usize, short_bytes: usize, shared_bytes: usize) {
+    fn add(
+        &mut self,
+        base: u64,
+        bytes: usize,
+        short_bytes: usize,
+        append_bytes: usize,
+        shared_bytes: usize,
+    ) {
+        debug_assert!(short_bytes <= append_bytes && append_bytes <= shared_bytes);
         let count = bytes.saturating_sub(short_bytes) / PAIR;
         for i in 1..=count {
             let at = bytes - i * PAIR;
             let slots = if at >= shared_bytes {
                 &mut self.shared
+            } else if at >= append_bytes {
+                &mut self.append
             } else {
                 &mut self.short
             };
@@ -459,6 +479,7 @@ impl Workspace {
         match lending {
             Lending::None => capacity,
             Lending::Shared => capacity.min(Scratch::bytes(self.rows, self.context)),
+            Lending::Append => capacity.min(Scratch::bytes(APPEND_ROWS, self.context)),
             Lending::Decode => capacity.min(Scratch::bytes(SHORT_ROWS, self.context)),
         }
     }
@@ -475,6 +496,7 @@ impl Work {
         match self.lending {
             Lending::None => total,
             Lending::Shared => self.workspace.rows.min(total),
+            Lending::Append => APPEND_ROWS.min(total),
             Lending::Decode => SHORT_ROWS.min(total),
         }
     }
@@ -486,12 +508,13 @@ impl Work {
         if let Some(q) = &self.panels {
             // No panels below 320 rows.
             let shared = if slots.rows < 320 { 0 } else { usize::MAX };
-            slots.add(q.addr(), q.size(), 0, shared);
+            slots.add(q.addr(), q.size(), 0, 0, shared);
         }
         slots.add(
             self.arena.addr(),
             self.arena.size(),
             slots.arena_bytes(Lending::Decode, self.arena.size()),
+            slots.arena_bytes(Lending::Append, self.arena.size()),
             slots.arena_bytes(Lending::Shared, self.arena.size()),
         );
         for (buf, width) in [(&self.y, D), (&self.latent, LATENT), (&self.streams, 3 * D)] {
@@ -499,6 +522,7 @@ impl Work {
                 buf.addr(),
                 buf.size(),
                 SHORT_ROWS * width * 4,
+                APPEND_ROWS * width * 4,
                 slots.rows * width * 4,
             );
         }
@@ -687,7 +711,7 @@ impl Engine {
         self.buf.decode_cache = enable && self.config.hot > 0;
         let slots = &self.buf.workspace;
         Ok(if self.buf.decode_cache {
-            slots.short.len() + slots.shared.len()
+            slots.short.len() + slots.shared.len() + slots.append.len()
         } else {
             0
         })
@@ -914,7 +938,9 @@ impl Engine {
 
     /// Keep a prefix snapshot inside each prefill without a second
     /// target pass. Each cut is relative to that lane's fresh inputs.
-    /// Use zero to skip an intermediate snapshot on a lane.
+    /// Use zero to skip an intermediate snapshot on a lane. A single
+    /// lane can supply two increasing, nonzero cuts when the second is
+    /// greater than MAX_PROPOSALS. Snapshots follow the order of the cuts.
     pub fn forward_marked(
         &mut self,
         batch: &mut [Input<'_>],
@@ -923,8 +949,7 @@ impl Engine {
         self.forward_interleaved(batch, cuts, None)
     }
 
-    /// Like forward_marked, with optional cooperative scheduling. The
-    /// caller still supplies one checkpoint position per input.
+    /// Like forward_marked, with optional cooperative scheduling.
     pub fn forward_interleaved(
         &mut self,
         batch: &mut [Input<'_>],
@@ -943,11 +968,21 @@ impl Engine {
         hook: Option<&mut dyn BetweenLayers>,
         embeddings: &[Embedding<'_>],
     ) -> Result<(Vec<Scores>, Vec<Option<State>>)> {
-        ensure!(
-            cuts.len() == batch.len() && batch.len() <= MAX_PROPOSALS,
-            "one checkpoint position required per lane"
-        );
-        for (input, &cut) in batch.iter().zip(cuts) {
+        // record_at in streams.h distinguishes a second cut from a
+        // one-based rollback slot by its value. Never share paired slots.
+        const _: () = assert!(MAX_PROPOSALS == 8);
+        if batch.len() == 1 && cuts.len() == 2 {
+            ensure!(
+                cuts[0] > 0 && cuts[0] < cuts[1] && cuts[1] > MAX_PROPOSALS,
+                "invalid checkpoint pair"
+            );
+        } else {
+            ensure!(
+                cuts.len() == batch.len() && batch.len() <= MAX_PROPOSALS,
+                "one checkpoint position required per lane"
+            );
+        }
+        for (input, &cut) in batch.iter().cycle().zip(cuts) {
             ensure!(
                 cut < input.ids.len() && cut < 1 << 16,
                 "invalid intermediate checkpoint"
@@ -958,8 +993,8 @@ impl Engine {
             self.ensure_undo()?;
         }
         let output = self.execute(batch, Output::Last, false, cuts, hook, embeddings)?;
-        let mut saved = Vec::with_capacity(batch.len());
-        for (i, (input, &cut)) in batch.iter().zip(cuts).enumerate() {
+        let mut saved = Vec::with_capacity(cuts.len());
+        for (i, (input, &cut)) in batch.iter().cycle().zip(cuts).enumerate() {
             let snapshot = if cut == 0 {
                 None
             } else {
@@ -1170,6 +1205,7 @@ impl Engine {
             .map(|_| (std::time::Instant::now(), self.monitor.paused, self.traffic));
         let mut time = 0;
         let mut inputs = vec![];
+        let paired = batch.len() == 1 && cuts.len() == 2;
         let mut seq = vec![];
         let mut pages = vec![];
         let mut index_pages = vec![];
@@ -1201,6 +1237,8 @@ impl Engine {
                 s.seen as u64
                     | (if verify && n > 1 {
                         ((inputs.len() - i + 1) as u64) << 32
+                    } else if paired {
+                        ((cuts[1] as u64) << 48) | ((cuts[0] as u64) << 32)
                     } else if let Some(&cut) = cuts.get(i)
                         && cut > 0
                     {
@@ -1281,11 +1319,16 @@ impl Engine {
             // Recheck on resume, before touching any workspace bytes.
             if self.buf.decode_cache {
                 let ws = &self.buf.workspace;
-                let next_lending = ws.lending(self.buf.streams.addr(), count);
+                // On a hybrid server even a seeded GPU-only prompt can
+                // change which experts run on the CPU in the next chat.
+                // Keep the original allocation for fresh prompts. Only
+                // retain the extra slots when continuing an existing KV.
+                let keep_append = self.buf.host.is_none()
+                    || (!self.buf.host_allowed && batch.iter().all(|i| i.state.seen != 0));
+                let next_lending = ws.lending(self.buf.streams.addr(), count, keep_append);
                 if self.buf.lending != next_lending {
                     let banks = self.model.banks_mut();
-                    let (shared, short) = ws.slots(next_lending);
-                    crate::residency::share_workspace(banks, shared, short);
+                    crate::residency::share_workspace(banks, ws.slots(next_lending));
                     self.buf.lending = next_lending;
                 }
             }
@@ -4280,7 +4323,7 @@ mod tests {
         let bytes = 5 * PAIR + 128;
         let short = PAIR + 128;
         let shared = 2 * PAIR + 256;
-        ws.add(base, bytes, short, shared);
+        ws.add(base, bytes, short, shared, shared);
         assert_eq!((ws.shared.len(), ws.short.len()), (2, 2));
         for (n, keep, limit) in [
             (1, 4, short),
@@ -4289,20 +4332,55 @@ mod tests {
             (256, 2, shared),
             (257, 0, bytes),
         ] {
-            let (a, b) = ws.slots(ws.lending(ws.streams, n));
-            let mut offsets = a
-                .iter()
-                .chain(b)
+            let mut offsets = ws
+                .slots(ws.lending(ws.streams, n, false))
+                .into_iter()
+                .flatten()
                 .map(|p| (p - base) as usize)
                 .collect::<Vec<_>>();
             offsets.sort_unstable();
             assert_eq!(offsets.len(), keep);
             assert!(offsets.iter().all(|&p| p >= limit && p + PAIR <= bytes));
             assert!(offsets.windows(2).all(|p| p[0] + PAIR <= p[1]));
-            assert_eq!(ws.lending(ws.streams + 1, n), Lending::None);
+            assert_eq!(ws.lending(ws.streams + 1, n, true), Lending::None);
         }
-        ws.add(0, short - 1, short, shared);
+        ws.add(0, short - 1, short, shared, shared);
         assert_eq!((ws.shared.len(), ws.short.len()), (2, 2));
+    }
+
+    #[test]
+    fn append_slots_cover_only_inactive_tails() {
+        let mut ws = Workspace::new(
+            1,
+            &Config {
+                batch: 16384,
+                ..Config::default()
+            },
+        );
+        ws.add(0, 6 * PAIR, PAIR, 2 * PAIR, 4 * PAIR);
+        for (n, mode, min) in [
+            (8, Lending::Decode, 1),
+            (9, Lending::Append, 2),
+            (256, Lending::Append, 2),
+            (257, Lending::Shared, 4),
+            (4096, Lending::Shared, 4),
+            (4097, Lending::None, 6),
+        ] {
+            assert_eq!(ws.lending(1, n, true), mode);
+            let mut slots = ws
+                .slots(mode)
+                .into_iter()
+                .flatten()
+                .copied()
+                .collect::<Vec<_>>();
+            slots.sort_unstable();
+            assert_eq!(
+                slots,
+                (min..6).map(|p| (p * PAIR) as u64).collect::<Vec<_>>()
+            );
+            assert_ne!(ws.lending(1, n, false), Lending::Append);
+            assert_eq!(ws.lending(2, n, true), Lending::None);
+        }
     }
 
     #[test]
@@ -4317,8 +4395,8 @@ mod tests {
                 },
             );
             let capacity = Scratch::bytes(batch, MAX_CONTEXT);
-            for n in [1, 8, 9, rows, rows + 1, batch] {
-                let mode = ws.lending(1, n);
+            for n in [1, 8, 9, 255, 256, 257, rows, rows + 1, batch] {
+                let mode = ws.lending(1, n, true);
                 let bytes = ws.arena_bytes(mode, capacity);
                 assert!(bytes >= Scratch::bytes(n, MAX_CONTEXT));
                 assert!(bytes <= capacity);
@@ -4326,8 +4404,8 @@ mod tests {
                 assert!(arena.mqa.score_words >= MAX_CONTEXT * n.min(SHORT_ROWS));
                 assert_eq!(ws.arena_bytes(mode, 8192), 8192);
             }
-            assert_eq!(ws.lending(1, rows), Lending::Shared);
-            assert_eq!(ws.lending(1, rows + 1), Lending::None);
+            assert_eq!(ws.lending(1, rows, true), Lending::Shared);
+            assert_eq!(ws.lending(1, rows + 1, true), Lending::None);
         }
     }
 

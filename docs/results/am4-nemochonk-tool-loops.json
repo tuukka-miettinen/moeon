@@ -1,0 +1,1285 @@
+{
+  "workload": "NemoChonk Nano 95B A7B Preview Uncensored MXFP4_MOE with Q8_0 MTP",
+  "date_utc": "2027-01-02",
+  "comparison_order": [
+    "baseline",
+    "candidate"
+  ],
+  "baseline_commit": "6df63853c740718f7e4e9024bd425f314c88cd94",
+  "binary_sha256": [
+    "e241b34df941e5ec46e4581d1c25baf34a20ee4493b423c28fc6fa57e8306352",
+    "f09c60600f554e4d032724637fa52ae8165774e5cfcc066a011fe82d172dcc93"
+  ],
+  "sources_sha256": {
+    "crates/moeon-serve/src/worker.rs": "6b9ba1b0a937a348358ec68c4196f76c3f18c7dcf84e25744adcaee34bfbeea8",
+    "crates/moeon-serve/src/decode.rs": "4128bf35c6e33c66073d2334561b7a949ec98fcbe116f455eaf9e9784249a37c",
+    "tools/edits.py": "1e42d43a0fe83511f6c178a136b008e15a9a56017e0989db6222f8c060983b69",
+    "tools/workflow.py": "7d76df1bd6b8b738cdaf4d5f073fada436bbdfbcb96ae98fae21e8aa056ae840"
+  },
+  "hardware": "Ryzen 7 5700X, 96 GiB DDR4-3200, RX 7900 XTX 24 GiB, 283 W cap",
+  "run": "Linux, release, AM4 fast profile, batch 16384, 174 experts per routed layer on average, same local expert profile, 6 CPU workers, 8 slots, adaptive MTP with 65536 candidate IDs. Wall times include thermal pauses.",
+  "profiles": {
+    "text": "Text only, 512 MiB prefix cache.",
+    "vision": "BF16 Pixtral projector, 524288-token context, 8192 MiB prefix cache, 4 GiB KV spill."
+  },
+  "junction_targets_c": {
+    "large_prefill": 86,
+    "decode": 90
+  },
+  "pi": {
+    "client": "Pi 1.12.0, offline RPC mode, thinking off, read and edit only, no extensions or saved sessions",
+    "timing": "For each turn, measure from submitting the prompt in the offline Pi client until the agent_settled event. Sum those durations, including local tool execution. Exclude client startup and fixture setup.",
+    "inputs": [
+      "Use three TypeScript files with 16 named settings each. Read a file and issue one edit call for three full-line replacements. Change three timeouts from 500 to 700. Require exact file contents. Repeat for the next file within that chat.",
+      "In the same chat, read four 224x224 solid-color PNGs together. Require the four colors in file order. Ask for the third color again and require yellow without another file read.",
+      "Start a new client without restarting the server. Recreate the initial files and repeat just the three edits. The server may reuse cached prefixes."
+    ],
+    "runs": 3,
+    "measurements": {
+      "pi-all": {
+        "tasks": 5,
+        "calls": 12,
+        "output": 592,
+        "seconds": [
+          [
+            5.513989,
+            5.522818,
+            5.518558
+          ],
+          [
+            4.791225,
+            4.793629,
+            4.791901
+          ]
+        ],
+        "medians": [
+          5.518558,
+          4.791901
+        ],
+        "percent_cut": 13.167528
+      },
+      "pi-edits": {
+        "tasks": 3,
+        "calls": 9,
+        "output": 537,
+        "seconds": [
+          [
+            4.248888,
+            4.253417,
+            4.252335
+          ],
+          [
+            3.851586,
+            3.847914,
+            3.853854
+          ]
+        ],
+        "medians": [
+          4.252335,
+          3.851586
+        ],
+        "percent_cut": 9.424206
+      },
+      "pi-images": {
+        "tasks": 1,
+        "calls": 2,
+        "output": 53,
+        "seconds": [
+          [
+            1.172238,
+            1.175023,
+            1.173628
+          ],
+          [
+            0.848695,
+            0.854339,
+            0.847306
+          ]
+        ],
+        "medians": [
+          1.173628,
+          0.848695
+        ],
+        "percent_cut": 27.686187
+      },
+      "pi-history": {
+        "tasks": 1,
+        "calls": 1,
+        "output": 2,
+        "seconds": [
+          [
+            0.092863,
+            0.094378,
+            0.092595
+          ],
+          [
+            0.090944,
+            0.091376,
+            0.090741
+          ]
+        ],
+        "medians": [
+          0.092863,
+          0.090944
+        ],
+        "percent_cut": 2.066061
+      },
+      "warm-edits": {
+        "tasks": 3,
+        "calls": 9,
+        "output": 537,
+        "seconds": [
+          [
+            2.645475,
+            2.645708,
+            2.649333
+          ],
+          [
+            2.234779,
+            2.235242,
+            2.23873
+          ]
+        ],
+        "medians": [
+          2.645708,
+          2.235242
+        ],
+        "percent_cut": 15.514408
+      }
+    }
+  },
+  "record_summaries": {
+    "method": "README record summaries, three rounds per length, 512 output token limit. Median tokens per second. Eight simultaneous clients include prompt handling in their total. Each fingerprint covers 50 replies.",
+    "pairs": [
+      {
+        "prefill_4k_tps": 5226.633829,
+        "decode_4k_tps": 161.857824,
+        "prefill_16k_tps": 5259.419416,
+        "decode_16k_tps": 156.088867,
+        "eight_total_tps": 315.968707,
+        "checks_passed": 12,
+        "replies": 50,
+        "reply_digest": "17a51f4109d5e1e2d2d8c2c8a21d27515c688f050950767b257a8762e17d6791",
+        "explicit_expert_bytes": 530925125632,
+        "cpu_jobs": 339209,
+        "passes": 2528,
+        "speculation": {
+          "passes": 2133,
+          "proposed": 3768,
+          "accepted": 2293,
+          "mtp_proposed": 3269,
+          "mtp_accepted": 2065
+        },
+        "thermal_pause_s": 0.288949
+      },
+      {
+        "prefill_4k_tps": 5182.974219,
+        "decode_4k_tps": 161.990989,
+        "prefill_16k_tps": 5210.841645,
+        "decode_16k_tps": 157.104658,
+        "eight_total_tps": 316.742463,
+        "checks_passed": 12,
+        "replies": 50,
+        "reply_digest": "17a51f4109d5e1e2d2d8c2c8a21d27515c688f050950767b257a8762e17d6791",
+        "explicit_expert_bytes": 526234157056,
+        "cpu_jobs": 339209,
+        "passes": 2528,
+        "speculation": {
+          "passes": 2133,
+          "proposed": 3768,
+          "accepted": 2293,
+          "mtp_proposed": 3269,
+          "mtp_accepted": 2065
+        },
+        "thermal_pause_s": 0.311086
+      }
+    ]
+  },
+  "tool_requests": {
+    "timing": "Wall time sums HTTP requests and excludes idle intervals. Decode counts generated tokens after the first. Compare the entries within each pair. The text-only run followed three 8-client bursts. Vision-enabled runs followed the Pi and public checks.",
+    "edit_method": "Use the Pi edit schema with an ordered edits array of oldText and newText. Eight TypeScript and Python cases with one to four changes, each with required and automatic tool selection, greedy and seeded sampling. Verify exact file bytes after applying edits, compare full replies excluding call IDs.",
+    "followup_method": "Four simulated conversations, 12 requests each, with seeded sampling. Alternate direct questions and follow-ups to read results. Check each answer. The subset with up to 256 fresh tokens excludes any cached prefix from the count.",
+    "public_checks": [
+      "python3 tools/workflow.py --clients 2 --rows 32 --marker 719063 --rounds 3",
+      "python3 tools/edits.py --cases replacements --rounds 3 --pause 0.6"
+    ],
+    "pairs": [
+      {
+        "vision": false,
+        "edits": {
+          "requests": 32,
+          "changed": [],
+          "values": [
+            {
+              "correct": 32,
+              "exact": 32,
+              "decoded": 5124,
+              "fresh": 17290,
+              "cached": 10050,
+              "passes": 1233,
+              "decode_s": 19.644075,
+              "tokens_s": 260.842009,
+              "wall_s": 34.307425,
+              "decode_pause_s": 0.0
+            },
+            {
+              "correct": 32,
+              "exact": 32,
+              "decoded": 5124,
+              "fresh": 17290,
+              "cached": 10050,
+              "passes": 942,
+              "decode_s": 16.093676,
+              "tokens_s": 318.385933,
+              "wall_s": 29.785598,
+              "decode_pause_s": 0.0
+            }
+          ]
+        },
+        "followups": [
+          {
+            "all": {
+              "requests": 48,
+              "correct": 48,
+              "rows": 6304,
+              "mean_wall_ms": 308.316768,
+              "mean_mib": 6676.968099,
+              "mean_prompt_ms": 286.895492
+            },
+            "up_to_256": {
+              "requests": 43,
+              "correct": 43,
+              "rows": 4894,
+              "mean_wall_ms": 291.393483,
+              "mean_mib": 6281.364826,
+              "mean_prompt_ms": 269.814753
+            }
+          },
+          {
+            "all": {
+              "requests": 48,
+              "correct": 48,
+              "rows": 6304,
+              "mean_wall_ms": 251.376541,
+              "mean_mib": 4222.347656,
+              "mean_prompt_ms": 230.126609
+            },
+            "up_to_256": {
+              "requests": 43,
+              "correct": 43,
+              "rows": 4894,
+              "mean_wall_ms": 234.129393,
+              "mean_mib": 3860.739826,
+              "mean_prompt_ms": 212.923149
+            }
+          }
+        ]
+      },
+      {
+        "vision": true,
+        "edits": {
+          "requests": 32,
+          "changed": [],
+          "values": [
+            {
+              "correct": 32,
+              "exact": 32,
+              "decoded": 5124,
+              "fresh": 17290,
+              "cached": 10050,
+              "passes": 1235,
+              "decode_s": 19.575589,
+              "tokens_s": 261.75457,
+              "wall_s": 34.44204,
+              "decode_pause_s": 0.0
+            },
+            {
+              "correct": 32,
+              "exact": 32,
+              "decoded": 5124,
+              "fresh": 17290,
+              "cached": 10050,
+              "passes": 941,
+              "decode_s": 15.896237,
+              "tokens_s": 322.340442,
+              "wall_s": 29.756101,
+              "decode_pause_s": 0.0
+            }
+          ]
+        },
+        "followups": [
+          {
+            "all": {
+              "requests": 48,
+              "correct": 48,
+              "rows": 6304,
+              "mean_wall_ms": 317.926876,
+              "mean_mib": 6908.760417,
+              "mean_prompt_ms": 296.212601
+            },
+            "up_to_256": {
+              "requests": 43,
+              "correct": 43,
+              "rows": 4894,
+              "mean_wall_ms": 300.894392,
+              "mean_mib": 6509.016715,
+              "mean_prompt_ms": 278.928676
+            }
+          },
+          {
+            "all": {
+              "requests": 48,
+              "correct": 48,
+              "rows": 6304,
+              "mean_wall_ms": 258.382075,
+              "mean_mib": 4371.399089,
+              "mean_prompt_ms": 236.905058
+            },
+            "up_to_256": {
+              "requests": 43,
+              "correct": 43,
+              "rows": 4894,
+              "mean_wall_ms": 240.823634,
+              "mean_mib": 4002.833576,
+              "mean_prompt_ms": 219.363177
+            }
+          }
+        ],
+        "public_scripts": [
+          {
+            "workflow": {
+              "clients": 2,
+              "repetitions": 3,
+              "successful": 6,
+              "median_s": 1.429458,
+              "seconds": [
+                1.687399,
+                1.429458,
+                1.359443
+              ],
+              "passes": [
+                55,
+                57,
+                55
+              ],
+              "cooling_s": 0.0
+            },
+            "replacements": {
+              "off": {
+                "decode_tokens": 288,
+                "decode_tps": 262.304371,
+                "decode_s": 1.097961,
+                "exact": 3,
+                "requests": 3,
+                "passes": 81,
+                "cooling_s": 0.0
+              },
+              "auto": {
+                "decode_tokens": 288,
+                "decode_tps": 270.780939,
+                "decode_s": 1.06359,
+                "exact": 3,
+                "requests": 3,
+                "passes": 81,
+                "cooling_s": 0.0
+              }
+            }
+          },
+          {
+            "workflow": {
+              "clients": 2,
+              "repetitions": 3,
+              "successful": 6,
+              "median_s": 1.359623,
+              "seconds": [
+                1.640034,
+                1.359623,
+                1.327244
+              ],
+              "passes": [
+                52,
+                52,
+                52
+              ],
+              "cooling_s": 0.0
+            },
+            "replacements": {
+              "off": {
+                "decode_tokens": 288,
+                "decode_tps": 264.726937,
+                "decode_s": 1.087913,
+                "exact": 3,
+                "requests": 3,
+                "passes": 81,
+                "cooling_s": 0.0
+              },
+              "auto": {
+                "decode_tokens": 288,
+                "decode_tps": 310.073726,
+                "decode_s": 0.928811,
+                "exact": 3,
+                "requests": 3,
+                "passes": 66,
+                "cooling_s": 0.0
+              }
+            }
+          }
+        ]
+      },
+      {
+        "vision": true,
+        "edits": {
+          "requests": 32,
+          "changed": [],
+          "values": [
+            {
+              "correct": 32,
+              "exact": 32,
+              "decoded": 5124,
+              "fresh": 17290,
+              "cached": 10050,
+              "passes": 1235,
+              "decode_s": 19.554306,
+              "tokens_s": 262.039469,
+              "wall_s": 34.428977,
+              "decode_pause_s": 0.0
+            },
+            {
+              "correct": 32,
+              "exact": 32,
+              "decoded": 5124,
+              "fresh": 17290,
+              "cached": 10050,
+              "passes": 943,
+              "decode_s": 15.938591,
+              "tokens_s": 321.483883,
+              "wall_s": 29.817544,
+              "decode_pause_s": 0.0
+            }
+          ]
+        },
+        "followups": [
+          {
+            "all": {
+              "requests": 48,
+              "correct": 48,
+              "rows": 6304,
+              "mean_wall_ms": 318.089264,
+              "mean_mib": 6908.760417,
+              "mean_prompt_ms": 296.31151
+            },
+            "up_to_256": {
+              "requests": 43,
+              "correct": 43,
+              "rows": 4894,
+              "mean_wall_ms": 301.040347,
+              "mean_mib": 6509.016715,
+              "mean_prompt_ms": 279.005853
+            }
+          },
+          {
+            "all": {
+              "requests": 48,
+              "correct": 48,
+              "rows": 6304,
+              "mean_wall_ms": 258.931201,
+              "mean_mib": 4390.522135,
+              "mean_prompt_ms": 237.268739
+            },
+            "up_to_256": {
+              "requests": 43,
+              "correct": 43,
+              "rows": 4894,
+              "mean_wall_ms": 241.348513,
+              "mean_mib": 4021.34157,
+              "mean_prompt_ms": 219.689763
+            }
+          }
+        ],
+        "public_scripts": [
+          {
+            "workflow": {
+              "clients": 2,
+              "repetitions": 3,
+              "successful": 6,
+              "median_s": 1.428722,
+              "seconds": [
+                1.679827,
+                1.428722,
+                1.354137
+              ],
+              "passes": [
+                55,
+                57,
+                55
+              ],
+              "cooling_s": 0.0
+            },
+            "replacements": {
+              "off": {
+                "decode_tokens": 288,
+                "decode_tps": 261.9476,
+                "decode_s": 1.099457,
+                "exact": 3,
+                "requests": 3,
+                "passes": 81,
+                "cooling_s": 0.0
+              },
+              "auto": {
+                "decode_tokens": 288,
+                "decode_tps": 270.451721,
+                "decode_s": 1.064885,
+                "exact": 3,
+                "requests": 3,
+                "passes": 81,
+                "cooling_s": 0.0
+              }
+            }
+          },
+          {
+            "workflow": {
+              "clients": 2,
+              "repetitions": 3,
+              "successful": 6,
+              "median_s": 1.404154,
+              "seconds": [
+                1.652355,
+                1.404154,
+                1.323904
+              ],
+              "passes": [
+                52,
+                54,
+                52
+              ],
+              "cooling_s": 0.0
+            },
+            "replacements": {
+              "off": {
+                "decode_tokens": 288,
+                "decode_tps": 257.419093,
+                "decode_s": 1.118798,
+                "exact": 3,
+                "requests": 3,
+                "passes": 84,
+                "cooling_s": 0.0
+              },
+              "auto": {
+                "decode_tokens": 288,
+                "decode_tps": 310.654901,
+                "decode_s": 0.927074,
+                "exact": 3,
+                "requests": 3,
+                "passes": 66,
+                "cooling_s": 0.0
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "public_checks_method": "Run both scripts from the candidate tree against each server. Tool lookup off keeps neural drafting enabled. Replacements tests two exact line changes per call on a warm prompt."
+  },
+  "six_turn_sessions": {
+    "method": "Text only. Four greedy, four seeded and two named-tool sessions, then two pairs of simultaneous sessions. Check the tool names, arguments, edit results and final replies. Sum wall times by session or simultaneous pair.",
+    "pairs": [
+      {
+        "sessions": 14,
+        "requests": 84,
+        "passed": 14,
+        "wall_s": 15.97626,
+        "pause_s": 0.004292,
+        "passes": 498
+      },
+      {
+        "sessions": 14,
+        "requests": 84,
+        "passed": 14,
+        "wall_s": 14.769391,
+        "pause_s": 0.0,
+        "passes": 457
+      }
+    ]
+  },
+  "edits_of_previous_prompts": {
+    "method": "Text only. Change the tail of five synthetic histories (32 requests) and send three pairs and one four-way batch with a shared start (10 requests). Check each reply against its own marker. Count wall time once per group. Shared rows are included in each participating request.",
+    "pairs": {
+      "solo": [
+        {
+          "correct": 32,
+          "requests": 32,
+          "wall_s": 24.573662,
+          "fresh": 106038,
+          "cached": 54686,
+          "shared": 0,
+          "ms": 1525.321582
+        },
+        {
+          "correct": 32,
+          "requests": 32,
+          "wall_s": 15.909143,
+          "fresh": 56538,
+          "cached": 104186,
+          "shared": 0,
+          "ms": 72.017316
+        }
+      ],
+      "parallel": [
+        {
+          "correct": 10,
+          "requests": 10,
+          "wall_s": 9.436392,
+          "fresh": 48744,
+          "cached": 0,
+          "shared": 10524,
+          "ms": 2394.498949
+        },
+        {
+          "correct": 10,
+          "requests": 10,
+          "wall_s": 5.450787,
+          "fresh": 48744,
+          "cached": 0,
+          "shared": 39198,
+          "ms": 79.80659
+        }
+      ]
+    }
+  },
+  "image_prompts": {
+    "method": "Two rounds per case with synthetic solid-color PNGs. Keys give image relationship, side length, images per request and number of clients. Validate the returned color for each request. Require zero shared rows when the first two pictures differ. Time is the median wall duration of a simultaneous group.",
+    "pairs": {
+      "same-224-1-2": {
+        "requests": 4,
+        "groups": 2,
+        "median_s": [
+          0.202484,
+          0.203722
+        ],
+        "median_shared": [
+          0.0,
+          0.0
+        ]
+      },
+      "same-896-1-2": {
+        "requests": 4,
+        "groups": 2,
+        "median_s": [
+          0.46698,
+          0.391498
+        ],
+        "median_shared": [
+          0.0,
+          2154.0
+        ]
+      },
+      "same-896-2-2": {
+        "requests": 4,
+        "groups": 2,
+        "median_s": [
+          0.796646,
+          0.515567
+        ],
+        "median_shared": [
+          0.0,
+          4266.0
+        ]
+      },
+      "same-896-3-4": {
+        "requests": 8,
+        "groups": 2,
+        "median_s": [
+          2.356941,
+          0.687222
+        ],
+        "median_shared": [
+          0.0,
+          12756.0
+        ]
+      },
+      "tool-896-3-2": {
+        "requests": 4,
+        "groups": 2,
+        "median_s": [
+          1.191732,
+          0.6569
+        ],
+        "median_shared": [
+          0.0,
+          6410.0
+        ]
+      },
+      "split-896-2-2": {
+        "requests": 4,
+        "groups": 2,
+        "median_s": [
+          1.181033,
+          0.940154
+        ],
+        "median_shared": [
+          0.0,
+          4240.0
+        ]
+      },
+      "different-896-1-2": {
+        "requests": 4,
+        "groups": 2,
+        "median_s": [
+          0.477823,
+          0.47284
+        ],
+        "median_shared": [
+          0.0,
+          0.0
+        ]
+      }
+    }
+  },
+  "exact_checks": {
+    "fixed_placement_profiles": [
+      "fast",
+      "accurate"
+    ],
+    "matched_prefill_and_decode_logits": 402653184,
+    "matching_projector_values": 40808448,
+    "workspace_checks": [
+      181,
+      196
+    ],
+    "note": "Fixed-input captures and checkpoints compare engine outputs bit for bit. Service-level proposals can change when reusing tool arguments. The full model still verifies every candidate."
+  },
+  "parallel": {
+    "method": "Time includes prompt handling and decoding from the earliest request start to the last completion for each simultaneous group. Sum generated tokens across clients and divide by the sum of group wall times. The 128-token greedy cases ran first on each server. Seeded cases use temperature 0.75, top-p 0.9 and top-k 32 with up to 195 tokens.",
+    "fresh_greedy": {
+      "requests": 24,
+      "identical": 24,
+      "aggregate": [
+        321.293269,
+        322.398389
+      ]
+    },
+    "seeded": {
+      "4": {
+        "requests": 8,
+        "identical": 8,
+        "aggregate": [
+          226.424794,
+          228.105643
+        ],
+        "groups": 2,
+        "elapsed_s": [
+          7.278355,
+          7.224723
+        ],
+        "pauses_s": [
+          0.0,
+          0.0
+        ]
+      },
+      "5": {
+        "requests": 10,
+        "identical": 10,
+        "aggregate": [
+          254.227685,
+          256.518774
+        ],
+        "groups": 2,
+        "elapsed_s": [
+          7.119602,
+          7.056014
+        ],
+        "pauses_s": [
+          0.0,
+          0.0
+        ]
+      },
+      "6": {
+        "requests": 12,
+        "identical": 12,
+        "aggregate": [
+          254.040399,
+          256.158606
+        ],
+        "groups": 2,
+        "elapsed_s": [
+          8.408111,
+          8.338584
+        ],
+        "pauses_s": [
+          0.0,
+          0.0
+        ]
+      },
+      "8": {
+        "requests": 24,
+        "identical": 24,
+        "aggregate": [
+          231.227181,
+          239.746076
+        ],
+        "groups": 3,
+        "elapsed_s": [
+          20.239835,
+          19.520653
+        ],
+        "pauses_s": [
+          0.0,
+          0.0
+        ]
+      }
+    }
+  },
+  "block_loading": {
+    "observation": "Seconds between beginning the block loop and the loaded 40/40 blocks message. One observation per fresh server. Runtime initialization, expert cache seeding and feature checks after the block loop are excluded. The OS page cache was not flushed.",
+    "order": [
+      "summaries",
+      "mixed",
+      "simulated tools",
+      "long",
+      "Pi",
+      "Pi repeat 1",
+      "Pi repeat 2"
+    ],
+    "seconds": [
+      [
+        27.1,
+        27.9
+      ],
+      [
+        30.1,
+        18.6
+      ],
+      [
+        30.2,
+        28.0
+      ],
+      [
+        29.7,
+        18.9
+      ],
+      [
+        29.8,
+        19.0
+      ],
+      [
+        29.8,
+        21.2
+      ],
+      [
+        29.9,
+        21.1
+      ]
+    ]
+  },
+  "short_reply_latency": {
+    "unit": "ms",
+    "method": "Same 48 requests as the follow-up cases in each tool request pair. P95 is the 46th value of 48. Temperature 0.72, top-p 0.9, top-k 32 and an explicit seed. Count faster pairs at equal fresh, cached and generated token counts.",
+    "pairs": [
+      {
+        "baseline": {
+          "all": {
+            "n": 48,
+            "mean": 308.316768,
+            "median": 310.565097,
+            "p95": 522.907352,
+            "maximum": 600.419462,
+            "explicit_mib": 6676.968099,
+            "cooling_total_ms": 0.0
+          },
+          "read_results": {
+            "n": 24,
+            "mean": 335.014803,
+            "median": 328.593563,
+            "p95": 522.907352,
+            "maximum": 600.419462,
+            "explicit_mib": 7303.873698,
+            "cooling_total_ms": 0.0
+          },
+          "direct": {
+            "n": 24,
+            "mean": 281.618733,
+            "median": 265.693283,
+            "p95": 480.674019,
+            "maximum": 565.943444,
+            "explicit_mib": 6050.0625,
+            "cooling_total_ms": 0.0
+          }
+        },
+        "candidate": {
+          "all": {
+            "n": 48,
+            "mean": 251.376541,
+            "median": 240.693226,
+            "p95": 456.889767,
+            "maximum": 532.549056,
+            "explicit_mib": 4222.347656,
+            "cooling_total_ms": 0.0
+          },
+          "read_results": {
+            "n": 24,
+            "mean": 274.92604,
+            "median": 270.12259,
+            "p95": 456.889767,
+            "maximum": 532.549056,
+            "explicit_mib": 4703.423177,
+            "cooling_total_ms": 0.0
+          },
+          "direct": {
+            "n": 24,
+            "mean": 227.827042,
+            "median": 205.179966,
+            "p95": 411.337806,
+            "maximum": 492.731438,
+            "explicit_mib": 3741.272135,
+            "cooling_total_ms": 0.0
+          }
+        },
+        "faster_requests": 48
+      },
+      {
+        "baseline": {
+          "all": {
+            "n": 48,
+            "mean": 317.926876,
+            "median": 320.026831,
+            "p95": 536.65185,
+            "maximum": 612.806045,
+            "explicit_mib": 6908.760417,
+            "cooling_total_ms": 0.0
+          },
+          "read_results": {
+            "n": 24,
+            "mean": 345.314898,
+            "median": 343.519734,
+            "p95": 536.65185,
+            "maximum": 612.806045,
+            "explicit_mib": 7552.183594,
+            "cooling_total_ms": 0.0
+          },
+          "direct": {
+            "n": 24,
+            "mean": 290.538854,
+            "median": 276.860586,
+            "p95": 489.261509,
+            "maximum": 576.100122,
+            "explicit_mib": 6265.33724,
+            "cooling_total_ms": 0.0
+          }
+        },
+        "candidate": {
+          "all": {
+            "n": 48,
+            "mean": 258.382075,
+            "median": 247.965998,
+            "p95": 465.610996,
+            "maximum": 541.833588,
+            "explicit_mib": 4371.399089,
+            "cooling_total_ms": 0.0
+          },
+          "read_results": {
+            "n": 24,
+            "mean": 282.317242,
+            "median": 273.517289,
+            "p95": 465.610996,
+            "maximum": 541.833588,
+            "explicit_mib": 4856.992188,
+            "cooling_total_ms": 0.0
+          },
+          "direct": {
+            "n": 24,
+            "mean": 234.446907,
+            "median": 210.157048,
+            "p95": 419.117894,
+            "maximum": 506.793997,
+            "explicit_mib": 3885.80599,
+            "cooling_total_ms": 0.0
+          }
+        },
+        "faster_requests": 48
+      },
+      {
+        "baseline": {
+          "all": {
+            "n": 48,
+            "mean": 318.089264,
+            "median": 320.477565,
+            "p95": 538.496511,
+            "maximum": 613.34163,
+            "explicit_mib": 6908.760417,
+            "cooling_total_ms": 0.0
+          },
+          "read_results": {
+            "n": 24,
+            "mean": 345.587533,
+            "median": 343.194689,
+            "p95": 538.496511,
+            "maximum": 613.34163,
+            "explicit_mib": 7552.183594,
+            "cooling_total_ms": 0.0
+          },
+          "direct": {
+            "n": 24,
+            "mean": 290.590994,
+            "median": 275.527305,
+            "p95": 489.656243,
+            "maximum": 577.429848,
+            "explicit_mib": 6265.33724,
+            "cooling_total_ms": 0.0
+          }
+        },
+        "candidate": {
+          "all": {
+            "n": 48,
+            "mean": 258.931201,
+            "median": 247.964387,
+            "p95": 463.246399,
+            "maximum": 542.200224,
+            "explicit_mib": 4390.522135,
+            "cooling_total_ms": 0.0
+          },
+          "read_results": {
+            "n": 24,
+            "mean": 282.622277,
+            "median": 276.017066,
+            "p95": 463.246399,
+            "maximum": 542.200224,
+            "explicit_mib": 4871.957031,
+            "cooling_total_ms": 0.0
+          },
+          "direct": {
+            "n": 24,
+            "mean": 235.240125,
+            "median": 211.262642,
+            "p95": 418.103224,
+            "maximum": 504.127396,
+            "explicit_mib": 3909.08724,
+            "cooling_total_ms": 0.0
+          }
+        },
+        "faster_requests": 48
+      }
+    ]
+  },
+  "long_context": {
+    "method": "Starting from an empty server with vision and a 32-block KV window, recall the build code from a 147456-token synthetic log. Append five revisions to that turn, then two and four simultaneous queries and finally ask for the original code. Require all 13 expected answers. Group wall time counts simultaneous clients once.",
+    "stats": [
+      {
+        "initial_pause_s": 6.521152,
+        "active_tps": 4390.236,
+        "real_tps": 3676.435683,
+        "revision_fresh": [
+          8140,
+          8212,
+          8284,
+          8356,
+          8428
+        ],
+        "revision_cached": [
+          147458,
+          147458,
+          147458,
+          147458,
+          147458
+        ],
+        "revision_cool_s": 0.0,
+        "peak_spill_mib": 270.0,
+        "staged_mib": 1920.0,
+        "total_pause_s": 6.7787
+      },
+      {
+        "initial_pause_s": 6.751153,
+        "active_tps": 4319.429791,
+        "real_tps": 3606.251783,
+        "revision_fresh": [
+          8140,
+          8212,
+          1850,
+          1922,
+          1994
+        ],
+        "revision_cached": [
+          147458,
+          147458,
+          153892,
+          153892,
+          153892
+        ],
+        "revision_cool_s": 0.0,
+        "peak_spill_mib": 270.0,
+        "staged_mib": 1640.0,
+        "total_pause_s": 7.060951
+      }
+    ],
+    "durations": {
+      "needle": {
+        "requests": 1,
+        "seconds": [
+          40.211021,
+          41.009731
+        ],
+        "correct": [
+          1,
+          1
+        ],
+        "fresh": [
+          147456,
+          147456
+        ]
+      },
+      "revision": {
+        "requests": 5,
+        "seconds": [
+          12.138002,
+          7.037587
+        ],
+        "correct": [
+          5,
+          5
+        ],
+        "fresh": [
+          41420,
+          22118
+        ]
+      },
+      "batch2": {
+        "requests": 2,
+        "seconds": [
+          3.178713,
+          3.10329
+        ],
+        "correct": [
+          2,
+          2
+        ],
+        "fresh": [
+          17004,
+          17004
+        ]
+      },
+      "batch4": {
+        "requests": 4,
+        "seconds": [
+          4.686814,
+          4.559748
+        ],
+        "correct": [
+          4,
+          4
+        ],
+        "fresh": [
+          35832,
+          35832
+        ]
+      },
+      "recall": {
+        "requests": 1,
+        "seconds": [
+          0.13005,
+          0.128541
+        ],
+        "correct": [
+          1,
+          1
+        ],
+        "fresh": [
+          21,
+          21
+        ]
+      }
+    }
+  },
+  "checks": {
+    "mixed_generation": {
+      "first_difference": null,
+      "tasks": 34,
+      "same": 34,
+      "traffic": [
+        {
+          "generated": 7193,
+          "passes": 3608,
+          "cpu_jobs": 205585
+        },
+        {
+          "generated": 7193,
+          "passes": 3608,
+          "cpu_jobs": 205585
+        }
+      ],
+      "extended": {
+        "requests": 14,
+        "changed": [],
+        "values": [
+          {
+            "correct": 14,
+            "exact": 14,
+            "decoded": 8485,
+            "fresh": 10230,
+            "cached": 1808,
+            "passes": 1424,
+            "decode_s": 25.663454,
+            "tokens_s": 330.6258,
+            "wall_s": 31.217353,
+            "decode_pause_s": 2.661297
+          },
+          {
+            "correct": 14,
+            "exact": 14,
+            "decoded": 8485,
+            "fresh": 10230,
+            "cached": 1808,
+            "passes": 1133,
+            "decode_s": 20.028379,
+            "tokens_s": 423.648854,
+            "wall_s": 25.598594,
+            "decode_pause_s": 0.056846
+          }
+        ]
+      }
+    },
+    "note": "The first 34 cases cover ordinary requests, including Rust reviews, after seeded generation. Extra edit cases include two that exhausted the original 512-token limit on both builds.",
+    "cli": {
+      "passed": [
+        "fresh8",
+        "fresh4",
+        "tools",
+        "edits",
+        "nest",
+        "greedy",
+        "sample",
+        "agents"
+      ],
+      "unicode_tool_pairs": 12
+    }
+  },
+  "unrestricted_edits": {
+    "method": "37 mixed rewrites and edits. The correctness check allows trailing whitespace differences. Exact checks require byte equality. Two replies reached a 512-token limit on both builds.",
+    "requests": 37,
+    "changed": [],
+    "values": [
+      {
+        "correct": 35,
+        "exact": 24,
+        "decoded": 14431,
+        "fresh": 24823,
+        "cached": 10196,
+        "passes": 2792,
+        "decode_s": 49.155934,
+        "tokens_s": 293.575947,
+        "wall_s": 65.566454,
+        "decode_pause_s": 3.133902
+      },
+      {
+        "correct": 35,
+        "exact": 24,
+        "decoded": 14431,
+        "fresh": 24823,
+        "cached": 10196,
+        "passes": 1984,
+        "decode_s": 35.878309,
+        "tokens_s": 402.220744,
+        "wall_s": 51.727084,
+        "decode_pause_s": 0.0
+      }
+    ]
+  }
+}

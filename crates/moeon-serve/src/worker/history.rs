@@ -41,6 +41,23 @@ impl History {
     pub fn ram_usage(&self) -> (usize, usize) {
         (self.ram.len(), self.ram.bytes())
     }
+    /// A repeated edit can invalidate the last page of a long prompt.
+    /// Learn where it diverged, keeping the page as well for small edits.
+    /// Leave space on both sides to amortize another recurrent snapshot.
+    pub fn fork(&self, ids: &[u32], start: usize, page: usize) -> Option<usize> {
+        const GAP: usize = 512;
+        if page < start + 2 * GAP {
+            return None;
+        }
+        let earliest = start + GAP;
+        // A more recent edit near the final page must not hide an
+        // earlier reusable split. Include the last eligible mismatch.
+        let ids = &ids[..=page - GAP];
+        let hot = self.gpu.fork_point(ids, earliest - 1);
+        let fork = self.ram.fork_point(ids, hot);
+        (earliest <= fork).then_some(fork)
+    }
+
     pub fn matched(&self, ids: &[u32], gpu_only: bool) -> usize {
         let (hot, cold) = self.matches(ids, gpu_only);
         hot.max(cold)

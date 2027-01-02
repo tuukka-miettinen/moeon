@@ -5,7 +5,10 @@
 //! it. Entries belong to one loaded checkpoint and tokenizer.
 mod lookup;
 pub use lookup::Lookup;
-use std::{collections::VecDeque, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Boundary {
@@ -134,6 +137,27 @@ impl<T> PrefixCache<T> {
 
     pub fn longest(&mut self, ids: &[u32]) -> Option<(usize, &T)> {
         self.longest_where(ids, |_, _| true)
+    }
+
+    /// Longest common prefix ending in a mismatch beyond `after`, or
+    /// `after` if none exists. Use this only to place a new checkpoint.
+    /// A partial match never supplies recurrent state or counts as a hit.
+    pub fn fork_point(&self, ids: &[u32], after: usize) -> usize {
+        let mut best = after;
+        for entry in self.entries.iter().rev() {
+            if entry.ids.len() <= best || ids.len() <= best {
+                break;
+            }
+            if has_prefix(&entry.ids, &ids[..best])
+                && let Some(equal) = entry.ids[best..]
+                    .iter()
+                    .zip(&ids[best..])
+                    .position(|(a, b)| a != b)
+            {
+                best += equal;
+            }
+        }
+        best
     }
 
     /// Estimate fresh input for scheduling without incrementing hit
@@ -298,51 +322,56 @@ impl<T> PrefixCache<T> {
     }
 }
 
-struct Block {
-    key: Arc<str>,
-    encoded: Arc<[u32]>,
-}
-impl Block {
-    fn bytes(&self) -> usize {
-        self.key.len() + size_of_val(&*self.encoded)
-    }
-}
-
-/// Cache text between control tokens or at boundaries that the
-/// tokenizer guarantees it can encode independently.
+/// Cache independent tokenizer blocks between control tokens or safe splits.
+/// Long agents replay hundreds of messages in order. Index by exact text
+/// so revisiting a conversation doesn't scan the whole LRU per block.
 pub struct ToolCache {
-    queue: VecDeque<Block>,
+    blocks: HashMap<Arc<str>, (Arc<[u32]>, u64)>,
+    ages: BTreeMap<u64, Arc<str>>,
+    tick: u64,
     used: usize,
     limit: usize,
 }
 
 impl ToolCache {
+    /// Skip fragments such as control syntax and short names.
+    pub const MIN_BYTES: usize = 64;
+    // Limit metadata separately from text and token storage.
+    const MAX_ENTRIES: usize = 4096;
+
     pub fn new(limit: usize) -> Self {
         Self {
-            queue: VecDeque::new(),
-            limit,
+            blocks: Default::default(),
+            ages: Default::default(),
+            tick: 0,
             used: 0,
+            limit,
         }
     }
+
     pub fn get(&mut self, raw: &str) -> Option<Arc<[u32]>> {
-        let i = self.queue.iter().position(|b| &*b.key == raw)?;
-        let hit = self.queue.remove(i)?;
-        let result = hit.encoded.clone();
-        self.queue.push_front(hit);
-        Some(result)
+        let (encoded, age) = self.blocks.get_mut(raw)?;
+        self.tick += 1;
+        let key = self.ages.remove(age).unwrap();
+        *age = self.tick;
+        self.ages.insert(*age, key);
+        Some(encoded.clone())
     }
+
     pub fn put(&mut self, raw: &str, tokens: Arc<[u32]>) {
         let size = raw.len().saturating_add(size_of_val(&*tokens));
-        if raw.len() < 256 || size > self.limit || self.get(raw).is_some() {
+        if raw.len() < Self::MIN_BYTES || size > self.limit || self.get(raw).is_some() {
             return;
         }
-        while self.limit - self.used < size || self.queue.len() >= 256 {
-            self.used -= self.queue.pop_back().unwrap().bytes();
+        while self.limit - self.used < size || self.blocks.len() >= Self::MAX_ENTRIES {
+            let (_, key) = self.ages.pop_first().unwrap();
+            let (old, _) = self.blocks.remove(&key).unwrap();
+            self.used -= key.len() + size_of_val(&*old);
         }
-        self.queue.push_front(Block {
-            key: raw.into(),
-            encoded: tokens,
-        });
+        let key: Arc<str> = raw.into();
+        self.tick += 1;
+        self.ages.insert(self.tick, key.clone());
+        self.blocks.insert(key, (tokens, self.tick));
         self.used += size;
     }
 }
@@ -350,6 +379,30 @@ impl ToolCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_partial_match_is_a_hint_and_never_a_hit() {
+        let mut cache = PrefixCache::new(8, 1 << 20);
+        let ids = (0..4096).collect::<Vec<_>>();
+        let mut earlier = ids.clone();
+        earlier[256] += 1;
+        let mut later = ids[..3072].to_vec();
+        later[2457] += 1;
+        assert!(cache.insert(&later, Boundary::Page, 32, 1));
+        assert!(cache.insert(&earlier, Boundary::Tail, 32, 2));
+        assert_eq!(cache.fork_point(&ids, 0), 2457);
+        assert_eq!(cache.fork_point(&ids, 1000), 2457);
+        assert_eq!(cache.fork_point(&ids, 2490), 2490);
+        assert_eq!(cache.fork_point(&ids[..1800], 1024), 1024);
+        assert_eq!(cache.fork_point(&ids[..=2457], 0), 2457);
+        assert_eq!(cache.fork_point(&ids[..2457], 0), 256);
+        assert_eq!(cache.fork_point(&ids, 5000), 5000);
+        assert!(cache.longest(&ids).is_none());
+        assert!(cache.entries.iter().all(|e| e.hits == 0));
+        assert!(cache.insert(&ids[..2500], Boundary::Page, 32, 3));
+        assert_eq!(cache.fork_point(&ids, 2500), 2500);
+        assert_eq!(cache.longest(&ids), Some((2500, &3)));
+    }
+
     #[test]
     fn spill_reports_only_displaced_entries() {
         let mut c = PrefixCache::new(2, 88);
@@ -478,6 +531,41 @@ mod tests {
         c.clear();
         assert!(c.is_empty());
     }
+    #[test]
+    fn replaying_many_tool_calls_does_not_evict_the_next_hit() {
+        let mut c = ToolCache::new(1 << 20);
+        let text = |i| format!("{i:064}");
+        for i in 0..1024_u32 {
+            c.put(&text(i), Arc::new([i]));
+        }
+        let bytes = c.used;
+        for i in 0..1024_u32 {
+            assert_eq!(c.get(&text(i)).as_deref(), Some([i].as_slice()));
+            c.put(&text(i), Arc::new([0]));
+        }
+        assert_eq!(c.used, bytes);
+        assert_eq!(c.ages.len(), 1024);
+    }
+
+    #[test]
+    fn token_blocks_respect_both_caps_and_promote_reads() {
+        let mut c = ToolCache::new(1 << 20);
+        let key = |i| format!("{i:064}");
+        c.put(&"x".repeat(ToolCache::MIN_BYTES - 1), Arc::new([9]));
+        c.put(&"z".repeat(1 << 20), Arc::new([8]));
+        assert_eq!(c.used, 0);
+        for i in 0..ToolCache::MAX_ENTRIES {
+            c.put(&key(i), Arc::new([1]));
+        }
+        assert!(c.get(&key(0)).is_some());
+        c.put(&key(ToolCache::MAX_ENTRIES), Arc::new([2]));
+        assert!(c.get(&key(0)).is_some());
+        assert!(c.get(&key(1)).is_none());
+        assert_eq!(c.used, 68 * ToolCache::MAX_ENTRIES);
+        assert_eq!(c.blocks.len(), ToolCache::MAX_ENTRIES);
+        assert_eq!(c.ages.len(), ToolCache::MAX_ENTRIES);
+    }
+
     #[test]
     fn exact_bytes() {
         let mut c = ToolCache::new(580);

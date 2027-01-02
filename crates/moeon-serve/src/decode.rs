@@ -24,25 +24,52 @@ enum Mode {
 const HISTORY_SCAN: usize = 16_384;
 const ARG_PREVIEW: usize = 12;
 
-fn argument_opening(function: &Value) -> Option<String> {
-    let p = &function["parameters"];
-    let key = p["required"].as_array()?.first()?.as_str()?;
-    if key.is_empty() || key.len() > 96 {
-        return None;
-    }
-    let kind = p["properties"].get(key)?.get("type")?.as_str()?;
-    let suffix = match kind {
-        "string" => "\"",
-        "array" => "[",
-        "object" => "{",
-        "integer" | "number" | "boolean" => "",
-        _ => return None,
-    };
-    Some(format!(
-        "{{{}: {}",
-        serde_json::to_string(key).ok()?,
-        suffix
-    ))
+struct Field {
+    key: String,
+    prefix: String,
+    items: Vec<Field>,
+}
+
+// Follow one array of objects, e.g. a batch of file edits. A missing
+// or unsupported type simply ends this sequence of proposals.
+fn required_fields(schema: &Value, descend: bool) -> Vec<Field> {
+    (0..6)
+        .map_while(|i| {
+            let key = schema["required"][i].as_str()?;
+            if key.is_empty() || key.len() > 96 {
+                return None;
+            }
+            let field = &schema["properties"][key];
+            let mut items = Vec::new();
+            let kind = field["type"].as_str()?;
+            let suffix = match kind {
+                "string" => "\"",
+                "array" => {
+                    if descend && field["items"]["type"] == "object" {
+                        items = required_fields(&field["items"], false);
+                    }
+                    "["
+                }
+                "object" => "{",
+                "integer" | "number" | "boolean" => "",
+                _ => return None,
+            };
+            let mut prefix = format!("{}: {}", serde_json::to_string(key).ok()?, suffix);
+            if let Some(first) = items.first() {
+                prefix.push('{');
+                prefix.push_str(&first.prefix);
+            }
+            Some(Field {
+                key: key.to_owned(),
+                prefix,
+                items,
+            })
+        })
+        .collect()
+}
+
+fn argument_opening(fields: &[Field]) -> Option<String> {
+    Some(format!("{{{}", fields.first()?.prefix))
 }
 
 // Record only offsets inside this request. A named tool choice can end
@@ -57,6 +84,39 @@ fn recent_arguments(prompt: &[u32]) -> Vec<usize> {
             (t == ARGS && prompt.get(i + 1).is_some_and(|&v| v >= TEXT)).then_some(i)
         })
         .collect()
+}
+
+// Only inspect a short, completed call from this request. A read
+// followed by an edit often uses the same path under the same key.
+fn last_arguments(tok: &Tokenizer, prompt: &[u32], recent: &[usize]) -> Option<Value> {
+    let at = *recent.first()?;
+    let tail = &prompt[at + 1..];
+    let len = tail.iter().take(81).position(|&id| id < TEXT)?;
+    let bytes = tail[..len]
+        .iter()
+        .flat_map(|&id| tok.bytes(id).iter().copied())
+        .collect::<Vec<_>>();
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn next_opening(fields: &[Field], previous: &Value) -> Option<String> {
+    let first = fields.first()?;
+    let value = previous.get(&first.key)?.as_str()?;
+    if !first.prefix.ends_with('"')
+        || !first.items.is_empty()
+        || value.is_empty()
+        || value.len() > 192
+    {
+        return None;
+    }
+    let second = fields.get(1)?;
+    let mut prefix = argument_opening(fields)?;
+    // The string opening already includes a quote. Escape the value
+    // again, since this template can differ from the original call.
+    prefix.push_str(serde_json::to_string(value).ok()?.strip_prefix('"')?);
+    prefix.push_str(", ");
+    prefix.push_str(&second.prefix);
+    Some(prefix)
 }
 
 fn argument_guess(prompt: &[u32], recent: &[usize], name: &[u32], opening: Vec<u32>) -> Vec<u32> {
@@ -87,8 +147,79 @@ fn argument_guess(prompt: &[u32], recent: &[usize], name: &[u32], opening: Vec<u
     }
 }
 
+struct Opening {
+    name: String,
+    ids: Vec<u32>,
+    fields: Vec<Field>,
+}
+
+// Complete the unfinished object up to the last comma. This keeps
+// commas in values and optional or reordered fields from spuriously
+// starting a proposal. Limit parsing work on large generated files.
+fn next_field(body: &[u8], fields: &[Field]) -> Option<String> {
+    if body.len() > 4096 || (fields.len() < 2 && fields.first()?.items.is_empty()) {
+        return None;
+    }
+    let start = body.len().saturating_sub(96);
+    let comma = start + body[start..].iter().rposition(|&b| b == b',')?;
+    let suffix = std::str::from_utf8(&body[comma + 1..]).ok()?;
+    if !suffix.is_empty()
+        && (!suffix.starts_with(' ')
+            || suffix
+                .as_bytes()
+                .get(1)
+                .is_some_and(|b| !matches!(b, b'"' | b'{')))
+    {
+        return None;
+    }
+    let mut finished = body[..comma].to_owned();
+    let another = finished.last() == Some(&b'}');
+    finished.push(b'}');
+    let key = if let Ok(done) = serde_json::from_slice::<Value>(&finished) {
+        next_key(&done, fields, false)?
+    } else {
+        if another {
+            finished.pop();
+        }
+        finished.extend_from_slice(b"]}");
+        let obj = serde_json::from_slice::<Value>(&finished).ok()?;
+        let array = fields
+            .iter()
+            .find(|f| !f.items.is_empty() && obj[&f.key].is_array())?;
+        let item = obj[&array.key].as_array()?.last()?;
+        let mut key = next_key(item, &array.items, another)?;
+        // An edit often preserves the indentation and the beginning
+        // of a line. Only try this for a matching old/new field pair.
+        if !another
+            && let [old, new] = array.items.as_slice()
+            && let Some(suffix) = old.key.strip_prefix("old")
+            && new.key.strip_prefix("new") == Some(suffix)
+            && key.ends_with('"')
+            && let Some(value) = item[&old.key].as_str()
+        {
+            let quoted = serde_json::to_string(&value.chars().take(96).collect::<String>()).ok()?;
+            key.push_str(quoted.strip_prefix('"')?.strip_suffix('"')?);
+        }
+        key
+    };
+    key.strip_prefix(suffix)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn next_key(done: &Value, fields: &[Field], another: bool) -> Option<String> {
+    let n = done.as_object()?.len();
+    if n == 0 || !fields.get(..n)?.iter().all(|f| done.get(&f.key).is_some()) {
+        return None;
+    }
+    if another {
+        return (n == fields.len()).then(|| format!(" {{{}", fields[0].prefix));
+    }
+    Some(format!(" {}", fields.get(n)?.prefix))
+}
+
 pub struct Decoder {
-    openings: Vec<(String, Vec<u32>)>,
+    openings: Vec<Opening>,
     argument_offset: Option<usize>,
 
     mode: Mode,
@@ -169,11 +300,16 @@ pub(crate) fn split_output(
     (text, matched.is_some())
 }
 impl Decoder {
-    pub fn new(body: &Value, p: &Prompt, tok: &Tokenizer, id: u64) -> Result<Self> {
+    pub fn new(
+        body: &Value,
+        p: &Prompt,
+        tok: &Tokenizer,
+        id: u64,
+        sampler: Sampler,
+    ) -> Result<Self> {
         let mut mode = Mode::Answer;
         let mut names = vec![];
 
-        let sampler = Sampler::parse(body)?;
         let mut openings = Vec::new();
         let mut current = String::new();
         if p.choice != Choice::None {
@@ -191,22 +327,44 @@ impl Decoder {
             _ => (),
         }
 
-        if sampler.greedy()
+        // Seeded requests use one expert implementation for all draws.
+        // An unseeded hybrid sample keeps its existing proposal schedule.
+        if sampler.can_adapt()
             && !names.is_empty()
             && body["moeon_lookup"] != false
             && body["moeon_speculation"] != false
             && std::env::var("MOEON_TOOL_DRAFT").as_deref() == Ok("1")
         {
             let recent = recent_arguments(&p.ids);
+            let previous = last_arguments(tok, &p.ids, &recent);
+            // Keep the first field for standalone hybrid calls. Extra
+            // guesses can change expert placement in later requests.
+            // Expand the schema in tool loops and when editing a file.
+            let follow = sampler.gpu_only() || !recent.is_empty() || !p.sources.is_empty();
             for item in body["tools"].as_array().into_iter().flatten() {
                 let f = &item["function"];
                 if let Some((name, ids)) = names
                     .iter()
                     .find(|(name, _)| f["name"].as_str() == Some(name.as_str()))
-                    && let Some(prefix) = argument_opening(f)
                 {
-                    let guess = argument_guess(&p.ids, &recent, ids, tok.encode(&prefix));
-                    openings.push((name.clone(), guess));
+                    let fields = required_fields(&f["parameters"], follow);
+                    let Some(prefix) = argument_opening(&fields) else {
+                        continue;
+                    };
+                    let guess = if let Some(opening) =
+                        previous.as_ref().and_then(|v| next_opening(&fields, v))
+                    {
+                        let mut guess = tok.encode(&opening);
+                        guess.truncate(48);
+                        guess
+                    } else {
+                        argument_guess(&p.ids, &recent, ids, tok.encode(&prefix))
+                    };
+                    openings.push(Opening {
+                        name: name.clone(),
+                        ids: guess,
+                        fields: if follow { fields } else { Vec::new() },
+                    });
                 }
             }
         }
@@ -236,8 +394,8 @@ impl Decoder {
         self.argument_offset = self.argument_offset.and_then(|n| {
             self.openings
                 .iter()
-                .find(|t| t.0 == self.current)
-                .and_then(|(_, ids)| (ids.get(n) == Some(&id)).then_some(n + 1))
+                .find(|t| t.name == self.current)
+                .and_then(|t| (t.ids.get(n) == Some(&id)).then_some(n + 1))
         });
     }
     pub fn tool_draft(&self) -> bool {
@@ -250,11 +408,10 @@ impl Decoder {
         if with_args
             && self.mode == Mode::Args
             && limit > 0
-            && self.greedy()
             && let Some(n) = self.argument_offset
-            && let Some((_, ids)) = self.openings.iter().find(|t| t.0 == self.current)
+            && let Some(t) = self.openings.iter().find(|t| t.name == self.current)
         {
-            return ids.iter().skip(n).take(limit).copied().collect();
+            return t.ids.iter().skip(n).take(limit).copied().collect();
         }
         if self.mode != Mode::Name || limit == 0 {
             return vec![];
@@ -281,18 +438,31 @@ impl Decoder {
             }
         }
         if with_args
-            && self.greedy()
             && out.last() == Some(&ARGS)
             && out.len() < limit
             && let Some((name, _)) = self
                 .names
                 .iter()
                 .find(|(_, s)| s.starts_with(&self.name_prefix))
-            && let Some((_, ids)) = self.openings.iter().find(|t| &t.0 == name)
+            && let Some(t) = self.openings.iter().find(|t| &t.name == name)
         {
-            out.extend(ids.iter().take(limit - out.len()));
+            out.extend(t.ids.iter().take(limit - out.len()));
         }
         out
+    }
+    pub fn next_key(&self, tok: &Tokenizer, limit: usize) -> Vec<u32> {
+        if self.mode == Mode::Args
+            && limit >= 2
+            && let Some(t) = self.openings.iter().find(|t| t.name == self.current)
+            && let Some(key) = next_field(&self.arg_bytes, &t.fields)
+        {
+            let mut ids = tok.encode(&key);
+            if ids.len() >= 2 {
+                ids.truncate(limit);
+                return ids;
+            }
+        }
+        Vec::new()
     }
     pub fn in_arguments(&self) -> bool {
         self.mode == Mode::Args
@@ -304,7 +474,7 @@ impl Decoder {
         self.sampler.greedy() && self.mode != Mode::Name
     }
     pub fn sample_window(&self) -> Option<f32> {
-        (!self.sampler.greedy() && self.mode != Mode::Name).then(|| self.sampler.window())
+        (!self.sampler.greedy()).then(|| self.sampler.window())
     }
     pub fn sample(&mut self, logits: &Scores, backup: Option<(&Trial<'_>, usize)>) -> Result<u32> {
         let mut controls = vec![];
@@ -341,20 +511,29 @@ impl Decoder {
                 false
             }
         };
+        // The entire masked distribution can be a single name token,
+        // even one outside the shortlist. Sample it without a download.
+        if !text && let [token] = controls[..] {
+            return Ok(self.sampler.only(token));
+        }
         match logits {
-            Scores::All(row) => Ok(self.sampler.pick(row, text, &controls)),
+            Scores::All(row) => return Ok(self.sampler.pick(row, text, &controls)),
             Scores::Filtered(row) => {
                 if let Some(token) = self.sampler.pick_filtered(row, text, &controls) {
                     return Ok(token);
                 }
-                let (trial, i) = backup.context("missing dense trial")?;
-                Ok(self.sampler.pick(&trial.dense(i)?, text, &controls))
             }
             Scores::Greedy(_) => {
-                ensure!(self.compact(), "dense scores needed for this sampler");
-                logits.greedy(text, &controls)
+                ensure!(self.greedy(), "dense scores needed for this sampler");
+                if self.mode != Mode::Name {
+                    return logits.greedy(text, &controls);
+                }
             }
         }
+        // A restricted name may include arbitrary text IDs. Download
+        // this row when the reduced scores cannot settle the choice.
+        let (trial, i) = backup.context("missing dense trial")?;
+        Ok(self.sampler.pick(&trial.dense(i)?, text, &controls))
     }
     fn text(&mut self, finalize: bool) -> Option<Value> {
         let thinking = self.mode == Mode::Thinking;
@@ -491,6 +670,8 @@ mod tests {
     use super::*;
     #[test]
     fn schema_draft_escapes_keys_and_skips_missing_or_untyped_arguments() {
+        let argument_opening =
+            |f: &Value| argument_opening(&required_fields(&f["parameters"], true));
         let mut f =
             json!({"parameters":{"required":["a\"b"],"properties":{"a\"b":{"type":"string"}}}});
         assert_eq!(argument_opening(&f).unwrap(), r#"{"a\"b": ""#);
@@ -500,6 +681,101 @@ mod tests {
         assert_eq!(argument_opening(&f), None);
         assert!(argument_opening(&json!({})).is_none());
     }
+    #[test]
+    fn suggest_a_reused_string_then_begin_the_next_field() {
+        let next_opening =
+            |f: &Value, v: &Value| next_opening(&required_fields(&f["parameters"], true), v);
+        let f = json!({"parameters":{
+            "properties":{"path":{"type":"string"},"content":{"type":"string"}},
+            "required":["path","content"]
+        }});
+        let previous = json!({"path":"src/雪\"\\folder.rs","other":"omitted"});
+        assert_eq!(
+            next_opening(&f, &previous).as_deref(),
+            Some(r#"{"path": "src/雪\"\\folder.rs", "content": ""#)
+        );
+        for p in [
+            json!({"path":""}),
+            json!({"path":3}),
+            json!({"x":"path"}),
+            json!({"path":"a".repeat(193)}),
+        ] {
+            assert!(next_opening(&f, &p).is_none());
+        }
+        let mut single = f.clone();
+        single["parameters"]["required"] = json!(["path"]);
+        assert!(next_opening(&single, &previous).is_none());
+        let mut number = f;
+        number["parameters"]["properties"]["path"]["type"] = json!("number");
+        assert!(next_opening(&number, &previous).is_none());
+    }
+
+    #[test]
+    fn only_draft_keys_after_completed_fields() {
+        let fields = required_fields(
+            &json!({"required":["path","before","after"],
+            "properties":{"path":{"type":"string"},"before":{"type":"string"},"after":{"type":"string"}}}),
+            true,
+        );
+        let predict = |s: &str| next_field(s.as_bytes(), &fields);
+        assert_eq!(
+            predict(r#"{"path":"a,b","#).as_deref(),
+            Some(r#" "before": ""#)
+        );
+        assert_eq!(
+            predict(r#"{"path":"a,b", "be"#).as_deref(),
+            Some(r#"fore": ""#)
+        );
+        assert!(predict(r#"{"path":"a","before":"x", "#).is_some());
+        for body in [
+            r#"{"path":"a,"#,
+            r#"{"path":{"nested":1,"#,
+            r#"{"other":1,"#,
+            r#"{"path":1, "x"#,
+        ] {
+            assert_eq!(predict(body), None);
+        }
+        assert_eq!(predict(&" ".repeat(4097)), None);
+    }
+
+    #[test]
+    fn nested_items_only_resume_after_complete_values() {
+        let p = json!({"required":["path","edits"],"properties":{
+            "path":{"type":"string"},
+            "edits":{"type":"array","items":{"type":"object","required":["oldText","newText"],
+                "properties":{"oldText":{"type":"string"},"newText":{"type":"string"}}}}
+        }});
+        let fields = required_fields(&p, true);
+        assert_eq!(
+            next_opening(&fields, &json!({"path":"x"})).as_deref(),
+            Some(r#"{"path": "x", "edits": [{"oldText": ""#)
+        );
+        let next = |s: &str| next_field(s.as_bytes(), &fields);
+        assert_eq!(
+            next(r#"{"path":"x","edits":[{"oldText":"a,b", "new"#).as_deref(),
+            Some(r#"Text": "a,b"#)
+        );
+        assert_eq!(
+            next(r#"{"path":"x","edits":[{"oldText":"a","newText":"b"}, "#).as_deref(),
+            Some(r#"{"oldText": ""#)
+        );
+        assert_eq!(
+            next(r#"{"path":"x","edits":[{"oldText":"\"雪\n", "newText": ""#).as_deref(),
+            Some(r#"\"雪\n"#)
+        );
+        let long = "雪".repeat(220);
+        let input = format!(r#"{{"path":"x","edits":[{{"oldText":"{long}", "newText": ""#);
+        assert_eq!(next(&input), Some("雪".repeat(96)));
+        for s in [
+            r#"{"path":"x","edits":[{"oldText":"a,"#,
+            r#"{"path":"x","edits":[{"unknown":"a","#,
+            r#"{"path":"x","other":[{"oldText":"a","#,
+            r#"{"path":"x","edits":[{"oldText":"a"}, "#,
+        ] {
+            assert_eq!(next(s), None);
+        }
+    }
+
     #[test]
     fn argument_guesses_use_only_the_local_transcript() {
         let p = [
@@ -533,7 +809,11 @@ mod tests {
     #[test]
     fn proposals_respect_name_ambiguity_and_stop_on_divergence() {
         let mut d = Decoder {
-            openings: vec![("read".into(), vec![1401, 1402, 1403])],
+            openings: vec![Opening {
+                name: "read".into(),
+                ids: vec![1401, 1402, 1403],
+                fields: vec![],
+            }],
             argument_offset: Some(0),
             mode: Mode::Name,
             names: vec![
@@ -557,7 +837,16 @@ mod tests {
             finish: None,
         };
         assert_eq!(d.tool_suffix(6, true), vec![1201]);
+        let compact = Scores::Greedy(Box::new([0.; 66]));
+        assert_eq!(d.sample(&compact, None).unwrap(), 1201);
+        d.name_prefix = vec![1201];
+        // Two legal continuations need the scores of the masked IDs.
+        assert!(d.sample(&compact, None).is_err());
+        let mut scores = vec![0.; 1204];
+        scores[1203] = 1.;
+        assert_eq!(d.sample(&Scores::All(scores), None).unwrap(), 1203);
         d.name_prefix = vec![1201, 1202];
+        assert_eq!(d.sample(&compact, None).unwrap(), ARGS);
         assert_eq!(d.tool_suffix(3, true), vec![ARGS, 1401, 1402]);
         assert_eq!(d.tool_suffix(3, false), vec![ARGS]);
         d.mode = Mode::Args;

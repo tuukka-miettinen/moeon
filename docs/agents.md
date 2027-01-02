@@ -90,6 +90,25 @@ The two simulated agents read a Python fixture, make an edit, receive a failing 
 
 [Both six-turn sessions](results/am4-v010-agents.json) passed in 2.05 s together without a draft head and 2.10 s with one. Those tests used the earlier pacing defaults. Real tool execution adds time.
 
+### NemoChonk tool use on AM4
+
+[Paired measurements](results/am4-nemochonk-tool-loops.json) compare [`6df6385`](https://github.com/tuukka-miettinen/moeon/commit/6df63853c740718f7e4e9024bd425f314c88cd94) with this build. The server now predicts more of a file edit, saves checkpoints where prompts diverge and retains more expert weights during short follow-ups. Both builds used the Uncensored MXFP4_MOE model, Q8_0 draft head and fast profile on a Ryzen 7 5700X and RX 7900 XTX. Times include cooling at the [service defaults](setup.md#thermal-management) of 86 °C for large prefills and 90 °C for decode.
+
+| Task | `6df6385` | Updated | Time change |
+| --- | ---: | ---: | ---: |
+| Pi, three edits, four images and recall | 5.52 s | 4.79 s | -13.2% |
+| Pi, three edits again with a warm cache | 2.65 s | 2.24 s | -15.5% |
+| 32 simulated file edits | 34.31 s | 29.79 s | -13.2% |
+| 48 short follow-ups, mean | 308 ms | 251 ms | -18.5% |
+| 14 six-turn sessions | 15.98 s | 14.77 s | -7.6% |
+| Five changes after a 147,456-token prompt | 12.14 s | 7.04 s | -42.0% |
+
+Pi 1.12.0 read and edited three temporary files, identified four colors and recalled the third. The first two rows show medians across 3 pairs of runs. Timing includes local tool execution and excludes server and client startup. The other rows use one paired run each. The Pi and long-history servers loaded the vision projector and used an 8 GiB prefix cache. The long-history row times just the revisions. The initial retrieval took 40.2 s before and 41.0 s after.
+
+Both builds produced the intended file contents in all 32 simulated edits. The target needed 1,233 passes before and 942 after. Drafting helps most when the file contents are already in the prompt. In a separate replay of the [standard benchmark](performance.md#nemochonk-in-v030), all five throughput figures changed by less than 1%.
+
+To test a two-change edit on a warm prompt, run `python3 tools/edits.py --cases replacements --rounds 3 --pause 0.6`. For a tool call with `oldText` and `newText`, budget output tokens for both copies. Two larger edits in a separate test reached the 512-token cap on both builds and needed 789 and 1,093 tokens to finish.
+
 ## Protocol
 
 - `GET /health`, `GET /stats`, `GET /status` and `GET /v1/models` are read-only. Stats omit prompt text.
@@ -126,7 +145,7 @@ These limits apply to **neural** guesses. Lookup can propose more tokens. All ch
 
 When sampling with an explicit `seed`, the target model draws each output token using the request’s sampling settings. At the first disagreement, it keeps its own draw and discards the remaining guesses. Set `"moeon_mtp_depth": 2` to restore the previous limit for that request.
 
-An explicit seed selects GPU-only experts for repeatable sampling. Without a seed, the AM4 launcher can split experts between CPU and GPU. Changing draft length can change that split, and small rounding differences can change the sampled reply. This path keeps its two-token limit. [Compare the measured rates](performance.md#adaptive-drafting-for-sampled-replies).
+An explicit seed selects GPU-only experts for repeatable sampling when `temperature` is positive and `top_k` differs from 1. Greedy requests (`temperature` of 0 or `top_k` of 1) can use CPU experts even with a seed. Changing draft length can change the CPU/GPU split and small rounding differences can change a reply. Unseeded, non-greedy requests keep the two-token limit for automatic neural drafting. [Compare the measured rates](performance.md#adaptive-drafting-for-sampled-replies).
 
 | Per-request option | Effect |
 |---|---|
@@ -135,7 +154,9 @@ An explicit seed selects GPU-only experts for repeatable sampling. Without a see
 | `"moeon_mtp_depth": 1` through `4` | Set a fixed maximum neural depth, subject to the batch budget. |
 | `"moeon_lookup": false` | Disable copying and tool suggestions to isolate neural proposals. |
 
-Set `MOEON_TOOL_DRAFT=0` at launch to disable suggestions for argument keys and past values in greedy tool calls. `MOEON_LOOKUP=0` disables lookup across requests.
+For a read followed by an edit, the AM4 launcher can suggest a recently used path, required JSON keys and unchanged lines from the file. The key suggestions cover one level of arrays of objects, including Pi’s [batch edits](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/src/core/tools/edit.ts). For `oldText` and `newText` pairs the decoder can also suggest the unchanged start of a line. The target checks every suggestion. The server searches only the current request, including earlier tool results and fenced code in user messages. This works best with greedy decoding or an explicit seed and automatic draft depth. For a first greedy call without a prior tool result or source text, the server suggests just the first key. Unseeded hybrid sampling keeps its existing proposal schedule.
+
+Set `MOEON_TOOL_DRAFT=0` at launch to disable suggestions for argument keys and past values. Set `MOEON_LOOKUP=0` to disable lookup for all requests.
 
 ### Verify drafting
 
@@ -147,10 +168,11 @@ python3 tools/draft.py --depths 0 1 2 3 4 auto
 python3 tools/draft.py --depths 0 2 auto --temperature 0.7 --seed 17
 python3 tools/compare.py
 python3 tools/edits.py
+python3 tools/edits.py --cases replacements
 ```
 
 - `draft_batch.py` compares each concurrent reply and finish reason with its solo result, and checks proposal counts across requests. The [v0.1.0 checks](results/am4-v010-agents.json) matched all 28 replies across bursts of two, four and eight clients.
 - `draft.py` disables lookup and checks the reply, finish reason, depth limit and proposal counts. Omit `--seed` when testing sampled replies with CPU experts enabled. After the cached first token, target passes plus accepted guesses must equal the remaining output length. Add `--cases jobs-32k` for a 32,279-token coding prompt.
-- `compare.py` tests ordinary and speculative generation on six examples. `edits.py` checks the exact bytes of three synthetic file rewrites with lookup on and off. Neither script executes a tool.
+- `compare.py` tests ordinary and speculative generation on six examples. `edits.py` checks the exact bytes of three synthetic file rewrites with lookup on and off. Use `--cases replacements` to verify a single edit call that changes two lines using an array of `oldText` and `newText` pairs. Neither script executes a tool.
 
 Use `timings.speculation.mtp_proposed` and `timings.speculation.mtp_accepted` for neural guesses alone. In `/stats` a verification batch shared by several clients counts as one pass.

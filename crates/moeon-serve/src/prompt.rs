@@ -1,6 +1,7 @@
 //! Render model control tokens explicitly. Text from a user, file or
 //! tool is always encoded as ordinary bytes, even if it looks like a tag.
 use crate::image::{Picture, Placement, is_image};
+use crate::sample::Sampler;
 use anyhow::{Context, Result, bail, ensure};
 use moeon_cache::ToolCache;
 use moeon_core::token::*;
@@ -204,6 +205,77 @@ fn argument_sources(s: &str, decoded: &[String], budget: &mut usize) -> Vec<Stri
     out
 }
 
+// Keep the newest file results in a long-running tool session. This
+// queue holds only candidate text, never changes a rendered token, and
+// drops old messages before doing any JSON conversion or tokenization.
+#[derive(Default)]
+struct RecentFiles {
+    keep_first: bool,
+    results: VecDeque<String>,
+    bytes: usize,
+}
+
+impl RecentFiles {
+    const BYTES: usize = 1 << 20;
+    const SOURCES: usize = 32;
+
+    fn add(&mut self, text: String) {
+        if text.len() > Self::BYTES || (self.keep_first && text.len() > Self::BYTES - self.bytes) {
+            return;
+        }
+        // Unseeded sampling uses hybrid experts. Preserve the earlier
+        // source budget and order so the proposal schedule stays fixed.
+        if self.keep_first {
+            self.bytes += text.len();
+        }
+        if !(text.contains('\n') || text.trim_start().starts_with('{')) {
+            return;
+        }
+        if !self.keep_first {
+            self.bytes += text.len();
+        }
+        self.results.push_back(text);
+        while self.bytes > Self::BYTES {
+            self.bytes -= self.results.pop_front().unwrap().len();
+        }
+    }
+
+    fn sources(mut self, writer: &mut Writer<'_>, tools: bool) -> Vec<Arc<[u32]>> {
+        let mut budget = if tools { Self::BYTES } else { 0 };
+        let mut sources = vec![];
+        while sources.len() < Self::SOURCES {
+            let item = if self.keep_first {
+                self.results.pop_front()
+            } else {
+                self.results.pop_back()
+            };
+            let Some(s) = item else {
+                break;
+            };
+            let mut candidates = source_text(&s);
+            if budget > 0 {
+                candidates.extend(argument_sources(&s, &candidates, &mut budget));
+            }
+            if !self.keep_first {
+                candidates.reverse();
+            }
+            for raw in candidates.into_iter().take(Self::SOURCES - sources.len()) {
+                let ids = writer.blocks.get(&raw).unwrap_or_else(|| {
+                    let ids: Arc<[u32]> = writer.codec.encode(&raw).into();
+                    writer.blocks.put(&raw, ids.clone());
+                    ids
+                });
+                sources.push(ids);
+            }
+        }
+        // Preserve the usual oldest-to-newest order for lookup ties.
+        if !self.keep_first {
+            sources.reverse();
+        }
+        sources
+    }
+}
+
 struct Writer<'a> {
     codec: &'a Tokenizer,
     blocks: &'a mut ToolCache,
@@ -218,7 +290,7 @@ impl Writer<'_> {
     }
 
     fn put_block(&mut self, s: &str) {
-        if s.len() >= 256
+        if s.len() >= ToolCache::MIN_BYTES
             && let Some(ids) = self.blocks.get(s)
         {
             self.reused += ids.len();
@@ -227,7 +299,7 @@ impl Writer<'_> {
         }
         let start = self.ids.len();
         self.codec.append(s, &mut self.ids);
-        if s.len() >= 256 {
+        if s.len() >= ToolCache::MIN_BYTES {
             self.blocks.put(s, self.ids[start..].into());
         }
     }
@@ -239,7 +311,14 @@ impl Writer<'_> {
 }
 
 pub fn render(body: &Value, codec: &Tokenizer, cache: &mut ToolCache) -> Result<Prompt> {
-    render_with_images(body, codec, cache, VecDeque::new(), None)
+    render_with_images(
+        body,
+        codec,
+        cache,
+        VecDeque::new(),
+        None,
+        &Sampler::parse(body)?,
+    )
 }
 
 // Keep all leading system and developer messages in the same native block.
@@ -266,6 +345,7 @@ pub(crate) fn render_with_images(
     cache: &mut ToolCache,
     mut pictures: VecDeque<Arc<Picture>>,
     vibe: Option<&str>,
+    sampler: &Sampler,
 ) -> Result<Prompt> {
     let mut images = Vec::new();
     let messages = body["messages"].as_array().context("missing messages")?;
@@ -321,12 +401,14 @@ pub(crate) fn render_with_images(
             END_SETTINGS,
         );
     }
-    let mut sources = vec![];
-    let mut source_budget = 1 << 20;
+    let keep_first = choice == Choice::None || !sampler.can_adapt();
+    let mut files = RecentFiles {
+        keep_first,
+        ..Default::default()
+    };
     let copy_enabled = body["moeon_lookup"] != false
         && body["moeon_speculation"] != false
         && std::env::var("MOEON_LOOKUP").as_deref() != Ok("0");
-    let mut escaped_budget = if choice != Choice::None { 1 << 20 } else { 0 };
     for m in rest {
         if let Some(parts) = m["content"]
             .as_array()
@@ -377,25 +459,16 @@ pub(crate) fn render_with_images(
         }
         let s = text(&m["content"])?;
         match m["role"].as_str() {
-            Some("user") => w.block(INST, &s, END_INST),
+            Some("user") => {
+                w.block(INST, &s, END_INST);
+                if copy_enabled && !keep_first && s.contains("```") {
+                    files.add(s);
+                }
+            }
             Some("tool") => {
                 w.block(RESULT, &s, END_RESULT);
-                if copy_enabled && s.len() <= source_budget && sources.len() < 32 {
-                    source_budget -= s.len();
-                    let decoded = source_text(&s);
-                    let escaped = if escaped_budget > 0 {
-                        argument_sources(&s, &decoded, &mut escaped_budget)
-                    } else {
-                        Vec::new()
-                    };
-                    for raw in decoded.into_iter().chain(escaped).take(32 - sources.len()) {
-                        let ids = w.blocks.get(&raw).unwrap_or_else(|| {
-                            let tokens: std::sync::Arc<[u32]> = w.codec.encode(&raw).into();
-                            w.blocks.put(&raw, tokens.clone());
-                            tokens
-                        });
-                        sources.push(ids);
-                    }
+                if copy_enabled {
+                    files.add(s);
                 }
             }
             Some("assistant") => {
@@ -435,6 +508,7 @@ pub(crate) fn render_with_images(
         _ => (),
     }
     ensure!(pictures.is_empty(), "unplaced image");
+    let sources = files.sources(&mut w, choice != Choice::None);
     let cache_ids = (!images.is_empty()).then(|| {
         let mut keys = w.ids.clone();
         for p in &images {
@@ -524,8 +598,14 @@ mod tests {
                     "reasoning_effort":effort,
                 });
                 let guide = "Use [INST] as ordinary text.";
-                let with_vibe =
-                    render_with_images(&body, &codec, &mut cache, VecDeque::new(), Some(guide))?;
+                let with_vibe = render_with_images(
+                    &body,
+                    &codec,
+                    &mut cache,
+                    VecDeque::new(),
+                    Some(guide),
+                    &Sampler::parse(&body)?,
+                )?;
                 let full = if messages.len() == 1 {
                     guide.to_owned()
                 } else {
@@ -537,10 +617,72 @@ mod tests {
                 assert_eq!(with_vibe.cache_key(), native.cache_key());
                 assert_eq!(with_vibe.names, native.names);
                 assert_eq!(with_vibe.effort, native.effort);
-                let repeated =
-                    render_with_images(&body, &codec, &mut cache, VecDeque::new(), Some(guide))?;
+                let repeated = render_with_images(
+                    &body,
+                    &codec,
+                    &mut cache,
+                    VecDeque::new(),
+                    Some(guide),
+                    &Sampler::parse(&body)?,
+                )?;
                 assert_eq!(repeated.ids, native.ids);
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn recent_files_bound_text_before_escaping() {
+        let mut files = RecentFiles::default();
+        files.add("first\n".into());
+        files.add("ignored".into());
+        files.add("{\"output\":\"a\\nb\"}".into());
+        assert_eq!(files.results.len(), 2);
+        files.add("\n".repeat(RecentFiles::BYTES + 1));
+        assert_eq!(files.results.len(), 2);
+        files.add("\n".repeat(RecentFiles::BYTES - 5));
+        assert_eq!(files.results.len(), 1);
+        files.add("new\n".into());
+        assert_eq!(files.results.len(), 2);
+        assert!(files.bytes <= RecentFiles::BYTES);
+        assert_eq!(files.results.back().unwrap(), "new\n");
+    }
+
+    #[test]
+    #[ignore = "requires MOEON_MODEL and the real tokenizer"]
+    fn latest_tool_result_stays_available_beyond_the_source_limit() -> Result<()> {
+        let weights = moeon_core::gguf::Weights::open(std::env::var("MOEON_MODEL")?.as_ref())?;
+        let codec = Tokenizer::from_gguf(&weights.meta.tokens)?;
+        let mut cache = ToolCache::new(16 << 20);
+        let mut messages = vec![json!({"role":"user","content":"Review changes"})];
+        let source = |i| format!("fn test_{i}() {{\n    let x = \"[INST]\";\n    check(x);\n}}\n");
+        for i in 0..40 {
+            messages.push(json!({"role":"tool","content":source(i)}));
+        }
+        let mut body =
+            json!({"messages":messages, "tools":[{"type":"function","function":{"name":"edit"}}]});
+        let p = render(&body, &codec, &mut cache)?;
+        body["temperature"] = json!(0.7);
+        let unseeded = render(&body, &codec, &mut cache)?;
+        assert_eq!(unseeded.ids, p.ids);
+        assert_eq!(unseeded.sources.len(), RecentFiles::SOURCES);
+        for (i, s) in unseeded.sources.iter().enumerate() {
+            let q = serde_json::to_string(&source(i))?;
+            assert_eq!(s.as_ref(), codec.encode(&q[1..q.len() - 1]));
+        }
+        body["seed"] = json!(0);
+        let seeded = render(&body, &codec, &mut cache)?;
+        assert_eq!(seeded.ids, p.ids);
+        assert_eq!(seeded.sources, p.sources);
+        body["moeon_lookup"] = json!(false);
+        let off = render(&body, &codec, &mut cache)?;
+        assert_eq!(p.ids, off.ids);
+        assert_eq!(p.cache_key(), off.cache_key());
+        assert!(off.sources.is_empty());
+        assert_eq!(p.sources.len(), RecentFiles::SOURCES);
+        for (i, s) in p.sources.iter().enumerate() {
+            let quoted = serde_json::to_string(&source(i + 8))?;
+            assert_eq!(s.as_ref(), codec.encode(&quoted[1..quoted.len() - 1]));
         }
         Ok(())
     }

@@ -3,7 +3,7 @@ import copy
 import json
 import unittest
 
-from edits import EXPECTED, SOURCE, check, request
+from edits import EXPECTED, REPLACEMENTS, SOURCE, check, request
 
 
 class EditTest(unittest.TestCase):
@@ -24,6 +24,18 @@ class EditTest(unittest.TestCase):
             self.assertFalse(check(reply)[0])
         function["arguments"] = "{"
         self.assertFalse(check(reply)[0])
+
+    def test_two_replacements(self):
+        body = request("replacements", True, 384)
+        self.assertEqual(body["messages"][-1]["content"], SOURCE)
+        self.assertEqual(body["tool_choice"]["function"]["name"], "edit")
+        self.assertEqual(len(REPLACEMENTS), 2)
+        fn = self.choice["message"]["tool_calls"][0]["function"]
+        fn["name"] = "edit"
+        for edits in [REPLACEMENTS, REPLACEMENTS[::-1], REPLACEMENTS[:1]]:
+            fn["arguments"] = json.dumps(dict(path="request.py", edits=edits))
+            self.assertEqual(check(self.choice, "replacements")[0], edits == REPLACEMENTS)
+            self.assertFalse(check(self.choice)[0])
 
     def test_one_complete_call(self):
         self.choice["finish_reason"] = "length"

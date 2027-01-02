@@ -95,6 +95,19 @@ def run(base, full=False):
         for color, job in jobs.items():
             times[color] = check_color(job.result(), color, 66)
     if full:
+        # Small, distinct pictures can share one projector pass. Each
+        # attention window must stop at its own image boundary. Include
+        # a repeated picture in the middle to check the output mapping.
+        tiles = [image(solid(rgb)) for rgb in [(245, 0, 0), (0, 245, 0),
+                                               (0, 0, 245), (250, 0, 0)]]
+        ask = dict(type="text", text="Name the color of only the LAST picture. Answer in one word.")
+        before = idle(base)["image_projections"]
+        for key, order, color in [("tiles", (0, 1, 0, 3, 2), "blue"),
+                                  ("reordered", (0, 1, 0, 2, 3), "red")]:
+            reply = post(base, [*(tiles[i] for i in order), ask])
+            times[key] = check_color(reply, color, 5 * 72)
+        if idle(base)["image_projections"] - before > len(tiles):
+            raise RuntimeError("reprojected a repeated tile")
         large = solid((0, 0, 255), 1700, 1700)
         times["large"] = check_color(post(base, task(large)), "blue", 3080)
         # Replay an agent's tool result. Four copies of the same pixels

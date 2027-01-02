@@ -1,4 +1,4 @@
-//! Check short GDP, MQA and FFN projections against independent Q8 kernels.
+//! Check short GDP, MQA, FFN, and vocabulary projections on real Q8 weights.
 use anyhow::{Result, ensure};
 use moeon_core::{
     gguf::{Kind, Weights},
@@ -92,6 +92,67 @@ fn check_short(dev: &Device, w: &Weights, x: &Buffer, monitor: &mut Monitor) -> 
     Ok(())
 }
 
+// Compare the staged kernels against the four-input kernel that reads
+// activations directly.
+fn check_head(dev: &Device, w: &Weights, x: &Buffer, monitor: &mut Monitor) -> Result<()> {
+    const VOCAB: usize = 262144;
+    let weights = dev.upload(w.checked("output.weight", Kind::Q8, &[3072, VOCAB])?)?;
+    let logits = dev.allocate(4 * VOCAB * 4)?;
+    ensure!(x.size() >= 4 * 3072 * 4);
+    let mut reference = vec![0_u32; 4 * VOCAB];
+    let mut actual = vec![0_u32; 3 * VOCAB];
+    let blank = vec![f32::NAN; 4 * VOCAB];
+    // SAFETY: head_pack reorders each checked Q8 row in place. Four
+    // complete rows of input and output are available for every launch.
+    unsafe {
+        dev.run(
+            "head_pack",
+            [VOCAB as u32, 1, 1],
+            256,
+            Launch::args(&[weights.addr()], &[]),
+        )?;
+    }
+    for (name, n, rows) in [
+        ("head4", 4, 16),
+        ("head1", 1, 8),
+        ("head2", 2, 8),
+        ("head3", 3, 8),
+    ] {
+        monitor.pace(dev, true)?;
+        logits.write(0, &blank[..n * VOCAB])?;
+        // SAFETY: head4 writes 16 rows per group, the narrow kernels
+        // write eight. The checked buffers cover all n inputs.
+        unsafe {
+            dev.run(
+                name,
+                [(VOCAB / rows) as u32, 1, 1],
+                256,
+                Launch::args(
+                    &[weights.addr(), x.addr(), logits.addr()],
+                    &[3072, VOCAB as u32, VOCAB as u32, 0, n as u32],
+                ),
+            )?;
+        }
+        dev.sync()?;
+        if n == 4 {
+            logits.read(0, &mut reference)?;
+            ensure!(
+                reference
+                    .iter()
+                    .all(|&bits| f32::from_bits(bits).is_finite())
+            );
+        } else {
+            logits.read(0, &mut actual[..n * VOCAB])?;
+            ensure!(
+                actual[..n * VOCAB] == reference[..n * VOCAB],
+                "{name} differs from head4"
+            );
+        }
+    }
+    println!("Narrow vocabulary projections matched");
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let w = Weights::open(std::env::var("MOEON_MODEL")?.as_ref())?;
     let dev = Device::open()?;
@@ -127,6 +188,7 @@ fn main() -> Result<()> {
             .collect::<Vec<_>>(),
     )?;
     check_short(&dev, &w, &x, &mut monitor)?;
+    check_head(&dev, &w, &x, &mut monitor)?;
     let y = dev.allocate(16 * OUT * 4)?;
     args.push(x.addr());
     for rows in 1usize..=16 {

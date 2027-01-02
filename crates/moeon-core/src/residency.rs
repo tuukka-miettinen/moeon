@@ -408,6 +408,7 @@ pub(crate) struct Bank {
     // entries survive a transition from decode to a small prompt.
     temporary: Vec<u64>,
     shared: usize,
+    append: usize,
     policy: Policy,
     session: Option<Box<Session>>,
     pub(crate) observed: Option<Histogram>,
@@ -503,12 +504,22 @@ impl<'a> BankLoader<'a> {
         self.capacities.len() == 0
     }
 
-    pub fn load(&mut self, dev: &Device, up: &[u8], down: &[u8]) -> Result<Bank> {
-        let &capacity = self.capacities.next().context("too many routed blocks")?;
-        ensure!(
-            capacity <= EXPERTS && up.len() == PLANE * EXPERTS && down.len() == up.len(),
-            "incorrect expert shape"
-        );
+    fn pack(&mut self, dev: &Device, up: &[u8], down: &[u8]) -> Result<(Host, bool)> {
+        // On Linux the packers can populate disjoint anonymous pages
+        // faster than HIP pins and clears an entire untouched bank. A
+        // driver without host registration can still use mapped RAM.
+        // Once the fallback has allocated ahead, keep using that path.
+        if cfg!(target_os = "linux")
+            && self.columns
+            && self.helpers > 0
+            && self.next.is_none()
+            && let Ok((raw, result)) = dev.registered_with(COMPACT_PAIR * EXPERTS, |dst| {
+                pack_while_pinning(dst, up, down, self.helpers, || Ok(()))
+            })
+        {
+            let ((), compact) = result?;
+            return Ok((raw, compact));
+        }
         let allocate = || dev.mapped(Layout::new(self.columns).bytes() * EXPERTS);
         let mut raw = match self.next.take() {
             Some(raw) => raw,
@@ -529,6 +540,16 @@ impl<'a> BankLoader<'a> {
         } else {
             pack_compact(dst, up, down)?
         };
+        Ok((raw, compact_up))
+    }
+
+    pub fn load(&mut self, dev: &Device, up: &[u8], down: &[u8]) -> Result<Bank> {
+        let &capacity = self.capacities.next().context("too many routed blocks")?;
+        ensure!(
+            capacity <= EXPERTS && up.len() == PLANE * EXPERTS && down.len() == up.len(),
+            "incorrect expert shape"
+        );
+        let (mut raw, compact_up) = self.pack(dev, up, down)?;
         if self.columns && !compact_up {
             // Helpers finished before pack_while_pinning returned. Free the
             // rejected buffer before allocating the normal, larger pair layout.
@@ -549,6 +570,7 @@ impl<'a> BankLoader<'a> {
             hot,
             temporary: Vec::new(),
             shared: 0,
+            append: 0,
             policy: Policy::new(capacity),
             down_pending: [false; EXPERTS],
             session: None,
@@ -623,6 +645,7 @@ impl Bank {
         self.policy.truncate(self.permanent() + keep);
         self.temporary.truncate(keep);
         self.shared = self.shared.min(keep);
+        self.append = self.append.min(keep);
     }
     fn append_workspace(&mut self, slots: &[u64]) {
         let n = self.policy.owner.len() + slots.len();
@@ -759,7 +782,8 @@ impl Bank {
                 let w = staging / half;
                 let phys = (w & 1) * half + (staging % half);
                 staging += 1;
-                (cold.addr(phys, layout), w, Part::Pair)
+                let part = Part::staged(self.columns, n, count, host_share);
+                (cold.addr(phys, layout), w, part)
             };
             let base = self.raw.addr() + (layout.bytes() * id) as u64;
             wave_of[id] = w_idx + 1;
@@ -849,10 +873,9 @@ fn distribute(banks: &mut [Demand], capacity: usize) {
 
 pub(super) fn share_workspace<'a>(
     banks: impl Iterator<Item = &'a mut Bank>,
-    shared: &[u64],
-    short: &[u64],
+    [shared, append, short]: [&[u64]; 3],
 ) {
-    if shared.is_empty() && short.is_empty() {
+    if shared.is_empty() && append.is_empty() && short.is_empty() {
         for bank in banks {
             bank.clear_workspace();
         }
@@ -860,26 +883,45 @@ pub(super) fn share_workspace<'a>(
     }
     let mut banks: Vec<_> = banks.collect();
     let have_shared = banks.iter().any(|b| b.shared != 0);
+    let keep_append = !append.is_empty() && banks.iter().any(|b| b.append > b.shared);
     for bank in &mut banks {
-        bank.keep_workspace(if shared.is_empty() { 0 } else { bank.shared });
+        bank.keep_workspace(if keep_append {
+            bank.append
+        } else if !shared.is_empty() {
+            bank.shared
+        } else {
+            0
+        });
     }
-    for (slots, first) in [(shared, true), (short, false)] {
-        if slots.is_empty() || (first && have_shared) {
+    // Distribute append and decode-only slots as one continuous run
+    // when both are new. In particular, keep the same tie-breaking
+    // counts as the original allocation of a single decode tail.
+    let mut needs = Vec::new();
+    for (i, (slots, placed)) in [(shared, have_shared), (append, keep_append), (short, false)]
+        .into_iter()
+        .enumerate()
+    {
+        if slots.is_empty() || placed {
             continue;
         }
-        let mut needs = banks
-            .iter()
-            .map(|b| Demand::new(&b.policy))
-            .collect::<Vec<_>>();
+        if needs.is_empty() {
+            needs.extend(banks.iter().map(|b| Demand::new(&b.policy)));
+        }
         distribute(&mut needs, slots.len());
         let mut offset = 0;
-        for (bank, need) in banks.iter_mut().zip(needs) {
-            let end = offset + need.extra;
+        for (bank, need) in banks.iter_mut().zip(&needs) {
+            let end = offset + (need.next() - bank.policy.owner.len());
             bank.append_workspace(&slots[offset..end]);
-            if first {
+            if i == 0 {
                 bank.shared = bank.temporary.len();
             }
+            if i == 1 {
+                bank.append = bank.temporary.len();
+            }
             offset = end;
+        }
+        if i == 0 {
+            needs.clear();
         }
     }
 }
@@ -898,6 +940,19 @@ enum Part {
     Down,
 }
 impl Part {
+    // Cold prefill only. One or two uses stay on the vector path even
+    // in a tiled batch. Read just the active down columns in place.
+    // Once the CPU also starts gathering large groups, contention for
+    // host memory outweighs the saved transfers on longer prompts.
+    fn staged(columns: bool, n: usize, count: u16, host_share: usize) -> Self {
+        debug_assert!(n > super::engine::SHORT_ROWS);
+        if columns && count <= 2 && (n < 64 || (host_share == 0 && n <= 4096)) {
+            Self::Up
+        } else {
+            Self::Pair
+        }
+    }
+
     fn transfer(
         self,
         dst: u64,
@@ -1443,6 +1498,24 @@ mod tests {
         assert_eq!([requests[0].next(), requests[1].next()], [EXPERTS, EXPERTS]);
     }
     #[test]
+    fn only_lightly_used_cold_columns_skip_the_full_transfer() {
+        for n in [9, 16, 63] {
+            for share in [0, 62] {
+                assert!(matches!(Part::staged(true, n, 1, share), Part::Up));
+                assert!(matches!(Part::staged(true, n, 2, share), Part::Up));
+                assert!(matches!(Part::staged(true, n, 3, share), Part::Pair));
+                assert!(matches!(Part::staged(false, n, 1, share), Part::Pair));
+            }
+        }
+        for n in [64, 512, 1024, 4096] {
+            assert!(matches!(Part::staged(true, n, 2, 0), Part::Up));
+            assert!(matches!(Part::staged(true, n, 2, 62), Part::Pair));
+            assert!(matches!(Part::staged(true, n, 6, 0), Part::Pair));
+        }
+        assert!(matches!(Part::staged(true, 4097, 1, 0), Part::Pair));
+    }
+
+    #[test]
     fn deferred_down_fills_only_the_missing_projection() {
         let src = 0x1_0000_0000;
         let dst = 0x2_0000_0000;
@@ -1703,6 +1776,22 @@ mod tests {
         }
         assert!(seen.into_iter().all(|v| v));
     }
+    #[test]
+    fn splitting_a_decode_loan_preserves_capacity_on_ties() {
+        let banks = [
+            Policy::new(173),
+            Policy::new(175),
+            Policy::new(175),
+            Policy::new(173),
+        ];
+        let mut single = banks.each_ref().map(Demand::new);
+        let mut split = banks.each_ref().map(Demand::new);
+        distribute(&mut single, 117);
+        distribute(&mut split, 53);
+        distribute(&mut split, 64);
+        assert_eq!(single.map(|b| b.next()), split.map(|b| b.next()));
+    }
+
     #[test]
     fn resize_drops_only_released_experts() {
         let mut p = Policy::new(9);
